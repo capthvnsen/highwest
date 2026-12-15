@@ -124,7 +124,7 @@ fn preview_markup(id: &str, filename: &str, not_imported: &[String], plan: &Impo
                 div.rows {
                     div.row { div.row-main { span.row-title { (plural(plan.added, "new contact", "new contacts")) } } }
                     @if plan.matched > 0 {
-                        div.row { div.row-main { span.row-title { (plural(plan.matched, "contact already in Contacts will be updated", "contacts already in Contacts will be updated")) } } }
+                        div.row { div.row-main { span.row-title { (plural(plan.matched, "row matches a contact already in Contacts", "rows match contacts already in Contacts")) } } }
                     }
                     div.row { div.row-main { span.row-title { (plural(plan.skipped.len(), "row skipped", "rows skipped")) } } }
                 }
@@ -137,6 +137,13 @@ fn preview_markup(id: &str, filename: &str, not_imported: &[String], plan: &Impo
                     // where reloading this preview would send the file again as a new import.
                     form method="post" action="/settings/import-export/import" data-native {
                         input type="hidden" name="import" value=(id);
+                        @if plan.matched > 0 {
+                            fieldset.field {
+                                legend.field-label { "Rows that match a contact" }
+                                label.choice { input.radio type="radio" name="matches" value="skip" required; span { "Skip them" } }
+                                label.choice { input.radio type="radio" name="matches" value="update-empty" required; span { "Fill empty fields on those contacts" } }
+                            }
+                        }
                         button.btn.btn-primary type="submit" disabled[plan.added == 0 && plan.matched == 0] { "Import contacts" }
                     }
                     form method="post" action="/settings/import-export/cancel" {
@@ -158,7 +165,10 @@ fn result_markup(summary: &ImportSummary) -> Markup {
                 div.section-head { h2.t-section { "Import finished" } }
                 div.rows {
                     div.row { div.row-main { span.row-title { (plural(summary.added, "contact added", "contacts added")) } } }
-                    div.row { div.row-main { span.row-title { (plural(summary.matched, "contact updated", "contacts updated")) } } }
+                    @if summary.matched > 0 {
+                        div.row { div.row-main { span.row-title { (plural(summary.matched, "row matched a contact already in Contacts", "rows matched contacts already in Contacts")) } } }
+                    }
+                    div.row { div.row-main { span.row-title { (plural(summary.updated, "contact updated", "contacts updated")) } } }
                     div.row { div.row-main { span.row-title { (plural(summary.skipped.len(), "row skipped", "rows skipped")) } } }
                 }
                 (skipped_table(&summary.skipped))
@@ -258,6 +268,7 @@ pub async fn preview_import(
 #[derive(Deserialize)]
 pub struct ImportForm {
     import: String,
+    matches: Option<String>,
 }
 
 fn take_pending(s: &AppState, id: &str) -> Option<PendingImport> {
@@ -272,6 +283,7 @@ async fn import_response(
     me: Person,
     h: HeaderMap,
     pending: PendingImport,
+    choice: ie::MatchChoice,
 ) -> Response {
     let actor = format!("import:{}", me.email);
     if pending.actor != actor {
@@ -299,7 +311,7 @@ async fn import_response(
     let commit_actor = actor.clone();
     let summary = match s
         .db
-        .call(move |c| ie::commit_rows(c, &parsed, &commit_actor, &owner, now_ms()))
+        .call(move |c| ie::commit_rows(c, &parsed, choice, &commit_actor, &owner, now_ms()))
         .await
     {
         Ok(summary) => summary,
@@ -317,6 +329,11 @@ pub async fn commit_import(
     if me.role != Role::Admin {
         return refused();
     }
+    let choice = if f.matches.as_deref() == Some("update-empty") {
+        ie::MatchChoice::UpdateEmpty
+    } else {
+        ie::MatchChoice::Skip
+    };
     let Some(pending) = take_pending(&s, &f.import) else {
         return page(
             &me,
@@ -327,7 +344,7 @@ pub async fn commit_import(
             )),
         );
     };
-    import_response(s, me, h, pending).await
+    import_response(s, me, h, pending, choice).await
 }
 
 pub async fn cancel_import(

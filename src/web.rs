@@ -945,16 +945,18 @@ fn contact_form(
     let body = html! {
         main.page.page-form {
             div.page-head { h1.t-page { (title) } }
-            @if let Some((_, msg, archived)) = problem {
+            @if let Some((_, msg, duplicate)) = problem {
                 div.notice.notice-danger role="alert" {
                     (icon(ALERT))
                     div.notice-body {
                         span.notice-title {
                             (msg)
-                            @if let Some(id) = archived {
+                            @if let Some(id) = duplicate {
                                 " "
-                                a href=(format!("/contacts/{id}")) { "Open archived contact" }
-                                " and restore it."
+                                a href=(format!("/contacts/{id}")) {
+                                    @if msg.starts_with("An archived contact") { "Open archived contact" } @else { "Open contact" }
+                                }
+                                @if msg.starts_with("An archived contact") { " and restore it." }
                             }
                         }
                     }
@@ -1075,11 +1077,34 @@ pub async fn add_contact(
     let now = now_ms();
     match s
         .db
-        .call(move |c| db::add_contact(c, &n, &owner, &actor, now))
+        .call(move |c| {
+            if let Some(duplicate) =
+                db::contact_with(c, n.email.as_deref(), n.phone.as_deref(), -1)?
+            {
+                return Ok((Some(duplicate), None));
+            }
+            db::add_contact(c, &n, &owner, &actor, now).map(|added| (None, Some(added)))
+        })
         .await
     {
-        Ok(Added::Yes(id)) => Redirect::to(&format!("/contacts/{id}")).into_response(),
-        Ok(Added::EmailTaken) => {
+        Ok((Some(duplicate), _)) => {
+            let msg = match (duplicate.archived, duplicate.field) {
+                (true, "email") => "An archived contact has this email.",
+                (true, _) => "An archived contact has this phone number.",
+                (false, "email") => "Another contact has this email.",
+                (false, _) => "Another contact has this phone number.",
+            };
+            let p = (duplicate.field, msg, Some(duplicate.id));
+            (
+                StatusCode::CONFLICT,
+                contact_form(&me, &h, &f, Some(p), None),
+            )
+                .into_response()
+        }
+        Ok((None, Some(Added::Yes(id)))) => {
+            Redirect::to(&format!("/contacts/{id}")).into_response()
+        }
+        Ok((None, Some(Added::EmailTaken))) => {
             let p = match archived.filter(|(_, field)| *field == "email") {
                 Some((id, _)) => ("email", "An archived contact has this email.", Some(id)),
                 None => ("email", "Another contact has this email.", None),
@@ -1090,7 +1115,7 @@ pub async fn add_contact(
             )
                 .into_response()
         }
-        Ok(Added::PhoneTaken) => {
+        Ok((None, Some(Added::PhoneTaken))) => {
             let p = match archived.filter(|(_, field)| *field == "phone") {
                 Some((id, _)) => (
                     "phone",
@@ -1105,6 +1130,7 @@ pub async fn add_contact(
             )
                 .into_response()
         }
+        Ok((None, None)) => oops(),
         Err(_) => oops(),
     }
 }

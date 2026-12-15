@@ -1353,26 +1353,25 @@ fn contact_input(ctx: &Ctx, i: &Input, home: &str) -> Result<ContactForm, Fail> 
     })
 }
 
-/// Creates a contact, or returns the one that already has this email or number. A new contact's
-/// source is `agent` and its owner the person; the "Contact added" and "Tag added" events it
-/// writes are caused by an agent, so any message a workflow sends for them waits on Today.
+/// Creates a contact, or refuses with the one that already has this email or number. A new
+/// contact's source is `agent` and its owner the person; the "Contact added" and "Tag added"
+/// events it writes are caused by an agent, so any message a workflow sends for them waits on
+/// Today.
 fn add_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/contacts";
     let tags = tags_of(ctx, i, "tags", home)?;
     let (n, _) =
         web::validate(&contact_input(ctx, i, home)?).map_err(|(_, m, _)| bad(ctx, m, home))?;
-    let existing: Option<i64> = c
-        .query_row(
-            "SELECT id FROM contacts WHERE email = ?1 OR phone = ?2 ORDER BY email = ?1 DESC, id LIMIT 1",
-            params![n.email, n.phone],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(id) = existing {
-        return Ok(answer(json!({
-            "url": ctx.url(&format!("/contacts/{id}")),
-            "contact": { "id": id, "created": false },
-        })));
+    if let Some(existing) = db::contact_with(c, n.email.as_deref(), n.phone.as_deref(), -1)? {
+        let path = format!("/contacts/{}", existing.id);
+        let mut a = answer(json!({
+            "error": "duplicate",
+            "message": "Another contact has this email or phone number.",
+            "url": ctx.url(&path),
+            "contact": { "id": existing.id, "created": false },
+        }));
+        a.status = StatusCode::CONFLICT;
+        return Err(Fail::No(a));
     }
     let id = match db::add_contact(c, &n, &ctx.email, &ctx.actor, ctx.now)? {
         Added::Yes(id) => id,

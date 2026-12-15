@@ -227,15 +227,15 @@ impl Seen {
     }
 }
 
-type ContactMatch = (i64, bool, String, String, String);
+type ContactMatch = (i64, bool);
 
 fn matches(c: &Connection, n: &NewContact) -> rusqlite::Result<Vec<ContactMatch>> {
     let mut st = c.prepare_cached(
-        "SELECT id, archived_at IS NOT NULL, first_name, last_name, company FROM contacts
+        "SELECT id, archived_at IS NOT NULL FROM contacts
          WHERE (?1 IS NOT NULL AND email = ?1) OR (?2 IS NOT NULL AND phone = ?2)",
     )?;
     let rows = st.query_map(params![n.email.as_deref(), n.phone.as_deref()], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        Ok((r.get(0)?, r.get(1)?))
     })?;
     let mut out: Vec<ContactMatch> = Vec::new();
     for row in rows {
@@ -299,68 +299,73 @@ pub fn plan(c: &Connection, parsed: &ParsedImport) -> rusqlite::Result<ImportPla
 pub struct ImportSummary {
     pub added: usize,
     pub matched: usize,
+    pub updated: usize,
     pub skipped: Vec<SkippedRow>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MatchChoice {
+    Skip,
+    UpdateEmpty,
 }
 
 fn update_match(
     c: &Connection,
-    found: &(i64, bool, String, String, String),
+    found: &(i64, bool),
     n: &NewContact,
     actor: &str,
     now: i64,
-) -> rusqlite::Result<()> {
-    let (id, _, first, last, company) = found;
-    let first_new = !n.first_name.is_empty() && n.first_name != *first;
-    let last_new = !n.last_name.is_empty() && n.last_name != *last;
-    let company_new = !n.company.is_empty() && n.company != *company;
-    if !first_new && !last_new && !company_new {
-        return Ok(());
+) -> rusqlite::Result<bool> {
+    let (id, _) = found;
+    let Some(old) = db::contact(c, *id)? else {
+        return Ok(false);
+    };
+    let merged = db::NewContact {
+        first_name: if old.first_name.is_empty() {
+            n.first_name.clone()
+        } else {
+            old.first_name.clone()
+        },
+        last_name: if old.last_name.is_empty() {
+            n.last_name.clone()
+        } else {
+            old.last_name.clone()
+        },
+        email: old.email.clone().or_else(|| n.email.clone()),
+        phone: old.phone.clone().or_else(|| n.phone.clone()),
+        company: if old.company.is_empty() {
+            n.company.clone()
+        } else {
+            old.company.clone()
+        },
+    };
+    let unchanged = merged.first_name == old.first_name
+        && merged.last_name == old.last_name
+        && merged.email == old.email
+        && merged.phone == old.phone
+        && merged.company == old.company;
+    if unchanged {
+        return Ok(false);
     }
-    c.execute(
-        "UPDATE contacts SET
-           first_name = CASE WHEN ?2 THEN ?3 ELSE first_name END,
-           last_name = CASE WHEN ?4 THEN ?5 ELSE last_name END,
-           company = CASE WHEN ?6 THEN ?7 ELSE company END,
-           updated_at = ?8
-         WHERE id = ?1 AND archived_at IS NULL",
-        params![
-            id,
-            first_new,
-            n.first_name,
-            last_new,
-            n.last_name,
-            company_new,
-            n.company,
-            now
-        ],
-    )?;
-    let mut changed = Vec::new();
-    if first_new {
-        changed.push("first name");
+    match db::update_contact(c, *id, &merged, old.owner_email.as_deref(), actor, now)? {
+        db::UpdateResult::Yes => Ok(true),
+        // The match check makes another contact taking either address unreachable here; even so,
+        // a conflict is never overwritten.
+        db::UpdateResult::Missing
+        | db::UpdateResult::EmailTaken
+        | db::UpdateResult::PhoneTaken
+        | db::UpdateResult::OwnerUnknown => Ok(false),
     }
-    if last_new {
-        changed.push("last name");
-    }
-    if company_new {
-        changed.push("company");
-    }
-    db::activity(
-        c,
-        actor,
-        "edited contact",
-        &format!("contact:{id}"),
-        &changed.join(", "),
-        now,
-    )
 }
 
-/// Applies an already parsed file, at most 500 rows in one transaction. Existing contacts keep
-/// their email, phone, owner, consent and archived state; only non-empty names and company fill
-/// or replace those ordinary fields. New contacts are source `import` and their events carry an
-/// import actor, so anything they cause waits for a person.
+/// Applies an already parsed file, at most 500 rows in one transaction. Matching rows are skipped
+/// or fill only empty fields, as the person chose; no import overwrites a value, owner, consent or
+/// archived state. New contacts are source `import` and their events carry an import actor, so
+/// anything they cause waits for a person.
 pub fn commit_rows(
     c: &mut Connection,
     parsed: &ParsedImport,
+    choice: MatchChoice,
     actor: &str,
     owner: &str,
     now: i64,
@@ -372,6 +377,7 @@ pub fn commit_rows(
     let mut summary = ImportSummary {
         added: 0,
         matched: 0,
+        updated: 0,
         skipped: parsed.skipped.clone(),
     };
     for chunk in parsed.rows.chunks(CHUNK) {
@@ -397,8 +403,18 @@ pub fn commit_rows(
                     reason: "This contact is archived.",
                 });
             } else if let Some(found) = found.first() {
-                update_match(&tx, found, &row.contact, actor, now)?;
                 summary.matched += 1;
+                match choice {
+                    MatchChoice::Skip => summary.skipped.push(SkippedRow {
+                        row: row.row,
+                        reason: "This row matches a contact already in Contacts.",
+                    }),
+                    MatchChoice::UpdateEmpty => {
+                        if update_match(&tx, found, &row.contact, actor, now)? {
+                            summary.updated += 1;
+                        }
+                    }
+                }
             } else {
                 let by = db::Origin::of(actor);
                 match db::insert_contact(&tx, &row.contact, Some(owner), "import", &by, now)? {
@@ -424,9 +440,10 @@ pub fn commit_rows(
         "imported contacts",
         "settings",
         &format!(
-            "{} added, {} updated, {} skipped",
+            "{} added, {} matched, {} updated, {} skipped",
             summary.added,
             summary.matched,
+            summary.updated,
             summary.skipped.len()
         ),
         now,

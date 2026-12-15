@@ -429,14 +429,20 @@ async fn row_add_and_edit_contacts_notes_tasks_and_deals() {
             .await,
         2
     );
-    // An exact email match returns the contact that exists; nothing new.
-    let out = t
-        .tool_ok(
+    // An exact email match is the contact that exists; nothing new is made beside it.
+    let before = t.sql_i64("SELECT count(*) FROM contacts").await;
+    let (status, out) = t
+        .tool(
             "add_contact",
-            json!({ "email": "ADA@example.com", "firstName": "Someone" }),
+            "member",
+            json!({ "email": " ADA@example.com ", "firstName": "Someone" }),
         )
         .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{out}");
+    assert_eq!(out["error"], "duplicate");
     assert_eq!(out["contact"], json!({ "id": w.ada, "created": false }));
+    assert_eq!(out["url"], format!("{ISS}/contacts/{}", w.ada));
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, before);
     // Every write is the agent's, for Max.
     assert_eq!(
         t.sql_text(&format!(

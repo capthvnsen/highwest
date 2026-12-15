@@ -153,6 +153,30 @@ async fn mcp_2026_07_28_discovers_lists_and_calls() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_add_contact_answers_duplicate_with_the_existing_contact() {
+    let t = setup().await;
+    let (key, _) = t.key("Assistant", true, false).await;
+    let ada = t.named("ada@example.com", "Ada", highwest::now_ms()).await;
+    t.sql(&format!(
+        "UPDATE contacts SET phone = '+14155550123' WHERE id = {ada}"
+    ))
+    .await;
+    for input in [
+        json!({ "firstName": "Someone", "email": " ADA@example.com " }),
+        json!({ "firstName": "Someone", "phone": "(415) 555-0123" }),
+    ] {
+        let before = t.sql_i64("SELECT count(*) FROM contacts").await;
+        let result = t.tool_call(&key, "add_contact", input).await;
+        assert_eq!(result["isError"], true, "{result}");
+        let out = &result["structuredContent"];
+        assert_eq!(out["error"], "duplicate", "{out}");
+        assert_eq!(out["contact"], json!({ "id": ada, "created": false }));
+        assert_eq!(out["url"], format!("{ISS}/contacts/{ada}"));
+        assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_2025_revisions_initialize_list_and_call() {
     let t = setup().await;
     let (key, _) = t.key("Assistant", true, false).await;

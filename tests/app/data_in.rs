@@ -56,6 +56,8 @@ async fn a_number_written_the_usual_way_is_saved_as_one_and_consent_follows_it()
             page.contains("Another contact has this phone number."),
             "{page}"
         );
+        assert!(page.contains("href=\"/contacts/1\""), "{page}");
+        assert!(page.contains("Open contact"), "{page}");
     }
     let (status, _) = t
         .sends(

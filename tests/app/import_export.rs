@@ -63,7 +63,7 @@ async fn contact_row(t: &T, id: i64) -> (String, String, String, String, String,
     .unwrap()
 }
 
-pub(super) async fn import_csv(t: &T, csv: &str) -> (StatusCode, String) {
+pub(super) async fn import_csv_choice(t: &T, csv: &str, choice: &str) -> (StatusCode, String) {
     let admin = t.person("admin");
     let (status, _, preview) = t
         .post_csv(
@@ -83,10 +83,14 @@ pub(super) async fn import_csv(t: &T, csv: &str) -> (StatusCode, String) {
             &admin,
             Some(ISS),
             Some("same-origin"),
-            &form_body(&[("import", &id)]),
+            &form_body(&[("import", &id), ("matches", choice)]),
         )
         .await;
     (status, result)
+}
+
+pub(super) async fn import_csv(t: &T, csv: &str) -> (StatusCode, String) {
+    import_csv_choice(t, csv, "update-empty").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -112,10 +116,10 @@ async fn import_previews_then_updates_only_safe_fields_and_never_consents_or_res
         .call(move |c| {
             let n = db::NewContact {
                 first_name: "Old".into(),
-                last_name: "Name".into(),
+                last_name: "".into(),
                 email: Some("existing@example.com".into()),
                 phone: Some("+14155550123".into()),
-                company: "Old Co".into(),
+                company: "".into(),
             };
             let db::Added::Yes(id) = db::insert_contact(c, &n, Some("owner@example.com"), "manual", &db::Origin::of(ADMIN), now)? else {
                 panic!("contact not inserted");
@@ -141,10 +145,10 @@ async fn import_previews_then_updates_only_safe_fields_and_never_consents_or_res
             c.execute("UPDATE contacts SET archived_at = ?2 WHERE id = ?1", params![arch, now])?;
             let n = db::NewContact {
                 first_name: "Phone".into(),
-                last_name: "Owned".into(),
+                last_name: "".into(),
                 email: Some("phoneonly@example.com".into()),
                 phone: Some("+14155550124".into()),
-                company: "Phone Co".into(),
+                company: "".into(),
             };
             let db::Added::Yes(phone_match) = db::insert_contact(c, &n, Some("owner@example.com"), "manual", &db::Origin::of(ADMIN), now)? else {
                 panic!("phone-matched contact not inserted");
@@ -173,7 +177,9 @@ async fn import_previews_then_updates_only_safe_fields_and_never_consents_or_res
         .await;
     assert_eq!(status, StatusCode::OK, "{preview}");
     assert!(preview.contains("1 new contact"));
-    assert!(preview.contains("2 contacts already in Contacts will be updated"));
+    assert!(preview.contains("2 rows match contacts already in Contacts"));
+    assert!(preview.contains("Skip them"));
+    assert!(preview.contains("Fill empty fields on those contacts"));
     assert!(preview.contains("2 rows skipped"));
     assert!(preview.contains("This contact is archived."));
     assert!(preview.contains("Check the email address."));
@@ -191,7 +197,7 @@ async fn import_previews_then_updates_only_safe_fields_and_never_consents_or_res
             &admin,
             Some(ISS),
             Some("same-origin"),
-            &form_body(&[("import", &id)]),
+            &form_body(&[("import", &id), ("matches", "update-empty")]),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -200,7 +206,7 @@ async fn import_previews_then_updates_only_safe_fields_and_never_consents_or_res
     assert!(result.contains("2 rows skipped"));
 
     let row = contact_row(&t, existing).await;
-    assert_eq!(row.0, "New");
+    assert_eq!(row.0, "Old", "import overwrote a first name");
     assert_eq!(row.1, "Name");
     assert_eq!(row.2, "existing@example.com");
     assert_eq!(row.3, "+14155550123", "import overwrote a phone");
@@ -253,7 +259,7 @@ async fn import_previews_then_updates_only_safe_fields_and_never_consents_or_res
         .await;
     assert_eq!(
         activity,
-        "import:admin@example.com imported contacts 1 added, 2 updated, 2 skipped"
+        "import:admin@example.com imported contacts 1 added, 2 matched, 2 updated, 2 skipped"
     );
     // A staged file is one-click use only: a second commit does not repeat the write.
     let (status, _, again) = t
@@ -262,7 +268,7 @@ async fn import_previews_then_updates_only_safe_fields_and_never_consents_or_res
             &admin,
             Some(ISS),
             Some("same-origin"),
-            &form_body(&[("import", &id)]),
+            &form_body(&[("import", &id), ("matches", "update-empty")]),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -272,6 +278,42 @@ async fn import_previews_then_updates_only_safe_fields_and_never_consents_or_res
             .await,
         1
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_matching_import_row_can_be_skipped_without_touching_the_contact() {
+    let t = setup().await;
+    t.sql(
+        "INSERT INTO contacts (first_name, last_name, email, phone, company, owner_email, source, created_at, updated_at)
+         VALUES ('Old', 'Name', 'dup@example.com', '+14155550123', 'Old Co', 'owner@example.com', 'manual', 1, 1)",
+    )
+    .await;
+    let csv = "first_name,last_name,email,phone,company\n\
+               New,Changed, DUP@EXAMPLE.COM ,+1 415 555 0123,New Co\n";
+    let (status, result) = import_csv_choice(&t, csv, "skip").await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(
+        result.contains("1 row matched a contact already in Contacts"),
+        "{result}"
+    );
+    assert!(result.contains("0 contacts updated"), "{result}");
+    assert!(result.contains("1 row skipped"), "{result}");
+    assert!(
+        result.contains("This row matches a contact already in Contacts."),
+        "{result}"
+    );
+    assert_eq!(
+        contact_row(&t, 1).await,
+        (
+            "Old".into(),
+            "Name".into(),
+            "dup@example.com".into(),
+            "+14155550123".into(),
+            "Old Co".into(),
+            "owner@example.com:manual:none".into()
+        )
+    );
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -344,7 +386,7 @@ async fn import_cleans_and_validates_like_add_contact_and_skips_repeats_and_ambi
             &admin,
             Some(ISS),
             Some("same-origin"),
-            &form_body(&[("import", &id)]),
+            &form_body(&[("import", &id), ("matches", "update-empty")]),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -1206,7 +1248,7 @@ async fn review_only_the_admin_who_staged_an_import_can_commit_it() {
             &second,
             Some(ISS),
             Some("same-origin"),
-            &form_body(&[("import", &id)]),
+            &form_body(&[("import", &id), ("matches", "update-empty")]),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{page}");
@@ -1284,7 +1326,10 @@ async fn a_row_matched_by_phone_never_changes_the_phone_consent_or_opt_out() {
     .iter()
     .enumerate()
     {
-        // A new name each time shows the row did meet the contact.
+        // A first name emptied each time shows the row did meet the contact, and only the empty
+        // field is filled.
+        t.sql("UPDATE contacts SET first_name = '' WHERE id = 1")
+            .await;
         let (status, page) =
             import_csv(&t, &format!("first_name,phone\nAda{n},{spelling}\n")).await;
         assert_eq!(status, StatusCode::OK, "{spelling:?}: {page}");
