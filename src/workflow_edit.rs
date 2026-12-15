@@ -31,7 +31,7 @@ const LINES: [&str; 7] = [
     "next", "yes", "no", "replied", "happened", "failed", "handoff",
 ];
 
-pub const TRIGGERS: [(&str, &str); 11] = [
+pub const TRIGGERS: [(&str, &str); 12] = [
     ("contact_added", "Contact added"),
     ("started_by_hand", "Started by hand"),
     ("tag_added", "Tag added"),
@@ -43,6 +43,7 @@ pub const TRIGGERS: [(&str, &str); 11] = [
     ("booking_made", "Booking made"),
     ("booking_moved", "Booking rescheduled"),
     ("booking_cancelled", "Booking cancelled"),
+    ("booking_ended", "Booking ended"),
 ];
 
 /// What a wait can wait for.
@@ -765,7 +766,7 @@ pub fn apply_trigger(was: &Value, form: &Fields, picks: &Picks) -> Result<Value,
             picks.stages.iter().any(|s| s.id == id)
         })?,
         "form_submitted" => edit_id(&mut t, "formId", form, |id| picks.forms.contains(&id))?,
-        "booking_made" | "booking_moved" | "booking_cancelled" => {
+        "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended" => {
             edit_id(&mut t, "typeId", form, |id| picks.bookings.contains(&id))?
         }
         "contact_replied" => {

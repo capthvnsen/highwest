@@ -1696,3 +1696,179 @@ async fn a_visitors_booking_emails_stop_at_three_a_day_to_one_address_and_the_pa
         3
     );
 }
+
+const REVIEW: &str = "https://g.page/r/lane-bakery";
+
+/// The starter review request, published and on, with a review link set.
+async fn review_ready(link: Option<&str>) -> (T, Fake, i64) {
+    let (t, fake, kind) = ready().await;
+    t.sql("INSERT INTO connections (channel, provider, key, settings, secret_sealed, state, created_by, created_at, updated_at)
+           VALUES ('text', 'twilio', 'TTTTTTTTTTTTTTTTTTTTTT', '{}', x'00', 'connected', 'x', 1, 1)")
+        .await;
+    if let Some(link) = link {
+        t.sql(&format!(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('review_link', '{link}')"
+        ))
+        .await;
+    }
+    let id = t
+        .sql_i64("SELECT id FROM workflows WHERE name = 'Review request'")
+        .await;
+    t.run(move |c| {
+        assert!(matches!(
+            engine::publish(c, id, ADMIN, T0).unwrap(),
+            engine::Published::Yes(_)
+        ));
+        assert!(matches!(
+            engine::switch(c, id, true, ADMIN, T0).unwrap(),
+            engine::Switched::Yes
+        ));
+    })
+    .await;
+    (t, fake, kind)
+}
+
+async fn ended(t: &T) -> i64 {
+    t.sql_i64("SELECT count(*) FROM events WHERE type = 'booking_ended'")
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_starter_review_request_is_a_draft_made_once_and_the_link_is_checked() {
+    let (t, _fake, _kind) = ready().await;
+    let starter = "SELECT count(*) FROM workflows WHERE name = 'Review request' AND state = 'off'
+                     AND live_version_id IS NULL
+                     AND json_extract(draft, '$.triggers[0].type') = 'booking_ended'";
+    assert_eq!(t.sql_i64(starter).await, 1);
+    for ok in [REVIEW, "https://example.com", "https://a.co/x?y=1"] {
+        assert!(send::review_link_ok(ok), "{ok}");
+    }
+    for bad in [
+        "http://example.com",
+        "example.com",
+        "https://",
+        "https://nodot",
+        "https://a b.com",
+        "https://u@evil.com",
+        "https://x.com/{first_name}",
+        "javascript:alert(1)",
+    ] {
+        assert!(!send::review_link_ok(bad), "{bad}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_booking_ending_asks_once_two_hours_later_and_a_restart_changes_nothing() {
+    let (t, fake, kind) = review_ready(Some(REVIEW)).await;
+    let start = NOON + 3 * DAY_MS;
+    let end = start + 30 * MIN_MS;
+    let id = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.drain(end - MIN_MS).await;
+    assert_eq!(ended(&t).await, 0);
+    t.drain(end).await;
+    assert_eq!(ended(&t).await, 1);
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM messages WHERE run_id IS NOT NULL")
+            .await,
+        0
+    );
+    // Later passes, and the same database opened again, start nothing more.
+    t.drain(end + MIN_MS).await;
+    t.drain(end + 3 * HOUR_MS).await;
+    assert_eq!(ended(&t).await, 1);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM booking_ends").await, 1);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM runs").await, 1);
+    let body = t
+        .sql_text("SELECT body FROM messages WHERE run_id IS NOT NULL")
+        .await;
+    assert!(
+        body.contains(REVIEW) && body.contains("Lane Bakery"),
+        "{body}"
+    );
+    let _ = (id, fake);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_booking_is_not_asked_and_a_moved_one_is_asked_at_its_new_end_only() {
+    let (t, _fake, kind) = review_ready(Some(REVIEW)).await;
+    let start = NOON + 3 * DAY_MS;
+    let gone = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    let moved = t
+        .staff_booking(kind, "kim@example.org", start + HOUR_MS, NOON)
+        .await;
+    t.call_off(gone, false, ADMIN, NOON + HOUR_MS).await;
+    let later = start + 5 * HOUR_MS;
+    t.move_to(moved, Some(SAM), later, ADMIN, NOON + HOUR_MS)
+        .await;
+    t.drain(start + 3 * HOUR_MS).await;
+    assert_eq!(ended(&t).await, 0, "neither ended yet");
+    t.drain(later + 30 * MIN_MS).await;
+    assert_eq!(ended(&t).await, 1);
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM runs WHERE booking_id = {moved}"
+        ))
+        .await,
+        1
+    );
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM runs WHERE booking_id = {gone}"
+        ))
+        .await,
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_booking_type_filter_picks_which_endings_start_a_workflow() {
+    let (t, _fake, own) = ready().await;
+    let second = t
+        .run(|c| {
+            let fields = TypeFields {
+                name: "Other".into(),
+                ..kind(&[SAM])
+            };
+            calendar::save_type(c, None, &fields, ADMIN, 1)
+                .unwrap()
+                .unwrap()
+        })
+        .await;
+    let tag = |type_id: i64| {
+        json!({ "v": 1, "triggers": [{ "type": "booking_ended", "typeId": type_id }],
+                "start": "a", "nodes": { "a": { "type": "add_tag", "tag": "done", "next": null } } })
+    };
+    let other_flow = t.live_workflow(tag(second)).await;
+    let own_flow = t.live_workflow(tag(own)).await;
+    let start = NOON + 3 * DAY_MS;
+    t.staff_booking(own, "ada@example.com", start, NOON).await;
+    t.drain(start + 30 * MIN_MS).await;
+    let runs = |w: i64| format!("SELECT count(*) FROM runs WHERE workflow_id = {w}");
+    assert_eq!(t.sql_i64(&runs(other_flow)).await, 0);
+    assert_eq!(t.sql_i64(&runs(own_flow)).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_review_link_the_message_is_not_made_and_the_scheduler_wakes_for_an_end() {
+    let (t, _fake, kind) = review_ready(None).await;
+    let start = NOON + 3 * DAY_MS;
+    t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    let end = start + 30 * MIN_MS;
+    // With the booking's own emails gone, the end of the booking is the next thing due.
+    t.deliver(NOON).await;
+    let wake = t
+        .run(move |c| engine::next_wake(c, end - HOUR_MS).unwrap())
+        .await;
+    assert_eq!(wake, Some(end));
+    t.drain(end).await;
+    t.drain(end + 3 * HOUR_MS).await;
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM messages WHERE run_id IS NOT NULL")
+            .await,
+        0
+    );
+    let why = t
+        .sql_text("SELECT group_concat(result) FROM run_steps WHERE node_id = 'd'")
+        .await;
+    assert!(why.contains("No review link"), "{why}");
+}

@@ -3352,6 +3352,7 @@ pub async fn today(
 #[derive(Clone, Default)]
 struct Business {
     name: String,
+    review: String,
     time_zone: String,
     from: String,
     until: String,
@@ -3364,6 +3365,7 @@ fn business_of(c: &rusqlite::Connection) -> rusqlite::Result<Business> {
     let hm = |m: i32| format!("{:02}:{:02}", m / 60, m % 60);
     Ok(Business {
         name: db::setting(c, "business_name")?.unwrap_or_default(),
+        review: db::setting(c, "review_link")?.unwrap_or_default(),
         // Empty until someone chooses one.
         time_zone: db::setting(c, "time_zone")?
             .filter(|z| z != time::UNCHOSEN_ZONE)
@@ -3396,6 +3398,11 @@ fn settings_markup(
                 div.field {
                     label for="business_name" { "Business name" }
                     input.input id="business_name" name="business_name" type="text" autocomplete="off" maxlength="100" value=(b.name) aria-invalid=[bad("business_name")];
+                }
+                div.field {
+                    label for="review_link" { "Review link" }
+                    input.input id="review_link" name="review_link" type="url" autocomplete="off" maxlength="300" placeholder="https://" value=(b.review) aria-invalid=[bad("review_link")];
+                    span.t-meta { "Where happy customers leave a review. Messages use it as {review_link}." }
                 }
                 div.field {
                     label for="time_zone" { "Time zone" }
@@ -3466,6 +3473,7 @@ pub async fn settings(
 pub struct SettingsForm {
     time_zone: String,
     business_name: Option<String>,
+    review_link: Option<String>,
     hours_from: Option<String>,
     hours_until: Option<String>,
     email_limit: Option<String>,
@@ -3491,6 +3499,10 @@ pub async fn update_settings(
     };
     let typed = Business {
         name: f.business_name.as_deref().map_or(saved.name.clone(), clean),
+        review: f
+            .review_link
+            .as_deref()
+            .map_or(saved.review.clone(), |v| v.trim().to_owned()),
         time_zone: clean(&f.time_zone),
         from: f.hours_from.clone().unwrap_or(saved.from.clone()),
         until: f.hours_until.clone().unwrap_or(saved.until.clone()),
@@ -3524,6 +3536,11 @@ pub async fn update_settings(
         Some((
             "business_name",
             "Keep the business name under 100 characters.",
+        ))
+    } else if !typed.review.is_empty() && !crate::send::review_link_ok(&typed.review) {
+        Some((
+            "review_link",
+            "Use a web address starting with https:// and no spaces.",
         ))
     } else if zone.is_none() {
         Some(("time_zone", "Choose a time zone from the list."))
@@ -3559,6 +3576,7 @@ pub async fn update_settings(
             let tx = c.transaction()?;
             db::set_setting(&tx, "time_zone", &zone)?;
             db::set_setting(&tx, "business_name", &typed.name)?;
+            db::set_setting(&tx, "review_link", &typed.review)?;
             db::set_setting(&tx, "sending_hours", &hours)?;
             db::set_setting(&tx, "email_daily_limit", &limit.to_string())?;
             db::set_setting(&tx, "text_daily_limit", &texts.to_string())?;

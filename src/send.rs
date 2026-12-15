@@ -22,14 +22,27 @@ const MINUTE: i64 = 60_000;
 /// Where an assigned person's booking notices wait: they have no contact, which `messages` needs.
 const NOTICES: &str = "booking_notices";
 pub const DAY: i64 = 24 * 60 * MINUTE;
-pub const MERGE_FIELDS: [&str; 6] = [
+pub const MERGE_FIELDS: [&str; 7] = [
     "first_name",
     "last_name",
     "company",
     "owner_name",
     "business_name",
     "booking_time",
+    "review_link",
 ];
+const REVIEW_LINK_MAX: usize = 300;
+
+/// A business's review link: one https address with a host and no spaces or control characters.
+pub fn review_link_ok(v: &str) -> bool {
+    let host = v
+        .strip_prefix("https://")
+        .and_then(|r| r.split(['/', '?']).next());
+    v.chars().count() <= REVIEW_LINK_MAX
+        && !v.contains(['#', '{', '}'])
+        && !v.chars().any(|c| c.is_whitespace() || c.is_control())
+        && host.is_some_and(|h| h.contains('.') && !h.starts_with('.') && !h.contains('@'))
+}
 /// Messages one contact gets in a day, across both channels.
 pub const PER_CONTACT_DAY: i64 = 3;
 pub const DEFAULT_DAILY: i64 = 300;
@@ -158,6 +171,14 @@ pub fn values_for(
         ("business_name", merge_value(&business)),
         // Filled by `step_message` for a run about a booking.
         ("booking_time", String::new()),
+        // Set by a person in Settings and checked there, so it is not run through `merge_value`,
+        // which drops anything that looks like a link.
+        (
+            "review_link",
+            db::setting(c, "review_link")?
+                .filter(|v| review_link_ok(v))
+                .unwrap_or_default(),
+        ),
     ])
 }
 
@@ -838,6 +859,16 @@ pub fn step_message(
         for value in values.iter_mut().filter(|v| v.0 == "booking_time") {
             value.1.clone_from(&when);
         }
+    }
+    let uses_link = ["subject", "body"]
+        .iter()
+        .any(|k| n[*k].as_str().is_some_and(|t| t.contains("{review_link}")));
+    if uses_link
+        && values
+            .iter()
+            .any(|v| v.0 == "review_link" && v.1.is_empty())
+    {
+        return Ok(StepOutcome::Skipped("No review link in Settings"));
     }
     let subject = one_line(&render(n["subject"].as_str().unwrap_or(""), &values), 200);
     let body = clean_note(&render(n["body"].as_str().unwrap_or(""), &values));

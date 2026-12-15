@@ -919,6 +919,9 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         let added = row.split_off(row.len() - 3);
         assert!(added.iter().all(|v| v == "Null"), "{added:?}");
     }
+    // 0052 adds the starter review request after the reminder.
+    let review = after.get_mut("workflows").unwrap().pop().unwrap();
+    assert_eq!(review[1..3], ["Text(\"Review request\")", "Text(\"off\")"]);
     // 0037 adds one workflow, the starter reminder, after the old ones.
     let reminder = after.get_mut("workflows").unwrap().pop().unwrap();
     assert_eq!(
@@ -929,7 +932,7 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         if row[0] == "Text(\"workflows\")" {
             assert_eq!(
                 std::mem::replace(&mut row[1], "Integer(3)".into()),
-                "Integer(4)"
+                "Integer(5)"
             );
         }
     }
@@ -940,6 +943,8 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
     }
     // 0051 adds an empty table of daily starts.
     assert!(after.remove("daily_fires").unwrap().is_empty());
+    // 0052 adds an empty table of booking ends.
+    assert!(after.remove("booking_ends").unwrap().is_empty());
     assert_eq!(before, after, "migration changed a row");
     let version: i64 = c
         .query_row("PRAGMA user_version", [], |r| r.get(0))

@@ -4228,7 +4228,8 @@ async fn workflow_roles_come_from_the_statement_on_every_request() {
             "Booking reminder",
             "Deal won",
             "New form lead",
-            "Quiet deal"
+            "Quiet deal",
+            "Review request"
         ]
     );
 
@@ -4442,14 +4443,14 @@ async fn the_validator_marks_each_step_and_publishing_needs_none() {
             assert_eq!(status, StatusCode::OK);
         } else {
             // The reminder waits first and sends second.
-            let sends = if w["name"] == "Booking reminder" {
-                "b"
-            } else {
-                "a"
+            let (sends, first) = match w["name"].as_str() {
+                Some("Booking reminder") => ("b", "Connect email first."),
+                Some("Review request") => ("c", "Connect texts first."),
+                _ => ("a", "Connect email first."),
             };
             assert_eq!(
                 view["problems"][0],
-                json!({ "node": sends, "message": "Connect email first." }),
+                json!({ "node": sends, "message": first }),
                 "{view}"
             );
             assert_eq!(
@@ -5358,7 +5359,7 @@ fn an_h4_database_upgrades_to_workflows_with_its_data() {
     );
     assert_eq!(
         one("SELECT group_concat(name, ', ') FROM (SELECT name FROM workflows ORDER BY id)"),
-        "New form lead, Deal won, Quiet deal, Booking reminder"
+        "New form lead, Deal won, Quiet deal, Booking reminder, Review request"
     );
     // The Quiet deal starter points at the Talking stage the H3 migration made.
     assert_eq!(
