@@ -124,6 +124,7 @@ fn install(t: &mut T, model: Arc<Model>, log: bool) {
         endpoints: t.state.endpoints.clone(),
         outbox: Arc::default(),
         pending_imports: Default::default(),
+        pending_texts: Default::default(),
         hooks: offline_hooks(),
         cx: cx::Agent::new(model),
         tests: Default::default(),

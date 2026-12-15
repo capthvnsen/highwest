@@ -179,11 +179,21 @@ impl TextFake {
             let p = rest.split('?').next().unwrap();
             return match (method.as_str(), p) {
                 ("GET", "/IncomingPhoneNumbers.json") => {
-                    let ours = rest.contains(&enc(OURS));
-                    json(
-                        200,
-                        json!({ "incoming_phone_numbers": if ours { json!([{ "sid": "PN1", "phone_number": OURS }]) } else { json!([]) } }),
-                    )
+                    let row = |sid: &str, number: &str, sms: bool| json!({ "sid": sid, "phone_number": number, "capabilities": { "sms": sms } });
+                    let rows = if rest.contains("PhoneNumber=") {
+                        if rest.contains(&enc(OURS)) {
+                            json!([row("PN1", OURS, true)])
+                        } else {
+                            json!([])
+                        }
+                    } else {
+                        json!([
+                            row("PN1", OURS, true),
+                            row("PN2", "+14155550150", true),
+                            row("PN3", "+14155550151", false),
+                        ])
+                    };
+                    json(200, json!({ "incoming_phone_numbers": rows }))
                 }
                 ("POST", "/IncomingPhoneNumbers/PN1.json") => json(st.setup_status, json!({})),
                 ("POST", "/Messages.json") => {
@@ -241,17 +251,29 @@ impl TextFake {
                 ("GET", "/v2/phone_numbers") => {
                     // As documented: anything but digits finds nothing, and digits may match
                     // part of a number.
-                    let asked = path.split('=').nth(1).unwrap_or("");
+                    let row = |number: &str, profile: &str, status: &str| json!({ "phone_number": number, "messaging_profile_id": profile, "status": status });
                     let mut data = Vec::new();
-                    if !asked.is_empty() && asked.bytes().all(|b| b.is_ascii_digit()) {
-                        data.push(json!({ "phone_number": format!("+{asked}9"), "messaging_profile_id": "mp-other" }));
-                        if OURS[1..].contains(asked) {
-                            data.push(
-                                json!({ "phone_number": OURS, "messaging_profile_id": "mp-1" }),
-                            );
+                    if let Some(asked) = path
+                        .split("filter%5Bphone_number%5D=")
+                        .nth(1)
+                        .and_then(|q| q.split('&').next())
+                    {
+                        if !asked.is_empty() && asked.bytes().all(|b| b.is_ascii_digit()) {
+                            data.push(row(&format!("+{asked}9"), "mp-other", "active"));
+                            if OURS[1..].contains(asked) {
+                                data.push(row(OURS, "mp-1", "active"));
+                            }
                         }
+                    } else {
+                        data.push(row(OURS, "mp-1", "active"));
+                        data.push(row("+14155550150", "mp-2", "active"));
+                        data.push(row("+14155550151", "mp-3", "port-pending"));
+                        data.push(row("+14155550152", "", "active"));
                     }
-                    json(200, json!({ "data": data }))
+                    json(
+                        200,
+                        json!({ "data": data, "meta": { "page_number": 1, "page_size": 250, "total_pages": 1, "total_results": data.len() } }),
+                    )
                 }
                 ("GET", "/v2/messaging_optouts") => {
                     if st.list_status != 200 {
@@ -535,6 +557,7 @@ macro_rules! both {
 both!(
     only_an_admin_connects_texts_and_providers_are_named_only_on_that_screen,
     a_second_provider_is_refused_while_one_is_connected,
+    existing_numbers_are_listed_and_one_can_be_picked_or_typed,
     no_text_goes_without_consent_for_that_number_whoever_starts_it,
     a_person_texts_a_consenting_contact_once_and_sees_the_length_first,
     a_rendered_workflow_text_past_ten_texts_is_skipped_before_it_can_wait_or_go,
@@ -815,6 +838,76 @@ async fn a_second_provider_is_refused_while_one_is_connected(provider: &str) {
         t.sql_text("SELECT provider FROM connections").await,
         provider
     );
+}
+
+fn pending_token(page: &str) -> &str {
+    page.split("name=\"pending\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("a pending token")
+}
+
+async fn existing_numbers_are_listed_and_one_can_be_picked_or_typed(provider: &str) {
+    let (t, _fake) = text_parts(Some(TEST_SECRET)).await;
+    let public = telnyx_public();
+    let keys: Vec<(&str, &str)> = if provider == "telnyx" {
+        vec![
+            ("provider", "telnyx"),
+            ("api_key", TX_KEY),
+            ("public_key", &public),
+        ]
+    } else {
+        TWILIO_FORM[..3].to_vec()
+    };
+    let (status, _, page) = t
+        .email_post("/settings/texts/numbers", "admin", &keys)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(
+        page.contains("Choose your number")
+            && page.contains("(415) 555-0100")
+            && page.contains("(415) 555-0150"),
+        "{page}"
+    );
+    // A number without texting, without an active status or without a messaging profile is not offered.
+    assert!(!page.contains("(415) 555-0151") && !page.contains("(415) 555-0152"));
+    assert!(!page.contains(TW_TOKEN) && !page.contains(TX_KEY));
+    let token = pending_token(&page).to_owned();
+    let picked = [("pending", token.as_str()), ("number", OURS)];
+    let (status, _, _) = t.email_post("/settings/texts", "admin", &picked).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["number"], OURS);
+
+    // Typing still works from the same picker.
+    t.email_post("/settings/texts/remove", "admin", &[]).await;
+    let (status, _, page) = t
+        .email_post("/settings/texts/numbers", "admin", &keys)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let token = pending_token(&page).to_owned();
+    let typed = [
+        ("pending", token.as_str()),
+        ("typed_number", "+1 (415) 555-0100"),
+    ];
+    let (status, _, _) = t.email_post("/settings/texts", "admin", &typed).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    assert!(settings.contains(OURS), "{settings}");
+
+    // The settings page explains the move without ever showing a key.
+    let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
+    assert!(
+        page.contains("Keep your current number")
+            && page.contains("GoHighLevel")
+            && page.contains("LeadConnector Phone")
+            && page.contains("port-out PIN")
+            && page.contains("Twilio porting guide")
+            && page.contains("Telnyx porting guide"),
+        "{page}"
+    );
+    assert!(!page.contains(TW_TOKEN) && !page.contains(TX_KEY));
 }
 
 #[test]

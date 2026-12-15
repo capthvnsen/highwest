@@ -88,6 +88,7 @@ async fn main() {
         endpoints: highwest::email::Endpoints::default(),
         outbox: Arc::default(),
         pending_imports: Default::default(),
+        pending_texts: Default::default(),
         hooks: Default::default(),
         cx: Default::default(),
         tests: Default::default(),

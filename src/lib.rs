@@ -79,6 +79,8 @@ pub struct AppState {
     pub outbox: Arc<tokio::sync::Notify>,
     /// Uploads staged between their preview and the second click; never written to the database.
     pub pending_imports: import_export::PendingImports,
+    /// Provider keys sealed between listing a text account's numbers and the pick; memory only.
+    pub pending_texts: texts::PendingTextConnections,
     /// Outgoing webhooks: how they reach the network and what is in flight.
     pub hooks: webhooks::Hooks,
     /// Cx Agent: the model it asks and what is in flight.
@@ -260,6 +262,7 @@ pub fn app(state: Arc<AppState>) -> Router {
             get(texts_ui::texts_page).post(texts_ui::connect),
         )
         .route("/settings/texts/key", post(texts_ui::replace_key))
+        .route("/settings/texts/numbers", post(texts_ui::numbers))
         .route(
             "/settings/texts/remove",
             get(texts_ui::remove_page).post(texts_ui::remove),

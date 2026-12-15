@@ -702,6 +702,7 @@ pub(super) fn behind(t: &mut T, proxies: &str) {
         endpoints: s.endpoints.clone(),
         outbox: Arc::default(),
         pending_imports: Default::default(),
+        pending_texts: Default::default(),
         hooks: offline_hooks(),
         cx: offline_cx(),
         tests: Default::default(),
