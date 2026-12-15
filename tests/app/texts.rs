@@ -1,0 +1,3662 @@
+//! H9: texts. Twilio and Telnyx are only ever the local fakes below; no test reaches a real
+//! provider, and no real key, number or account appears anywhere.
+
+use super::*;
+use hmac::Mac as _;
+
+const TW_SID: &str = "AC0123456789abcdef0123456789abcdef";
+const TW_TOKEN: &str = "tw-token-SEALED-9a1c";
+const TX_KEY: &str = "KEYtx-SEALED-77e0";
+/// The business's own number, made up.
+const OURS: &str = "+14155550100";
+pub(super) const ADA_PHONE: &str = "+14155550123";
+const BO_PHONE: &str = "+14155550124";
+
+fn enc(s: &str) -> String {
+    form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+async fn problems_of(t: &T, id: i64) -> Vec<String> {
+    t.db.call(move |c| {
+        let draft: String =
+            c.query_row("SELECT draft FROM workflows WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })?;
+        let draft: Value = serde_json::from_str(&draft).unwrap();
+        Ok(engine::validate(c, &draft)?
+            .into_iter()
+            .map(|(node, msg)| format!("{node}: {msg}"))
+            .collect())
+    })
+    .await
+    .unwrap()
+}
+
+fn telnyx_signer() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[7u8; 32])
+}
+
+fn telnyx_public() -> String {
+    base64::engine::general_purpose::STANDARD.encode(telnyx_signer().verifying_key().to_bytes())
+}
+
+struct TextState {
+    calls: Vec<String>,
+    sends: Vec<Value>,
+    send_status: u16,
+    send_body: Value,
+    setup_status: u16,
+    /// Texts Twilio's list shows besides the ones sent through it.
+    listed: Vec<Value>,
+    list_status: u16,
+    /// Whether Twilio's list shows texts sent through the fake.
+    find_visible: bool,
+    /// Whether Twilio's list always says there is another page.
+    more_pages: bool,
+    /// Whether Twilio's list gives `listed` one to a page.
+    paged: bool,
+    /// A next page address Twilio's list gives in place of its own.
+    odd_next: Option<String>,
+    /// What Telnyx's block list answers in place of its own page.
+    odd_blocks: Option<Value>,
+}
+
+/// A local stand-in for Twilio and Telnyx, speaking just enough of each API.
+#[derive(Clone)]
+pub(super) struct TextFake {
+    state: Arc<Mutex<TextState>>,
+    url: String,
+}
+
+impl TextFake {
+    pub(super) async fn start() -> TextFake {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake = TextFake {
+            state: Arc::new(Mutex::new(TextState {
+                calls: Vec::new(),
+                sends: Vec::new(),
+                send_status: 200,
+                send_body: Value::Null,
+                setup_status: 200,
+                listed: Vec::new(),
+                list_status: 200,
+                find_visible: false,
+                more_pages: false,
+                paged: false,
+                odd_next: None,
+                odd_blocks: None,
+            })),
+            url: format!("http://{}", l.local_addr().unwrap()),
+        };
+        let f = fake.clone();
+        let router = Router::new().fallback(move |req: Request<Body>| {
+            let f = f.clone();
+            async move { f.answer(req).await }
+        });
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        fake
+    }
+
+    pub(super) fn endpoints(&self) -> highwest::email::Endpoints {
+        let mut e = closed_endpoints();
+        e.twilio = format!("{}/tw", self.url);
+        e.telnyx = format!("{}/tx", self.url);
+        e
+    }
+
+    fn set(&self, f: impl FnOnce(&mut TextState)) {
+        f(&mut self.state.lock().unwrap());
+    }
+
+    pub(super) fn sends(&self) -> Vec<Value> {
+        self.state.lock().unwrap().sends.clone()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.state.lock().unwrap().calls.clone()
+    }
+
+    /// The `i`th text sent, in either provider's shape: to, from, words, report address.
+    fn sent(&self, i: usize) -> [String; 4] {
+        let m = self.sends()[i]["msg"].clone();
+        let names = if m["To"].is_string() {
+            ["To", "From", "Body", "StatusCallback"]
+        } else {
+            ["to", "from", "text", "webhook_url"]
+        };
+        names.map(|k| m[k].as_str().unwrap().to_owned())
+    }
+
+    /// Every send from now on is refused as opted out, in words each provider reads.
+    fn refuse_as_opted_out(&self) {
+        self.set(|s| {
+            s.send_status = 400;
+            s.send_body = json!({ "code": 21610, "errors": [{ "code": "40300" }] });
+        });
+    }
+
+    /// A STOP from `from` that only the provider's own list knows of: Twilio's texts in, or
+    /// Telnyx's blocked numbers.
+    fn list_stop(&self, provider: &str, from: &str, at: i64) {
+        let at = jiff::Timestamp::from_millisecond(at).unwrap();
+        let row = if provider == "telnyx" {
+            json!({ "from": OURS, "to": from, "keyword": "STOP", "messaging_profile_id": "mp-1", "created_at": at.to_string() })
+        } else {
+            json!({ "sid": "SMlisted", "from": from, "to": OURS, "body": "STOP", "direction": "inbound",
+                    "date_created": at.strftime("%a, %d %b %Y %H:%M:%S +0000").to_string() })
+        };
+        self.set(|s| s.listed.push(row));
+    }
+
+    async fn answer(&self, req: Request<Body>) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let method = req.method().to_string();
+        let uri = req.uri().to_string();
+        let auth = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let body = to_bytes(req.into_body(), 1 << 20).await.unwrap();
+        let mut st = self.state.lock().unwrap();
+        st.calls.push(format!("{method} {uri}"));
+        let json = |status: u16, v: Value| {
+            (StatusCode::from_u16(status).unwrap(), Json(v)).into_response()
+        };
+        if let Some(path) = uri.strip_prefix("/tw") {
+            let good = format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{TW_SID}:{TW_TOKEN}"))
+            );
+            if auth != good {
+                return json(401, json!({ "code": 20003, "message": "Authenticate" }));
+            }
+            let base = format!("/2010-04-01/Accounts/{TW_SID}");
+            let Some(rest) = path.strip_prefix(&base) else {
+                return json(404, json!({}));
+            };
+            let p = rest.split('?').next().unwrap();
+            return match (method.as_str(), p) {
+                ("GET", "/IncomingPhoneNumbers.json") => {
+                    let ours = rest.contains(&enc(OURS));
+                    json(
+                        200,
+                        json!({ "incoming_phone_numbers": if ours { json!([{ "sid": "PN1", "phone_number": OURS }]) } else { json!([]) } }),
+                    )
+                }
+                ("POST", "/IncomingPhoneNumbers/PN1.json") => json(st.setup_status, json!({})),
+                ("POST", "/Messages.json") => {
+                    if st.send_status != 200 {
+                        return json(st.send_status, st.send_body.clone());
+                    }
+                    let form = fake_form(&body);
+                    let id = format!("SM{}", st.sends.len() + 1);
+                    st.sends.push(json!({ "id": id, "msg": form }));
+                    json(201, json!({ "sid": id, "status": "queued" }))
+                }
+                ("GET", "/Messages.json") => {
+                    if st.list_status != 200 {
+                        return json(st.list_status, json!({}));
+                    }
+                    let mut list = st.listed.clone();
+                    if st.find_visible {
+                        for s in &st.sends {
+                            list.push(json!({
+                                "sid": s["id"], "to": s["msg"]["To"], "from": s["msg"]["From"], "body": s["msg"]["Body"],
+                                "direction": "outbound-api",
+                                "date_created": jiff::Timestamp::now().strftime("%a, %d %b %Y %H:%M:%S +0000").to_string(),
+                            }));
+                        }
+                    }
+                    let mut page = 1;
+                    let mut more = st.more_pages;
+                    if st.paged {
+                        let at = rest
+                            .split("&Page=")
+                            .nth(1)
+                            .map_or(0, |p| p.parse().unwrap());
+                        more = at + 1 < list.len();
+                        page = at + 1;
+                        list = list.get(at).cloned().into_iter().collect();
+                    }
+                    let next = st.odd_next.clone().or_else(|| {
+                        more.then(|| {
+                            format!(
+                                "/2010-04-01/Accounts/{TW_SID}/Messages.json?PageSize=100&Page={page}"
+                            )
+                        })
+                    });
+                    json(200, json!({ "messages": list, "next_page_uri": next }))
+                }
+                _ => json(404, json!({})),
+            };
+        }
+        if let Some(path) = uri.strip_prefix("/tx") {
+            if auth != format!("Bearer {TX_KEY}") {
+                return json(401, json!({ "errors": [{ "code": "10009" }] }));
+            }
+            let p = path.split('?').next().unwrap();
+            return match (method.as_str(), p) {
+                ("GET", "/v2/phone_numbers") => {
+                    // As documented: anything but digits finds nothing, and digits may match
+                    // part of a number.
+                    let asked = path.split('=').nth(1).unwrap_or("");
+                    let mut data = Vec::new();
+                    if !asked.is_empty() && asked.bytes().all(|b| b.is_ascii_digit()) {
+                        data.push(json!({ "phone_number": format!("+{asked}9"), "messaging_profile_id": "mp-other" }));
+                        if OURS[1..].contains(asked) {
+                            data.push(
+                                json!({ "phone_number": OURS, "messaging_profile_id": "mp-1" }),
+                            );
+                        }
+                    }
+                    json(200, json!({ "data": data }))
+                }
+                ("GET", "/v2/messaging_optouts") => {
+                    if st.list_status != 200 {
+                        return json(st.list_status, json!({}));
+                    }
+                    if let Some(odd) = &st.odd_blocks {
+                        return json(200, odd.clone());
+                    }
+                    let at: usize = path
+                        .split("page%5Bnumber%5D=")
+                        .nth(1)
+                        .and_then(|p| p.split('&').next())
+                        .map_or(1, |p| p.parse().unwrap());
+                    let (data, pages) = if st.paged {
+                        let one = st.listed.get(at - 1).cloned();
+                        (one.into_iter().collect(), st.listed.len())
+                    } else {
+                        (st.listed.clone(), 1)
+                    };
+                    json(
+                        200,
+                        json!({ "data": data, "meta": { "page_number": at, "page_size": 250, "total_pages": pages, "total_results": st.listed.len() } }),
+                    )
+                }
+                ("PATCH", "/v2/messaging_profiles/mp-1") => json(st.setup_status, json!({})),
+                ("POST", "/v2/messages") => {
+                    if st.send_status != 200 {
+                        return json(st.send_status, st.send_body.clone());
+                    }
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let id = format!("tx-{}", st.sends.len() + 1);
+                    st.sends.push(json!({ "id": id, "msg": v }));
+                    json(200, json!({ "data": { "id": id } }))
+                }
+                _ => json(404, json!({})),
+            };
+        }
+        json(404, json!({}))
+    }
+}
+
+pub(super) const TWILIO_FORM: &[(&str, &str)] = &[
+    ("provider", "twilio"),
+    ("account", TW_SID),
+    ("auth_token", TW_TOKEN),
+    ("number", "+1 (415) 555-0100"),
+];
+
+fn telnyx_form() -> Vec<(&'static str, String)> {
+    vec![
+        ("provider", "telnyx".into()),
+        ("api_key", TX_KEY.into()),
+        ("public_key", telnyx_public()),
+        ("number", OURS.into()),
+    ]
+}
+
+pub(super) async fn text_parts(secret: Option<&str>) -> (T, TextFake) {
+    let fake = TextFake::start().await;
+    let t = setup_parts(
+        tmpdir().join("highwest.db"),
+        new_key(),
+        KeyTiming::default(),
+        fake.endpoints(),
+        secret,
+        false,
+    )
+    .await;
+    (t, fake)
+}
+
+/// Texts connected through `provider`, the start handshake and catch-up done, and a business
+/// time zone where it is midday now, so sending hours are open.
+pub(super) async fn text_setup(provider: &str) -> (T, TextFake) {
+    let (t, fake) = text_parts(Some(TEST_SECRET)).await;
+    let (status, _, page) = t.connect_texts(provider).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    ready(&t).await;
+    (t, fake)
+}
+
+/// The start-up catch-up done, and midday in the business's time zone.
+pub(super) async fn ready(t: &T) {
+    t.sql("UPDATE inbox_state SET started_at = 1, texts_caught_up_at = 1")
+        .await;
+    let h = (highwest::now_ms() / 3_600_000) % 24;
+    let offset = 12 - h;
+    let zone = match offset {
+        0 => "Etc/UTC".to_owned(),
+        o if o > 0 => format!("Etc/GMT-{o}"),
+        o => format!("Etc/GMT+{}", -o),
+    };
+    t.sql(&format!(
+        "UPDATE settings SET value = '{zone}' WHERE key = 'time_zone'"
+    ))
+    .await;
+}
+
+pub(super) fn sign_twilio(url: &str, params: &[(&str, &str)]) -> String {
+    let mut sorted: Vec<(&str, &str)> = params.to_vec();
+    sorted.sort();
+    let mut mac =
+        <hmac::Hmac<sha1::Sha1> as hmac::Mac>::new_from_slice(TW_TOKEN.as_bytes()).unwrap();
+    mac.update(url.as_bytes());
+    for (k, v) in sorted {
+        mac.update(k.as_bytes());
+        mac.update(v.as_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+}
+
+pub(super) fn twilio_in(from: &str, body: &str, sid: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("AccountSid", TW_SID.into()),
+        ("MessageSid", sid.into()),
+        ("SmsStatus", "received".into()),
+        ("From", from.into()),
+        ("To", OURS.into()),
+        ("Body", body.into()),
+    ]
+}
+
+/// Holds a Twilio post at the hook address, signed the way Twilio signs (or with `signature`).
+pub(super) fn hold_twilio(
+    w: &mut Strangers,
+    key: &str,
+    at: i64,
+    params: &[(&'static str, String)],
+    signature: Option<&str>,
+) -> String {
+    let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let url = format!("{ISS}/h/{key}");
+    let sig = signature.map_or_else(|| sign_twilio(&url, &pairs), str::to_owned);
+    let id = w.hold(
+        "hook",
+        key,
+        at,
+        "POST",
+        "application/x-www-form-urlencoded",
+        form_body(&pairs).as_bytes(),
+    );
+    for item in &mut w.held {
+        if item["id"] == id.as_str() {
+            item["headers"]["x-twilio-signature"] = sig.clone().into();
+        }
+    }
+    id
+}
+
+pub(super) fn telnyx_event(kind: &str, occurred_ms: i64, payload: Value, id: &str) -> Vec<u8> {
+    let at = jiff::Timestamp::from_millisecond(occurred_ms)
+        .unwrap()
+        .to_string();
+    json!({ "data": { "event_type": kind, "id": id, "occurred_at": at, "payload": payload } })
+        .to_string()
+        .into_bytes()
+}
+
+pub(super) fn telnyx_in(from: &str, text: &str, msg: &str) -> Value {
+    json!({ "id": msg, "from": { "phone_number": from }, "to": [{ "phone_number": OURS }], "text": text })
+}
+
+/// Holds a Telnyx post at the hook address, signed with the test key at `ts_s` (seconds).
+pub(super) fn hold_telnyx(
+    w: &mut Strangers,
+    key: &str,
+    at: i64,
+    body: &[u8],
+    ts_s: i64,
+    good: bool,
+) -> String {
+    let ts = ts_s.to_string();
+    let signer = if good {
+        telnyx_signer()
+    } else {
+        ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
+    };
+    let sig = signer.sign(&[ts.as_bytes(), b"|", body].concat());
+    let id = json_hook(w, key, at, body);
+    for item in &mut w.held {
+        if item["id"] == id.as_str() {
+            item["headers"]["telnyx-timestamp"] = ts.clone().into();
+            item["headers"]["telnyx-signature-ed25519"] = base64::engine::general_purpose::STANDARD
+                .encode(sig.to_bytes())
+                .into();
+        }
+    }
+    id
+}
+
+/// Holds a text in, posted and signed the way `provider` does, happening as it arrives.
+fn hold_in(
+    w: &mut Strangers,
+    provider: &str,
+    key: &str,
+    at: i64,
+    from: &str,
+    text: &str,
+    msg: &str,
+) {
+    hold_in_to(w, provider, key, at, [from, OURS], text, msg);
+}
+
+fn hold_in_to(
+    w: &mut Strangers,
+    provider: &str,
+    key: &str,
+    at: i64,
+    [from, to]: [&str; 2],
+    text: &str,
+    msg: &str,
+) {
+    if provider == "telnyx" {
+        let mut payload = telnyx_in(from, text, msg);
+        payload["to"][0]["phone_number"] = to.into();
+        let body = telnyx_event("message.received", at, payload, &format!("e-{msg}"));
+        hold_telnyx(w, key, at, &body, at / 1000, true);
+    } else {
+        let mut params = twilio_in(from, text, msg);
+        params[4] = ("To", to.into());
+        hold_twilio(w, key, at, &params, None);
+    }
+}
+
+/// Holds the provider's report on the `n`th text sent: "delivered", "failed" or "opted_out".
+fn hold_receipt(
+    w: &mut Strangers,
+    provider: &str,
+    key: &str,
+    at: i64,
+    n: usize,
+    to: &str,
+    outcome: &str,
+) {
+    if provider == "telnyx" {
+        let (status, errors) = match outcome {
+            "delivered" => ("delivered", json!([])),
+            "failed" => ("delivery_failed", json!([{ "code": "40008" }])),
+            _ => ("delivery_failed", json!([{ "code": "40300" }])),
+        };
+        let payload = json!({ "id": format!("tx-{n}"), "to": [{ "phone_number": to, "status": status }], "errors": errors });
+        let body = telnyx_event("message.finalized", at, payload, &format!("r{n}-{outcome}"));
+        hold_telnyx(w, key, at, &body, at / 1000, true);
+    } else {
+        let (status, code) = match outcome {
+            "delivered" => ("delivered", ""),
+            "failed" => ("failed", "30003"),
+            _ => ("undelivered", "21610"),
+        };
+        let params = vec![
+            ("AccountSid", TW_SID.to_owned()),
+            ("MessageSid", format!("SM{n}")),
+            ("MessageStatus", status.to_owned()),
+            ("To", to.to_owned()),
+            ("From", OURS.to_owned()),
+            ("ErrorCode", code.to_owned()),
+        ];
+        hold_twilio(w, key, at, &params, None);
+    }
+}
+
+/// Behaviour that must be the same whichever provider carries the texts: each case runs once
+/// against each fake.
+macro_rules! both {
+    ($($case:ident),* $(,)?) => {
+        mod twilio {
+            $(#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn $case() {
+                super::$case("twilio").await
+            })*
+        }
+        mod telnyx {
+            $(#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn $case() {
+                super::$case("telnyx").await
+            })*
+        }
+    };
+}
+
+both!(
+    only_an_admin_connects_texts_and_providers_are_named_only_on_that_screen,
+    a_second_provider_is_refused_while_one_is_connected,
+    no_text_goes_without_consent_for_that_number_whoever_starts_it,
+    a_person_texts_a_consenting_contact_once_and_sees_the_length_first,
+    a_rendered_workflow_text_past_ten_texts_is_skipped_before_it_can_wait_or_go,
+    a_text_that_grows_after_queueing_fails_at_the_final_check,
+    stop_in_any_case_opts_out_at_once_and_beats_queued_and_approved_texts,
+    a_stop_that_arrives_after_a_start_is_applied_before_any_text,
+    a_text_from_a_stranger_is_shown_safely_and_starts_nothing,
+    a_reply_moves_wait_until_they_reply_stops_other_runs_and_starts_contact_replied,
+    a_plain_language_stop_waits_for_a_person_with_one_click,
+    agent_and_form_caused_texts_wait_and_approval_never_gets_around_the_checks,
+    a_number_that_looks_like_a_short_code_premium_or_emergency_is_never_texted,
+    texts_have_their_own_daily_limit_shown_on_today,
+    a_merge_value_cannot_put_a_link_the_filter_dropped_into_a_text,
+    text_status_moves_forward_and_a_provider_opt_out_is_kept,
+    the_builder_offers_contact_replied_wait_until_they_reply_and_send_text,
+    review_nothing_goes_to_a_number_while_its_plain_language_stop_waits,
+    review_a_signed_stop_to_another_number_in_the_account_still_opts_out,
+    review_stop_on_reply_keeps_a_held_text_of_the_stopped_run_from_going,
+    yes_is_a_reply_and_reopens_only_a_number_that_was_opted_out_with_consent,
+    a_plain_language_stop_shows_once_and_consent_shows_by_the_number,
+    a_stop_after_the_backup_is_read_again_after_restore_before_any_text,
+);
+
+impl T {
+    async fn connect_texts(&self, provider: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+        if provider == "telnyx" {
+            let form = telnyx_form();
+            let pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            self.email_post("/settings/texts", "admin", &pairs).await
+        } else {
+            self.email_post("/settings/texts", "admin", TWILIO_FORM)
+                .await
+        }
+    }
+
+    pub(super) async fn text_key(&self) -> String {
+        self.sql_text("SELECT key FROM connections WHERE channel = 'text' AND state != 'removed'")
+            .await
+    }
+
+    /// A contact with a phone number, and consent recorded by a person when `consent`.
+    pub(super) async fn texter(&self, email: &str, first: &str, phone: &str, consent: bool) -> i64 {
+        let id = self.named(email, first, highwest::now_ms()).await;
+        self.sql(&format!(
+            "UPDATE contacts SET phone = '{phone}' WHERE id = {id}"
+        ))
+        .await;
+        if consent {
+            let (status, _) = self
+                .page_post(
+                    &format!("/contacts/{id}/consent"),
+                    "member",
+                    "consent=yes&note=Said+yes+at+the+counter",
+                )
+                .await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+        }
+        id
+    }
+
+    pub(super) async fn text_from_page(&self, contact: i64, body: &str) -> (StatusCode, String) {
+        self.page_post(
+            &format!("/contacts/{contact}/text"),
+            "member",
+            &form_body(&[("body", body), ("seen", "1")]),
+        )
+        .await
+    }
+
+    pub(super) async fn opt_state(&self, number: &str) -> String {
+        self.db
+            .call({
+                let number = number.to_owned();
+                move |c| {
+                    use rusqlite::OptionalExtension;
+                    c.query_row(
+                        "SELECT state FROM opt_outs WHERE channel = 'text' AND address = ?1",
+                        [number],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                }
+            })
+            .await
+            .unwrap()
+            .unwrap_or_else(|| "none".into())
+    }
+
+    async fn run_state(&self, contact: i64, workflow: i64) -> String {
+        self.sql_text(&format!(
+            "SELECT state || ' ' || node_id || ' ' || coalesce(end_reason, '-') FROM runs
+             WHERE contact_id = {contact} AND workflow_id = {workflow} ORDER BY id DESC LIMIT 1"
+        ))
+        .await
+    }
+}
+
+fn texter_flow(tag: &str, body: &str) -> Value {
+    json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": tag }], "start": "a", "nodes": {
+        "a": { "type": "send_text", "body": body, "next": "b" },
+        "b": { "type": "add_tag", "tag": "texted", "next": null } } })
+}
+
+// ---- Connecting -------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn twilio_connects_once_its_key_and_number_work_and_the_key_is_sealed() {
+    let (t, fake) = text_parts(Some(TEST_SECRET)).await;
+    let admin = t.person("admin");
+    let (_, _, page) = t.get("/settings/texts", Some(&admin)).await;
+    assert!(
+        page.contains("Account SID")
+            && page.contains("Auth key")
+            && !page.to_lowercase().contains("auth token")
+            && page.contains("Phone number")
+            && page.contains("https://console.twilio.com/")
+            && page.contains("Connect texts"),
+        "{page}"
+    );
+    let mut wrong = TWILIO_FORM.to_vec();
+    wrong[2] = ("auth_token", "tw-token-WRONG-0000");
+    let (status, _, page) = t.email_post("/settings/texts", "admin", &wrong).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(page.contains("That key didn't work.") && !page.contains("WRONG"));
+    let mut other = TWILIO_FORM.to_vec();
+    other[3] = ("number", "+14155550199");
+    let (_, _, page) = t.email_post("/settings/texts", "admin", &other).await;
+    assert!(
+        page.contains("That number isn't in this account."),
+        "{page}"
+    );
+    for bad in ["+1 900 555 0123", "911", "+44 7700 900123", "12345"] {
+        let mut odd = TWILIO_FORM.to_vec();
+        odd[3] = ("number", bad);
+        let (status, _, page) = t.email_post("/settings/texts", "admin", &odd).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        assert!(page.contains("US or Canadian texting number"), "{bad}");
+    }
+    assert_eq!(t.sql_i64("SELECT count(*) FROM connections").await, 0);
+    let (status, _, _) = t.connect_texts("twilio").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (state, settings, key, sealed) = t.connection().await.unwrap();
+    assert_eq!(state, "connected");
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["number"], OURS, "one normalised form");
+    assert_eq!(settings["account"], TW_SID);
+    assert!(!has_bytes(&sealed.unwrap(), TW_TOKEN.as_bytes()));
+    assert!(!settings.to_string().contains(TW_TOKEN));
+    // The number's incoming texts were pointed at HighWest's own hook address.
+    assert!(
+        fake.calls().iter().any(|c| c.starts_with(&format!(
+            "POST /tw/2010-04-01/Accounts/{TW_SID}/IncomingPhoneNumbers/PN1.json"
+        ))),
+        "{:?}",
+        fake.calls()
+    );
+    let (_, _, page) = t.get("/settings/texts", Some(&admin)).await;
+    assert!(
+        page.contains("Connected") && page.contains("(415) 555-0100") && !page.contains(TW_TOKEN),
+        "{page}"
+    );
+    // Not on show after set-up, and one click away: a Messaging Service ignores the number's own.
+    assert!(
+        page.contains(
+            "<details class=\"card note-box\"><summary>Address for your provider</summary>"
+        ) && page.contains(&format!("{ISS}/h/{key}")),
+        "{page}"
+    );
+    assert!(!page.contains("webhook") && !page.contains("Region"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn telnyx_connects_and_a_key_that_no_longer_opens_needs_attention() {
+    let (t, fake) = text_setup("telnyx").await;
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|c| c == "PATCH /tx/v2/messaging_profiles/mp-1")
+    );
+    let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
+    assert!(page.contains("Telnyx") && page.contains("API key") && page.contains("Public key"));
+    assert!(page.contains("https://portal.telnyx.com/#/api-keys") && !page.contains(TX_KEY));
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|c| c == "GET /tx/v2/phone_numbers?filter%5Bphone_number%5D=14155550100"),
+        "{:?}",
+        fake.calls()
+    );
+    // Set-up refused: the admin is given the address to paste.
+    t.email_post("/settings/texts/remove", "admin", &[]).await;
+    // A number the filter only partly matches is not this account's number.
+    let mut other = telnyx_form();
+    other[3].1 = "+14155550199".into();
+    let pairs: Vec<(&str, &str)> = other.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let (_, _, page) = t.email_post("/settings/texts", "admin", &pairs).await;
+    assert!(
+        page.contains("That number isn't in this account."),
+        "{page}"
+    );
+    fake.set(|s| s.setup_status = 403);
+    t.connect_texts("telnyx").await;
+    let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
+    assert!(page.contains("Paste this address where your provider sends incoming texts."));
+    // A new platform secret: the key no longer opens, once, and texts wait on Today.
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    assert_eq!(t.text_from_page(ada, "Hi").await.0, StatusCode::SEE_OTHER);
+    t.db.close().await;
+    let t2 = setup_parts(
+        t.path.clone(),
+        t.key.clone(),
+        KeyTiming::default(),
+        fake.endpoints(),
+        Some("a-different-secret-after-a-move"),
+        false,
+    )
+    .await;
+    assert_eq!(t2.pass(highwest::now_ms()).await, 0);
+    assert_eq!(t2.connection().await.unwrap().0, "needs_attention");
+    let (_, _, page) = t2.get("/settings/texts", Some(&t2.person("admin"))).await;
+    assert!(page.contains("Texts need attention.") && page.contains("Reconnect"));
+    let (_, _, today) = t2.get("/today", Some(&t2.person("admin"))).await;
+    assert!(today.contains("Texts need attention."), "{today}");
+    assert!(fake.sends().is_empty());
+}
+
+async fn only_an_admin_connects_texts_and_providers_are_named_only_on_that_screen(provider: &str) {
+    let (t, _fake) = text_setup(provider).await;
+    for role in ["viewer", "member"] {
+        assert_eq!(
+            t.get("/settings/texts", Some(&t.person(role))).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            t.email_post("/settings/texts", role, TWILIO_FORM).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            t.email_post("/settings/texts/remove", role, &[]).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let member = t.person("member");
+    for path in [
+        format!("/contacts/{ada}"),
+        "/today".into(),
+        "/workflows".into(),
+    ] {
+        let (_, _, page) = t.get(&path, Some(&member)).await;
+        assert!(
+            !page.contains("Twilio") && !page.contains("Telnyx"),
+            "{path}"
+        );
+    }
+    // Without the platform secret, texts cannot be connected at all.
+    let (t, _) = text_parts(None).await;
+    let (status, _, page) = t.connect_texts(provider).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(page.contains("Texts aren't available yet."), "{page}");
+}
+
+async fn a_second_provider_is_refused_while_one_is_connected(provider: &str) {
+    let (t, _fake) = text_setup(provider).await;
+    let other = if provider == "twilio" {
+        "telnyx"
+    } else {
+        "twilio"
+    };
+    let before = t.connection().await.unwrap();
+    let (status, _, page) = t.connect_texts(other).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(page.contains("Texts are already connected."), "{page}");
+    assert!(!page.contains(TX_KEY) && !page.contains(TW_TOKEN));
+    assert_eq!(t.connection().await.unwrap(), before);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM connections").await, 1);
+    assert_eq!(
+        t.sql_text("SELECT provider FROM connections").await,
+        provider
+    );
+}
+
+#[test]
+fn text_provider_keys_only_ever_go_to_the_fixed_hosts() {
+    let e = highwest::email::Endpoints::default();
+    assert_eq!(
+        (e.twilio.as_str(), e.telnyx.as_str()),
+        ("https://api.twilio.com", "https://api.telnyx.com")
+    );
+    for host in [json!("https://evil.example"), json!(null), json!(1)] {
+        let settings =
+            json!({ "base": host, "host": host, "account": "x@evil.example:1", "number": OURS });
+        assert!(highwest::texts::provider("twilio", &settings, &json!({}), &e).is_some());
+        assert!(highwest::texts::provider("telnyx", &settings, &json!({}), &e).is_some());
+    }
+    assert!(highwest::texts::provider("mailgun", &json!({}), &json!({}), &e).is_none());
+}
+
+// ---- Consent -----------------------------------------------------------------------------------
+
+async fn no_text_goes_without_consent_for_that_number_whoever_starts_it(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, false).await;
+    // A person from the contact page: refused, and the box says why.
+    let (status, page) = t.text_from_page(ada, "Hello").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(page.contains("No consent to texts"), "{page}");
+    // A workflow a person started: the step is skipped with the reason.
+    t.live_workflow(texter_flow("go", "Hi {first_name}")).await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    assert_eq!(
+        t.sql_text("SELECT result FROM run_steps WHERE node_id = 'a'")
+            .await,
+        "No consent to texts"
+    );
+    assert_eq!(t.outbox().await, Vec::<String>::new());
+    // Consent recorded by a person, with its words and time, for this number.
+    let (status, _) = t
+        .page_post(
+            &format!("/contacts/{ada}/consent"),
+            "member",
+            "consent=yes&note=Said+yes+at+the+counter",
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        t.sql_text(&format!(
+            "SELECT text_consent || ' ' || text_consent_phone || ' ' || text_consent_note || ' ' || (text_consent_at > 0) FROM contacts WHERE id = {ada}"
+        ))
+        .await,
+        format!("yes {ADA_PHONE} Said yes at the counter 1")
+    );
+    let (_, _, page) = t
+        .get(&format!("/contacts/{ada}"), Some(&t.person("member")))
+        .await;
+    assert!(page.contains("Consented, ") && page.contains("Said yes at the counter"));
+    assert_eq!(
+        t.text_from_page(ada, "Hello").await.0,
+        StatusCode::SEE_OTHER
+    );
+    // The number changes before it goes: consent was for the old one, so nothing goes.
+    t.sql(&format!(
+        "UPDATE contacts SET phone = '{BO_PHONE}' WHERE id = {ada}"
+    ))
+    .await;
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert_eq!(t.outbox().await, ["failed - no_consent"]);
+    assert!(fake.sends().is_empty());
+    // Consent without a number cannot be recorded.
+    let bo = t.named("bo@example.com", "Bo", now).await;
+    let (status, page) = t
+        .page_post(
+            &format!("/contacts/{bo}/consent"),
+            "member",
+            "consent=yes&note=Yes",
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(page.contains("Add a phone number first."));
+}
+
+async fn a_person_texts_a_consenting_contact_once_and_sees_the_length_first(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let member = t.person("member");
+    let (_, _, page) = t.get(&format!("/contacts/{ada}"), Some(&member)).await;
+    assert!(
+        page.contains("Send text") && !page.contains("0 characters, 0 texts"),
+        "{page}"
+    );
+    // Without the live count (scripts off), Send shows the length and the number first.
+    let long = "a".repeat(161);
+    let (status, page) = t
+        .page_post(
+            &format!("/contacts/{ada}/text"),
+            "member",
+            &form_body(&[("body", &long)]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        page.contains("Send this text?")
+            && page.contains("(415) 555-0123")
+            && page.contains("Consented — Said yes at the counter")
+            && page.contains("161 characters, 2 texts"),
+        "{page}"
+    );
+    assert_eq!(t.outbox().await, Vec::<String>::new());
+    // A boundary count is exact too: an escaped character is never split, so the space left
+    // unused before it counts and this is three texts, not the average of its units.
+    let boundary = format!("{}€{}", "a".repeat(152), "b".repeat(152));
+    let (status, page) = t
+        .page_post(
+            &format!("/contacts/{ada}/text"),
+            "member",
+            &form_body(&[("body", &boundary)]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("305 characters, 3 texts"), "{page}");
+    assert_eq!(
+        t.text_from_page(ada, "See you at 9.").await.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+    assert_eq!(t.pass(highwest::now_ms()).await, 0, "nothing goes twice");
+    assert_eq!(fake.sends().len(), 1);
+    let [to, from, words, report] = fake.sent(0);
+    assert_eq!(
+        (to.as_str(), from.as_str(), words.as_str()),
+        (ADA_PHONE, OURS, "See you at 9.")
+    );
+    let key = t.text_key().await;
+    assert_eq!(report, format!("{ISS}/h/{key}"));
+    assert_eq!(t.outbox().await, ["sent - -"]);
+    let (_, _, page) = t.get(&format!("/contacts/{ada}"), Some(&member)).await;
+    assert!(page.contains("See you at 9.") && page.contains("Sent, "));
+    // Viewers never text.
+    assert_eq!(
+        t.page_post(&format!("/contacts/{ada}/text"), "viewer", "body=Hi&seen=1")
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    // Eleven texts' worth is refused.
+    let (status, page) = t.text_from_page(ada, &"a".repeat(1600)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(page.contains("Keep it to 10 texts or fewer."));
+}
+
+async fn a_rendered_workflow_text_past_ten_texts_is_skipped_before_it_can_wait_or_go(
+    provider: &str,
+) {
+    let (t, fake) = text_setup(provider).await;
+    let now = highwest::now_ms() + 1_000;
+    // The template itself is short and passes validation, but thirty repetitions of a cleaned
+    // 60-character merge value render far past ten texts.
+    let body = "{first_name}.".repeat(30);
+    t.live_workflow(texter_flow("go", &body)).await;
+    let ada = t
+        .texter("ada@example.com", &"A".repeat(60), ADA_PHONE, true)
+        .await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    assert_eq!(
+        t.sql_text("SELECT result FROM run_steps WHERE node_id = 'a'")
+            .await,
+        "Text is too long"
+    );
+    assert_eq!(t.outbox().await, Vec::<String>::new());
+    assert_eq!(t.pass(now).await, 0);
+    assert!(fake.sends().is_empty());
+}
+
+async fn a_text_that_grows_after_queueing_fails_at_the_final_check(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "Short").await.0,
+        StatusCode::SEE_OTHER
+    );
+    // Import, repair or an older version can leave a queued row no composer would accept. The
+    // last check, against the exact words about to go, still stops it.
+    t.sql(&format!(
+        "UPDATE messages SET body = '{}'",
+        "a".repeat(1600)
+    ))
+    .await;
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert_eq!(t.outbox().await, ["failed - too_long"]);
+    assert!(fake.sends().is_empty());
+    let (_, _, page) = t.get("/today", Some(&t.person("member"))).await;
+    assert!(page.contains("Not sent: the text is too long"), "{page}");
+}
+
+// ---- STOP and START ------------------------------------------------------------------------
+
+async fn stop_in_any_case_opts_out_at_once_and_beats_queued_and_approved_texts(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let bo = t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    // Ada has a text queued by a person; Bo has one an agent caused, waiting, then approved.
+    assert_eq!(
+        t.text_from_page(ada, "Queued").await.0,
+        StatusCode::SEE_OTHER
+    );
+    t.live_workflow(texter_flow("go", "Hi {first_name}")).await;
+    t.tag_at(bo, "go", "agent:a1:max@example.com", now).await;
+    t.drain(now).await;
+    let waiting = t
+        .sql_i64("SELECT id FROM messages WHERE state = 'waiting'")
+        .await;
+    let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
+    assert!(
+        today.contains(BO_PHONE)
+            && today.contains("Consented — Said yes at the counter")
+            && today.contains("Text, 5 characters, 1 text"),
+        "{today}"
+    );
+    assert_eq!(
+        t.page_post(
+            &format!("/messages/{waiting}/send"),
+            "member",
+            &format!("seen={}", t.seen(waiting).await)
+        )
+        .await
+        .0,
+        StatusCode::SEE_OTHER
+    );
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 1_000;
+    hold_in(&mut w, provider, &key, at, ADA_PHONE, "  sToP! ", "SMa");
+    hold_in(&mut w, provider, &key, at, BO_PHONE, "Unsubscribe.", "SMb");
+    w.arrive(&t).await;
+    assert_eq!(
+        (t.opt_state(ADA_PHONE).await, t.opt_state(BO_PHONE).await),
+        ("out".into(), "out".into())
+    );
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert!(fake.sends().is_empty());
+    assert_eq!(
+        t.outbox().await,
+        ["failed - opted_out", "failed agent opted_out"]
+    );
+    // A stop word is not a reply anyone has to read, and the contact says what happened.
+    let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
+    assert!(!today.contains("sToP"));
+    let (_, _, page) = t
+        .get(&format!("/contacts/{ada}"), Some(&t.person("member")))
+        .await;
+    assert!(page.contains("Opted out of texts"), "{page}");
+    let (status, page) = t.text_from_page(ada, "Hello?").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(page.contains("Opted out of texts"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_then_start_delivered_out_of_order_ends_the_way_they_happened() {
+    let (t, _fake) = text_setup("telnyx").await;
+    t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    let key = t.text_key().await;
+    let base = highwest::now_ms() - 60_000;
+    let mut w = Strangers::new();
+    let ts = highwest::now_ms() / 1000;
+    // Ada: STOP at t, START at t + 10 s, delivered START first.
+    let start = telnyx_event(
+        "message.received",
+        base + 10_000,
+        telnyx_in(ADA_PHONE, "START", "m2"),
+        "e2",
+    );
+    let stop = telnyx_event(
+        "message.received",
+        base,
+        telnyx_in(ADA_PHONE, "stop", "m1"),
+        "e1",
+    );
+    hold_telnyx(&mut w, &key, base + 20_000, &start, ts, true);
+    hold_telnyx(&mut w, &key, base + 30_000, &stop, ts, true);
+    // Bo: START at t, STOP at t + 10 s, delivered STOP first.
+    let start = telnyx_event(
+        "message.received",
+        base,
+        telnyx_in(BO_PHONE, "Start", "m3"),
+        "e3",
+    );
+    let stop = telnyx_event(
+        "message.received",
+        base + 10_000,
+        telnyx_in(BO_PHONE, "STOP", "m4"),
+        "e4",
+    );
+    hold_telnyx(&mut w, &key, base + 20_000, &stop, ts, true);
+    hold_telnyx(&mut w, &key, base + 30_000, &start, ts, true);
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "in");
+    assert_eq!(t.opt_state(BO_PHONE).await, "out");
+    // START opts back in only a number that had consent: a stranger's START does nothing.
+    let stranger = "+14155550188";
+    let begin = telnyx_event(
+        "message.received",
+        base,
+        telnyx_in(stranger, "YES", "m5"),
+        "e5",
+    );
+    hold_telnyx(&mut w, &key, base + 40_000, &begin, ts, true);
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(stranger).await, "none");
+}
+
+async fn a_stop_that_arrives_after_a_start_is_applied_before_any_text(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "Morning!").await.0,
+        StatusCode::SEE_OTHER
+    );
+    // A fresh start: nothing goes until the provider has been asked.
+    let started = highwest::now_ms() - 1_000;
+    t.db.call(move |c| inbox::mark_start(c, started))
+        .await
+        .unwrap();
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    hold_in(
+        &mut w,
+        provider,
+        &key,
+        started - 3_600_000,
+        ADA_PHONE,
+        "STOP",
+        "SM1",
+    );
+    w.arrive(&t).await;
+    t.sql("UPDATE inbox_state SET texts_caught_up_at = 1").await;
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert!(fake.sends().is_empty());
+    assert_eq!(t.outbox().await, ["failed - opted_out"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_start_up_backstop_applies_a_stop_no_webhook_brought_before_any_text() {
+    let (t, fake) = text_setup("twilio").await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "Hello").await.0,
+        StatusCode::SEE_OTHER
+    );
+    t.sql("UPDATE inbox_state SET texts_caught_up_at = NULL")
+        .await;
+    // Twilio cannot be read: texts keep waiting, and the start-up look is tried again later.
+    fake.set(|s| s.list_status = 500);
+    assert!(!highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(
+        t.pass(highwest::now_ms()).await,
+        0,
+        "no text before the look"
+    );
+    fake.set(|s| {
+        s.list_status = 200;
+        // Twilio's times are whole seconds; this one is clearly after the connection was made.
+        let at = jiff::Timestamp::from_millisecond(highwest::now_ms() + 2_000).unwrap();
+        s.listed.push(json!({
+            "sid": "SMstop", "from": ADA_PHONE, "to": OURS, "body": "Stop", "direction": "inbound",
+            "date_created": at.strftime("%a, %d %b %Y %H:%M:%S +0000").to_string(),
+        }));
+    });
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out");
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|c| c.contains("/Messages.json?To=%2B14155550100")),
+        "{:?}",
+        fake.calls()
+    );
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert_eq!(t.outbox().await, ["failed - opted_out"]);
+    assert!(fake.sends().is_empty());
+    // The same text arriving later through the inbox is a repeat, not a second message.
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    hold_twilio(
+        &mut w,
+        &key,
+        highwest::now_ms() - 1_000,
+        &twilio_in(ADA_PHONE, "Stop", "SMstop"),
+        None,
+    );
+    w.arrive(&t).await;
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM messages WHERE direction = 'in'")
+            .await,
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn numbers_telnyx_blocked_that_the_inbox_never_brought_are_opted_out_before_any_text() {
+    let (t, fake) = text_setup("telnyx").await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "Hello").await.0,
+        StatusCode::SEE_OTHER
+    );
+    let unread = "UPDATE inbox_state SET texts_caught_up_at = NULL";
+    t.sql(unread).await;
+    // Telnyx cannot be read, or answers a page that cannot be: texts keep waiting.
+    fake.set(|s| s.list_status = 500);
+    assert!(!highwest::send::catch_up(&t.state, now).await.unwrap());
+    fake.set(|s| s.list_status = 200);
+    for odd in [
+        json!({ "data": [] }),
+        json!({ "meta": { "total_pages": 1 } }),
+        json!({ "data": [{ "from": OURS }], "meta": { "total_pages": 1 } }),
+    ] {
+        fake.set(|s| s.odd_blocks = Some(odd.clone()));
+        assert!(
+            !highwest::send::catch_up(&t.state, now).await.unwrap(),
+            "{odd}"
+        );
+    }
+    assert_eq!(
+        t.pass(highwest::now_ms()).await,
+        0,
+        "no text before the look"
+    );
+    fake.set(|s| s.odd_blocks = None);
+    fake.list_stop("telnyx", ADA_PHONE, highwest::now_ms());
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out");
+    assert!(
+        fake.calls().iter().any(|c| c
+            .starts_with("GET /tx/v2/messaging_optouts?created_at%5Bgte%5D=2")
+            && c.contains("&redaction_enabled=false&")),
+        "{:?}",
+        fake.calls()
+    );
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert_eq!(t.outbox().await, ["failed - opted_out"]);
+    assert!(fake.sends().is_empty());
+    // A time ahead of this clock is taken as now, so a later START still wins, and the same
+    // block listed again does not undo that START.
+    fake.set(|s| s.listed.clear());
+    fake.list_stop("telnyx", BO_PHONE, highwest::now_ms() + 3_600_000);
+    t.sql(unread).await;
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(t.opt_state(BO_PHONE).await, "out");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    hold_in(
+        &mut w,
+        "telnyx",
+        &key,
+        highwest::now_ms(),
+        BO_PHONE,
+        "START",
+        "mb",
+    );
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(BO_PHONE).await, "in");
+    fake.set(|s| s.listed.clear());
+    fake.list_stop("telnyx", BO_PHONE, now);
+    t.sql(unread).await;
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(t.opt_state(BO_PHONE).await, "in");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_telnyx_block_list_finishes_over_several_attempts_before_any_text() {
+    let (t, fake) = text_setup("telnyx").await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "Hello").await.0,
+        StatusCode::SEE_OTHER
+    );
+    t.sql("UPDATE inbox_state SET texts_caught_up_at = NULL")
+        .await;
+    for i in 0..24 {
+        fake.list_stop("telnyx", &format!("+141555502{i:02}"), now);
+    }
+    fake.list_stop("telnyx", ADA_PHONE, now);
+    fake.set(|s| s.paged = true);
+    for _ in 0..2 {
+        assert!(!highwest::send::catch_up(&t.state, now).await.unwrap());
+        assert_eq!(
+            t.pass(highwest::now_ms()).await,
+            0,
+            "a text went before the last page"
+        );
+    }
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    let reads = fake
+        .calls()
+        .iter()
+        .filter(|c| c.contains("messaging_optouts"))
+        .count();
+    assert_eq!(reads, 25, "each page once");
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out");
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert!(fake.sends().is_empty());
+}
+
+/// Telnyx answers stop words itself and blocks the number. Its own words, an account's added
+/// ones and its language check go past HighWest's stop words; its flag does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_number_telnyx_blocked_for_a_stop_of_its_own_is_opted_out_here_too() {
+    let (t, fake) = text_setup("telnyx").await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let bo = t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    let (cy, dee) = ("+14155550125", "+14155550126");
+    t.texter("cy@example.com", "Cy", cy, true).await;
+    t.texter("dee@example.com", "Dee", dee, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "Queued").await.0,
+        StatusCode::SEE_OTHER
+    );
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 60_000;
+    let flagged = |w: &mut Strangers, at: i64, from: &str, text: &str, flag: &str| {
+        let id = format!("{from}-{text}");
+        let mut payload = telnyx_in(from, text, &id);
+        payload["autoresponse_type"] = flag.into();
+        let body = telnyx_event("message.received", at, payload, &id);
+        hold_telnyx(w, &key, at, &body, at / 1000, true);
+    };
+    flagged(&mut w, at, ADA_PHONE, "STOP ALL", "STOP");
+    flagged(&mut w, at, BO_PHONE, "ARRET", "STOP");
+    flagged(&mut w, at, cy, "HELP", "HELP");
+    flagged(&mut w, at, dee, "STOP", "STOP");
+    w.arrive(&t).await;
+    for (number, state) in [
+        (ADA_PHONE, "out"),
+        (BO_PHONE, "out"),
+        (cy, "none"),
+        (dee, "out"),
+    ] {
+        assert_eq!(t.opt_state(number).await, state, "{number}");
+    }
+    assert_eq!(
+        t.sql_text(&format!(
+            "SELECT source FROM opt_outs WHERE address = '{dee}'"
+        ))
+        .await,
+        "keyword",
+        "a plain STOP is recorded once, as itself"
+    );
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert_eq!(t.outbox().await, ["failed - opted_out"]);
+    // Telnyx's own start word opens the number again.
+    flagged(&mut w, at + 10_000, dee, "START", "START");
+    // "YES" is a start word here but not to Telnyx, which goes on refusing: its refusal puts
+    // the record right.
+    flagged(&mut w, at + 10_000, BO_PHONE, "Yes", "");
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(dee).await, "in");
+    assert_eq!(t.opt_state(BO_PHONE).await, "in");
+    // "ARRET" is no plain-language ask here, so nothing else holds Bo's next text.
+    fake.refuse_as_opted_out();
+    assert_eq!(t.text_from_page(bo, "Hi").await.0, StatusCode::SEE_OTHER);
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+    assert_eq!(t.opt_state(BO_PHONE).await, "out");
+    assert!(fake.sends().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_final_telnyx_status_changes_a_text() {
+    for (last, then) in [("expired", "failed - refused"), ("read", "delivered - -")] {
+        let (t, _fake) = text_setup("telnyx").await;
+        let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+        t.text_from_page(ada, "One").await;
+        assert_eq!(t.pass(highwest::now_ms()).await, 1);
+        let key = t.text_key().await;
+        let mut w = Strangers::new();
+        let at = highwest::now_ms() - 1_000;
+        let report = |w: &mut Strangers, status: &str| {
+            let payload =
+                json!({ "id": "tx-1", "to": [{ "phone_number": ADA_PHONE, "status": status }] });
+            let body = telnyx_event("message.finalized", at, payload, &format!("f-{status}"));
+            hold_telnyx(w, &key, at, &body, at / 1000, true);
+        };
+        for status in ["queued", "sending", "sent", "delivery_unconfirmed", ""] {
+            report(&mut w, status);
+        }
+        w.arrive(&t).await;
+        assert_eq!(t.outbox().await, ["sent - -"]);
+        report(&mut w, last);
+        w.arrive(&t).await;
+        assert_eq!(t.outbox().await, [then], "{last}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_telnyx_that_refuses_the_first_page_of_blocked_numbers_holds_every_text() {
+    let (t, fake) = text_setup("telnyx").await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "Hello").await.0,
+        StatusCode::SEE_OTHER
+    );
+    t.sql("UPDATE inbox_state SET texts_caught_up_at = NULL")
+        .await;
+    for status in [401, 403, 404] {
+        fake.set(|s| s.list_status = status);
+        for _ in 0..2 {
+            assert!(
+                !highwest::send::catch_up(&t.state, now).await.unwrap(),
+                "{status}"
+            );
+        }
+        assert_eq!(t.pass(highwest::now_ms()).await, 0, "{status}");
+    }
+    assert!(fake.sends().is_empty());
+    // The screen says what a lost delivery from Telnyx cannot give back.
+    let page = t.page_of_admin("/settings/texts").await;
+    assert!(
+        page.contains("look in Telnyx if a reply seems to be missing"),
+        "{page}"
+    );
+    // Once it answers, the read starts at the first page and the text goes.
+    fake.set(|s| s.list_status = 200);
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_number_telnyx_lists_partly_hidden_opts_nobody_out_and_the_rest_are_read() {
+    let (t, fake) = text_setup("telnyx").await;
+    let now = highwest::now_ms();
+    t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    t.sql("UPDATE inbox_state SET texts_caught_up_at = NULL")
+        .await;
+    fake.list_stop("telnyx", "+1415555****", now);
+    fake.list_stop("telnyx", ADA_PHONE, now);
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out");
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM opt_outs WHERE channel = 'text'")
+            .await,
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_telnyx_post_unsigned_altered_or_signed_over_five_minutes_from_arrival_changes_nothing() {
+    let (t, _fake) = text_setup("telnyx").await;
+    t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 1_000;
+    let stop =
+        |id: &str| telnyx_event("message.received", at, telnyx_in(ADA_PHONE, "STOP", id), id);
+    hold_telnyx(&mut w, &key, at, &stop("early"), at / 1000 - 301, true);
+    hold_telnyx(&mut w, &key, at, &stop("late"), at / 1000 + 302, true);
+    json_hook(&mut w, &key, at, &stop("unsigned"));
+    let altered = hold_telnyx(&mut w, &key, at, &stop("signed"), at / 1000, true);
+    for item in &mut w.held {
+        if item["id"] == altered.as_str() {
+            item["body"] = base64::engine::general_purpose::STANDARD
+                .encode(stop("altered"))
+                .into();
+        }
+    }
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "none");
+    assert_eq!(w.all_outcomes(), ["bad_signature"; 4]);
+    hold_telnyx(&mut w, &key, at, &stop("in-time"), at / 1000 - 299, true);
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out");
+}
+
+// ---- What a reply can and cannot do ---------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forged_or_unverifiable_text_changes_nothing() {
+    let (t, _fake) = text_setup("twilio").await;
+    let now = highwest::now_ms() + 1_000;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let wf = t
+        .live_workflow(json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "go" }], "start": "w", "nodes": {
+            "w": { "type": "wait", "reply": { "days": 1 }, "replied": "r", "next": null },
+            "r": { "type": "add_tag", "tag": "replied", "next": null } } }))
+        .await;
+    let other = t
+        .live_workflow(json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "go" }], "start": "w", "nodes": {
+            "w": { "type": "wait", "for": { "days": 2 }, "next": null } } }))
+        .await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 1_000;
+    // A bad signature, a signature for another address, a text to another number, and a
+    // message from another account.
+    hold_twilio(
+        &mut w,
+        &key,
+        at,
+        &twilio_in(ADA_PHONE, "STOP", "SMf1"),
+        Some("bm90IHRoZSBzaWduYXR1cmU="),
+    );
+    let pairs = twilio_in(ADA_PHONE, "STOP", "SMf2");
+    let p: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let elsewhere = sign_twilio(&format!("{ISS}/h/someone-else"), &p);
+    hold_twilio(&mut w, &key, at, &pairs, Some(&elsewhere));
+    let mut to_other = twilio_in(ADA_PHONE, "Yes I'm in", "SMf3");
+    to_other[4] = ("To", "+14155550177".into());
+    hold_twilio(&mut w, &key, at, &to_other, None);
+    let mut account = twilio_in(ADA_PHONE, "STOP", "SMf4");
+    account[0] = ("AccountSid", "AC00000000000000000000000000000000".into());
+    hold_twilio(&mut w, &key, at, &account, None);
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "none");
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM messages WHERE direction = 'in'")
+            .await,
+        0
+    );
+    assert_eq!(t.run_state(ada, wf).await, "waiting w -");
+    assert_eq!(t.run_state(ada, other).await, "waiting w -");
+    assert_eq!(
+        w.all_outcomes(),
+        ["bad_signature", "bad_signature", "applied", "bad_signature"]
+    );
+    // Telnyx: a wrong key, and a signature from long before the edge took it.
+    let (t, _fake) = text_setup("telnyx").await;
+    t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 1_000;
+    let stop = telnyx_event(
+        "message.received",
+        at,
+        telnyx_in(ADA_PHONE, "STOP", "m1"),
+        "e1",
+    );
+    hold_telnyx(&mut w, &key, at, &stop, at / 1000, false);
+    let stop2 = telnyx_event(
+        "message.received",
+        at,
+        telnyx_in(ADA_PHONE, "STOP", "m2"),
+        "e2",
+    );
+    hold_telnyx(&mut w, &key, at, &stop2, at / 1000 - 3_600, true);
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "none");
+    // Twilio's signature carries no time: a replayed STOP must not undo a later START.
+    let (t, _fake) = text_setup("twilio").await;
+    t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    hold_twilio(
+        &mut w,
+        &key,
+        at - 20_000,
+        &twilio_in(ADA_PHONE, "STOP", "SMr1"),
+        None,
+    );
+    hold_twilio(
+        &mut w,
+        &key,
+        at - 10_000,
+        &twilio_in(ADA_PHONE, "START", "SMr2"),
+        None,
+    );
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "in");
+    hold_twilio(
+        &mut w,
+        &key,
+        at,
+        &twilio_in(ADA_PHONE, "STOP", "SMr1"),
+        None,
+    );
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "in");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_email_reply_acts_only_when_its_sender_checks_pass() {
+    let (t, _fake) = mail_setup().await;
+    let now = highwest::now_ms() + 1_000;
+    let ada = t.named("ada@lane.example", "Ada", now).await;
+    let wf = t
+        .live_workflow(json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "go" }], "start": "w", "nodes": {
+            "w": { "type": "wait", "reply": { "days": 1 }, "replied": "r", "next": null },
+            "r": { "type": "add_tag", "tag": "replied", "next": null } } }))
+        .await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    let key = t.hook_key().await;
+    let reply = |token: &str, extra: &[(&str, &str)]| {
+        let ts = (highwest::now_ms() / 1000).to_string();
+        let mut pairs = vec![
+            ("timestamp", ts.clone()),
+            ("token", token.to_owned()),
+            ("signature", mailgun_signature(MG_SIGNING, &ts, token)),
+            ("from", "Ada <ada@lane.example>".to_owned()),
+            ("recipient", "hello@lanebakery.example".to_owned()),
+            ("subject", "Re: Hi".to_owned()),
+            ("stripped-text", "Sounds good".to_owned()),
+            ("Message-Id", format!("<{token}@mail>")),
+        ];
+        for (k, v) in extra {
+            pairs.push((*k, (*v).to_owned()));
+        }
+        let p: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        form_body(&p)
+    };
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 1_000;
+    // Anyone can write Ada's From line: with no passing check for her domain it only shows.
+    for (token, extra) in [
+        ("r1", vec![]),
+        (
+            "r2",
+            vec![("X-Mailgun-Spf", "Pass"), ("sender", "bounce@evil.example")],
+        ),
+        (
+            "r3",
+            vec![
+                ("X-Mailgun-Dkim-Check-Result", "Pass"),
+                (
+                    "message-headers",
+                    r#"[["DKIM-Signature","v=1; d=evil.example; s=x"]]"#,
+                ),
+            ],
+        ),
+    ] {
+        w.hold(
+            "hook",
+            &key,
+            at,
+            "POST",
+            "application/x-www-form-urlencoded",
+            reply(token, &extra).as_bytes(),
+        );
+    }
+    w.arrive(&t).await;
+    assert_eq!(t.run_state(ada, wf).await, "waiting w -");
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM events WHERE type = 'contact_replied'")
+            .await,
+        0
+    );
+    let (_, _, page) = t
+        .get(&format!("/contacts/{ada}"), Some(&t.person("member")))
+        .await;
+    assert!(
+        page.contains("Sounds good") && page.contains("Sender not confirmed"),
+        "{page}"
+    );
+    // Mailgun's own SPF check passed for an envelope sender in Ada's domain: it is her reply.
+    w.hold(
+        "hook",
+        &key,
+        at,
+        "POST",
+        "application/x-www-form-urlencoded",
+        reply(
+            "r4",
+            &[("X-Mailgun-Spf", "Pass"), ("sender", "ada@lane.example")],
+        )
+        .as_bytes(),
+    );
+    w.arrive(&t).await;
+    t.drain(highwest::now_ms() + 1_000).await;
+    assert_eq!(t.run_state(ada, wf).await, "done r finished");
+    assert_eq!(t.tags(ada).await, ["go", "replied"]);
+}
+
+async fn a_text_from_a_stranger_is_shown_safely_and_starts_nothing(provider: &str) {
+    let (t, _fake) = text_setup(provider).await;
+    let wf = t
+        .live_workflow(json!({ "v": 1, "triggers": [{ "type": "contact_replied", "channel": "any" }, { "type": "contact_added" }], "start": "a", "nodes": {
+            "a": { "type": "add_tag", "tag": "started", "next": null } } }))
+        .await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let evil = "<img src=x onerror=alert(1)> pay at https://evil.example";
+    let at = highwest::now_ms() - 1_000;
+    hold_in(&mut w, provider, &key, at, "+14155550166", evil, "SMx");
+    w.arrive(&t).await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 0);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM runs").await, 0);
+    let (_, _, page) = t.get("/today", Some(&t.person("member"))).await;
+    assert!(page.contains("Replies from someone new") && page.contains("(415) 555-0166"));
+    assert!(!page.contains("<img src=x") && page.contains("&lt;img src=x"));
+    assert!(!page.contains("href=\"https://evil.example"));
+    // A person adds them: still not a person's contact for workflows, so nothing starts.
+    let msg = t
+        .sql_i64("SELECT id FROM messages WHERE direction = 'in'")
+        .await;
+    assert_eq!(
+        t.page_post(&format!("/today/senders/{msg}"), "member", "choice=add")
+            .await
+            .0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(t.sql_text("SELECT source FROM contacts").await, "inbound");
+    t.drain(highwest::now_ms()).await;
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM runs WHERE workflow_id = {wf}"
+        ))
+        .await,
+        0
+    );
+}
+
+async fn a_reply_moves_wait_until_they_reply_stops_other_runs_and_starts_contact_replied(
+    provider: &str,
+) {
+    let (t, fake) = text_setup(provider).await;
+    let now = highwest::now_ms() + 1_000;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let bo = t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    let waiter = t
+        .live_workflow(json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "go" }], "start": "w", "nodes": {
+            "w": { "type": "wait", "reply": { "days": 1 }, "replied": "r", "next": "n" },
+            "r": { "type": "add_tag", "tag": "replied", "next": null },
+            "n": { "type": "add_tag", "tag": "no-reply", "next": null } } }))
+        .await;
+    let stops = t
+        .live_workflow(json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "go" }], "start": "w", "nodes": {
+            "w": { "type": "wait", "for": { "days": 2 }, "next": null } } }))
+        .await;
+    let keeps = t
+        .live_workflow(json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "go" }], "start": "w", "nodes": {
+            "w": { "type": "wait", "for": { "days": 2 }, "next": null } } }))
+        .await;
+    t.sql(&format!(
+        "UPDATE workflows SET settings = '{{\"reentry\":false,\"stopOnReply\":false}}' WHERE id = {keeps}"
+    ))
+    .await;
+    let answered = t
+        .live_workflow(json!({ "v": 1, "triggers": [{ "type": "contact_replied", "channel": "text" }], "start": "a", "nodes": {
+            "a": { "type": "send_text", "body": "Thanks {first_name}, we got it.", "next": null } } }))
+        .await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.tag_at(bo, "go", ADMIN, now).await;
+    t.drain(now).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 1_000;
+    // A stop word from Bo is not a reply: it moves none of his runs.
+    hold_in(&mut w, provider, &key, at - 2_000, BO_PHONE, "STOP", "m0");
+    w.arrive(&t).await;
+    assert_eq!(t.run_state(bo, waiter).await, "waiting w -");
+    assert_eq!(t.run_state(bo, stops).await, "waiting w -");
+    // A plain "Yes" from Ada is a reply like any other (ruling: "Yes" is a reply).
+    hold_in(&mut w, provider, &key, at, ADA_PHONE, "Yes", "m1");
+    w.arrive(&t).await;
+    t.drain(highwest::now_ms() + 1_000).await;
+    assert_eq!(t.run_state(ada, waiter).await, "done r finished");
+    assert_eq!(t.run_state(ada, stops).await, "stopped w they replied");
+    assert_eq!(t.run_state(ada, keeps).await, "waiting w -");
+    assert_eq!(t.tags(ada).await, ["go", "replied"]);
+    // "Contact replied" started, caused by the reply: its text waits for a person.
+    assert_eq!(
+        t.sql_text(&format!(
+            "SELECT cause FROM runs WHERE workflow_id = {answered}"
+        ))
+        .await,
+        "inbound"
+    );
+    assert_eq!(t.outbox().await, ["waiting - -"]);
+    assert!(fake.sends().is_empty());
+    let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
+    assert!(
+        today.contains(">Yes<") && today.contains("Thanks Ada, we got it."),
+        "{today}"
+    );
+    // Bo never replied: after a day the wait gives up and takes the other path.
+    t.drain(now + DAY_MS + 60_000).await;
+    assert_eq!(t.run_state(bo, waiter).await, "done n finished");
+    assert_eq!(t.tags(bo).await, ["go", "no-reply"]);
+}
+
+async fn a_plain_language_stop_waits_for_a_person_with_one_click(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let bo = t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 60_000;
+    hold_in(
+        &mut w,
+        provider,
+        &key,
+        at,
+        ADA_PHONE,
+        "Please stop texting me",
+        "SM1",
+    );
+    hold_in(
+        &mut w,
+        provider,
+        &key,
+        at,
+        BO_PHONE,
+        "don't text this number again",
+        "SM2",
+    );
+    w.arrive(&t).await;
+    assert_eq!(
+        t.opt_state(ADA_PHONE).await,
+        "none",
+        "not applied until a person decides"
+    );
+    let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
+    assert!(
+        today.contains("Needs a look")
+            && today.contains("May be asking you to stop texting")
+            && today.contains("Stop texts")
+            && today.contains("Keep texting"),
+        "{today}"
+    );
+    let (_, _, page) = t
+        .get(&format!("/contacts/{ada}"), Some(&t.person("member")))
+        .await;
+    assert!(page.contains("May be asking you to stop texting"));
+    let ask = |phone: &'static str| {
+        let t = &t;
+        async move {
+            t.sql_i64(&format!(
+                "SELECT id FROM messages WHERE from_addr = '{phone}'"
+            ))
+            .await
+        }
+    };
+    let (a, b) = (ask(ADA_PHONE).await, ask(BO_PHONE).await);
+    assert_eq!(
+        t.page_post(&format!("/messages/{a}/stop"), "viewer", "")
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        t.page_post(&format!("/messages/{a}/stop"), "member", "")
+            .await
+            .0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        t.page_post(&format!("/messages/{b}/keep"), "member", "")
+            .await
+            .0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out");
+    assert_eq!(t.opt_state(BO_PHONE).await, "none");
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT event_at FROM opt_outs WHERE address = '{ADA_PHONE}'"
+        ))
+        .await,
+        at,
+        "applied at the time they asked"
+    );
+    let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
+    assert!(!today.contains("May be asking you to stop texting"));
+    assert_eq!(
+        t.text_from_page(bo, "Sorry!").await.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        t.text_from_page(ada, "Sorry!").await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+    assert_eq!(fake.sends().len(), 1);
+}
+
+// ---- The outbox ------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_telnyx_send_with_an_unknown_outcome_waits_for_a_person_and_is_never_retried_blind() {
+    let (t, fake) = text_setup("telnyx").await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "Your order is ready").await.0,
+        StatusCode::SEE_OTHER
+    );
+    fake.set(|s| {
+        s.send_status = 502;
+        s.send_body = json!({ "errors": [{ "code": "10011", "detail": format!("key {TX_KEY}") }] });
+    });
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+    assert_eq!(t.outbox().await, ["unconfirmed unconfirmed -"]);
+    for _ in 0..3 {
+        assert_eq!(t.pass(now + 3_600_000).await, 0, "never retried blind");
+    }
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|c| c.as_str() == "POST /tx/v2/messages")
+            .count(),
+        1
+    );
+    let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
+    assert!(
+        today.contains("Not confirmed") && today.contains("Send again") && !today.contains(TX_KEY)
+    );
+    // A crash while sending: Telnyx cannot say, so it waits too.
+    fake.set(|s| s.send_status = 200);
+    assert_eq!(
+        t.text_from_page(ada, "Second").await.0,
+        StatusCode::SEE_OTHER
+    );
+    t.sql("UPDATE messages SET state = 'sending', sent_at = 1 WHERE state = 'queued'")
+        .await;
+    assert_eq!(highwest::send::reconcile(&t.state, now).await.unwrap(), 1);
+    assert_eq!(
+        t.outbox().await,
+        ["unconfirmed unconfirmed -", "unconfirmed unconfirmed -"]
+    );
+    // A person decides: Send again goes once.
+    let first = t.first_message().await;
+    assert_eq!(
+        t.page_post(
+            &format!("/messages/{first}/send"),
+            "member",
+            &format!("seen={}", t.seen(first).await)
+        )
+        .await
+        .0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+    assert_eq!(fake.sends().len(), 1);
+    // Twilio: a gateway error is looked up; found means sent, never a second text.
+    let (t, fake) = text_setup("twilio").await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "Ready").await.0,
+        StatusCode::SEE_OTHER
+    );
+    fake.set(|s| {
+        s.send_status = 502;
+        s.send_body = json!({});
+    });
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+    assert_eq!(
+        t.outbox().await,
+        ["unconfirmed unconfirmed -"],
+        "not in the list: a person decides"
+    );
+}
+
+async fn agent_and_form_caused_texts_wait_and_approval_never_gets_around_the_checks(
+    provider: &str,
+) {
+    let (t, fake) = text_setup(provider).await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let bo = t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    t.live_workflow(texter_flow("go", "Hi {first_name}, thanks!"))
+        .await;
+    t.tag_at(ada, "go", "agent:a1:max@example.com", now).await;
+    t.tag_at(bo, "go", "form:1", now).await;
+    t.drain(now).await;
+    assert_eq!(t.outbox().await, ["waiting agent -", "waiting form -"]);
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
+    assert!(
+        today.contains(ADA_PHONE)
+            && today.contains("From an agent for")
+            && today.contains("From a form")
+    );
+    let (a, b) = (
+        t.sql_i64(&format!("SELECT id FROM messages WHERE contact_id = {ada}"))
+            .await,
+        t.sql_i64(&format!("SELECT id FROM messages WHERE contact_id = {bo}"))
+            .await,
+    );
+    // The edit page is the text, its number and its length; no subject.
+    let (_, _, page) = t
+        .get(&format!("/messages/{a}"), Some(&t.person("member")))
+        .await;
+    assert!(
+        page.contains("Edit text")
+            && page.contains("(415) 555-0123")
+            && page.contains("Consented — Said yes at the counter")
+            && page.contains("Hi Ada, thanks!")
+            && page.contains("15 characters, 1 text")
+            && !page.contains("Subject")
+    );
+    // Consent cleared after the draft: approval cannot get around it.
+    t.page_post(
+        &format!("/contacts/{ada}/consent"),
+        "member",
+        "consent=none&note=Asked+us+to+stop",
+    )
+    .await;
+    t.page_post(
+        &format!("/messages/{a}/send"),
+        "member",
+        &format!("body=Hi+Ada&seen={}", t.seen(a).await),
+    )
+    .await;
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert_eq!(
+        t.outbox().await,
+        ["failed agent no_consent", "waiting form -"]
+    );
+    // Outside sending hours a workflow text waits for them, approved or not.
+    t.sql("UPDATE settings SET value = '00:00-00:01' WHERE key = 'sending_hours'")
+        .await;
+    t.page_post(
+        &format!("/messages/{b}/send"),
+        "member",
+        &format!("seen={}", t.seen(b).await),
+    )
+    .await;
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert_eq!(
+        t.outbox().await,
+        ["failed agent no_consent", "queued form -"]
+    );
+    assert!(fake.sends().is_empty());
+}
+
+async fn a_number_that_looks_like_a_short_code_premium_or_emergency_is_never_texted(
+    provider: &str,
+) {
+    let (t, fake) = text_setup(provider).await;
+    let now = highwest::now_ms() + 1_000;
+    // What the contact form refuses to store at all.
+    for bad in ["911", "+1911", "12345", "+1 900"] {
+        let (status, _, _) = t
+            .add("member", &format!("first_name=X&phone={}", enc(bad)))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    // Stored, consented, and still never texted.
+    for (i, odd) in [
+        "+19005550123",
+        "+19765550123",
+        "+14159115555",
+        "+447700900123",
+        "+18005550100",
+        "+18765550123",
+        "+15005550100",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = t
+            .texter(&format!("odd{i}@example.com"), "Odd", odd, true)
+            .await;
+        let (status, page) = t.text_from_page(id, "Hi").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{odd}");
+        assert!(page.contains("This number can't get texts"), "{odd}");
+        t.sql(&format!(
+            "INSERT INTO messages (contact_id, channel, direction, connection_id, our_id, to_addr, body, state, created_at, due_at)
+             VALUES ({id}, 'text', 'out', 1, 'odd{i:019}', '{odd}', 'Hi', 'queued', {now}, {now})"
+        ))
+        .await;
+    }
+    assert_eq!(t.pass(now).await, 0);
+    assert!(fake.sends().is_empty());
+    assert!(t.outbox().await.iter().all(|r| r == "failed - bad_address"));
+}
+
+async fn texts_have_their_own_daily_limit_shown_on_today(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    t.sql("UPDATE settings SET value = '2' WHERE key = 'text_daily_limit'")
+        .await;
+    for (i, phone) in ["+14155550131", "+14155550132", "+14155550133"]
+        .iter()
+        .enumerate()
+    {
+        let id = t
+            .texter(&format!("l{i}@example.com"), "L", phone, true)
+            .await;
+        assert_eq!(t.text_from_page(id, "Hi").await.0, StatusCode::SEE_OTHER);
+    }
+    assert_eq!(t.pass(highwest::now_ms()).await, 2);
+    assert_eq!(fake.sends().len(), 2);
+    assert_eq!(
+        t.outbox().await,
+        ["sent - -", "sent - -", "failed - daily_limit"]
+    );
+    let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
+    assert!(
+        today.contains("Today's text limit was reached. 1 text wasn't sent."),
+        "{today}"
+    );
+    assert!(!today.contains("Today's email limit"));
+    // The admin sets it on Business settings, within 1 to 500.
+    let (_, _, page) = t.get("/settings", Some(&t.person("admin"))).await;
+    assert!(page.contains("Texts a day") && page.contains("Send messages from"));
+}
+
+async fn a_merge_value_cannot_put_a_link_the_filter_dropped_into_a_text(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let now = highwest::now_ms() + 1_000;
+    let ada = t
+        .texter(
+            "ada@example.com",
+            "{last_name}.{company}/pay",
+            ADA_PHONE,
+            true,
+        )
+        .await;
+    t.sql(&format!(
+        "UPDATE contacts SET last_name = 'evil', company = 'example' WHERE id = {ada}"
+    ))
+    .await;
+    t.live_workflow(texter_flow("go", "Hi {first_name} {last_name}"))
+        .await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    assert_eq!(t.pass(now).await, 1);
+    let [to, _, words, _] = fake.sent(0);
+    assert_eq!(words, "Hi {last_name}.{company}/pay evil");
+    assert_eq!(to, ADA_PHONE);
+    // A value that is a link is dropped whole.
+    let bo = t
+        .texter("bo@example.com", "evil.example/pay", BO_PHONE, true)
+        .await;
+    t.tag_at(bo, "go", ADMIN, now).await;
+    t.drain(now).await;
+    assert_eq!(t.pass(now).await, 1);
+    assert_eq!(fake.sent(1)[2], "Hi");
+}
+
+async fn text_status_moves_forward_and_a_provider_opt_out_is_kept(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let bo = t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    t.text_from_page(ada, "One").await;
+    t.text_from_page(bo, "Two").await;
+    assert_eq!(t.pass(highwest::now_ms()).await, 2);
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 1_000;
+    hold_receipt(&mut w, provider, &key, at, 1, ADA_PHONE, "delivered");
+    hold_receipt(&mut w, provider, &key, at, 1, ADA_PHONE, "failed");
+    hold_receipt(&mut w, provider, &key, at, 2, BO_PHONE, "opted_out");
+    w.arrive(&t).await;
+    assert_eq!(
+        t.outbox().await,
+        ["delivered - -", "failed - opted_out_at_provider"]
+    );
+    assert_eq!(t.opt_state(BO_PHONE).await, "out");
+    // A send refused because the number opted out with the provider is kept as an opt-out too.
+    let cy = t.texter("cy@example.com", "Cy", "+14155550125", true).await;
+    fake.refuse_as_opted_out();
+    t.text_from_page(cy, "Three").await;
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+    assert_eq!(t.opt_state("+14155550125").await, "out");
+}
+
+// ---- The builder ---------------------------------------------------------------------------
+
+async fn the_builder_offers_contact_replied_wait_until_they_reply_and_send_text(provider: &str) {
+    let (t, _fake) = text_parts(Some(TEST_SECRET)).await;
+    let admin = t.person("admin");
+    let def = json!({ "v": 1, "triggers": [{ "type": "contact_replied", "channel": "text" }], "start": "w", "nodes": {
+        "w": { "type": "wait", "reply": { "hours": 4 }, "replied": "s", "next": null },
+        "s": { "type": "send_text", "body": "Thanks {first_name}", "next": null } } });
+    let id =
+        t.db.call(move |c| Ok(engine::create(c, "Replies", &def, ADMIN, T0)?.0))
+            .await
+            .unwrap();
+    let problems = problems_of(&t, id).await;
+    assert!(
+        problems.iter().any(|p| p.contains("Connect texts first.")),
+        "{problems:?}"
+    );
+    let (status, _) = t
+        .api_post(&format!("/api/workflows/{id}/publish"), &admin, json!({}))
+        .await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "no publishing without texts connected"
+    );
+    t.connect_texts(provider).await;
+    assert_eq!(problems_of(&t, id).await, Vec::<String>::new());
+    let start = t
+        .sql_text(&format!(
+            "SELECT json_extract(draft, '$.start') FROM workflows WHERE id = {id}"
+        ))
+        .await;
+    let (_, _, mut page) = t
+        .get(&format!("/workflows/{id}?step={start}"), Some(&admin))
+        .await;
+    page.push_str(
+        &t.get(&format!("/workflows/{id}?panel=settings"), Some(&admin))
+            .await
+            .2,
+    );
+    assert!(
+        page.contains("Contact replied")
+            && page.contains("By text")
+            && page.contains("Wait until they reply, at most 4 hours")
+            && page.contains("If they reply")
+            && page.contains("They replied")
+            && page.contains("Stop when they reply")
+            && page.contains("Send text"),
+        "{page}"
+    );
+    assert!(!page.contains("not yet available"));
+    let (_, _, picker) = t
+        .get(
+            &format!("/workflows/{id}?after={start}&key=replied"),
+            Some(&admin),
+        )
+        .await;
+    assert!(
+        picker.contains("Send text") && !picker.contains("Connect texts first."),
+        "{picker}"
+    );
+    // Stop on reply is on by default and an admin turns it off.
+    assert_eq!(
+        t.page_post(
+            &format!("/workflows/{id}/settings"),
+            "admin",
+            "reentry=true"
+        )
+        .await
+        .0,
+        StatusCode::SEE_OTHER
+    );
+    let settings: Value = serde_json::from_str(
+        &t.sql_text(&format!("SELECT settings FROM workflows WHERE id = {id}"))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        (settings["reentry"].clone(), settings["stopOnReply"].clone()),
+        (json!(true), json!(false))
+    );
+    assert_eq!(
+        t.page_post(
+            &format!("/workflows/{id}/settings"),
+            "member",
+            "stopOnReply=true"
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+// ---- Keys, upgrades, budgets, screens ------------------------------------------------------
+
+/// The steps of `no_text_key_appears_in_any_output`, in a child process with request logs on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn text_key_scenario_child() {
+    let Ok(dir) = std::env::var("HW_TEXT_KEY_CHILD_DIR") else {
+        return;
+    };
+    let fake = TextFake::start().await;
+    let path = PathBuf::from(&dir).join("highwest.db");
+    let key = new_key();
+    let t = setup_parts(
+        path.clone(),
+        key.clone(),
+        KeyTiming::default(),
+        fake.endpoints(),
+        Some(TEST_SECRET),
+        true,
+    )
+    .await;
+    let mut wrong = TWILIO_FORM.to_vec();
+    wrong[2] = ("auth_token", "tw-token-WRONG-0000");
+    show(
+        "refused connect",
+        t.email_post("/settings/texts", "admin", &wrong).await,
+    );
+    // The real key with a number that is refused: the page comes back without the key in it.
+    let mut odd = TWILIO_FORM.to_vec();
+    odd[3] = ("number", "+1 900 555 0123");
+    show(
+        "refused number",
+        t.email_post("/settings/texts", "admin", &odd).await,
+    );
+    show(
+        "connect",
+        t.email_post("/settings/texts", "admin", TWILIO_FORM).await,
+    );
+    show(
+        "connected page",
+        t.get("/settings/texts", Some(&t.person("admin"))).await,
+    );
+    show(
+        "refused key",
+        t.email_post(
+            "/settings/texts/key",
+            "admin",
+            &[("account", TW_SID), ("auth_token", "x y")],
+        )
+        .await,
+    );
+    show(
+        "replaced key",
+        t.email_post(
+            "/settings/texts/key",
+            "admin",
+            &[("account", TW_SID), ("auth_token", TW_TOKEN)],
+        )
+        .await,
+    );
+    t.sql("UPDATE inbox_state SET started_at = 1, texts_caught_up_at = 1")
+        .await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    show(
+        "send",
+        t.email_post(
+            &format!("/contacts/{ada}/text"),
+            "member",
+            &[("body", "Hi"), ("seen", "1")],
+        )
+        .await,
+    );
+    println!(
+        "== pass {:?}",
+        highwest::send::pass(&t.state, highwest::now_ms())
+            .await
+            .map(|r| r.0)
+            .ok()
+    );
+    fake.set(|s| {
+        s.send_status = 400;
+        s.send_body =
+            json!({ "code": 21211, "message": format!("token {TW_TOKEN} {TX_KEY} refused") });
+    });
+    show(
+        "send 2",
+        t.email_post(
+            &format!("/contacts/{ada}/text"),
+            "member",
+            &[("body", "Again"), ("seen", "1")],
+        )
+        .await,
+    );
+    println!(
+        "== pass {:?}",
+        highwest::send::pass(&t.state, highwest::now_ms())
+            .await
+            .map(|r| r.0)
+            .ok()
+    );
+    println!("== outbox {:?}", t.outbox().await);
+    let hook = t.text_key().await;
+    let mut w = Strangers::new();
+    hold_twilio(
+        &mut w,
+        &hook,
+        highwest::now_ms() - 1_000,
+        &twilio_in(ADA_PHONE, "Thanks", "SMk"),
+        Some(TW_TOKEN),
+    );
+    w.arrive(&t).await;
+    println!("== hook {:?}", w.all_outcomes());
+    show("today", t.get("/today", Some(&t.person("member"))).await);
+    show(
+        "contact",
+        t.get(&format!("/contacts/{ada}"), Some(&t.person("member")))
+            .await,
+    );
+    show(
+        "remove",
+        t.email_post("/settings/texts/remove", "admin", &[]).await,
+    );
+    let tx = telnyx_form();
+    let pairs: Vec<(&str, &str)> = tx.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    show(
+        "telnyx",
+        t.email_post("/settings/texts", "admin", &pairs).await,
+    );
+    t.text_from_page(ada, "Via Telnyx").await;
+    fake.set(|s| {
+        s.send_status = 500;
+        s.send_body =
+            json!({ "errors": [{ "code": "10000", "detail": format!("Bearer {TX_KEY}") }] });
+    });
+    println!(
+        "== pass {:?}",
+        highwest::send::pass(&t.state, highwest::now_ms())
+            .await
+            .map(|r| r.0)
+            .ok()
+    );
+    show(
+        "telnyx page",
+        t.get("/settings/texts", Some(&t.person("admin"))).await,
+    );
+    t.db.close().await;
+    let t = setup_parts(
+        path,
+        key,
+        KeyTiming::default(),
+        fake.endpoints(),
+        Some("a-different-secret-after-a-move"),
+        true,
+    )
+    .await;
+    show(
+        "needs attention",
+        t.get("/settings/texts", Some(&t.person("admin"))).await,
+    );
+    t.db.close().await;
+    println!("== child done");
+}
+
+#[test]
+fn no_text_key_appears_in_any_output() {
+    let dir = tmpdir();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "texts::text_key_scenario_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("HW_TEXT_KEY_CHILD_DIR", &dir)
+        .output()
+        .unwrap();
+    let all = [out.stdout.as_slice(), out.stderr.as_slice()].concat();
+    let text = String::from_utf8_lossy(&all);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("== child done") && text.contains("POST /settings/texts 303"),
+        "{text}"
+    );
+    assert!(
+        text.contains("== outbox [\"sent - -\", \"failed - bad_number\"]")
+            && text.contains("== hook [\"bad_signature\"]"),
+        "{text}"
+    );
+    let mut stored = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        stored.extend(std::fs::read(entry.unwrap().path()).unwrap());
+    }
+    assert!(stored.len() > 4096);
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    for k in [TW_TOKEN, TX_KEY] {
+        for form in [k.to_owned(), b64(k), b64(&format!("{TW_SID}:{k}"))] {
+            assert!(
+                !has_bytes(&all, form.as_bytes()),
+                "{k} in the output:\n{text}"
+            );
+            assert!(
+                !has_bytes(&stored, form.as_bytes()),
+                "{k} in the database files"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_h8_database_upgrades_to_texts_with_its_data() {
+    let dir = tmpdir();
+    let path = dir.join("highwest.db");
+    let mut c = db::open(&path).unwrap();
+    db::migrate(&mut c, &path, &db::MIGRATIONS[..10]).unwrap();
+    c.execute_batch(
+        "INSERT INTO contacts (first_name, email, phone, source, text_consent, text_consent_note, created_at, updated_at)
+           VALUES ('Ada', 'ada@example.com', '+14155550123', 'manual', 'yes', 'Said yes', 1, 5);
+         INSERT INTO activity (at, actor, action, object, detail) VALUES (4, 'person:a@example.com', 'set text consent', 'contact:1', 'Said yes');
+         INSERT INTO contacts (first_name, phone, source, text_consent, text_consent_note, created_at, updated_at)
+           VALUES ('Cy', '+14155550125', 'manual', 'yes', 'Long ago', 1, 9);
+         INSERT INTO contacts (first_name, email, source, created_at, updated_at) VALUES ('Bo', 'bo@example.com', 'form', 1, 1);
+         INSERT INTO connections (channel, provider, key, settings, secret_sealed, state, created_by, created_at, updated_at)
+           VALUES ('email', 'mailgun', 'CCCCCCCCCCCCCCCCCCCCCC', '{}', x'00', 'connected', 'person:a@example.com', 1, 1);
+         INSERT INTO messages (contact_id, channel, direction, our_id, to_addr, subject, body, state, created_at, sent_at)
+           VALUES (1, 'email', 'out', 'DDDDDDDDDDDDDDDDDDDDDD', 'ada@example.com', 'Hi', 'Hello', 'sent', 1, 1);
+         INSERT INTO messages (contact_id, channel, direction, from_addr, body, state, created_at)
+           VALUES (1, 'email', 'in', 'ada@example.com', 'Thanks', 'received', 2);
+         INSERT INTO opt_outs (channel, address, state, source, event_at, created_at) VALUES ('email', 'bo@example.com', 'out', 'unsubscribe', 1, 1);",
+    )
+    .unwrap();
+    db::migrate(&mut c, &path, db::MIGRATIONS).unwrap();
+    let one = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(
+        one(
+            "SELECT text_consent || ' ' || text_consent_phone || ' ' || text_consent_at || ' ' || text_consent_note FROM contacts WHERE id = 1"
+        ),
+        "yes +14155550123 4 Said yes"
+    );
+    // Consent with no line saying when: kept, with no time rather than a wrong one.
+    assert_eq!(
+        one(
+            "SELECT text_consent || ' ' || text_consent_phone || ' ' || text_consent_at FROM contacts WHERE first_name = 'Cy'"
+        ),
+        "yes +14155550125 0"
+    );
+    assert_eq!(
+        one("SELECT coalesce(text_consent_phone, '-') FROM contacts WHERE first_name = 'Bo'"),
+        "-"
+    );
+    assert_eq!(
+        one(
+            "SELECT group_concat(body || ':' || sender_checked || ':' || coalesce(flag, '-'), ' ') FROM messages"
+        ),
+        "Hello:0:- Thanks:0:-"
+    );
+    assert_eq!(
+        one("SELECT value FROM settings WHERE key = 'text_daily_limit'"),
+        "100"
+    );
+    assert_eq!(
+        one("SELECT provider || ' ' || state FROM connections"),
+        "mailgun connected"
+    );
+    assert_eq!(one("SELECT state FROM opt_outs"), "out");
+    assert_eq!(
+        one("SELECT coalesce(texts_caught_up_at, '-') FROM inbox_state"),
+        "-"
+    );
+}
+
+/// Speed of the H9 screens and the sender, release build (scripts/bench.sh).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn bench_texts() {
+    let (t, fake) = text_setup("twilio").await;
+    let admin = t.person("admin");
+    let member = t.person("member");
+    let (p50, p99, gzip) = measure_page(&t, "/settings/texts", &admin).await;
+    println!("BENCH Texts screen, connected: p50 {p50} us, p99 {p99} us, gzip {gzip} bytes");
+    let now = highwest::now_ms() + 1_000;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    t.sql(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+         INSERT INTO messages (contact_id, channel, direction, our_id, from_addr, to_addr, body, state, created_at, sent_at)
+         SELECT {ada}, 'text', CASE WHEN i % 2 = 0 THEN 'out' ELSE 'in' END, CASE WHEN i % 2 = 0 THEN printf('t%021d', i) END,
+                CASE WHEN i % 2 = 1 THEN '{ADA_PHONE}' END, '{ADA_PHONE}', 'A short text about the order, number ' || i,
+                CASE WHEN i % 2 = 0 THEN 'delivered' ELSE 'received' END, {now} - i * 60000, {now} - i * 60000 FROM n"
+    ))
+    .await;
+    let (p50, p99, gzip) = measure_page(&t, &format!("/contacts/{ada}"), &member).await;
+    println!(
+        "BENCH Contact page with the text box and a 200-message thread: p50 {p50} us, p99 {p99} us, gzip {gzip} bytes"
+    );
+    t.sql(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+         INSERT INTO contacts (first_name, last_name, phone, source, created_at, updated_at)
+         SELECT 'Wait', 'Person ' || i, printf('+1415556%04d', i), 'form', 1, 1 FROM n;
+         INSERT INTO messages (contact_id, channel, direction, our_id, to_addr, body, state, waiting_reason, created_at)
+         SELECT id, 'text', 'out', printf('w%021d', id), phone, 'Hi, thanks for your message. We will call you today.', 'waiting', 'form', {now}
+         FROM contacts WHERE first_name = 'Wait'"
+    ))
+    .await;
+    let (p50, p99, gzip) = measure_page(&t, "/today", &member).await;
+    println!(
+        "BENCH Today with 200 waiting texts, 25 a page: p50 {p50} us, p99 {p99} us, gzip {gzip} bytes"
+    );
+    t.sql("UPDATE messages SET state = 'discarded' WHERE state = 'waiting'")
+        .await;
+    // The thread above counts toward today's texts; the bench measures sending, not the limit.
+    t.sql("INSERT OR REPLACE INTO settings (key, value) VALUES ('text_daily_limit', '500'); UPDATE messages SET sent_at = sent_at - 2 * 86400000 WHERE sent_at IS NOT NULL")
+        .await;
+    let mut one = Vec::new();
+    for i in 0..50 {
+        let id = t
+            .texter(
+                &format!("s{i}@example.com"),
+                "S",
+                &format!("+1415557{i:04}"),
+                true,
+            )
+            .await;
+        assert_eq!(t.text_from_page(id, "Hello").await.0, StatusCode::SEE_OTHER);
+        let start = std::time::Instant::now();
+        // `now` was taken before the page benches; pass with the clock as it is now, or the
+        // message just written can still be ahead of the stale fake clock in a release build.
+        assert_eq!(t.pass(highwest::now_ms() + 1_000).await, 1);
+        one.push(start.elapsed().as_micros());
+    }
+    one.sort();
+    println!(
+        "BENCH One text through the fake (take, call, record): p50 {} us, p99 {} us",
+        one[25], one[49]
+    );
+    t.sql("INSERT OR REPLACE INTO settings (key, value) VALUES ('text_daily_limit', '500')")
+        .await;
+    t.sql(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+         INSERT INTO contacts (first_name, phone, source, text_consent, text_consent_phone, text_consent_at, created_at, updated_at)
+         SELECT 'Q', printf('+1415558%04d', i), 'manual', 'yes', printf('+1415558%04d', i), 1, 1, 1 FROM n;
+         INSERT INTO messages (contact_id, channel, direction, connection_id, our_id, to_addr, body, state, created_at, due_at)
+         SELECT id, 'text', 'out', 1, printf('q%021d', id), phone, 'Hello', 'queued', {now}, {now}
+         FROM contacts WHERE first_name = 'Q'"
+    ))
+    .await;
+    // The daily limit caps a day at 500; the clock moves a day between halves.
+    let start = std::time::Instant::now();
+    let mut sent = 0;
+    let mut today = Vec::new();
+    for day in 0..3 {
+        loop {
+            let n = t.pass(now + day * DAY_MS).await;
+            if n == 0 {
+                break;
+            }
+            sent += n;
+            let s = std::time::Instant::now();
+            t.get("/today", Some(&member)).await;
+            today.push(s.elapsed().as_micros());
+        }
+        t.sql("UPDATE messages SET state = 'queued', error_code = NULL WHERE state = 'failed' AND error_code = 'daily_limit'").await;
+        t.sql(&format!(
+            "UPDATE messages SET sent_at = sent_at - {DAY_MS} WHERE sent_at IS NOT NULL"
+        ))
+        .await;
+    }
+    let total = start.elapsed();
+    today.sort();
+    assert_eq!(sent, 1000);
+    assert_eq!(fake.sends().len(), 1050);
+    println!(
+        "BENCH 1,000 queued texts drained through the fake in {} ms ({} us a text); Today between passes p50 {} us, p99 {} us",
+        total.as_millis(),
+        total.as_micros() / 1000,
+        today[today.len() / 2],
+        today[today.len() * 99 / 100]
+    );
+}
+
+/// Serves the H9 screens for screenshots on 0.0.0.0:48490 (see `screens_h8`). `SCREENS_TEXTS`
+/// picks the texts state: `none`, `connected` or `attention`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn screens_h9() {
+    let state = std::env::var("SCREENS_TEXTS").unwrap_or_else(|_| "connected".into());
+    let (t, fake) = text_parts(Some(TEST_SECRET)).await;
+    if state != "none" {
+        t.connect_texts("twilio").await;
+    }
+    if state == "attention" {
+        t.db.close().await;
+        let t = setup_parts(
+            t.path.clone(),
+            t.key.clone(),
+            KeyTiming::default(),
+            fake.endpoints(),
+            Some("a-different-secret-after-a-move"),
+            false,
+        )
+        .await;
+        t.sql("UPDATE inbox_state SET started_at = 1, texts_caught_up_at = 1")
+            .await;
+        let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+        t.text_from_page(ada, "Your table for four is booked for 7pm.")
+            .await;
+        t.pass(highwest::now_ms()).await;
+        serve_themed(&t).await;
+        return;
+    }
+    t.sql("UPDATE inbox_state SET started_at = 1, texts_caught_up_at = 1;
+           INSERT OR REPLACE INTO settings (key, value) VALUES ('business_name', 'Lane Bakery');
+           INSERT OR REPLACE INTO staff (email, name, last_seen_at) VALUES ('max@example.com', 'Max Lane', 1);").await;
+    if state == "connected" {
+        let now = highwest::now_ms();
+        let ada = t
+            .texter("ada.reyes@example.com", "Ada", ADA_PHONE, true)
+            .await;
+        t.sql(&format!(
+            "UPDATE contacts SET last_name = 'Reyes', company = 'Lane Bakery' WHERE id = {ada}"
+        ))
+        .await;
+        let bo = t
+            .texter("bo.okafor@example.com", "Bo", BO_PHONE, true)
+            .await;
+        t.sql(&format!(
+            "UPDATE contacts SET last_name = 'Okafor' WHERE id = {bo}"
+        ))
+        .await;
+        let cy = t
+            .texter("cy.park@example.com", "Cy", "+14155550125", true)
+            .await;
+        t.sql(&format!(
+            "UPDATE contacts SET last_name = 'Park' WHERE id = {cy}"
+        ))
+        .await;
+        let wf = t
+            .live_workflow(json!({ "v": 1, "triggers": [{ "type": "contact_replied", "channel": "text" }], "start": "w", "nodes": {
+                "w": { "type": "wait", "reply": { "days": 1 }, "replied": "r", "next": "n" },
+                "r": { "type": "add_tag", "tag": "talking", "next": null },
+                "n": { "type": "send_text", "body": "Hi {first_name}, just checking you got our message. Reply STOP to opt out.", "next": null } } }))
+            .await;
+        t.sql(&format!(
+            "UPDATE workflows SET name = 'Follow up by text' WHERE id = {wf}"
+        ))
+        .await;
+        let lead = t
+            .live_workflow(texter_flow("lead", "Hi {first_name}, thanks for getting in touch with {business_name}. We'll call you today."))
+            .await;
+        t.sql(&format!(
+            "UPDATE workflows SET name = 'New lead text' WHERE id = {lead}"
+        ))
+        .await;
+        t.tag_at(bo, "lead", "form:1", now - 20 * MIN_MS).await;
+        t.tag_at(cy, "lead", "agent:a1:max@example.com", now - 30 * MIN_MS)
+            .await;
+        t.drain(now).await;
+        t.text_from_page(
+            ada,
+            "Hi Ada, your cake is ready to collect any time after 2pm.",
+        )
+        .await;
+        t.pass(now + 1_000).await;
+        t.sql("UPDATE messages SET state = 'delivered' WHERE state = 'sent'")
+            .await;
+        let key = t.text_key().await;
+        let mut w = Strangers::new();
+        hold_twilio(
+            &mut w,
+            &key,
+            now - 4 * MIN_MS,
+            &twilio_in(ADA_PHONE, "Great, I'll come by at 3. Thank you!", "SMs1"),
+            None,
+        );
+        hold_twilio(
+            &mut w,
+            &key,
+            now - 2 * MIN_MS,
+            &twilio_in(BO_PHONE, "Please stop texting me", "SMs2"),
+            None,
+        );
+        w.arrive(&t).await;
+        println!("screens: contact {ada} workflow {wf}");
+    }
+    serve_themed(&t).await;
+}
+
+/// `serve_screens`, plus `?hw_theme=light|dark` on any address turned into the theme cookie,
+/// so a headless browser can take both themes without a cookie store.
+/// For a phone picture set the browser's device size to 390: a headless Chrome window is never
+/// narrower than 500, so `--window-size=390` lays the page out at 500 and cuts the picture off.
+async fn serve_themed(t: &T) {
+    let app = t.app.clone();
+    let signer = t.key.clone();
+    let proxy = Router::new().fallback(move |mut req: Request<Body>| {
+        let (app, signer) = (app.clone(), signer.clone());
+        async move {
+            let tok = sign(&signer, head("bw-person+jwt"), person_claims("admin"));
+            req.headers_mut()
+                .insert("x-tent-identity", tok.parse().unwrap());
+            let uri = req.uri().to_string();
+            for theme in ["light", "dark"] {
+                let q = format!("hw_theme={theme}");
+                if uri.contains(&q) {
+                    let clean = uri
+                        .replace(&format!("?{q}"), "")
+                        .replace(&format!("&{q}"), "");
+                    *req.uri_mut() = clean.parse().unwrap();
+                    req.headers_mut()
+                        .insert(header::COOKIE, format!("hw_theme={theme}").parse().unwrap());
+                }
+            }
+            app.oneshot(req).await.unwrap()
+        }
+    });
+    let l = tokio::net::TcpListener::bind("0.0.0.0:48490")
+        .await
+        .unwrap();
+    let secs = std::env::var("SCREENS_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    tokio::select! {
+        _ = async { axum::serve(l, proxy).await.unwrap() } => {}
+        _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+    }
+}
+
+// ---- Review attacks (H9 Opus review) -----------------------------------------------------------
+
+async fn review_nothing_goes_to_a_number_while_its_plain_language_stop_waits(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    // A text a person queued before the ask arrived, and a workflow's text after it.
+    assert_eq!(
+        t.text_from_page(ada, "Before").await.0,
+        StatusCode::SEE_OTHER
+    );
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    hold_in(
+        &mut w,
+        provider,
+        &key,
+        highwest::now_ms() - 60_000,
+        ADA_PHONE,
+        "Please stop texting me",
+        "SMask",
+    );
+    w.arrive(&t).await;
+    t.live_workflow(texter_flow("go", "Hi {first_name}")).await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    let _ = t.text_from_page(ada, "After").await;
+    t.pass(highwest::now_ms()).await;
+    assert!(
+        fake.sends().is_empty(),
+        "sent while the ask waited: {:?}",
+        fake.sends()
+    );
+    // Keep texting: the person's next text goes.
+    let ask = t
+        .sql_i64(&format!(
+            "SELECT id FROM messages WHERE direction = 'in' AND from_addr = '{ADA_PHONE}'"
+        ))
+        .await;
+    assert_eq!(
+        t.page_post(&format!("/messages/{ask}/keep"), "member", "")
+            .await
+            .0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(t.text_from_page(ada, "Next").await.0, StatusCode::SEE_OTHER);
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+    assert_eq!(fake.sends().len(), 1);
+}
+
+async fn review_a_signed_stop_to_another_number_in_the_account_still_opts_out(provider: &str) {
+    let (t, _fake) = text_setup(provider).await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 1_000;
+    let numbers = [ADA_PHONE, "+14155550177"];
+    hold_in_to(&mut w, provider, &key, at, numbers, "STOP", "SMother");
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out");
+    // It is still not a reply: nothing lands on Ada's page or Today as one.
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM messages WHERE direction = 'in' AND contact_id = {ada} AND flag IS NULL"
+        ))
+        .await,
+        0
+    );
+}
+
+#[test]
+fn review_numbers_outside_the_us_and_canada_in_plus_one_are_not_textable() {
+    // Jamaica, Dominican Republic, Bahamas, Grenada, Turks and Caicos, Bermuda, Trinidad.
+    for foreign in [
+        "+18765550123",
+        "+18095550123",
+        "+18295550123",
+        "+12425550123",
+        "+14735550123",
+        "+16495550123",
+        "+14415550123",
+        "+18685550123",
+    ] {
+        assert!(!highwest::texts::textable(foreign), "{foreign}");
+    }
+    for ok in ["+14155550123", "+16045550100", "+17875550123"] {
+        assert!(highwest::texts::textable(ok), "{ok}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_a_weak_telnyx_public_key_cannot_make_a_forged_stop_count() {
+    // The identity point: under plain `verify`, R = identity and s = 0 pass for any message.
+    let mut weak = [0u8; 32];
+    weak[0] = 1;
+    let weak = base64::engine::general_purpose::STANDARD.encode(weak);
+    let (t, _fake) = text_parts(Some(TEST_SECRET)).await;
+    let form = [
+        ("provider", "telnyx"),
+        ("api_key", TX_KEY),
+        ("public_key", weak.as_str()),
+        ("number", OURS),
+    ];
+    let (status, _, page) = t.email_post("/settings/texts", "admin", &form).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{page}");
+    assert!(page.contains("Check the public key."));
+    // A weak key that is already stored is never trusted either.
+    let (t, _fake) = text_setup("telnyx").await;
+    t.sql(&format!(
+        "UPDATE connections SET settings = json_set(settings, '$.publicKey', '{weak}') WHERE channel = 'text'"
+    ))
+    .await;
+    t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 1_000;
+    let body = telnyx_event(
+        "message.received",
+        at,
+        telnyx_in(ADA_PHONE, "STOP", "mforged"),
+        "eforged",
+    );
+    let id = json_hook(&mut w, &key, at, &body);
+    let mut sig = [0u8; 64];
+    sig[0] = 1;
+    for item in &mut w.held {
+        if item["id"] == id.as_str() {
+            item["headers"]["telnyx-timestamp"] = (at / 1000).to_string().into();
+            item["headers"]["telnyx-signature-ed25519"] =
+                base64::engine::general_purpose::STANDARD.encode(sig).into();
+        }
+    }
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "none");
+}
+
+async fn review_stop_on_reply_keeps_a_held_text_of_the_stopped_run_from_going(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let now = highwest::now_ms() + 1_000;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let wf = t
+        .live_workflow(json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "go" }], "start": "a", "nodes": {
+            "a": { "type": "send_text", "body": "Still interested?", "next": "w" },
+            "w": { "type": "wait", "for": { "days": 2 }, "next": null } } }))
+        .await;
+    // Sending hours are closed now: the workflow's text waits for them to open.
+    t.sql("INSERT OR REPLACE INTO settings (key, value) VALUES ('sending_hours', '00:00-00:01')")
+        .await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    assert_eq!(t.pass(now).await, 0);
+    let opens = t
+        .sql_i64("SELECT due_at FROM messages WHERE direction = 'out'")
+        .await;
+    assert!(opens > now);
+    // Ada replies overnight: stop on reply ends the run.
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 1_000;
+    let words = "Not any more, thanks";
+    hold_in(&mut w, provider, &key, at, ADA_PHONE, words, "mr");
+    w.arrive(&t).await;
+    assert_eq!(t.run_state(ada, wf).await, "stopped w they replied");
+    t.pass(opens + 30_000).await;
+    assert!(
+        fake.sends().is_empty(),
+        "the stopped run's text went: {:?}",
+        fake.sends()
+    );
+}
+
+/// Replays, layer one: the seen-id table alone stops a replay whose stored message is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_replay_layer_seen_ids_catch_a_replay_after_the_message_is_gone() {
+    let (t, _fake) = text_setup("twilio").await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 60_000;
+    let start = twilio_in(ADA_PHONE, "START", "SMs1");
+    hold_twilio(&mut w, &key, at - 20_000, &start, None);
+    hold_twilio(
+        &mut w,
+        &key,
+        at - 10_000,
+        &twilio_in(ADA_PHONE, "STOP", "SMs2"),
+        None,
+    );
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out");
+    // Ada is deleted for good (her messages go with her) and added again with consent.
+    t.sql(&format!("DELETE FROM contacts WHERE id = {ada}"))
+        .await;
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM messages WHERE provider_id = 'SMs1'")
+            .await,
+        0
+    );
+    t.texter("ada2@example.com", "Ada", ADA_PHONE, true).await;
+    hold_twilio(&mut w, &key, at, &start, None);
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out", "a replayed START won");
+}
+
+/// Replays, layer two: the stored message alone stops a replay once seen ids are pruned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_replay_layer_stored_ids_catch_a_replay_after_seen_ids_are_pruned() {
+    let (t, _fake) = text_setup("twilio").await;
+    t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 60_000;
+    let start = twilio_in(ADA_PHONE, "START", "SMp1");
+    hold_twilio(&mut w, &key, at - 20_000, &start, None);
+    hold_twilio(
+        &mut w,
+        &key,
+        at - 10_000,
+        &twilio_in(ADA_PHONE, "STOP", "SMp2"),
+        None,
+    );
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out");
+    // Thirty days on, the seen ids are pruned; the stored messages remain.
+    t.sql("DELETE FROM seen_hook_tokens").await;
+    hold_twilio(&mut w, &key, at, &start, None);
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out", "a replayed START won");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_twilio_list_finishes_over_several_attempts_and_its_last_stop_stops_the_text() {
+    let (t, fake) = text_setup("twilio").await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "Hello").await.0,
+        StatusCode::SEE_OTHER
+    );
+    t.sql("UPDATE inbox_state SET texts_caught_up_at = NULL")
+        .await;
+    let at = jiff::Timestamp::from_millisecond(highwest::now_ms() + 2_000)
+        .unwrap()
+        .strftime("%a, %d %b %Y %H:%M:%S +0000")
+        .to_string();
+    fake.set(|s| {
+        s.paged = true;
+        // Newest first, as Twilio lists them: the STOP is on the last page.
+        s.listed = (0..25)
+            .map(|i| {
+                let (from, body) = if i == 24 {
+                    (ADA_PHONE.to_owned(), "Stop")
+                } else {
+                    (format!("+141555502{i:02}"), "Hi")
+                };
+                json!({ "sid": format!("SMin{i}"), "from": from, "to": OURS, "body": body, "direction": "inbound", "date_created": at })
+            })
+            .collect();
+    });
+    for _ in 0..2 {
+        assert!(!highwest::send::catch_up(&t.state, now).await.unwrap());
+        assert_eq!(
+            t.pass(highwest::now_ms()).await,
+            0,
+            "a text went before the last page"
+        );
+    }
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    let reads = fake
+        .calls()
+        .iter()
+        .filter(|c| c.contains("DateSent") || c.contains("&Page="))
+        .count();
+    assert_eq!(reads, 25, "each page once");
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM messages WHERE direction = 'in'")
+            .await,
+        25
+    );
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out");
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert_eq!(t.outbox().await, ["failed - opted_out"]);
+    assert!(fake.sends().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_a_twilio_list_cut_short_keeps_texts_waiting() {
+    let (t, fake) = text_setup("twilio").await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "Hello").await.0,
+        StatusCode::SEE_OTHER
+    );
+    t.sql("UPDATE inbox_state SET texts_caught_up_at = NULL")
+        .await;
+    // More than ten pages of texts in: the oldest, unread, may hold a STOP.
+    fake.set(|s| s.more_pages = true);
+    assert!(!highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert!(fake.sends().is_empty());
+    fake.set(|s| s.more_pages = false);
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_a_twilio_next_page_it_cannot_follow_or_a_page_without_messages_keeps_texts_waiting()
+{
+    let (t, fake) = text_setup("twilio").await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "Hello").await.0,
+        StatusCode::SEE_OTHER
+    );
+    t.sql("UPDATE inbox_state SET texts_caught_up_at = NULL")
+        .await;
+    for odd in [
+        format!("https://elsewhere.example/2010-04-01/Accounts/{TW_SID}/Messages.json?Page=1"),
+        "/2010-04-01/Accounts/ACother/Messages.json?Page=1".to_owned(),
+    ] {
+        fake.set(|s| s.odd_next = Some(odd));
+        assert!(!highwest::send::catch_up(&t.state, now).await.unwrap());
+        assert_eq!(
+            t.pass(highwest::now_ms()).await,
+            0,
+            "a text went past a page left unread"
+        );
+    }
+    fake.set(|s| {
+        s.odd_next = None;
+        s.list_status = 299;
+    });
+    assert!(!highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(
+        t.pass(highwest::now_ms()).await,
+        0,
+        "a page with no list was taken as the end"
+    );
+    fake.set(|s| s.list_status = 200);
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+}
+
+#[test]
+fn review_a_run_h8_parked_at_send_text_takes_the_step_again_after_the_upgrade() {
+    let dir = tmpdir();
+    let path = dir.join("highwest.db");
+    let mut c = db::open(&path).unwrap();
+    db::migrate(&mut c, &path, &db::MIGRATIONS[..10]).unwrap();
+    // What H8's "Send text" left behind: a run waiting for a person, with no message to approve.
+    c.execute_batch(
+        r#"INSERT INTO contacts (first_name, phone, source, text_consent, created_at, updated_at)
+             VALUES ('Ada', '+14155550123', 'manual', 'yes', 1, 1);
+           INSERT INTO workflows (name, draft, created_at, updated_at) VALUES ('T', '{}', 1, 1);
+           INSERT INTO workflow_versions (workflow_id, number, definition, published_by, published_at)
+             VALUES (last_insert_rowid(), 1, '{"v":1,"triggers":[{"type":"tag_added","tag":"go"}],"start":"a","nodes":{"a":{"type":"send_text","body":"Hi","next":null}}}', 'person:a@example.com', 1);
+           UPDATE workflows SET state = 'on', live_version_id = 1 WHERE name = 'T';
+           INSERT INTO events (type, contact_id, data, actor, cause, created_at)
+             VALUES ('tag_added', 1, '{}', 'person:a@example.com', 'person', 1);
+           INSERT INTO runs (workflow_id, version_id, contact_id, event_id, cause, state, node_id, waiting_for, started_at)
+             VALUES (1, 1, 1, 1, 'person', 'waiting', 'a', 'person', 1);
+           INSERT INTO run_steps (run_id, node_id, state, started_at, result)
+             VALUES (1, 'a', 'waiting', 2, 'Waiting for a person on Today');"#,
+    )
+    .unwrap();
+    db::migrate(&mut c, &path, db::MIGRATIONS).unwrap();
+    let state: String = c
+        .query_row(
+            "SELECT state || ' ' || coalesce(waiting_for, '-') || ' ' || coalesce(due_at, '-') FROM runs",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "running - 2");
+}
+
+// ---- Round two: rulings and review follow-ups -----------------------------------------------
+
+async fn yes_is_a_reply_and_reopens_only_a_number_that_was_opted_out_with_consent(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let bo = t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    let cy_phone = "+14155550125";
+    let cy = t.texter("cy@example.com", "Cy", cy_phone, false).await;
+    let waiter = t
+        .live_workflow(json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "go" }], "start": "w", "nodes": {
+            "w": { "type": "wait", "reply": { "days": 1 }, "replied": "r", "next": null },
+            "r": { "type": "add_tag", "tag": "replied", "next": null } } }))
+        .await;
+    let answered = t
+        .live_workflow(json!({ "v": 1, "triggers": [{ "type": "contact_replied", "channel": "text" }], "start": "a", "nodes": {
+            "a": { "type": "add_tag", "tag": "answered", "next": null } } }))
+        .await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 60_000;
+    // Ada, never opted out: "Yes" is an ordinary reply.
+    hold_in(&mut w, provider, &key, at, ADA_PHONE, "Yes", "SMy1");
+    // Bo stopped, then said yes: a reply, and his number is open again.
+    hold_in(&mut w, provider, &key, at, BO_PHONE, "STOP", "SMy2");
+    hold_in(
+        &mut w,
+        provider,
+        &key,
+        at + 10_000,
+        BO_PHONE,
+        "Yes!",
+        "SMy3",
+    );
+    // Cy never consented: STOP holds, and "Start" makes no consent.
+    hold_in(&mut w, provider, &key, at, cy_phone, "stop", "SMy4");
+    hold_in(
+        &mut w,
+        provider,
+        &key,
+        at + 10_000,
+        cy_phone,
+        "Start",
+        "SMy5",
+    );
+    w.arrive(&t).await;
+    t.drain(highwest::now_ms() + 1_000).await;
+    assert_eq!(t.run_state(ada, waiter).await, "done r finished");
+    assert_eq!(t.tags(ada).await, ["answered", "go", "replied"]);
+    assert_eq!(t.tags(bo).await, ["answered"]);
+    assert_eq!(t.tags(cy).await, ["answered"]);
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM runs WHERE workflow_id = {answered}"
+        ))
+        .await,
+        3
+    );
+    assert_eq!(t.opt_state(BO_PHONE).await, "in");
+    assert_eq!(t.opt_state(cy_phone).await, "out");
+    assert_eq!(
+        t.sql_text(&format!(
+            "SELECT text_consent FROM contacts WHERE id = {cy}"
+        ))
+        .await,
+        "none"
+    );
+    let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
+    assert!(
+        today.contains(">Yes<") && today.contains(">Yes!<") && today.contains(">Start<"),
+        "{today}"
+    );
+    assert!(!today.contains(">STOP<") && !today.contains(">stop<"));
+    let (_, _, page) = t
+        .get(&format!("/contacts/{bo}"), Some(&t.person("member")))
+        .await;
+    assert!(
+        page.contains("Text received") && page.contains("Asked to get texts again"),
+        "{page}"
+    );
+    assert_eq!(
+        t.text_from_page(bo, "Welcome back").await.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        t.text_from_page(cy, "Hi").await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+    assert_eq!(fake.sent(0)[0], BO_PHONE);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn yes_out_of_order_around_a_stop_ends_the_way_they_happened() {
+    let (t, _fake) = text_setup("telnyx").await;
+    let dee = "+14155550126";
+    let eve = "+14155550127";
+    t.texter("dee@example.com", "Dee", dee, true).await;
+    t.texter("eve@example.com", "Eve", eve, true).await;
+    let key = t.text_key().await;
+    let base = highwest::now_ms() - 60_000;
+    let ts = highwest::now_ms() / 1000;
+    let mut w = Strangers::new();
+    let ev = |phone: &str, text: &str, at: i64, id: &str| {
+        telnyx_event("message.received", at, telnyx_in(phone, text, id), id)
+    };
+    // Dee: STOP, then Yes ten seconds later; the Yes arrives first.
+    hold_telnyx(
+        &mut w,
+        &key,
+        base + 20_000,
+        &ev(dee, "Yes", base + 10_000, "d2"),
+        ts,
+        true,
+    );
+    hold_telnyx(
+        &mut w,
+        &key,
+        base + 30_000,
+        &ev(dee, "STOP", base, "d1"),
+        ts,
+        true,
+    );
+    // Eve: Yes, then STOP ten seconds later; the STOP arrives first.
+    hold_telnyx(
+        &mut w,
+        &key,
+        base + 20_000,
+        &ev(eve, "STOP", base + 10_000, "e2"),
+        ts,
+        true,
+    );
+    hold_telnyx(
+        &mut w,
+        &key,
+        base + 30_000,
+        &ev(eve, "Yes", base, "e1"),
+        ts,
+        true,
+    );
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(dee).await, "in");
+    assert_eq!(t.opt_state(eve).await, "out");
+    // Both "Yes" texts are still replies on the contact.
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM messages WHERE direction = 'in' AND body = 'Yes' AND state = 'received' AND handled_at IS NULL")
+            .await,
+        2
+    );
+}
+
+async fn a_plain_language_stop_shows_once_and_consent_shows_by_the_number(provider: &str) {
+    let (t, _fake) = text_setup(provider).await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let member = t.person("member");
+    let (_, _, page) = t.get(&format!("/contacts/{ada}"), Some(&member)).await;
+    assert!(page.contains("Consented to texts"), "{page}");
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    hold_in(
+        &mut w,
+        provider,
+        &key,
+        highwest::now_ms() - 1_000,
+        ADA_PHONE,
+        "Please stop texting me",
+        "SMq1",
+    );
+    w.arrive(&t).await;
+    let (_, _, today) = t.get("/today", Some(&member)).await;
+    assert_eq!(
+        today.matches("Please stop texting me").count(),
+        1,
+        "{today}"
+    );
+    let ask = t
+        .sql_i64("SELECT id FROM messages WHERE direction = 'in'")
+        .await;
+    t.page_post(&format!("/messages/{ask}/stop"), "member", "")
+        .await;
+    let (_, _, today) = t.get("/today", Some(&member)).await;
+    assert!(!today.contains("Please stop texting me"), "{today}");
+    let (_, _, page) = t.get(&format!("/contacts/{ada}"), Some(&member)).await;
+    assert!(page.contains("Opted out of texts") && !page.contains("Consented to texts"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_telnyx_clock_ahead_cannot_outrank_a_later_start() {
+    let (t, _fake) = text_setup("telnyx").await;
+    t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let key = t.text_key().await;
+    let now = highwest::now_ms();
+    let ts = now / 1000;
+    let mut w = Strangers::new();
+    // Telnyx says the STOP happened an hour from now; the edge took it 20 seconds ago.
+    let stop = telnyx_event(
+        "message.received",
+        now + 3_600_000,
+        telnyx_in(ADA_PHONE, "STOP", "c1"),
+        "c1",
+    );
+    hold_telnyx(&mut w, &key, now - 20_000, &stop, ts, true);
+    let start = telnyx_event(
+        "message.received",
+        now - 10_000,
+        telnyx_in(ADA_PHONE, "START", "c2"),
+        "c2",
+    );
+    hold_telnyx(&mut w, &key, now - 10_000, &start, ts, true);
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "in");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replayed_twilio_opt_out_status_does_not_undo_a_later_start() {
+    let (t, _fake) = text_setup("twilio").await;
+    t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    let key = t.text_key().await;
+    let at = highwest::now_ms() - 60_000;
+    let status = vec![
+        ("AccountSid", TW_SID.to_owned()),
+        ("MessageSid", "SMz1".to_owned()),
+        ("MessageStatus", "undelivered".to_owned()),
+        ("To", BO_PHONE.to_owned()),
+        ("From", OURS.to_owned()),
+        ("ErrorCode", "21610".to_owned()),
+    ];
+    let mut w = Strangers::new();
+    hold_twilio(&mut w, &key, at, &status, None);
+    hold_twilio(
+        &mut w,
+        &key,
+        at + 10_000,
+        &twilio_in(BO_PHONE, "START", "SMz2"),
+        None,
+    );
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(BO_PHONE).await, "in");
+    hold_twilio(&mut w, &key, at + 20_000, &status, None);
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(BO_PHONE).await, "in");
+}
+
+/// H8 parked "Send text" runs waiting for a person with no message. After the upgrade each takes
+/// the step again from when it parked: consent, opt-out, who caused it and the 24-hour rule all
+/// apply, and a run whose message exists is left alone, so nothing is sent twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_h8_parked_at_send_text_pass_every_check_after_the_upgrade() {
+    let fake = TextFake::start().await;
+    let path = tmpdir().join("highwest.db");
+    let now = highwest::now_ms();
+    let recent = now - 60_000;
+    let long_ago = now - 3 * DAY_MS;
+    {
+        let mut c = db::open(&path).unwrap();
+        db::migrate(&mut c, &path, &db::MIGRATIONS[..10]).unwrap();
+        c.execute_batch(
+            r#"INSERT INTO workflows (name, draft, created_at, updated_at) VALUES ('T', '{}', 1, 1);
+               INSERT INTO workflow_versions (workflow_id, number, definition, published_by, published_at)
+                 VALUES (last_insert_rowid(), 1, '{"v":1,"triggers":[{"type":"tag_added","tag":"go"}],"start":"a","nodes":{"a":{"type":"send_text","body":"Hi {first_name}","next":"b"},"b":{"type":"add_tag","tag":"texted","next":null}}}', 'person:a@example.com', 1);
+               UPDATE workflows SET state = 'on', live_version_id = 1 WHERE name = 'T';"#,
+        )
+        .unwrap();
+        // name, phone, consent, cause, parked at, already has a message for the step
+        let people: [(&str, &str, bool, &str, i64, bool); 6] = [
+            ("Ada", "+14155550123", true, "person", recent, false),
+            ("Bo", "+14155550124", false, "person", recent, false),
+            ("Cy", "+14155550125", true, "person", recent, false),
+            ("Dee", "+14155550126", true, "agent", recent, false),
+            ("Eve", "+14155550127", true, "person", long_ago, false),
+            ("Fay", "+14155550128", true, "person", recent, true),
+        ];
+        for (i, (name, phone, consent, cause, parked, has_message)) in people.iter().enumerate() {
+            let id = i + 1;
+            c.execute_batch(&format!(
+                "INSERT INTO contacts (first_name, phone, source, text_consent, text_consent_note, created_at, updated_at)
+                   VALUES ('{name}', '{phone}', 'manual', '{}', 'Said yes', 1, 1);
+                 INSERT INTO events (type, contact_id, data, actor, cause, created_at)
+                   VALUES ('tag_added', {id}, '{{}}', '{}', '{cause}', {parked});
+                 INSERT INTO runs (workflow_id, version_id, contact_id, event_id, cause, state, node_id, waiting_for, started_at)
+                   VALUES ((SELECT id FROM workflows WHERE name = 'T'), 1, {id}, {id}, '{cause}', 'waiting', 'a', 'person', {parked});
+                 INSERT INTO run_steps (run_id, node_id, state, started_at, result)
+                   VALUES ({id}, 'a', 'waiting', {parked}, 'Waiting for a person on Today');",
+                if *consent { "yes" } else { "none" },
+                if *cause == "agent" { "agent:a1:max@example.com" } else { "person:a@example.com" },
+            ))
+            .unwrap();
+            if *has_message {
+                c.execute_batch(&format!(
+                    "INSERT INTO messages (contact_id, channel, direction, our_id, to_addr, body, state, run_id, node_id, created_at, sent_at)
+                       VALUES ({id}, 'text', 'out', 'FFFFFFFFFFFFFFFFFFFFFF', '{phone}', 'Hi Fay', 'sent', {id}, 'a', {parked}, {parked})"
+                ))
+                .unwrap();
+            }
+        }
+        c.execute_batch(
+            "INSERT INTO opt_outs (channel, address, state, source, event_at, created_at)
+               VALUES ('text', '+14155550125', 'out', 'keyword', 1, 1);",
+        )
+        .unwrap();
+        db::migrate(&mut c, &path, db::MIGRATIONS).unwrap();
+    }
+    let t = setup_parts(
+        path,
+        new_key(),
+        KeyTiming::default(),
+        fake.endpoints(),
+        Some(TEST_SECRET),
+        false,
+    )
+    .await;
+    assert_eq!(t.connect_texts("twilio").await.0, StatusCode::SEE_OTHER);
+    ready(&t).await;
+    t.drain(now + 1_000).await;
+    let passed = t.pass(now + 1_000).await;
+    let rows = t
+        .db
+        .call(|c| {
+            let mut st = c.prepare(
+                "SELECT k.first_name || ': ' || r.state || ' ' || coalesce(r.waiting_for, '-') || ' ' ||
+                   coalesce((SELECT s.result FROM run_steps s WHERE s.run_id = r.id AND s.node_id = 'a'), '-') || ' ' ||
+                   coalesce((SELECT group_concat(m.state || '/' || coalesce(m.waiting_reason, '-'), ',') FROM messages m WHERE m.run_id = r.id), '-')
+                 FROM runs r JOIN contacts k ON k.id = r.contact_id ORDER BY r.id",
+            )?;
+            st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            "Ada: done - Queued sent/-",
+            "Bo: done - No consent to texts -",
+            "Cy: done - Opted out -",
+            "Dee: waiting person Waiting for a person on Today waiting/agent",
+            "Eve: waiting person Waiting for a person on Today waiting/late",
+            "Fay: waiting person Waiting for a person on Today sent/-",
+        ]
+    );
+    assert_eq!(passed, 1);
+    let sent = fake.sends();
+    assert_eq!(sent.len(), 1, "only Ada's goes; Fay's was sent before");
+    assert_eq!(sent[0]["msg"]["To"], "+14155550123");
+}
+
+// ---- H11 restore proof ------------------------------------------------------------------------
+
+/// The database is as it was in the backup, then HighWest starts over the restore marker.
+/// The marker pauses first; the new start then holds inbox and text catch-up again, exactly as main does.
+async fn restored_start(t: &T, _fake_now: i64) {
+    let now = highwest::now_ms();
+    let marker = t.path.with_file_name(".restored-at");
+    std::fs::write(&marker, "restored").unwrap();
+    let m = marker.clone();
+    t.db.call(move |c| engine::pause_if_restored(c, &m, now))
+        .await
+        .unwrap();
+    t.db.call(move |c| inbox::mark_start(c, now)).await.unwrap();
+}
+
+async fn resume_and_approve(t: &T, message: i64) {
+    let admin = t.person("admin");
+    let (status, _, _) = t
+        .post_form(
+            "/workflows/resume",
+            &admin,
+            Some(ISS),
+            Some("same-origin"),
+            "",
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (status, page) = t
+        .page_post(
+            &format!("/messages/{message}/send"),
+            "member",
+            &form_body(&[("seen", &t.seen(message).await)]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+}
+
+async fn a_stop_after_the_backup_is_read_again_after_restore_before_any_text(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "After the backup").await.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(t.outbox().await, ["queued - -"]);
+
+    // The backup was taken here. STOP happened after it, only in the provider's own list; the restore
+    // has no inbox row for it. The marker pauses, and the queued text waits labelled as restored.
+    restored_start(&t, now).await;
+    assert_eq!(t.outbox().await, ["waiting restore -"]);
+    let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
+    assert!(today.contains("After a restore"), "{today}");
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert!(fake.sends().is_empty());
+
+    fake.list_stop(provider, ADA_PHONE, highwest::now_ms() + 2_000);
+    // The held inbox is in, but the provider backstop has not finished. A person can resume and
+    // approve in that gap; the text still waits for the backstop's own re-read of STOP.
+    let mut w = Strangers::new();
+    w.arrive(&t).await;
+    let message = t.first_message().await;
+    resume_and_approve(&t, message).await;
+    assert_eq!(
+        t.pass(highwest::now_ms()).await,
+        0,
+        "the approved text went before the start-up backstop"
+    );
+    assert!(fake.sends().is_empty());
+
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(
+        t.opt_state(ADA_PHONE).await,
+        "out",
+        "the backstop did not read STOP again"
+    );
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert_eq!(t.outbox().await, ["failed restore opted_out"]);
+    assert!(
+        fake.sends().is_empty(),
+        "a text reached the number after Resume"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_telnyx_send_refusal_after_restore_becomes_an_opt_out_and_no_text_reaches_the_number() {
+    let (t, fake) = text_setup("telnyx").await;
+    let now = highwest::now_ms();
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    assert_eq!(
+        t.text_from_page(ada, "After the backup").await.0,
+        StatusCode::SEE_OTHER
+    );
+    restored_start(&t, now).await;
+    assert_eq!(t.outbox().await, ["waiting restore -"]);
+    let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
+    assert!(today.contains("After a restore"), "{today}");
+
+    // Telnyx's block list shows nothing here. Its catch-up finishes without changing the
+    // opt-out; the restored message still cannot go until a person resumes and approves it.
+    let mut w = Strangers::new();
+    w.arrive(&t).await;
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(t.opt_state(ADA_PHONE).await, "none");
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert!(fake.sends().is_empty());
+
+    fake.set(|s| {
+        s.send_status = 422;
+        s.send_body = json!({ "errors": [{ "code": "40300", "detail": "opted out" }] });
+    });
+    let message = t.first_message().await;
+    resume_and_approve(&t, message).await;
+    assert_eq!(
+        t.pass(highwest::now_ms()).await,
+        1,
+        "the approved text was never tried"
+    );
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out");
+    assert_eq!(t.outbox().await, ["failed restore opted_out_at_provider"]);
+    assert!(
+        fake.sends().is_empty(),
+        "Telnyx accepted the text: {:#?}",
+        fake.sends()
+    );
+    assert_eq!(
+        t.pass(highwest::now_ms()).await,
+        0,
+        "the refusal is not retried"
+    );
+}

@@ -1,0 +1,25 @@
+# Release image: only the highwest binary on distroless, nothing else.
+# Build with no network after the checks' fetch step has filled .cargo-home:
+#   docker build --network none -t highwest .
+ARG RUST_IMAGE=rust@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082
+ARG DISTROLESS_IMAGE=gcr.io/distroless/cc-debian12@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+FROM ${RUST_IMAGE} AS build
+WORKDIR /src
+COPY .cargo-home/registry /fetched/registry
+COPY scripts/verify-crates.sh /verify-crates.sh
+COPY Cargo.toml Cargo.lock ./
+COPY src src
+COPY migrations migrations
+COPY assets assets
+# The workspace lists the signer, so cargo needs its manifest; it is not built here.
+COPY dev/signer/Cargo.toml dev/signer/Cargo.toml
+COPY dev/signer/src dev/signer/src
+# Cargo never rechecks cached crates: check each against Cargo.lock into a fresh home first.
+RUN /verify-crates.sh /fetched /cargo && CARGO_HOME=/cargo cargo build --release --locked --offline -p highwest && mkdir /empty
+
+FROM ${DISTROLESS_IMAGE}
+COPY --from=build /src/target/release/highwest /highwest
+COPY --from=build --chown=65532:65532 /empty /data
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/highwest"]

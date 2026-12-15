@@ -1,0 +1,1698 @@
+//! K3: booking emails and booking workflows. A fake mail provider;
+//! nothing real is sent.
+
+use super::calendar::{booking_form, day, kind, team};
+use super::canvas::{self, save_step, save_trigger};
+use super::public::{behind, from, visitor, with};
+use super::*;
+use axum::http::Method;
+use highwest::calendar::{self, Booked, Customer, Request as Ask, TypeFields};
+use highwest::{booking_mail, inbox, send};
+use jiff::tz::TimeZone;
+
+const SAM: &str = "sam@example.com";
+const KIM: &str = "kim@example.com";
+const HOUR_MS: i64 = 3_600_000;
+/// Noon on a Monday in 2030, for tests that pass their own clock.
+const NOON: i64 = 1_900_065_600_000;
+const NOTICES: &str = "SELECT coalesce(group_concat(x, '; '), '') FROM
+    (SELECT mail || ' ' || substr(to_addr, 1, 3) || ' ' || state AS x FROM booking_notices ORDER BY id)";
+const CUSTOMER: &str = "SELECT coalesce(group_concat(x, '; '), '') FROM
+    (SELECT booking_mail || ' ' || state AS x FROM messages WHERE booking_id IS NOT NULL ORDER BY id)";
+const SENT: &str = "Reminder";
+
+/// Sam and Kim on one booking type, in a business on UTC that sends at any hour; the type's id.
+async fn shop(t: &T) -> i64 {
+    t.sql(
+        "UPDATE settings SET value = 'Etc/UTC' WHERE key = 'time_zone';
+         INSERT OR REPLACE INTO settings (key, value)
+           VALUES ('sending_hours', '00:00-23:59'), ('business_name', 'Lane Bakery')",
+    )
+    .await;
+    t.run(|c| {
+        team(c, &[SAM, KIM]);
+        let fields = TypeFields {
+            notice_minutes: 0,
+            place: "12 Main Street".into(),
+            ..kind(&[SAM, KIM])
+        };
+        calendar::save_type(c, None, &fields, ADMIN, 1)
+            .unwrap()
+            .unwrap()
+    })
+    .await
+}
+
+async fn ready() -> (T, Fake, i64) {
+    let (t, fake) = mail_setup().await;
+    let id = shop(&t).await;
+    (t, fake, id)
+}
+
+fn request_key() -> String {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    format!("mail-request-{:08}", N.fetch_add(1, Ordering::SeqCst))
+}
+
+fn known(email: &str) -> Customer {
+    Customer::New {
+        name: "Ada Lane".into(),
+        email: Some(email.into()),
+        phone: None,
+    }
+}
+
+/// A visitor who typed things no email may repeat.
+fn hostile(email: &str) -> Customer {
+    // A phone of its own: one phone holds only a few upcoming bookings.
+    static N: AtomicUsize = AtomicUsize::new(1);
+    Customer::Visitor {
+        name: "Zedhostile <b>Win</b>".into(),
+        email: email.into(),
+        phone: format!("+4420000000{:02}", N.fetch_add(1, Ordering::SeqCst)),
+        consent: false,
+        zone: "UTC".into(),
+    }
+}
+
+fn ask(type_id: i64, person: &str, start: i64, customer: Customer, tell: bool) -> Ask {
+    Ask {
+        type_id,
+        person: Some(person.into()),
+        start,
+        customer,
+        key: request_key(),
+        email_customer: tell,
+    }
+}
+
+impl T {
+    async fn make(&self, request: Ask, actor: &str, now: i64) -> i64 {
+        let actor = actor.to_owned();
+        self.run(move |c| {
+            match calendar::book(c, &request, &actor, now, &Default::default()).unwrap() {
+                Ok(Booked::New(id)) => id,
+                Ok(Booked::Again(_)) => panic!("booked before"),
+                Err(why) => panic!("{}", why.message),
+            }
+        })
+        .await
+    }
+
+    /// A booking staff make with Sam, the customer told.
+    async fn staff_booking(&self, type_id: i64, email: &str, start: i64, now: i64) -> i64 {
+        self.make(ask(type_id, SAM, start, known(email), true), ADMIN, now)
+            .await
+    }
+
+    /// A booking a stranger makes with Sam.
+    async fn public_booking(&self, type_id: i64, email: &str, start: i64, now: i64) -> i64 {
+        let actor = calendar::visitor_actor(type_id);
+        self.make(ask(type_id, SAM, start, hostile(email), true), &actor, now)
+            .await
+    }
+
+    async fn move_to(
+        &self,
+        id: i64,
+        person: Option<&'static str>,
+        start: i64,
+        who: &str,
+        now: i64,
+    ) {
+        let who = who.to_owned();
+        let revision = self.revision(id).await;
+        self.run(move |c| {
+            calendar::reschedule(
+                c,
+                id,
+                revision,
+                person,
+                start,
+                &who,
+                now,
+                &Default::default(),
+            )
+            .unwrap()
+            .unwrap()
+        })
+        .await;
+    }
+
+    async fn call_off(&self, id: i64, tell: bool, who: &str, now: i64) {
+        let who = who.to_owned();
+        let revision = self.revision(id).await;
+        self.run(move |c| {
+            calendar::cancel_telling(c, id, revision, tell, &who, now)
+                .unwrap()
+                .unwrap()
+        })
+        .await;
+    }
+
+    async fn revision(&self, id: i64) -> i64 {
+        self.sql_i64(&format!("SELECT revision FROM bookings WHERE id = {id}"))
+            .await
+    }
+
+    /// One pass of the sender: customers' messages and staff notices.
+    async fn deliver(&self, now: i64) {
+        self.pass(now).await;
+    }
+
+    async fn booking_lines(&self, id: i64) -> Vec<String> {
+        self.run(move |c| {
+            booking_mail::lines(c, id)
+                .unwrap()
+                .into_iter()
+                .map(|(what, happened)| format!("{what} | {happened}"))
+                .collect()
+        })
+        .await
+    }
+
+    /// The starter reminder, published and switched on by a person.
+    async fn reminder(&self) -> i64 {
+        let id = self
+            .sql_i64("SELECT id FROM workflows WHERE name = 'Booking reminder'")
+            .await;
+        self.run(move |c| {
+            assert!(matches!(
+                engine::publish(c, id, ADMIN, T0).unwrap(),
+                engine::Published::Yes(_)
+            ));
+            assert!(matches!(
+                engine::switch(c, id, true, ADMIN, T0).unwrap(),
+                engine::Switched::Yes
+            ));
+        })
+        .await;
+        id
+    }
+
+    /// The newest run about a booking, as "state reason".
+    async fn run_of(&self, booking: i64) -> String {
+        self.sql_text(&format!(
+            "SELECT state || ' ' || coalesce(end_reason, '-') FROM runs
+             WHERE booking_id = {booking} ORDER BY id DESC LIMIT 1"
+        ))
+        .await
+    }
+
+    async fn reminders(&self) -> String {
+        self.sql_text(
+            "SELECT coalesce(group_concat(x, '; '), '') FROM (SELECT state || ' ' ||
+               coalesce(waiting_reason, '-') AS x FROM messages WHERE run_id IS NOT NULL ORDER BY id)",
+        )
+        .await
+    }
+}
+
+/// What went to the provider: to, subject and the words above the unsubscribe line.
+fn mails(fake: &Fake) -> Vec<(String, String, String)> {
+    fake.sends()
+        .iter()
+        .map(|s| {
+            let part = |key: &str| s["msg"][key].as_str().unwrap().to_owned();
+            let text = part("text");
+            let (words, footer) = text.split_once("\n\n--\n").unwrap();
+            assert!(footer.contains(&format!("Unsubscribe: {ISS}/u/")), "{text}");
+            (part("to"), part("subject"), words.to_owned())
+        })
+        .collect()
+}
+
+fn reminded(fake: &Fake) -> usize {
+    mails(fake).iter().filter(|m| m.1.starts_with(SENT)).count()
+}
+
+/// Every time the provider was asked to send, taken or not.
+fn tries(fake: &Fake) -> usize {
+    fake.calls()
+        .iter()
+        .filter(|c| c.starts_with("POST ") && c.ends_with("/messages"))
+        .count()
+}
+
+fn utc(zone: &str) -> TimeZone {
+    TimeZone::get(zone).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn booking_emails_say_only_fixed_words_to_the_customer_and_the_person() {
+    let (t, fake, kind) = ready().await;
+    let (start, later) = (NOON + 3 * DAY_MS, NOON + 4 * DAY_MS);
+    let visitor = calendar::visitor_actor(kind);
+    let id = t.public_booking(kind, "zed@example.com", start, NOON).await;
+    t.deliver(NOON).await;
+    t.move_to(id, None, later, &visitor, NOON + 1).await;
+    t.deliver(NOON + 1).await;
+    t.call_off(id, true, &visitor, NOON + 2).await;
+    t.deliver(NOON + 2).await;
+    let token = t
+        .sql_text(&format!("SELECT token FROM bookings WHERE id = {id}"))
+        .await;
+    let theirs = |at| calendar::moment(at, &utc("UTC"));
+    let ours = |at| calendar::moment(at, &utc("Etc/UTC"));
+    let customer = |subject: &str, said: &str, at, link: &str| {
+        (
+            "zed@example.com".to_owned(),
+            subject.to_owned(),
+            format!(
+                "{said}\n\nIntro\n{}\nWhere: 12 Main Street\n\nLane Bakery\n\n{link}: {ISS}/b/m/{token}",
+                theirs(at)
+            ),
+        )
+    };
+    let staff = |subject: &str, said: &str, at| {
+        (
+            SAM.to_owned(),
+            subject.to_owned(),
+            format!(
+                "{said}\n\nIntro\n{}\n\nSee it: {ISS}/calendar/bookings/{id}",
+                ours(at)
+            ),
+        )
+    };
+    assert_eq!(
+        mails(&fake),
+        [
+            customer(
+                "Booked: Intro",
+                "Your booking is confirmed.",
+                start,
+                "Change or cancel"
+            ),
+            staff("New booking: Intro", "You have a new booking.", start),
+            customer(
+                "Rescheduled: Intro",
+                "Your booking has a new time.",
+                later,
+                "Change or cancel"
+            ),
+            staff(
+                "Booking moved: Intro",
+                "A booking of yours has a new time.",
+                later
+            ),
+            customer(
+                "Cancelled: Intro",
+                "Your booking is cancelled.",
+                later,
+                "Book again"
+            ),
+            staff(
+                "Booking cancelled: Intro",
+                "A booking of yours was cancelled.",
+                later
+            ),
+        ]
+    );
+    let all = Value::from(fake.sends()).to_string();
+    assert!(
+        !all.contains("Zedhostile") && !all.contains("+4420000"),
+        "{all}"
+    );
+    // The private link reaches only the customer: no kept copy, which keys, agents and the
+    // outbox screens read, holds it.
+    let kept = format!("SELECT count(*) FROM messages WHERE instr(body, '{token}') > 0");
+    assert_eq!(t.sql_i64(&kept).await, 0);
+    let held = "SELECT count(*) FROM messages WHERE booking_id IS NOT NULL AND instr(body, '[private link]') > 0";
+    assert_eq!(t.sql_i64(held).await, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staff_choose_whether_the_customer_hears_and_a_new_person_tells_only_staff() {
+    let (t, fake, kind) = ready().await;
+    let start = NOON + 3 * DAY_MS;
+    let quiet = t
+        .make(
+            ask(kind, SAM, start, known("bo@example.com"), false),
+            ADMIN,
+            NOON,
+        )
+        .await;
+    t.call_off(quiet, false, ADMIN, NOON).await;
+    assert_eq!(t.sql_text(CUSTOMER).await, "");
+    assert_eq!(
+        t.sql_text(NOTICES).await,
+        "new sam queued; cancelled sam queued"
+    );
+    // Only the latest word about a booking goes.
+    t.deliver(NOON).await;
+    assert_eq!(
+        t.sql_text(NOTICES).await,
+        "new sam discarded; cancelled sam sent"
+    );
+
+    t.sql("DELETE FROM booking_notices").await;
+    let id = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.move_to(id, Some(KIM), start, ADMIN, NOON).await;
+    assert_eq!(
+        t.sql_text(CUSTOMER).await,
+        "booked queued",
+        "the time stands"
+    );
+    assert_eq!(
+        t.sql_text(NOTICES).await,
+        "new sam queued; moved sam queued; new kim queued"
+    );
+    t.move_to(id, None, start + HOUR_MS, ADMIN, NOON).await;
+    assert_eq!(t.sql_text(CUSTOMER).await, "booked discarded; moved queued");
+    t.deliver(NOON).await;
+    assert_eq!(
+        t.sql_text(NOTICES).await,
+        "new sam discarded; moved sam discarded; new kim discarded; moved kim sent"
+    );
+    let customer = mails(&fake)
+        .into_iter()
+        .find(|m| m.0 == "ada@example.com")
+        .unwrap();
+    assert!(
+        customer
+            .2
+            .ends_with("Lane Bakery\n\nTo change or cancel, reply to this email."),
+        "{}",
+        customer.2
+    );
+    let lines = t.booking_lines(id).await;
+    assert!(
+        lines.len() == 2
+            && lines[0].starts_with("To the customer: new time | Sent ")
+            && lines[1].starts_with("To Kim Roe: moved | Sent "),
+        "{lines:?}"
+    );
+    // A booking already over says nothing, and nothing is made without a mail connection.
+    t.sql("DELETE FROM booking_notices").await;
+    t.staff_booking(kind, "eve@example.com", NOON - 2 * HOUR_MS, NOON)
+        .await;
+    t.sql("UPDATE connections SET state = 'removed', secret_sealed = NULL")
+        .await;
+    t.staff_booking(kind, "fay@example.com", start + DAY_MS, NOON)
+        .await;
+    assert_eq!(t.sql_text(NOTICES).await, "");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opt_outs_the_daily_limit_and_the_start_up_look_hold_booking_mail() {
+    let (t, fake, kind) = ready().await;
+    let start = NOON + 3 * DAY_MS;
+    t.sql(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('email_backstop_caught_up_at', '0')",
+    )
+    .await;
+    let id = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.deliver(NOON).await;
+    assert_eq!(t.sql_text(CUSTOMER).await, "booked queued");
+    assert_eq!(t.sql_text(NOTICES).await, "new sam queued");
+    assert!(fake.sends().is_empty(), "nothing before the start-up look");
+
+    t.run(|c| {
+        for address in ["ada@example.com", SAM] {
+            inbox::opt_out(c, "email", address, "provider", NOON, NOON).unwrap();
+        }
+    })
+    .await;
+    t.sql("UPDATE settings SET value = '1' WHERE key = 'email_backstop_caught_up_at'")
+        .await;
+    t.deliver(NOON).await;
+    assert!(fake.sends().is_empty(), "{:?}", fake.sends());
+    assert_eq!(t.sql_text(NOTICES).await, "new sam failed");
+    assert_eq!(
+        t.booking_lines(id).await,
+        [
+            "To the customer: booked | Not sent: Unsubscribed from email",
+            "To Sam Poe: new booking | Not sent: Unsubscribed from email"
+        ]
+    );
+
+    // A notice counts toward the day's limit as any email does.
+    t.sql("DELETE FROM opt_outs; INSERT OR REPLACE INTO settings (key, value) VALUES ('email_daily_limit', '1')")
+        .await;
+    t.make(
+        ask(kind, SAM, start + HOUR_MS, known("bo@example.com"), false),
+        ADMIN,
+        NOON,
+    )
+    .await;
+    t.deliver(NOON).await;
+    assert_eq!(fake.sends().len(), 1);
+    t.staff_booking(kind, "cy@example.com", start + 2 * HOUR_MS, NOON)
+        .await;
+    t.deliver(NOON).await;
+    assert_eq!(fake.sends().len(), 1);
+    assert_eq!(
+        t.sql_text(
+            "SELECT state || ' ' || error_code FROM messages WHERE to_addr = 'cy@example.com'"
+        )
+        .await,
+        "failed daily_limit"
+    );
+    assert_eq!(
+        t.sql_text(
+            "SELECT state || ' ' || error_code FROM booking_notices ORDER BY id DESC LIMIT 1"
+        )
+        .await,
+        "failed daily_limit"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_double_submit_a_retry_or_a_crash_never_sends_a_booking_email_twice() {
+    let (t, fake, kind) = ready().await;
+    let start = NOON + 3 * DAY_MS;
+    assert_eq!(
+        t.run(|c| engine::next_wake(c, NOON).unwrap()).await,
+        None,
+        "nothing to wake for yet"
+    );
+    t.make(
+        ask(kind, SAM, start - DAY_MS, known("zo@example.com"), false),
+        ADMIN,
+        NOON,
+    )
+    .await;
+    assert_eq!(
+        t.run(|c| engine::next_wake(c, NOON).unwrap()).await,
+        Some(NOON),
+        "a waiting notice wakes HighWest"
+    );
+    t.deliver(NOON).await;
+
+    // The same form sent twice books once and queues once.
+    let twice = || Ask {
+        key: "the-very-same-request".into(),
+        ..ask(kind, SAM, start, known("ada@example.com"), true)
+    };
+    let id = t.make(twice(), ADMIN, NOON).await;
+    let again = twice();
+    t.run(move |c| {
+        assert!(matches!(
+            calendar::book(c, &again, ADMIN, NOON, &Default::default()).unwrap(),
+            Ok(Booked::Again(_))
+        ));
+    })
+    .await;
+    assert_eq!(t.sql_text(CUSTOMER).await, "booked queued");
+    assert_eq!(t.sql_text(NOTICES).await, "new sam sent; new sam queued");
+
+    // A temporary refusal is tried again a minute later, once.
+    let before = (tries(&fake), fake.sends().len());
+    fake.set(|s| s.send_status = 429);
+    t.deliver(NOON).await;
+    assert_eq!(tries(&fake), before.0 + 2);
+    fake.set(|s| s.send_status = 200);
+    t.deliver(NOON + MIN_MS - 1).await;
+    assert_eq!(tries(&fake), before.0 + 2, "not before its minute");
+    t.deliver(NOON + MIN_MS).await;
+    t.deliver(NOON + DAY_MS / 2).await;
+    assert_eq!(tries(&fake), before.0 + 4);
+    assert_eq!(fake.sends().len(), before.1 + 2);
+    assert_eq!(t.sql_text(CUSTOMER).await, "booked sent");
+
+    // An answer that may have been a send is never retried.
+    t.sql("DELETE FROM booking_notices").await;
+    fake.set(|s| s.send_status = 500);
+    t.make(
+        ask(kind, SAM, start + HOUR_MS, known("bo@example.com"), false),
+        ADMIN,
+        NOON,
+    )
+    .await;
+    t.deliver(NOON).await;
+    fake.set(|s| s.send_status = 200);
+    let tried = tries(&fake);
+    t.deliver(NOON + DAY_MS / 2).await;
+    assert_eq!(tries(&fake), tried);
+    assert_eq!(t.sql_text(NOTICES).await, "new sam unconfirmed");
+
+    // A crash between marking and the answer.
+    t.sql("DELETE FROM booking_notices; DELETE FROM messages")
+        .await;
+    t.staff_booking(kind, "cy@example.com", start + 2 * HOUR_MS, NOON)
+        .await;
+    t.sql(&format!(
+        "UPDATE messages SET state = 'sending', sent_at = {NOON}, attempt = 1;
+         UPDATE booking_notices SET state = 'sending', sent_at = {NOON}, attempt = 1"
+    ))
+    .await;
+    send::reconcile(&t.state, NOON + MIN_MS).await.unwrap();
+    t.deliver(NOON + DAY_MS / 2).await;
+    assert_eq!(tries(&fake), tried);
+    assert_eq!(t.sql_text(CUSTOMER).await, "booked unconfirmed");
+    assert_eq!(t.sql_text(NOTICES).await, "new sam unconfirmed");
+    assert_eq!(
+        t.booking_lines(id + 2).await,
+        [
+            "To the customer: booked | May not have sent",
+            "To Sam Poe: new booking | May not have sent"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agents_booking_mail_waits_and_a_stale_one_is_never_approved_out() {
+    let (t, fake, kind) = ready().await;
+    let start = NOON + 3 * DAY_MS;
+    let id = t
+        .make(
+            ask(kind, SAM, start, known("ada@example.com"), true),
+            "agent:a1",
+            NOON,
+        )
+        .await;
+    assert_eq!(t.sql_text(CUSTOMER).await, "booked waiting");
+    assert_eq!(
+        t.sql_text(NOTICES).await,
+        "",
+        "a notice has nowhere to wait"
+    );
+    // Approved after its booking moved on: dropped, whatever the page still showed.
+    t.sql("UPDATE messages SET state = 'unconfirmed'").await;
+    t.move_to(id, None, start + HOUR_MS, ADMIN, NOON).await;
+    let message = t.sql_i64("SELECT min(id) FROM messages").await;
+    let today = t.get("/today", Some(&t.person("admin"))).await.2;
+    let seen = canvas::browser_fields(&today, "name=\"seen\"")
+        .into_iter()
+        .find(|f| f.0 == "seen")
+        .unwrap()
+        .1;
+    t.run(move |c| send::approve(c, message, &seen, None, ADMIN, NOON).unwrap())
+        .await;
+    t.deliver(NOON).await;
+    assert_eq!(t.sql_text(CUSTOMER).await, "booked discarded; moved sent");
+    assert_eq!(
+        mails(&fake)
+            .iter()
+            .filter(|m| m.1.starts_with("Booked: "))
+            .count(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_staff_notice_gives_up_after_its_tries_and_stops_at_a_bad_or_missing_connection() {
+    let (t, fake, kind) = ready().await;
+    let start = NOON + 3 * DAY_MS;
+    let quiet = |n: i64| {
+        ask(
+            kind,
+            SAM,
+            start + n * HOUR_MS,
+            known("bo@example.com"),
+            false,
+        )
+    };
+    let last = "SELECT state || ' ' || coalesce(error_code, '-') FROM booking_notices ORDER BY id DESC LIMIT 1";
+    fake.set(|s| s.send_status = 429);
+    t.make(quiet(0), ADMIN, NOON).await;
+    for day in 0..8 {
+        t.deliver(NOON + day * DAY_MS / 8).await;
+    }
+    assert_eq!(tries(&fake), 5);
+    assert_eq!(t.sql_text(last).await, "failed rate_limited");
+    fake.set(|s| s.send_status = 401);
+    t.make(quiet(1), ADMIN, NOON).await;
+    t.deliver(NOON).await;
+    t.deliver(NOON + HOUR_MS).await;
+    assert_eq!(tries(&fake), 6);
+    assert_eq!(t.sql_text(last).await, "queued -");
+    assert_eq!(
+        t.sql_text("SELECT state FROM connections").await,
+        "needs_attention"
+    );
+    t.sql("UPDATE connections SET state = 'removed', secret_sealed = NULL")
+        .await;
+    t.deliver(NOON + 2 * HOUR_MS).await;
+    assert_eq!(t.sql_text(last).await, "failed no_connection");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strangers_cause_thirty_booking_emails_an_hour_and_a_hundred_a_day() {
+    let (t, _, kind) = ready().await;
+    let start = NOON + 3 * DAY_MS;
+    let earlier = |n: i64, at: i64| {
+        format!(
+            "DELETE FROM messages; DELETE FROM booking_notices;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {n})
+             INSERT INTO messages (channel, direction, to_addr, body, state, author, created_at)
+             SELECT 'email', 'out', 'x@example.com', '', 'discarded', 'calendar:visitor', {at} FROM n"
+        )
+    };
+    let made = "SELECT (SELECT count(*) FROM messages WHERE booking_id IS NOT NULL)
+                     + (SELECT count(*) FROM booking_notices)";
+    let cases = [
+        (29, NOON - MIN_MS, 1),
+        (30, NOON - MIN_MS, 0),
+        (30, NOON - HOUR_MS - 1, 2),
+        (99, NOON - 2 * HOUR_MS, 1),
+        (100, NOON - 2 * HOUR_MS, 0),
+        (100, NOON - DAY_MS - 1, 2),
+    ];
+    for (i, (n, at, expected)) in cases.into_iter().enumerate() {
+        t.sql(&earlier(n, at)).await;
+        let when = start + i as i64 * HOUR_MS / 2;
+        t.public_booking(kind, &format!("v{i}@example.com"), when, NOON)
+            .await;
+        assert_eq!(t.sql_i64(made).await, expected, "{n} at {}", NOON - at);
+    }
+    // Staff are not held to it.
+    t.sql(&earlier(100, NOON - MIN_MS)).await;
+    t.staff_booking(kind, "bo@example.com", start + DAY_MS, NOON)
+        .await;
+    assert_eq!(t.sql_i64(made).await, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_holds_booking_mail_until_a_person_resumes() {
+    let (t, fake, kind) = ready().await;
+    let start = NOON + 3 * DAY_MS;
+    t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    let marker = t.path.with_file_name(".restored-at");
+    std::fs::write(&marker, "x").unwrap();
+    t.run(move |c| engine::pause_if_restored(c, &marker, NOON).unwrap())
+        .await;
+    // Made while paused: one for later, one that will have begun by the resume.
+    t.staff_booking(kind, "bo@example.com", start + HOUR_MS, NOON)
+        .await;
+    t.staff_booking(kind, "cy@example.com", NOON + HOUR_MS, NOON)
+        .await;
+    t.deliver(NOON + MIN_MS).await;
+    assert!(fake.sends().is_empty(), "{:?}", fake.sends());
+    assert_eq!(
+        t.sql_text(NOTICES).await,
+        "new sam unconfirmed; new sam queued; new sam queued",
+        "a notice from before the copy is never sent from it"
+    );
+    t.run(|c| engine::resume(c, ADMIN, NOON + 2 * HOUR_MS).unwrap())
+        .await;
+    t.deliver(NOON + 2 * HOUR_MS).await;
+    assert_eq!(
+        t.sql_text(CUSTOMER).await,
+        "booked waiting; booked sent; booked discarded"
+    );
+    assert_eq!(
+        t.sql_text(NOTICES).await,
+        "new sam unconfirmed; new sam sent; new sam discarded"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_starter_reminder_is_a_draft_made_once_that_sends_nothing_until_published() {
+    let (t, fake, kind) = ready().await;
+    let starter = "SELECT count(*) FROM workflows WHERE name = 'Booking reminder' AND state = 'off'
+                     AND live_version_id IS NULL";
+    assert_eq!(t.sql_i64(starter).await, 1);
+    let start = NOON + 3 * DAY_MS;
+    t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.drain(start - HOUR_MS).await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM runs").await, 0);
+    t.deliver(start - HOUR_MS).await;
+    assert_eq!(reminded(&fake), 0);
+    t.sql("DELETE FROM workflows WHERE name = 'Booking reminder'")
+        .await;
+    let path = t.path.clone();
+    t.db.call(move |c| {
+        db::migrate(c, &path, db::MIGRATIONS).unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(t.sql_i64(starter).await, 0, "not made again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reminder_goes_a_day_before_and_ends_when_its_booking_moves_or_is_cancelled() {
+    let (t, fake, kind) = ready().await;
+    t.reminder().await;
+    let start = NOON + 3 * DAY_MS;
+    let id = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.drain(NOON).await;
+    t.deliver(NOON).await;
+    assert_eq!(t.run_of(id).await, "waiting -");
+    t.drain(start - DAY_MS - 1).await;
+    assert_eq!(t.reminders().await, "");
+    t.drain(start - DAY_MS).await;
+    assert_eq!(t.reminders().await, "queued -", "staff caused it");
+    t.deliver(start - DAY_MS).await;
+    assert_eq!(reminded(&fake), 1);
+
+    // Cancelled: no reminder, and its runs are over.
+    let start = NOON + 5 * DAY_MS;
+    let gone = t.staff_booking(kind, "bo@example.com", start, NOON).await;
+    t.drain(NOON).await;
+    t.call_off(gone, true, ADMIN, NOON).await;
+    assert_eq!(t.run_of(gone).await, "stopped booking cancelled");
+    t.drain(start).await;
+    t.deliver(start - HOUR_MS).await;
+    assert_eq!(reminded(&fake), 1);
+
+    // Moved: the old run ends and a new one counts from the new time. A new person alone
+    // changes neither.
+    let (start, new) = (NOON + 7 * DAY_MS, NOON + 9 * DAY_MS);
+    let moved = t.staff_booking(kind, "cy@example.com", start, NOON).await;
+    t.drain(NOON).await;
+    t.move_to(moved, Some(KIM), start, ADMIN, NOON).await;
+    let runs = format!("SELECT count(*) FROM runs WHERE booking_id = {moved}");
+    assert_eq!(t.sql_i64(&runs).await, 1);
+    assert_eq!(t.run_of(moved).await, "waiting -");
+    t.move_to(moved, None, new, ADMIN, NOON).await;
+    t.drain(NOON).await;
+    assert_eq!(
+        t.sql_text(&format!(
+            "SELECT group_concat(state || ' ' || coalesce(end_reason, due_at), '; ') FROM
+               (SELECT * FROM runs WHERE booking_id = {moved} ORDER BY id)"
+        ))
+        .await,
+        format!("stopped booking moved; waiting {}", new - DAY_MS)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reminder_a_stranger_caused_waits_for_a_person_and_never_goes_after_the_start() {
+    let (t, fake, kind) = ready().await;
+    t.reminder().await;
+    let start = NOON + 3 * DAY_MS;
+    let id = t.public_booking(kind, "ada@example.com", start, NOON).await;
+    t.drain(NOON).await;
+    t.deliver(NOON).await;
+    t.drain(start - DAY_MS).await;
+    assert_eq!(t.reminders().await, "waiting form");
+    t.deliver(start - DAY_MS).await;
+    assert_eq!(reminded(&fake), 0);
+    let admin = t.person("admin");
+    let today = t.get("/today", Some(&admin)).await.2;
+    assert!(today.contains("From an online booking"), "{today}");
+    let run = t.sql_i64("SELECT max(id) FROM runs").await;
+    let page = t
+        .get(&format!("/runs/{run}?trigger=0"), Some(&admin))
+        .await
+        .2;
+    assert!(page.contains("Started by an online booking"), "{page}");
+    // Nobody answered before the booking began.
+    t.drain(start).await;
+    assert_eq!(t.reminders().await, "discarded form");
+    let step = "SELECT state || ' ' || result FROM run_steps WHERE node_id = 'b' ORDER BY run_id DESC LIMIT 1";
+    assert_eq!(t.sql_text(step).await, "skipped The booking had started");
+    assert_eq!(t.run_of(id).await, "done finished");
+
+    // Approved too late, before any pass noticed: nothing goes.
+    let start = NOON + 5 * DAY_MS;
+    t.public_booking(kind, "bo@example.com", start, NOON).await;
+    t.drain(NOON).await;
+    t.drain(start - DAY_MS).await;
+    let today = t.get("/today", Some(&admin)).await.2;
+    let seen = canvas::browser_fields(&today, "name=\"seen\"")
+        .into_iter()
+        .find(|f| f.0 == "seen")
+        .unwrap()
+        .1;
+    let message = t
+        .sql_i64("SELECT id FROM messages WHERE state = 'waiting'")
+        .await;
+    t.run(move |c| send::approve(c, message, &seen, None, ADMIN, start + 1).unwrap())
+        .await;
+    assert_eq!(t.reminders().await, "discarded form; discarded form");
+    assert_eq!(t.sql_text(step).await, "skipped The booking had started");
+    t.deliver(start + 2).await;
+    assert_eq!(reminded(&fake), 0);
+}
+
+/// The run is over once the reminder is queued, so ending runs alone would let it go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reminder_already_queued_or_unconfirmed_never_goes_once_its_booking_changes() {
+    let (t, fake, kind) = ready().await;
+    t.reminder().await;
+    let start = NOON + 3 * DAY_MS;
+    let gone = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    let moved = t
+        .staff_booking(kind, "bo@example.com", start + HOUR_MS, NOON)
+        .await;
+    let unsure = t
+        .staff_booking(kind, "cy@example.com", start + 2 * HOUR_MS, NOON)
+        .await;
+    t.drain(NOON).await;
+    t.deliver(NOON).await;
+    t.drain(start - DAY_MS + 2 * HOUR_MS).await;
+    assert_eq!(t.reminders().await, "queued -; queued -; queued -");
+    assert_eq!(t.run_of(gone).await, "done finished");
+    t.sql("UPDATE messages SET state = 'unconfirmed', waiting_reason = 'unconfirmed' WHERE id = (SELECT max(id) FROM messages WHERE run_id IS NOT NULL)")
+        .await;
+    let now = start - DAY_MS + 3 * HOUR_MS;
+    t.call_off(gone, true, ADMIN, now).await;
+    t.move_to(moved, None, start + DAY_MS, ADMIN, now).await;
+    assert_eq!(
+        t.reminders().await,
+        "discarded -; discarded -; unconfirmed unconfirmed"
+    );
+    // Sending the doubtful one again after the booking is cancelled drops it too.
+    t.call_off(unsure, true, ADMIN, now).await;
+    let message = t
+        .sql_i64("SELECT max(id) FROM messages WHERE run_id IS NOT NULL")
+        .await;
+    let today = t.get("/today", Some(&t.person("admin"))).await.2;
+    let seen = canvas::browser_fields(&today, "name=\"seen\"")
+        .into_iter()
+        .find(|f| f.0 == "seen")
+        .unwrap()
+        .1;
+    t.run(move |c| send::approve(c, message, &seen, None, ADMIN, now).unwrap())
+        .await;
+    assert_eq!(
+        t.reminders().await,
+        "discarded -; discarded -; discarded unconfirmed"
+    );
+    t.deliver(now).await;
+    assert_eq!(reminded(&fake), 0);
+}
+
+fn before(length: Value) -> Value {
+    json!({ "v": 2, "triggers": [{ "type": "booking_made" }], "start": "a", "nodes": {
+        "a": { "type": "wait", "before": length, "next": "b" },
+        "b": { "type": "send_email", "subject": SENT, "body": "See you.", "next": null } } })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_wake_sends_only_while_the_booking_is_still_ahead() {
+    // Woken late with the booking ahead: it goes, or past a day late it waits for a person.
+    for (length, days, expected) in [(1, 3, "queued -"), (3, 5, "waiting late")] {
+        let (t, _, kind) = ready().await;
+        t.live_workflow(before(json!({ "days": length }))).await;
+        let start = NOON + days * DAY_MS;
+        t.staff_booking(kind, "ada@example.com", start, NOON).await;
+        t.drain(NOON).await;
+        t.drain(start - HOUR_MS).await;
+        assert_eq!(t.reminders().await, expected);
+    }
+    // Woken after the start: dropped, and the run says why.
+    let (t, _, kind) = ready().await;
+    t.live_workflow(before(json!({ "days": 1 }))).await;
+    let start = NOON + 3 * DAY_MS;
+    let id = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.drain(NOON).await;
+    t.drain(start).await;
+    assert_eq!(t.reminders().await, "");
+    assert_eq!(t.run_of(id).await, "stopped booking started");
+    // Booked inside the wait: the run ends at once.
+    let id = t
+        .staff_booking(kind, "bo@example.com", NOON + 2 * HOUR_MS, NOON)
+        .await;
+    t.drain(NOON).await;
+    assert_eq!(t.run_of(id).await, "stopped booked too close to the start");
+    assert_eq!(t.reminders().await, "");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sending_hours_and_retries_never_carry_a_reminder_past_the_start() {
+    // Sending hours open only after the booking begins.
+    let (t, fake, kind) = ready().await;
+    t.live_workflow(before(json!({ "hours": 1 }))).await;
+    let start = NOON + 3 * DAY_MS;
+    t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.drain(NOON).await;
+    t.deliver(NOON).await;
+    t.drain(start - HOUR_MS).await;
+    assert_eq!(t.reminders().await, "queued -");
+    t.sql("UPDATE settings SET value = '13:00-14:00' WHERE key = 'sending_hours'")
+        .await;
+    t.deliver(start - HOUR_MS).await;
+    assert_eq!(t.reminders().await, "discarded -");
+    t.deliver(start + HOUR_MS).await;
+    assert_eq!(reminded(&fake), 0);
+
+    // The next try would fall after the start.
+    let (t, fake, kind) = ready().await;
+    t.live_workflow(before(json!({ "minutes": 1 }))).await;
+    t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.drain(NOON).await;
+    t.deliver(NOON).await;
+    t.drain(start - MIN_MS / 2).await;
+    fake.set(|s| s.send_status = 429);
+    let before = tries(&fake);
+    t.deliver(start - MIN_MS / 2).await;
+    assert_eq!(tries(&fake), before + 1);
+    assert_eq!(t.reminders().await, "discarded -");
+    fake.set(|s| s.send_status = 200);
+    t.deliver(start + MIN_MS).await;
+    assert_eq!(tries(&fake), before + 1);
+}
+
+/// HighWest was stopped from before a reminder went until after its booking began: the sender,
+/// which may run before the engine looks, never sends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reminder_queued_before_a_stop_never_goes_after_the_start() {
+    let (t, fake, kind) = ready().await;
+    t.live_workflow(before(json!({ "hours": 1 }))).await;
+    let start = NOON + 3 * DAY_MS;
+    t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.drain(NOON).await;
+    t.deliver(NOON).await;
+    t.drain(start - HOUR_MS).await;
+    assert_eq!(t.reminders().await, "queued -");
+    t.deliver(start + MIN_MS).await;
+    assert_eq!(reminded(&fake), 0);
+    assert_eq!(t.reminders().await, "discarded -");
+}
+
+async fn problems(t: &T, def: Value) -> Vec<String> {
+    t.run(move |c| {
+        let found = engine::validate(c, &def).unwrap();
+        found.into_iter().map(|p| p.1.to_string()).collect()
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn booking_triggers_start_for_their_event_and_type_and_publishing_checks_them() {
+    let (t, _, kind) = ready().await;
+    for (event, type_id, tag) in [
+        ("booking_made", Value::Null, "made"),
+        ("booking_made", json!(kind), "made-intro"),
+        ("booking_made", json!(90), "made-other"),
+        ("booking_moved", json!(kind), "moved"),
+        ("booking_cancelled", Value::Null, "cancelled"),
+    ] {
+        if type_id == json!(90) {
+            t.sql(&format!(
+                "CREATE TEMP TABLE other AS SELECT * FROM booking_types WHERE id = {kind};
+                 UPDATE other SET id = 90, name = 'Other', key = 'BBBBBBBBBBBBBBBBBBBBBB';
+                 INSERT INTO booking_types SELECT * FROM other; DROP TABLE other"
+            ))
+            .await;
+        }
+        t.live_workflow(
+            json!({ "v": 1, "triggers": [{ "type": event, "typeId": type_id }],
+            "start": "a", "nodes": { "a": { "type": "add_tag", "tag": tag, "next": null } } }),
+        )
+        .await;
+    }
+    let start = NOON + 3 * DAY_MS;
+    let id = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    let ada = t.sql_i64("SELECT max(id) FROM contacts").await;
+    t.drain(NOON).await;
+    assert_eq!(t.tags(ada).await, ["made", "made-intro"]);
+    t.move_to(id, None, start + HOUR_MS, ADMIN, NOON).await;
+    t.drain(NOON).await;
+    assert_eq!(t.tags(ada).await, ["made", "made-intro", "moved"]);
+    t.call_off(id, true, ADMIN, NOON).await;
+    t.drain(NOON).await;
+    assert_eq!(
+        t.tags(ada).await,
+        ["cancelled", "made", "made-intro", "moved"]
+    );
+
+    let unknown = json!({ "v": 1, "triggers": [{ "type": "booking_cancelled", "typeId": 777 }],
+        "start": "a", "nodes": { "a": { "type": "stop" } } });
+    assert_eq!(
+        problems(&t, unknown).await,
+        ["That booking type doesn't exist."]
+    );
+    for triggers in [
+        json!([{ "type": "contact_added" }]),
+        json!([{ "type": "booking_made" }, { "type": "booking_cancelled" }]),
+    ] {
+        let mut def = before(json!({ "days": 1 }));
+        def["triggers"] = triggers;
+        assert_eq!(
+            problems(&t, def).await,
+            ["This wait needs a booking trigger."]
+        );
+    }
+    let mut def = before(json!({ "days": 1 }));
+    def["nodes"]["a"]["for"] = json!({ "days": 1 });
+    assert_eq!(problems(&t, def).await, ["Pick one kind of wait."]);
+    let mut def = before(json!({ "days": 1 }));
+    def["nodes"]["a"]["event"] = json!({ "type": "booking_made" });
+    def["nodes"]["a"]["limit"] = json!({ "days": 1 });
+    def["nodes"]["a"]["happened"] = Value::Null;
+    assert_eq!(problems(&t, def).await, ["Pick one kind of wait."]);
+    assert_eq!(
+        problems(&t, before(json!({ "days": 400 }))).await,
+        ["Wait between a minute and a year."]
+    );
+    // The API takes the same draft.
+    let body = json!({ "name": "By API", "definition": before(json!({ "days": 2 })) });
+    let (status, made) = t.api_post("/api/workflows", &t.person("admin"), body).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["problems"], json!([]), "{made}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_editor_sets_a_booking_trigger_and_the_wait_before_it_without_script() {
+    let (t, _, kind) = ready().await;
+    let plain = json!({ "v": 1, "triggers": [{ "type": "contact_added" }], "start": "a",
+        "nodes": { "a": { "type": "wait", "for": { "days": 1 }, "next": null } } });
+    let id = t
+        .run(move |c| engine::create(c, "Mine", &plain, ADMIN, T0).unwrap().0)
+        .await;
+    let admin = t.person("admin");
+    let step = format!("/workflows/{id}?step=a");
+    let page = t.get(&step, Some(&admin)).await.2;
+    assert!(
+        !page.contains("Wait until this long before the booking"),
+        "{page}"
+    );
+    for (changes, panel) in [
+        (("type", "booking_made".to_owned()), "Any booking type"),
+        (("typeId", kind.to_string()), "Booking type"),
+    ] {
+        let saved = save_trigger(&t, &admin, id, 0, &[(changes.0, &changes.1)]).await;
+        assert_eq!(saved.0, StatusCode::SEE_OTHER, "{}", saved.2);
+        let page = t
+            .get(&format!("/workflows/{id}?trigger=0"), Some(&admin))
+            .await
+            .2;
+        assert!(page.contains(panel), "{panel} {page}");
+    }
+    let changes = [
+        ("waitKind", "before"),
+        ("waitValue", "2"),
+        ("waitUnit", "days"),
+    ];
+    let saved = save_step(&t, &admin, id, "a", &changes).await;
+    assert_eq!(saved.0, StatusCode::SEE_OTHER, "{}", saved.2);
+    let draft: Value = serde_json::from_str(
+        &t.sql_text(&format!("SELECT draft FROM workflows WHERE id = {id}"))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(draft["v"], 2, "{draft}");
+    assert_eq!(
+        draft["triggers"],
+        json!([{ "type": "booking_made", "typeId": kind }])
+    );
+    assert_eq!(draft["nodes"]["a"]["before"], json!({ "days": 2 }));
+    assert!(draft["nodes"]["a"]["for"].is_null(), "{draft}");
+    let page = t.get(&step, Some(&admin)).await.2;
+    assert!(
+        page.contains("Wait until 2 days before the booking") && page.contains("Intro"),
+        "{page}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_starter_reminder_can_be_tested_on_a_sample_and_read_on_a_past_run() {
+    let (t, fake, kind) = ready().await;
+    let id = t
+        .sql_i64("SELECT id FROM workflows WHERE name = 'Booking reminder'")
+        .await;
+    let admin = t.person("admin");
+    for starts in ["", "&starts=1"] {
+        let path = format!("/workflows/{id}?panel=test&contact=sample{starts}");
+        let page = super::trial::untouched(&t, &fake, &admin, &path).await;
+        assert!(
+            page.contains("Would wait until ") && page.contains("Would email "),
+            "{page}"
+        );
+        assert!(page.contains("online booking"), "{page}");
+    }
+    t.reminder().await;
+    t.staff_booking(kind, "ada@example.com", NOON + 3 * DAY_MS, NOON)
+        .await;
+    t.drain(NOON).await;
+    let run = t.sql_i64("SELECT max(id) FROM runs").await;
+    let trigger = t
+        .get(&format!("/runs/{run}?trigger=0"), Some(&admin))
+        .await
+        .2;
+    assert!(
+        trigger.contains("Booking made")
+            && trigger.contains("Any booking type")
+            && trigger.contains("made a booking"),
+        "{trigger}"
+    );
+    let step = t.get(&format!("/runs/{run}?step=a"), Some(&admin)).await.2;
+    assert!(
+        step.contains("Wait until 1 day before the booking"),
+        "{step}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pages_offer_email_only_once_it_is_connected() {
+    for connected in [false, true] {
+        let (t, _) = setup_email().await;
+        if connected {
+            t.mail_ready().await;
+        }
+        let kind = shop(&t).await;
+        let public = t
+            .sql_text(&format!("SELECT key FROM booking_types WHERE id = {kind}"))
+            .await;
+        let admin = t.person("admin");
+        let page = t.get("/calendar/types/new", Some(&admin)).await.2;
+        assert_eq!(
+            page.contains("Connect email in Settings so customers get confirmations."),
+            !connected,
+            "{page}"
+        );
+        let page = t.get("/calendar/new", Some(&admin)).await.2;
+        assert_eq!(page.contains("Email the customer"), connected, "{page}");
+        if connected {
+            let fields = canvas::browser_fields(&page, "name=\"request_key\"");
+            assert!(fields.iter().any(|f| f.0 == "email_customer"), "{fields:?}");
+        }
+
+        // The public page.
+        let at = day(3)
+            .at(10, 0, 0, 0)
+            .to_zoned_datetime(utc("Etc/UTC"))
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+        let body = format!(
+            "key=visitor-request-page&at={at}&tz=UTC&name=Ada&email=v%40example.com&phone=%2B442000000009"
+        );
+        let post = from(
+            "203.0.113.7",
+            Method::POST,
+            &format!("/b/{public}"),
+            "application/x-www-form-urlencoded",
+            body.as_bytes(),
+        );
+        let (status, headers, page) = t
+            .send(with(
+                with(post, "origin", ISS),
+                "sec-fetch-site",
+                "same-origin",
+            ))
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        let to = headers[header::LOCATION].to_str().unwrap().to_owned();
+        let get = from("203.0.113.7", Method::GET, &to, "text/plain", b"");
+        let page = t.send(get).await.2;
+        assert_eq!(
+            page.contains("We're emailing you these links."),
+            connected,
+            "{page}"
+        );
+        assert_eq!(
+            page.contains("Save this page to change your booking."),
+            !connected,
+            "{page}"
+        );
+
+        // A staff booking, with the box ticked, then cancelled with it cleared.
+        let tick = if connected { "&email_customer=on" } else { "" };
+        let form =
+            booking_form(kind, KIM, day(4), "11:00", "Bo") + "&email=bo%40example.com" + tick;
+        let (status, to) = t.page_post("/calendar/new", "admin", &form).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
+        let id = t.sql_i64("SELECT max(id) FROM bookings").await;
+        let sheet = t
+            .get(&format!("/calendar/bookings/{id}"), Some(&admin))
+            .await
+            .2;
+        assert_eq!(
+            sheet.contains("To the customer: booked") && sheet.contains("Waiting to send"),
+            connected,
+            "{sheet}"
+        );
+        let confirm = t
+            .get(&format!("/calendar/bookings/{id}?do=cancel"), Some(&admin))
+            .await
+            .2;
+        assert_eq!(
+            confirm.contains("Email the customer"),
+            connected,
+            "{confirm}"
+        );
+        let (status, to) = t
+            .page_post(
+                &format!("/calendar/bookings/{id}/cancel"),
+                "admin",
+                "revision=1",
+            )
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
+        assert_eq!(
+            t.sql_i64("SELECT count(*) FROM messages WHERE booking_mail = 'cancelled'")
+                .await,
+            0
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn today_tells_an_admin_when_an_unlisted_proxy_shares_the_booking_limit() {
+    let mut t = setup().await;
+    let kind = shop(&t).await;
+    let public = t
+        .sql_text(&format!("SELECT key FROM booking_types WHERE id = {kind}"))
+        .await;
+    let line = "Online booking is turning people away because HighWest sees every visitor as one. Add your proxy\u{2019}s address to HW_TRUSTED_PROXY.";
+    // Eleven posts in an hour from one address: the last is turned away.
+    async fn flood(t: &T, public: &str, peer: &str, forwarded: bool) {
+        let mut last = StatusCode::OK;
+        for _ in 0..11 {
+            let mut post = from(
+                peer,
+                Method::POST,
+                &format!("/b/{public}"),
+                "application/x-www-form-urlencoded",
+                b"website=x",
+            );
+            if forwarded {
+                post = with(post, "x-forwarded-for", "198.51.100.4");
+            }
+            last = t.send(with(post, "origin", ISS)).await.0;
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "{peer}");
+    }
+    async fn shown(t: &T, role: &str, line: &str) -> bool {
+        t.get("/today", Some(&t.person(role)))
+            .await
+            .2
+            .contains(line)
+    }
+    // A stranger sending the header themselves, and a private peer that forwards nothing.
+    flood(&t, &public, "203.0.113.9", true).await;
+    flood(&t, &public, "10.9.9.8", false).await;
+    assert!(!shown(&t, "admin", line).await);
+    // A signed visitor statement gives each visitor a limit of their own.
+    let signed = visitor(&t, "ada");
+    let mut last = StatusCode::OK;
+    for _ in 0..11 {
+        let post = from(
+            "10.9.9.7",
+            Method::POST,
+            &format!("/b/{public}"),
+            "application/x-www-form-urlencoded",
+            b"website=x",
+        );
+        let post = with(
+            with(post, "x-forwarded-for", "198.51.100.4"),
+            "x-tent-identity",
+            &signed,
+        );
+        last = t.send(with(post, "origin", ISS)).await.0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    assert!(!shown(&t, "admin", line).await);
+    flood(&t, &public, "10.9.9.9", true).await;
+    assert!(shown(&t, "admin", line).await);
+    assert!(!shown(&t, "member", line).await, "only an admin can fix it");
+    t.sql("UPDATE settings SET value = '1' WHERE key = 'booking_proxy_limited_at'")
+        .await;
+    assert!(!shown(&t, "admin", line).await, "gone after a day");
+    // Listed, each visitor has a limit of their own and there is nothing to say.
+    behind(&mut t, "10.9.9.9");
+    flood(&t, &public, "10.9.9.9", true).await;
+    assert!(!shown(&t, "admin", line).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_starter_reminder_says_when_and_goes_to_the_address_typed_on_the_booking() {
+    let (t, fake, kind) = ready().await;
+    t.reminder().await;
+    // The phone names a contact we already know under another address.
+    t.sql(
+        "INSERT INTO contacts (first_name, email, phone, source, created_at, updated_at)
+         VALUES ('Ada', 'old@example.com', '+442000000999', 'manual', 1, 1)",
+    )
+    .await;
+    let start = NOON + 3 * DAY_MS + 3 * HOUR_MS;
+    let customer = Customer::Visitor {
+        name: "Ada Lane".into(),
+        email: "typed@example.com".into(),
+        phone: "+442000000999".into(),
+        consent: false,
+        zone: "America/New_York".into(),
+    };
+    let id = t
+        .make(
+            ask(kind, SAM, start, customer, false),
+            &calendar::visitor_actor(kind),
+            NOON,
+        )
+        .await;
+    assert_eq!(
+        t.sql_text(&format!(
+            "SELECT k.email FROM bookings b JOIN contacts k ON k.id = b.contact_id WHERE b.id = {id}"
+        ))
+        .await,
+        "old@example.com"
+    );
+    t.drain(NOON).await;
+    t.drain(start - DAY_MS).await;
+    let message = t
+        .sql_i64("SELECT id FROM messages WHERE state = 'waiting'")
+        .await;
+    let shown = t
+        .run(move |c| send::waiting(c, message).unwrap().unwrap())
+        .await;
+    assert_eq!(shown.to, "typed@example.com");
+    assert!(
+        shown
+            .body
+            .contains("your booking on Thu 21 Mar 2030 at 11:00 AM EDT."),
+        "{}",
+        shown.body
+    );
+    let seen = shown.seen();
+    t.run(move |c| send::approve(c, message, &seen, None, ADMIN, start - DAY_MS).unwrap())
+        .await;
+    t.deliver(start - DAY_MS).await;
+    let sent: Vec<_> = mails(&fake)
+        .into_iter()
+        .filter(|m| m.1.starts_with(SENT))
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "typed@example.com");
+    assert!(sent[0].2.contains("11:00 AM EDT"), "{}", sent[0].2);
+
+    // Moved by staff, the next reminder still waits: the contact never gave that address.
+    let new = start + 5 * DAY_MS;
+    t.move_to(id, None, new, ADMIN, start - DAY_MS).await;
+    t.drain(start - DAY_MS).await;
+    t.drain(new - DAY_MS).await;
+    t.deliver(new - DAY_MS).await;
+    let sent: Vec<_> = mails(&fake)
+        .into_iter()
+        .filter(|m| m.1.starts_with(SENT))
+        .collect();
+    assert_eq!(sent.len(), 1);
+    let message = t
+        .sql_i64("SELECT id FROM messages WHERE state = 'waiting'")
+        .await;
+    let shown = t
+        .run(move |c| send::waiting(c, message).unwrap().unwrap())
+        .await;
+    assert_eq!(shown.to, "typed@example.com");
+    let seen = shown.seen();
+    t.run(move |c| send::approve(c, message, &seen, None, ADMIN, new - DAY_MS).unwrap())
+        .await;
+    t.deliver(new - DAY_MS).await;
+    let sent: Vec<_> = mails(&fake)
+        .into_iter()
+        .filter(|m| m.1.starts_with(SENT))
+        .collect();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].0, "typed@example.com");
+}
+
+#[test]
+fn upgrading_gives_an_untouched_starter_reminder_the_booking_time_and_leaves_an_edited_one() {
+    let body = "SELECT json_extract(draft, '$.nodes.b.body') FROM workflows WHERE name = 'Booking reminder'";
+    let at = db::MIGRATIONS
+        .iter()
+        .position(|m| m.contains("{booking_time}"))
+        .unwrap();
+    for (change, says) in [
+        ("", true),
+        ("draft_changed_by = 'sam@example.com'", false),
+        ("live_version_id = 1", false),
+    ] {
+        let path = tmpdir().join("highwest.db");
+        let mut c = db::open(&path).unwrap();
+        db::migrate(&mut c, &path, &db::MIGRATIONS[..at]).unwrap();
+        if !change.is_empty() {
+            let sql = format!("UPDATE workflows SET {change} WHERE name = 'Booking reminder'");
+            c.execute_batch(&sql).unwrap();
+        }
+        db::migrate(&mut c, &path, db::MIGRATIONS).unwrap();
+        let now: String = c.query_row(body, [], |r| r.get(0)).unwrap();
+        assert_eq!(now.contains("{booking_time}"), says, "{change}: {now}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_contacts_three_a_day_never_stops_a_booking_email() {
+    let (t, fake, kind) = ready().await;
+    let start = NOON + 3 * DAY_MS;
+    let id = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.deliver(NOON).await;
+    for (i, hours) in [1, 2].into_iter().enumerate() {
+        let at = NOON + 1 + i as i64;
+        t.move_to(id, None, start + hours * HOUR_MS, ADMIN, at)
+            .await;
+        t.deliver(at).await;
+    }
+    t.call_off(id, true, ADMIN, NOON + 9).await;
+    t.deliver(NOON + 9).await;
+    assert_eq!(
+        t.sql_text(CUSTOMER).await,
+        "booked sent; moved sent; moved sent; cancelled sent"
+    );
+    assert_eq!(
+        mails(&fake)
+            .iter()
+            .filter(|m| m.0 == "ada@example.com")
+            .count(),
+        4
+    );
+    // They still count: anything else to this contact waits for tomorrow.
+    let contact = t
+        .sql_i64(&format!("SELECT contact_id FROM bookings WHERE id = {id}"))
+        .await;
+    let stops = t
+        .run(move |c| {
+            send::refusal(c, "email", Some(contact), "ada@example.com", NOON + 10).unwrap()
+        })
+        .await;
+    assert_eq!(stops, Some(send::Refusal::ContactLimit));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_visitor_is_emailed_though_the_contact_had_three_emails_today() {
+    let (t, fake, kind) = ready().await;
+    let start = NOON + 3 * DAY_MS;
+    let first = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.deliver(NOON).await;
+    for (i, hours) in [1, 2].into_iter().enumerate() {
+        let at = NOON + 1 + i as i64;
+        t.move_to(first, None, start + hours * HOUR_MS, ADMIN, at)
+            .await;
+        t.deliver(at).await;
+    }
+    let id = t
+        .public_booking(kind, "ada@example.com", start + DAY_MS, NOON + 9)
+        .await;
+    t.deliver(NOON + 9).await;
+    assert_eq!(
+        t.sql_i64("SELECT count(DISTINCT contact_id) FROM bookings")
+            .await,
+        1
+    );
+    let state = t
+        .sql_text(&format!(
+            "SELECT state FROM messages WHERE booking_id = {id}"
+        ))
+        .await;
+    assert_eq!(state, "sent");
+    let theirs = mails(&fake)
+        .iter()
+        .filter(|m| m.0 == "ada@example.com")
+        .count();
+    assert_eq!(theirs, 4, "{:?}", mails(&fake));
+    let token = t
+        .sql_text(&format!("SELECT token FROM bookings WHERE id = {id}"))
+        .await;
+    let get = from(
+        "203.0.113.9",
+        Method::GET,
+        &format!("/b/m/{token}?booked=1&tz=UTC"),
+        "text/plain",
+        b"",
+    );
+    let page = t.send(get).await.2;
+    assert!(page.contains("emailing you these links."), "{page}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staff_are_told_on_the_spot_which_booking_email_will_not_go() {
+    let (t, _, kind) = ready().await;
+    let admin = t.person("admin");
+    let told = async |path: &str, form: &str| {
+        let (status, to) = t.page_post(path, "admin", form).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
+        t.get(&to, Some(&admin)).await.2
+    };
+    let book = |at: &str, email: &str| {
+        booking_form(kind, KIM, day(4), at, "Bo") + &format!("&email={email}&email_customer=on")
+    };
+    let last = async || t.sql_i64("SELECT max(id) FROM bookings").await;
+
+    let page = told("/calendar/new", &book("09:00", "fine%40example.com")).await;
+    assert!(
+        page.contains("Saved.") && !page.contains("not sent") && !page.contains("wasn't"),
+        "{page}"
+    );
+
+    t.run(|c| {
+        inbox::opt_out(c, "email", "bo@example.com", "provider", T0, T0).unwrap();
+    })
+    .await;
+    let page = told("/calendar/new", &book("10:00", "bo%40example.com")).await;
+    assert!(
+        page.contains("The confirmation to the customer was not sent: unsubscribed from email."),
+        "{page}"
+    );
+    let id = last().await;
+    let page = told(
+        &format!("/calendar/bookings/{id}/cancel"),
+        "revision=1&email_customer=on",
+    )
+    .await;
+    assert!(
+        page.contains(
+            "The cancellation email to the customer was not sent: unsubscribed from email."
+        ),
+        "{page}"
+    );
+
+    // A contact with no address, and the box ticked.
+    let form = booking_form(kind, KIM, day(4), "11:00", "No Mail") + "&email_customer=on";
+    let page = told("/calendar/new", &form).await;
+    assert!(
+        page.contains("The customer wasn&#39;t emailed: this contact has no email address.")
+            || page.contains("The customer wasn't emailed: this contact has no email address."),
+        "{page}"
+    );
+
+    // The day's limit, which the sender has not met yet.
+    t.sql(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('email_daily_limit', '1');
+         INSERT INTO messages (channel, direction, to_addr, body, state, created_at, sent_at)
+           VALUES ('email', 'out', 'x@example.com', '', 'discarded', 1, 9999999999999)",
+    )
+    .await;
+    let page = told("/calendar/new", &book("12:00", "cy%40example.com")).await;
+    assert!(
+        page.contains("The confirmation to the customer was not sent: today"),
+        "{page}"
+    );
+    assert!(
+        page.contains("The email to Kim Roe was not sent: today"),
+        "{page}"
+    );
+
+    t.sql("UPDATE connections SET state = 'removed', secret_sealed = NULL")
+        .await;
+    let form = booking_form(kind, KIM, day(4), "13:00", "Di") + "&email=di%40example.com";
+    let page = told("/calendar/new", &(form + "&email_customer=on")).await;
+    assert!(
+        page.contains("No email was sent: email isn") && page.contains("connected."),
+        "{page}"
+    );
+    // Unticked, nothing was expected to go.
+    let form = booking_form(kind, KIM, day(4), "14:00", "Ed") + "&email=ed%40example.com";
+    let page = told("/calendar/new", &form).await;
+    assert!(!page.contains("No email was sent"), "{page}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stranger_is_told_when_no_email_can_go_and_never_who_opted_out() {
+    let (t, _, kind) = ready().await;
+    let start = NOON + 3 * DAY_MS;
+    let id = t.public_booking(kind, "zed@example.com", start, NOON).await;
+    t.run(|c| {
+        inbox::opt_out(c, "email", "zed@example.com", "provider", NOON, NOON).unwrap();
+    })
+    .await;
+    let emailing = async |at: i64| {
+        t.run(move |c| booking_mail::emailing(c, id, at).unwrap())
+            .await
+    };
+    assert!(emailing(NOON).await);
+    t.deliver(NOON).await;
+    assert_eq!(t.sql_text(CUSTOMER).await, "booked failed");
+    assert!(emailing(NOON).await, "an opt-out is nobody else's to learn");
+
+    t.sql(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('email_daily_limit', '1');
+           INSERT INTO messages (channel, direction, to_addr, body, state, created_at, sent_at)
+             VALUES ('email', 'out', 'x@example.com', '', 'discarded', 1, 9999999999999)",
+    )
+    .await;
+    assert!(!emailing(NOON).await);
+    let token = t
+        .sql_text(&format!("SELECT token FROM bookings WHERE id = {id}"))
+        .await;
+    t.call_off(id, true, &calendar::visitor_actor(kind), NOON + 1)
+        .await;
+    let get = from(
+        "203.0.113.9",
+        Method::GET,
+        &format!("/b/m/{token}?done=cancelled&tz=UTC"),
+        "text/plain",
+        b"",
+    );
+    let page = t.send(get).await.2;
+    assert!(page.contains("email you about this change"), "{page}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_visitors_booking_emails_stop_at_three_a_day_to_one_address_and_the_page_says_so() {
+    let (t, fake, kind) = ready().await;
+    let visitor = calendar::visitor_actor(kind);
+    // The same steps for an address that takes email and one that opted out: the page reads the
+    // same for both.
+    for (n, address, out) in [(0, "una@example.com", false), (1, "vic@example.com", true)] {
+        let base = NOON + n * HOUR_MS;
+        let start = NOON + (3 + n) * DAY_MS;
+        if out {
+            t.run(move |c| {
+                inbox::opt_out(c, "email", address, "provider", base, base).unwrap();
+            })
+            .await;
+        }
+        let id = t.public_booking(kind, address, start, base).await;
+        t.deliver(base).await;
+        for i in 1..=2 {
+            t.move_to(id, None, start + i * HOUR_MS, &visitor, base + i)
+                .await;
+            t.deliver(base + i).await;
+        }
+        let token = t
+            .sql_text(&format!("SELECT token FROM bookings WHERE id = {id}"))
+            .await;
+        let page = async |done: &str| {
+            let get = from(
+                "203.0.113.9",
+                Method::GET,
+                &format!("/b/m/{token}?done={done}&tz=UTC"),
+                "text/plain",
+                b"",
+            );
+            t.send(get).await.2
+        };
+        let third = page("moved").await;
+        assert!(!third.contains("three booking emails"), "{third}");
+        t.call_off(id, true, &visitor, base + 9).await;
+        let fourth = page("cancelled").await;
+        assert!(
+            fourth.contains(
+                "We didn't email you about this change: we send one address at most three booking emails a day."
+            ),
+            "{fourth}"
+        );
+        t.deliver(base + 9).await;
+        let codes = t
+            .sql_text(&format!(
+                "SELECT group_concat(booking_mail || ' ' || coalesce(error_code, state), '; ')
+                 FROM (SELECT * FROM messages WHERE booking_id = {id} ORDER BY id)"
+            ))
+            .await;
+        let expected = if out {
+            "booked opted_out; moved opted_out; moved opted_out; cancelled opted_out"
+        } else {
+            "booked sent; moved sent; moved sent; cancelled contact_limit"
+        };
+        assert_eq!(codes, expected);
+        let after = page("cancelled").await;
+        assert!(
+            after.contains("at most three booking emails a day.")
+                && !after.contains("nsubscribed")
+                && !after.contains("available right now"),
+            "an opt-out is nobody else's to learn: {after}"
+        );
+    }
+    assert_eq!(
+        mails(&fake)
+            .iter()
+            .filter(|m| m.0 == "una@example.com")
+            .count(),
+        3
+    );
+}

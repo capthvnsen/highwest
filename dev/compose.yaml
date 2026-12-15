@@ -1,0 +1,24 @@
+# Local run with the test-only sign-in stand-in. Use dev/smoke.sh, which builds
+# both images with no network first. Open http://localhost:48480 (HW_DEV_PORT to change it).
+name: highwest-dev
+services:
+  highwest:
+    image: highwest-dev-app
+    environment:
+      HW_PUBLIC_URL: http://localhost:${HW_DEV_PORT:-48480}
+      HW_ISSUER: http://localhost:${HW_DEV_PORT:-48480}
+      HW_INSTALL_ID: dev-install
+      HW_IDENTITY_URL: http://dev-signer:8081/.well-known/tent-identity
+      HW_PUBLIC_API: "1"
+    volumes:
+      - data:/data
+  dev-signer:
+    image: highwest-dev-signer
+    environment:
+      SIGNER_ISSUER: http://localhost:${HW_DEV_PORT:-48480}
+      SIGNER_AUDIENCE: dev-install
+      SIGNER_UPSTREAM: http://highwest:8080
+    ports:
+      - 127.0.0.1:${HW_DEV_PORT:-48480}:8081
+volumes:
+  data: {}

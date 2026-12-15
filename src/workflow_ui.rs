@@ -1,0 +1,5549 @@
+//! Server-rendered workflow screens: list, canvas editor, publish difference and run history.
+
+use crate::auth::Person;
+use crate::db::{self, StaffRow, Stage};
+use crate::inbox::Class;
+use crate::trial::{self, End};
+use crate::web::{
+    ALERT, SEARCH, actor_label, actor_of, actor_words, bare, clean, contact_choice_title,
+    contact_choices, due_label, format_money, icon, need_member, not_found, oops, shell, theme_of,
+    url_encode,
+};
+use crate::workflow_edit::{self as edit, duration_parts};
+use crate::{AppState, assets, canvas, engine, flowhook, now_ms, send, time, webstep};
+use axum::extract::{Extension, Form, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use maud::{Markup, html};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+type S = State<Arc<AppState>>;
+/// A step in the picker: its kind, its name and what must be connected first.
+type Pick = (&'static str, &'static str, Option<&'static str>);
+
+fn obj(v: &Value) -> Map<String, Value> {
+    v.as_object().cloned().unwrap_or_default()
+}
+
+fn txt(v: &Value, key: &str) -> String {
+    v[key].as_str().unwrap_or("").to_owned()
+}
+
+/// The steps in the order they read: top to bottom, every step after all the lines into it,
+/// with its indent and the way that led to it. In a tree that is each branch in turn. A step
+/// two lines join comes back out a level and names no way.
+fn ordered_nodes(def: &Value) -> Vec<(String, usize, &'static str)> {
+    let nodes = obj(&def["nodes"]);
+    let lines = |id: &str| -> Vec<(&'static str, &str)> {
+        let n = &nodes[id];
+        edit::outputs(n)
+            .iter()
+            .filter_map(|key| n[*key].as_str().map(|to| (*key, to)))
+            .filter(|(_, to)| nodes.contains_key(*to))
+            .collect()
+    };
+    let start = def["start"].as_str().filter(|s| nodes.contains_key(*s));
+    // Every step the first one reaches, depth first, and how many lines from them lead to each.
+    let (mut reached, mut seen) = (Vec::new(), HashSet::new());
+    let mut todo: Vec<&str> = start.into_iter().collect();
+    let mut into: HashMap<&str, usize> = HashMap::new();
+    while let Some(id) = todo.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        reached.push(id);
+        for (_, to) in lines(id).into_iter().rev() {
+            *into.entry(to).or_default() += 1;
+            todo.push(to);
+        }
+    }
+    let joins: HashSet<&str> = into
+        .iter()
+        .filter(|(_, n)| **n > 1)
+        .map(|(id, _)| *id)
+        .collect();
+    let mut at: HashMap<&str, (usize, &'static str)> = HashMap::new();
+    let mut out = Vec::new();
+    seen.clear();
+    let mut todo: Vec<&str> = start.into_iter().collect();
+    let mut stuck = reached.iter();
+    // Only a hand-written loop leaves steps whose lines in never all come.
+    while let Some(id) = todo
+        .pop()
+        .or_else(|| stuck.find(|id| !seen.contains(*id)).copied())
+    {
+        if !seen.insert(id) {
+            continue;
+        }
+        let (mut depth, mut way) = at.get(id).copied().unwrap_or((0, ""));
+        if joins.contains(id) {
+            (depth, way) = (depth.saturating_sub(1), "");
+        }
+        out.push((id.to_owned(), depth, way));
+        for (key, to) in lines(id).into_iter().rev() {
+            let under = depth + usize::from(key != "next");
+            let way = if key == "next" {
+                ""
+            } else {
+                line_label(&nodes[id], key)
+            };
+            let mark = at.entry(to).or_insert((under, way));
+            if under < mark.0 {
+                *mark = (under, way);
+            }
+            let left = into.entry(to).or_default();
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                todo.push(to);
+            }
+        }
+    }
+    let mut rest: Vec<&String> = nodes
+        .keys()
+        .filter(|id| !seen.contains(id.as_str()))
+        .collect();
+    rest.sort();
+    out.extend(rest.into_iter().map(|id| (id.clone(), 0, "")));
+    out
+}
+
+fn step_label(kind: &str) -> &'static str {
+    match kind {
+        "wait" => "Wait",
+        "send_email" => "Send email",
+        "send_text" => "Send text",
+        "notify" => "Notify someone",
+        "add_tag" => "Add a tag",
+        "remove_tag" => "Remove a tag",
+        "add_task" => "Add a task",
+        "add_note" => "Add a note",
+        "move_deal" => "Move deal",
+        "assign_owner" => "Assign owner",
+        "create_deal" => "Create deal",
+        "if" => "If",
+        "stop" => "Stop",
+        "web_request" => "Web request",
+        "ai_reply" => "AI reply",
+        _ => "Unknown step",
+    }
+}
+
+fn change_actor_label(actor: &str, staff: &[StaffRow]) -> String {
+    actor_words(actor, staff)
+}
+
+/// Who else last changed the draft; empty after your own change.
+fn changed_by(view: &Value, me: &Person, staff: &[StaffRow]) -> String {
+    match view["draftChangedBy"].as_str().unwrap_or("") {
+        actor if actor.strip_prefix("person:") == Some(me.email.as_str()) => String::new(),
+        actor => change_actor_label(actor, staff),
+    }
+}
+
+fn position_map(ordered: &[(String, usize, &'static str)]) -> HashMap<String, usize> {
+    ordered
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _, _))| (id.clone(), i + 1))
+        .collect()
+}
+
+fn stage_name(stages: &[Stage], id: i64) -> String {
+    stages
+        .iter()
+        .find(|stage| stage.id == id)
+        .map_or("that stage".to_owned(), |stage| stage.name.clone())
+}
+
+fn plural(value: i64, unit: &str) -> String {
+    if value == 1 {
+        format!("{value} {unit}")
+    } else {
+        format!("{value} {unit}s")
+    }
+}
+
+fn condition_words(cond: &Value, stages: &[Stage]) -> String {
+    let value = &cond["value"];
+    match (
+        cond["field"].as_str().unwrap_or(""),
+        cond["op"].as_str().unwrap_or(""),
+    ) {
+        ("tag", "has") => format!("tag {} is there", value.as_str().unwrap_or("")),
+        ("tag", "lacks") => format!("tag {} is not there", value.as_str().unwrap_or("")),
+        ("email", "set") => "email is set".into(),
+        ("email", "unset") => "email is not set".into(),
+        ("phone", "set") => "phone is set".into(),
+        ("phone", "unset") => "phone is not set".into(),
+        ("owner", "is") => format!("owner is {}", value.as_str().unwrap_or("")),
+        ("deal_stage", "is") => format!(
+            "deal stage is {}",
+            stage_name(stages, value.as_i64().unwrap_or(0))
+        ),
+        ("text_consent", "yes") => "text consent is yes".into(),
+        ("text_consent", "no") => "text consent is no".into(),
+        ("value", "set") => format!("{} is set", txt(cond, "name")),
+        ("value", op @ ("is" | "contains")) => {
+            format!(
+                "{} {op} {}",
+                txt(cond, "name"),
+                value.as_str().unwrap_or("")
+            )
+        }
+        _ => "a condition is true".into(),
+    }
+}
+
+/// What a wait is waiting for, as it follows "Wait for".
+fn awaited_words(e: &Value, parts: &Parts) -> String {
+    let named = |rows: &[(String, String)], id: &Value| {
+        let id = edit::shown_id(id);
+        rows.iter()
+            .find(|(row, _)| *row == id)
+            .map(|(_, name)| name.clone())
+    };
+    match e["type"].as_str().unwrap_or("") {
+        "tag_added" => match txt(e, "tag") {
+            tag if tag.is_empty() => "a tag".into(),
+            tag => format!("tag {tag}"),
+        },
+        "deal_moved" => match e["stageId"].as_i64() {
+            Some(id) => format!("a deal moved to {}", stage_name(&parts.stages, id)),
+            None => "a moved deal".into(),
+        },
+        "form_submitted" if e["formId"].is_null() => "any form".into(),
+        "form_submitted" => named(&parts.forms, &e["formId"])
+            .map_or("a form that is gone".into(), |name| format!("form {name}")),
+        "booking_made" if e["typeId"].is_null() => "any booking".into(),
+        "booking_made" => named(&parts.bookings, &e["typeId"])
+            .map_or("a booking of a type that is gone".into(), |name| {
+                format!("a booking: {name}")
+            }),
+        _ => "something".into(),
+    }
+}
+
+fn step_sentence(n: &Value, parts: &Parts) -> String {
+    let stages = &parts.stages;
+    match n["type"].as_str().unwrap_or("") {
+        "wait" => {
+            if !n["before"].is_null() {
+                let (value, unit) = duration_parts(&n["before"]);
+                format!("Wait until {} before the booking", plural(value, unit))
+            } else if n["until"] == "" {
+                "Wait until a time".into()
+            } else if let Some(time) = n["until"].as_str() {
+                let read = time.parse::<jiff::civil::Time>();
+                let read = read.map(|t| t.strftime(crate::time::CLOCK).to_string());
+                format!("Wait until {}", read.as_deref().unwrap_or(time))
+            } else if !n["reply"].is_null() {
+                let (value, unit) = duration_parts(&n["reply"]);
+                format!("Wait until they reply, at most {}", plural(value, unit))
+            } else if !n["event"].is_null() {
+                let (value, unit) = duration_parts(&n["limit"]);
+                format!(
+                    "Wait for {}, at most {}",
+                    awaited_words(&n["event"], parts),
+                    plural(value, unit)
+                )
+            } else {
+                let (value, unit) = duration_parts(&n["for"]);
+                format!("Wait {}", plural(value, unit))
+            }
+        }
+        "if" => {
+            let conds = n["when"]["all"]
+                .as_array()
+                .or_else(|| n["when"]["any"].as_array());
+            match conds.and_then(|rows| rows.first()) {
+                Some(cond) => {
+                    let more = conds.map_or(0, |rows| rows.len().saturating_sub(1));
+                    if more == 0 {
+                        format!("If {}", condition_words(cond, stages))
+                    } else {
+                        format!("If {} and {} more", condition_words(cond, stages), more)
+                    }
+                }
+                None => "If".into(),
+            }
+        }
+        "add_tag" => format!("Add a tag{}", suffix_text(txt(n, "tag"))),
+        "remove_tag" => format!("Remove a tag{}", suffix_text(txt(n, "tag"))),
+        "add_task" => format!("Add a task{}", suffix_text(txt(n, "title"))),
+        "send_email" => format!("Send email{}", suffix_text(txt(n, "subject"))),
+        "send_text" => format!("Send text{}", suffix_text(first_words(&txt(n, "body")))),
+        "add_note" => format!("Add a note{}", suffix_text(first_words(&txt(n, "body")))),
+        "move_deal" => format!(
+            "Move deal to {}",
+            stage_name(stages, n["stageId"].as_i64().unwrap_or(0))
+        ),
+        "assign_owner" => match txt(n, "owner") {
+            owner if owner.is_empty() => "Assign owner".into(),
+            owner => format!("Assign owner: {}", owner_name(&owner, parts)),
+        },
+        "create_deal" => format!("Create deal{}", suffix_text(txt(n, "title"))),
+        "web_request" => match webstep::host(n) {
+            Some(host) => format!("Web request: {} {host}", txt(n, "method")),
+            None => "Web request".into(),
+        },
+        "ai_reply" => format!("AI reply{}", suffix_text(txt(n, "goal"))),
+        kind => step_label(kind).into(),
+    }
+}
+
+fn owner_name(email: &str, parts: &Parts) -> String {
+    parts
+        .staff
+        .iter()
+        .find(|p| p.email == email && !p.name.is_empty())
+        .map_or_else(|| email.to_owned(), |p| p.name.clone())
+}
+
+/// The start of a long text, on one line.
+fn first_words(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(60) {
+        Some((end, _)) => format!("{}\u{2026}", &line[..end]),
+        None => line,
+    }
+}
+
+/// What an added message says: its subject and first lines.
+fn message_words(n: &Value) -> String {
+    let body = n["body"].as_str().unwrap_or("").trim();
+    let mut lines = body.lines().filter(|l| !l.trim().is_empty());
+    let mut said: Vec<String> = lines.by_ref().take(3).map(str::to_owned).collect();
+    let mut cut = lines.next().is_some();
+    let mut words = said.join("\n");
+    if let Some((end, _)) = words.char_indices().nth(300) {
+        words.truncate(end);
+        cut = true;
+    }
+    if cut {
+        words.push('\u{2026}');
+    }
+    said.clear();
+    if n["type"] == "send_email" {
+        said.push(format!("Subject: {}", txt(n, "subject")));
+    }
+    said.push(words);
+    said.join("\n")
+}
+
+fn suffix_text(text: String) -> String {
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!(": {text}")
+    }
+}
+
+pub(crate) fn sentence_case(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn problems(view: &Value) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for p in view["problems"].as_array().into_iter().flatten() {
+        let node = txt(p, "node");
+        let message = txt(p, "message");
+        out.entry(node).or_default().push(message);
+    }
+    out
+}
+
+/// A problem's words, linked to where it is fixed for the person who can fix it.
+fn problem_words(message: &str, admin: bool) -> Markup {
+    let to = match message {
+        "Connect email first." | "Connect email or texts first." => Some("/settings/email"),
+        "Connect texts first." => Some("/settings/texts"),
+        "Turn on Cx Agent first." => Some("/settings/cx"),
+        _ => None,
+    };
+    html! {
+        @match to.filter(|_| admin) {
+            Some(to) => a href=(to) { (message) },
+            None => (message),
+        }
+    }
+}
+
+fn problem_markup(map: &HashMap<String, Vec<String>>, node: &str, admin: bool) -> Markup {
+    html! {
+        @for message in map.get(node).into_iter().flatten() {
+            div.step-problem role="alert" { (problem_words(message, admin)) }
+        }
+    }
+}
+
+fn run_filter(id: i64, now: &str) -> Markup {
+    let options = [
+        ("", "All runs"),
+        ("waiting", "Waiting"),
+        ("done", "Finished"),
+        ("stopped", "Stopped"),
+        ("refused", "Not started"),
+        ("trouble", "Needs attention"),
+    ]
+    .map(|(state, words)| {
+        let query = if state.is_empty() { "" } else { "?state=" };
+        (
+            format!("/workflows/{id}/runs{query}{state}"),
+            words,
+            state == now,
+        )
+    });
+    crate::web::pick("Runs", &options)
+}
+
+fn tabs(id: i64, active: &str) -> Markup {
+    html! {
+        nav.tabs aria-label="Workflow" {
+            a href=(format!("/workflows/{id}")) aria-current=[(active == "builder").then_some("page")] { "Editor" }
+            a href=(format!("/workflows/{id}/runs")) aria-current=[(active == "runs").then_some("page")] { "Runs" }
+        }
+    }
+}
+
+fn workflow_name(contact: &Value) -> String {
+    let name = format!(
+        "{} {}",
+        txt(contact, "contactFirstName"),
+        txt(contact, "contactLastName")
+    )
+    .trim()
+    .to_owned();
+    if !name.is_empty() {
+        return name;
+    }
+    for key in ["contactEmail", "contactPhone"] {
+        let value = txt(contact, key);
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    "Unnamed contact".to_owned()
+}
+
+fn state_word(state: &str) -> &'static str {
+    match state {
+        "running" => "Running",
+        "waiting" => "Waiting",
+        "done" => "Finished",
+        "stopped" => "Stopped",
+        "failed" => "Needs attention",
+        "refused" => "Not started",
+        "skipped" => "Skipped",
+        _ => "Not started",
+    }
+}
+
+fn cause_label(cause: &str) -> &'static str {
+    match cause {
+        "agent" => "an agent",
+        "form" => "a form",
+        "inbound" => "an inbound message",
+        _ => "the app",
+    }
+}
+
+fn start_text(run: &Value, staff: &[StaffRow]) -> String {
+    let actor = txt(run, "eventActor");
+    // Its own post, or the contact its post made.
+    if actor.starts_with("hook:") {
+        return "Started by a webhook".into();
+    }
+    // Who started it is the start's own cause: a later event can make the run's stricter.
+    let cause = txt(run, "eventCause");
+    if cause == "agent" && actor.starts_with("agent:") {
+        return format!("Started by {}", actor_words(&actor, staff));
+    }
+    if cause == "form" && actor.starts_with("booking:") {
+        return "Started by an online booking".into();
+    }
+    if cause != "person" {
+        return format!("Started by {}", cause_label(&cause));
+    }
+    if txt(run, "eventType") == "started_by_hand" {
+        return "Started by hand".into();
+    }
+    let actor = txt(run, "eventActor");
+    let person = if actor.starts_with("person:") {
+        actor_label(&actor, staff)
+    } else {
+        "a person".into()
+    };
+    match txt(run, "eventType").as_str() {
+        "deal_moved" => format!("Started when {person} moved a deal"),
+        "tag_added" => format!("Started when {person} added a tag"),
+        "contact_added" => format!("Started when {person} added a contact"),
+        "form_submitted" => format!("Started when {person} sent a form"),
+        "booking_made" => format!("Started when {person} made a booking"),
+        "booking_moved" => format!("Started when {person} rescheduled a booking"),
+        "booking_cancelled" => format!("Started when {person} cancelled a booking"),
+        _ => "Started by a person".into(),
+    }
+}
+
+fn new_workflow() -> Markup {
+    html! {
+        form method="post" action="/workflows" {
+            button.btn.btn-primary type="submit" { (icon("M12 5v14M5 12h14")) "New workflow" }
+        }
+    }
+}
+
+pub async fn workflows_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+) -> Response {
+    let (rows_value, time_zone, drafts, staff) = match s
+        .db
+        .call(|c| {
+            Ok((
+                engine::list(c)?,
+                db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into()),
+                engine::agent_drafts(c)?,
+                db::names_list(c)?,
+            ))
+        })
+        .await
+    {
+        Ok(parts) => parts,
+        Err(_) => return oops(),
+    };
+    let rows = rows_value["workflows"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let can_write = me.role.can_write();
+    let body = html! {
+        main.page {
+            div.page-head {
+                h1.t-page { "Workflows" }
+                @if can_write && !rows.is_empty() { (new_workflow()) }
+            }
+            @if rows.is_empty() {
+                div.state {
+                    h2.t-section { "No workflows yet" }
+                    @if can_write { div.state-actions { (new_workflow()) } }
+                }
+            } @else {
+                div.rows.workflow-rows {
+                    @for row in &rows {
+                        a.row.workflow-row href=(format!("/workflows/{}", row["id"])) {
+                            @let initial = txt(row, "name").chars().find(|c| c.is_alphanumeric()).map_or("W".to_owned(), |c| c.to_uppercase().collect());
+                            span.tile { (initial) }
+                            div.row-main {
+                                span.row-title { span { (txt(row, "name")) } }
+                                span.row-sub {
+                                    (if txt(row, "state") == "on" { "On" } else { "Off" })
+                                    @if let Some(waiting) = row["waitingRuns"].as_i64().filter(|n| *n > 0) { " · Waiting " (waiting) }
+                                    @if let Some((_, _, by)) = drafts.iter().find(|d| row["id"] == d.0) { " · Drafted by " (crate::web::actor_label(by, &staff)) ", not published" }
+                                }
+                            }
+                            div.workflow-row-end {
+                                @if row["troubleRuns"].as_i64().unwrap_or(0) > 0 {
+                                    span.state-chip.state-warn { (row["troubleRuns"]) @if row["troubleRuns"].as_i64() == Some(1) { " needs attention" } @else { " need attention" } }
+                                }
+                                span.t-meta { @if let Some(at) = row["lastRunAt"].as_i64() { "Last run " (time::moment_label(at, &time_zone)) } @else { "Never run" } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    shell(
+        &me,
+        theme_of(&h),
+        "/workflows",
+        "Workflows",
+        &[("Workflows", "/workflows")],
+        body,
+    )
+    .into_response()
+}
+
+pub async fn create_workflow_page(State(s): S, Extension(me): Extension<Person>) -> Response {
+    if let Some(no) = need_member(&me) {
+        return no;
+    }
+    let def = json!({
+        "v": 1,
+        "triggers": [{ "type": "started_by_hand" }],
+        "start": "a",
+        "nodes": { "a": { "type": "stop" } }
+    });
+    let actor = me.email.clone();
+    match s
+        .db
+        .call(move |c| {
+            engine::create(
+                c,
+                "Untitled workflow",
+                &def,
+                &format!("person:{actor}"),
+                now_ms(),
+            )
+        })
+        .await
+    {
+        Ok((id, _)) => Redirect::to(&format!("/workflows/{id}")).into_response(),
+        Err(_) => oops(),
+    }
+}
+
+// ---- The editor: canvas, list and side panel ----------------------------
+
+/// What the forms say the person saw: a save or a change made against anything else is refused.
+fn seal(v: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(v.to_string().as_bytes())
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[derive(Default)]
+struct Parts {
+    view: Value,
+    stages: Vec<Stage>,
+    staff: Vec<StaffRow>,
+    /// (id, name) of every website form.
+    forms: Vec<(String, String)>,
+    /// (id, name) of every booking type.
+    bookings: Vec<(String, String)>,
+    /// People with a run that has not ended.
+    partway: i64,
+    trigger_problems: Vec<Option<&'static str>>,
+    email: bool,
+    text: bool,
+    /// Cx Agent is on with a key.
+    agent: bool,
+    /// The published version starts from a form that was deleted.
+    form_gone: bool,
+    /// What the last test request of each web request step in the draft answered.
+    examples: HashMap<String, webstep::Example>,
+    /// The example of the draft's webhook, and its address for an admin to see.
+    hook: flowhook::Panel,
+    hook_key: Option<String>,
+    origin: String,
+}
+
+impl Parts {
+    fn stage_rows(&self) -> Vec<(String, String)> {
+        self.stages
+            .iter()
+            .map(|s| (s.id.to_string(), s.name.clone()))
+            .collect()
+    }
+}
+
+fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Parts>> {
+    let Some(view) = engine::view(c, id)? else {
+        return Ok(None);
+    };
+    let trigger_problems = view["draft"]["triggers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| engine::trigger_problem(c, t))
+        .collect::<rusqlite::Result<_>>()?;
+    let (email, text) = channels_connected(c)?;
+    let mut examples = HashMap::new();
+    for (node, n) in view["draft"]["nodes"].as_object().into_iter().flatten() {
+        if n["type"] == "web_request" {
+            examples.insert(node.clone(), webstep::example(c, id, node)?);
+        }
+    }
+    let (mut hook, mut hook_key) = Default::default();
+    if flowhook::trigger(&view["draft"]).is_some() {
+        hook = flowhook::panel(c, id)?;
+        hook_key = flowhook::key_of(c, id)?;
+    } else if live_only_hook(&view) {
+        hook_key = flowhook::key_of(c, id)?;
+    }
+    Ok(Some(Parts {
+        examples,
+        hook,
+        hook_key,
+        origin: String::new(),
+        stages: db::stage_list(c)?,
+        staff: db::names_list(c)?,
+        forms: crate::inbox::forms(c)?
+            .into_iter()
+            .map(|f| (f.id.to_string(), f.name))
+            .collect(),
+        trigger_problems,
+        partway: engine::partway(c, id)?,
+        bookings: booking_names(c)?,
+        form_gone: engine::workflows_missing_a_form(c)?
+            .iter()
+            .any(|w| w.0 == id),
+        email,
+        text,
+        agent: crate::cx::ready(c)?,
+        view,
+    }))
+}
+
+fn booking_names(c: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    Ok(crate::calendar::booking_types(c)?
+        .into_iter()
+        .map(|t| (t.id.to_string(), t.fields.name))
+        .collect())
+}
+
+/// Only what step sentences name: stages, people, forms and booking types.
+fn names(c: &rusqlite::Connection) -> rusqlite::Result<Parts> {
+    Ok(Parts {
+        stages: db::stage_list(c)?,
+        staff: db::names_list(c)?,
+        forms: crate::inbox::form_names(c)?,
+        bookings: booking_names(c)?,
+        ..Default::default()
+    })
+}
+
+async fn workflow_parts(s: &AppState, id: i64) -> Option<Parts> {
+    let mut parts = s.db.call(move |c| read_parts(c, id)).await.ok()??;
+    parts.origin = s.origin.clone();
+    Some(parts)
+}
+
+#[derive(Deserialize, Default)]
+pub struct PageQuery {
+    step: Option<String>,
+    trigger: Option<usize>,
+    after: Option<String>,
+    key: Option<String>,
+    panel: Option<String>,
+    remove: Option<String>,
+    #[serde(rename = "move")]
+    moving: Option<String>,
+    zoom: Option<String>,
+    view: Option<String>,
+    rotate: Option<String>,
+    saved: Option<String>,
+    added: Option<String>,
+    published: Option<String>,
+    version: Option<String>,
+    contact: Option<String>,
+    starts: Option<String>,
+    replied: Option<String>,
+    q: Option<String>,
+}
+
+enum Panel {
+    Closed,
+    Step {
+        id: String,
+        removing: bool,
+    },
+    /// Choosing where a step goes: no panel, the canvas and list offer the places.
+    Move {
+        id: String,
+    },
+    Trigger(usize),
+    /// Asking before a webhook's address is replaced.
+    NewAddress(usize),
+    Add {
+        after: String,
+        key: String,
+    },
+    AddTrigger,
+    Settings,
+    Discard,
+    /// Asking before turning off with people partway.
+    Off,
+    Test(Test),
+}
+
+/// What a test was asked to try. It is all in the address: a test saves nothing.
+#[derive(Clone, Default)]
+struct Test {
+    /// The published version rather than the draft.
+    live: bool,
+    /// A contact's id or "sample"; empty while one is being picked.
+    contact: String,
+    /// Which of the triggers it is tried as.
+    starts: usize,
+    /// The waits for a reply tried as answered.
+    replied: BTreeSet<String>,
+    q: String,
+}
+
+impl Test {
+    fn query(&self) -> String {
+        let mut out = "panel=test".to_owned();
+        if self.live {
+            out.push_str("&version=live");
+        }
+        if !self.contact.is_empty() {
+            out.push_str(&format!("&contact={}", url_encode(&self.contact)));
+        }
+        if self.starts > 0 {
+            out.push_str(&format!("&starts={}", self.starts));
+        }
+        if !self.replied.is_empty() {
+            let ids: Vec<&str> = self.replied.iter().map(String::as_str).collect();
+            out.push_str(&format!("&replied={}", url_encode(&ids.join(","))));
+        }
+        if !self.q.is_empty() {
+            out.push_str(&format!("&q={}", url_encode(&self.q)));
+        }
+        out
+    }
+}
+
+impl Panel {
+    fn of(q: &PageQuery) -> Panel {
+        if let Some(id) = &q.step {
+            if q.moving.is_some() {
+                return Panel::Move { id: id.clone() };
+            }
+            Panel::Step {
+                id: id.clone(),
+                removing: q.remove.is_some(),
+            }
+        } else if let Some(n) = q.trigger {
+            match q.rotate {
+                Some(_) => Panel::NewAddress(n),
+                None => Panel::Trigger(n),
+            }
+        } else if let Some(key) = &q.key {
+            Panel::Add {
+                after: q.after.clone().unwrap_or_default(),
+                key: key.clone(),
+            }
+        } else {
+            match q.panel.as_deref() {
+                Some("settings") => Panel::Settings,
+                Some("trigger") => Panel::AddTrigger,
+                Some("discard") => Panel::Discard,
+                Some("off") => Panel::Off,
+                Some("test") => Panel::Test(Test {
+                    live: q.version.as_deref() == Some("live"),
+                    contact: q.contact.clone().unwrap_or_default(),
+                    starts: q
+                        .starts
+                        .as_deref()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(0),
+                    replied: q
+                        .replied
+                        .iter()
+                        .flat_map(|ids| ids.split(','))
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    q: q.q.clone().unwrap_or_default(),
+                }),
+                _ => Panel::Closed,
+            }
+        }
+    }
+
+    fn query(&self) -> String {
+        match self {
+            Panel::Closed => String::new(),
+            Panel::Step { id, removing } => {
+                let remove = if *removing { "&remove=1" } else { "" };
+                format!("step={}{remove}", url_encode(id))
+            }
+            Panel::Move { id } => format!("step={}&move=1", url_encode(id)),
+            Panel::Trigger(n) => format!("trigger={n}"),
+            Panel::NewAddress(n) => format!("trigger={n}&rotate=true"),
+            Panel::Add { after, key } => {
+                format!("after={}&key={}", url_encode(after), url_encode(key))
+            }
+            Panel::AddTrigger => "panel=trigger".into(),
+            Panel::Settings => "panel=settings".into(),
+            Panel::Discard => "panel=discard".into(),
+            Panel::Off => "panel=off".into(),
+            Panel::Test(test) => test.query(),
+        }
+    }
+}
+
+/// How the person is looking at the workflow, carried on every link so it works without scripts.
+#[derive(Clone, Copy)]
+struct At {
+    /// None is 100%; "fit", "50" or "75".
+    zoom: Option<&'static str>,
+    /// None picks by the width of the screen: the list on a phone.
+    view: Option<&'static str>,
+}
+
+impl At {
+    fn of(q: &PageQuery) -> At {
+        At {
+            zoom: ["fit", "50", "75"]
+                .into_iter()
+                .find(|z| q.zoom.as_deref() == Some(z)),
+            view: ["canvas", "list"]
+                .into_iter()
+                .find(|v| q.view.as_deref() == Some(v)),
+        }
+    }
+
+    fn url(&self, path: String, query: &str) -> String {
+        let mut parts = vec![query.to_owned()];
+        parts.extend(self.zoom.map(|z| format!("zoom={z}")));
+        parts.extend(self.view.map(|v| format!("view={v}")));
+        parts.retain(|p| !p.is_empty());
+        if parts.is_empty() {
+            path
+        } else {
+            format!("{path}?{}", parts.join("&"))
+        }
+    }
+
+    fn page(&self, id: i64, panel: &Panel) -> String {
+        self.url(format!("/workflows/{id}"), &panel.query())
+    }
+
+    fn post(&self, id: i64, action: &str) -> String {
+        self.url(format!("/workflows/{id}/{action}"), "")
+    }
+}
+
+fn add_panel(after: &str, key: &str) -> Panel {
+    Panel::Add {
+        after: after.into(),
+        key: key.into(),
+    }
+}
+
+fn step_panel(id: &str) -> Panel {
+    Panel::Step {
+        id: id.into(),
+        removing: false,
+    }
+}
+
+/// The two outputs' names, as drawn on the lines. A single output has none.
+fn line_label(n: &Value, key: &str) -> &'static str {
+    match key {
+        "yes" => "Yes",
+        "no" => "No",
+        "replied" => "They replied",
+        "happened" => engine::HAPPENED,
+        "failed" => "It failed",
+        "next" if n["type"] == "web_request" => "It worked",
+        "next" if n["type"] == "ai_reply" => "Replied",
+        "handoff" => "Handed to you",
+        "next" if edit::outputs(n).len() > 1 => "Time ran out",
+        _ => "",
+    }
+}
+
+fn then_label(n: &Value, key: &str) -> &'static str {
+    match key {
+        "yes" => "If yes",
+        "no" => "If no",
+        "replied" => "If they reply",
+        "happened" => "If it happens",
+        "failed" => "If it fails",
+        "handoff" => "If it hands to you",
+        _ if n["type"] == "web_request" => "If it works",
+        _ if n["type"] == "ai_reply" => "If it replies",
+        _ if edit::outputs(n).len() > 1 => "If time runs out",
+        _ => "Then",
+    }
+}
+
+fn trigger_label(t: &Value) -> &'static str {
+    edit::TRIGGERS
+        .iter()
+        .find(|(kind, _)| t["type"] == *kind)
+        .map_or("Unknown trigger", |(_, label)| label)
+}
+
+fn trigger_line(t: &Value, parts: &Parts) -> String {
+    let (stages, forms) = (&parts.stages, &parts.forms);
+    match t["type"].as_str().unwrap_or("") {
+        "contact_added" => "Any new contact".into(),
+        "started_by_hand" => "One contact at a time".into(),
+        "tag_added" => match txt(t, "tag") {
+            tag if tag.is_empty() => "Name the tag".into(),
+            tag => format!("Tag {tag}"),
+        },
+        "deal_moved" => match t["stageId"].as_i64() {
+            Some(id) => format!("To {}", stage_name(stages, id)),
+            None => "Pick a stage".into(),
+        },
+        "form_submitted" => match edit::shown_id(&t["formId"]) {
+            id if id.is_empty() => "Any form".into(),
+            id => forms
+                .iter()
+                .find(|(f, _)| *f == id)
+                .map_or("A form that is gone".into(), |(_, name)| name.clone()),
+        },
+        "contact_replied" => match edit::shown_channel(&t["channel"]).as_str() {
+            "email" => "By email",
+            "text" => "By text",
+            _ => "By email or text",
+        }
+        .into(),
+        "webhook" => webhook_line(t),
+        "booking_made" | "booking_moved" | "booking_cancelled" => {
+            match edit::shown_id(&t["typeId"]) {
+                id if id.is_empty() => "Any booking type".into(),
+                id => parts
+                    .bookings
+                    .iter()
+                    .find(|(b, _)| *b == id)
+                    .map_or("A booking type that is gone".into(), |(_, name)| {
+                        name.clone()
+                    }),
+            }
+        }
+        _ => "Pick a trigger".into(),
+    }
+}
+
+/// Which fields of a post a webhook reads, so a change to any shows before publishing.
+fn webhook_line(t: &Value) -> String {
+    let mut said: Vec<String> = [("email", "Email"), ("phone", "Phone"), ("name", "Name")]
+        .iter()
+        .filter_map(|(field, label)| Some(format!("{label} {}", t[*field].as_str()?)))
+        .collect();
+    let saved: Vec<String> = webstep::saves(t)
+        .map(|(name, path)| format!("{{{name}}} {path}"))
+        .collect();
+    if !saved.is_empty() {
+        said.push(format!("saves {}", saved.join(" ")));
+    }
+    if said.is_empty() {
+        "Pick the fields".into()
+    } else {
+        said.join(", ")
+    }
+}
+
+fn problem_count(label: &mut String, count: usize) {
+    if count > 0 {
+        let word = if count == 1 { "problem" } else { "problems" };
+        label.push_str(&format!(", {count} {word}"));
+    }
+}
+
+/// Everything the canvas and the list say about a workflow's draft, in flow order.
+struct Flow {
+    ordered: Vec<(String, usize, &'static str)>,
+    positions: HashMap<String, usize>,
+    nodes: Map<String, Value>,
+    triggers: Vec<canvas::Card>,
+    steps: Vec<canvas::Card>,
+}
+
+fn flow(
+    id: i64,
+    parts: &Parts,
+    draft: &Value,
+    problems: &HashMap<String, Vec<String>>,
+    panel: &Panel,
+    at: At,
+) -> Flow {
+    let nodes = obj(&draft["nodes"]);
+    let ordered = ordered_nodes(draft);
+    let positions = position_map(&ordered);
+    let to_step = |to: Option<&str>| {
+        to.filter(|to| !to.is_empty()).map(|to| {
+            positions
+                .get(to)
+                .map_or("a removed step".to_owned(), |n| format!("step {n}"))
+        })
+    };
+    let start = to_step(draft["start"].as_str());
+    let triggers = draft["triggers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(n, t)| {
+            let (name, line) = (trigger_label(t), trigger_line(t, parts));
+            let count = usize::from(parts.trigger_problems.get(n).is_some_and(Option::is_some));
+            let mut label = format!("Trigger, {name}, {line}");
+            if let Some(start) = &start {
+                label.push_str(&format!(", then {start}"));
+            }
+            problem_count(&mut label, count);
+            let own = Panel::Trigger(n);
+            canvas::Card {
+                link: canvas::Link {
+                    href: at.page(id, &own),
+                    label,
+                    selected: matches!(panel, Panel::Trigger(open) if *open == n),
+                },
+                icon: "trigger",
+                name: name.into(),
+                line,
+                problems: count,
+                ..Default::default()
+            }
+        })
+        .collect();
+    let steps = ordered
+        .iter()
+        .enumerate()
+        .map(|(i, (node, _, _))| {
+            let n = &nodes[node];
+            let kind = n["type"].as_str().unwrap_or("");
+            let sentence = step_sentence(n, parts);
+            let count = problems.get(node).map_or(0, Vec::len);
+            let mut label = format!("Step {}, {sentence}", i + 1);
+            for key in edit::outputs(n) {
+                let next = to_step(n[*key].as_str()).unwrap_or_else(|| "the run ends".into());
+                match line_label(n, key) {
+                    "" => label.push_str(&format!(", then {next}")),
+                    way => label.push_str(&format!(", {way}: {next}")),
+                }
+            }
+            problem_count(&mut label, count);
+            canvas::Card {
+                link: canvas::Link {
+                    href: at.page(id, &step_panel(node)),
+                    label,
+                    selected: matches!(panel, Panel::Step { id, .. } | Panel::Move { id } if id == node),
+                },
+                icon: canvas::icon_for(kind),
+                name: format!("{}  {}", i + 1, step_label(kind)),
+                line: sentence,
+                problems: count,
+                ..Default::default()
+            }
+        })
+        .collect();
+    Flow {
+        ordered,
+        positions,
+        nodes,
+        triggers,
+        steps,
+    }
+}
+
+/// Where on the workflow a line is, in words.
+fn place_words(f: &Flow, after: &str, key: &str) -> String {
+    if key == "start" {
+        return "before step 1".into();
+    }
+    let n = f.positions.get(after).copied().unwrap_or(0);
+    match line_label(&f.nodes[after], key) {
+        "" => format!("after step {n}"),
+        way => format!("after step {n}, {way}"),
+    }
+}
+
+/// The lines a step could be moved onto, in flow order: exactly those the move accepts.
+fn places<'a>(
+    draft: &'a Value,
+    f: &'a Flow,
+    id: &'a str,
+) -> impl Iterator<Item = (&'a str, &'static str)> {
+    let one_way = f.nodes.get(id).is_some_and(|n| edit::outputs(n).len() == 1);
+    std::iter::once(("", "start"))
+        .chain(f.ordered.iter().flat_map(|(node, _, _)| {
+            edit::outputs(&f.nodes[node])
+                .iter()
+                .map(move |key| (node.as_str(), *key))
+        }))
+        .filter(move |(after, key)| {
+            one_way && edit::move_step(&mut draft.clone(), id, after, key).is_ok()
+        })
+}
+
+/// A step being moved and the places it can go.
+struct Moving<'a> {
+    id: &'a str,
+    places: Vec<(&'a str, &'static str)>,
+}
+
+impl Moving<'_> {
+    /// What the "Put it here" button for a line sends, if the step can go there.
+    fn value(&self, after: &str, key: &str) -> Option<String> {
+        self.places
+            .contains(&(after, key))
+            .then(|| format!("{key}:{after}"))
+    }
+}
+
+/// The + for one line: where it leads and what it is called.
+fn plus(id: i64, f: &Flow, after: &str, key: &str, panel: &Panel, at: At) -> canvas::Link {
+    let label = if key == "start" && f.ordered.is_empty() {
+        "Add the first step".to_owned()
+    } else {
+        format!("Add a step {}", place_words(f, after, key))
+    };
+    canvas::Link {
+        href: at.page(id, &add_panel(after, key)),
+        label,
+        selected: matches!(panel, Panel::Add { after: a, key: k } if a == after && k == key),
+    }
+}
+
+fn drawing(
+    id: i64,
+    start: Option<&str>,
+    f: &Flow,
+    panel: &Panel,
+    at: At,
+    can_write: bool,
+    moving: Option<&Moving>,
+) -> Markup {
+    let steps: Vec<canvas::Step<'_>> = f
+        .ordered
+        .iter()
+        .map(|(node, _, _)| canvas::Step {
+            id: node,
+            outs: edit::outputs(&f.nodes[node])
+                .iter()
+                .map(|key| {
+                    (
+                        *key,
+                        f.nodes[node][*key].as_str().filter(|to| !to.is_empty()),
+                    )
+                })
+                .collect(),
+        })
+        .collect();
+    let layout = canvas::layout(&steps, start, f.triggers.len());
+    let mark = |after: &str, key: &str| match moving {
+        Some(moving) => moving.value(after, key).map(|value| canvas::Mark::Put {
+            value,
+            label: format!("Put it here, {}", place_words(f, after, key)),
+        }),
+        None => can_write.then(|| canvas::Mark::Add(plus(id, f, after, key, panel, at))),
+    };
+    let wires: Vec<(Option<canvas::Mark>, &'static str)> = layout
+        .lines
+        .iter()
+        .map(|line| match line.from {
+            canvas::From::Trigger => (line.at.and_then(|_| mark("", "start")), ""),
+            canvas::From::Out(i, key) => {
+                let node = &f.ordered[i].0;
+                (mark(node, key), line_label(&f.nodes[node], key))
+            }
+        })
+        .collect();
+    canvas::draw(&canvas::Drawing {
+        layout: &layout,
+        triggers: &f.triggers,
+        steps: &f.steps,
+        wires: &wires,
+        zoom: match at.zoom {
+            Some("fit") => None,
+            Some(z) => z.parse().ok(),
+            None => Some(100),
+        },
+    })
+}
+
+/// The workflow top to bottom, each row opening the same panel. The phone and screen reader view.
+fn list_view(
+    f: &Flow,
+    moving: Option<&Moving>,
+    add: impl Fn(&str, &str) -> Option<canvas::Link>,
+) -> Markup {
+    let row = |card: &canvas::Card, depth: usize, number: String, edge: &str, text: &str| {
+        html! {
+            li class=(format!("flow-row depth-{}", depth.min(4))) {
+                a href=(card.link.href) aria-label=(card.link.label) aria-current=[card.link.selected.then_some("true")] {
+                    span.flow-text {
+                        @if !edge.is_empty() { span.branch { (edge) } " " }
+                        (number) (text)
+                    }
+                    @if card.problems > 0 {
+                        span.state-chip.state-bad { (card.problems) @if card.problems == 1 { " problem" } @else { " problems" } }
+                    }
+                }
+            }
+        }
+    };
+    // What a line offers: a place for the step being moved, or else a new step.
+    let line = |after: &str, key: &str, depth: usize, way: &str| {
+        let class = format!("flow-row depth-{}", depth.min(4));
+        html! {
+            @if let Some(moving) = moving {
+                @if let Some(value) = moving.value(after, key) {
+                    li class=(class) {
+                        button.picker-button type="submit" name="to" value=(value) {
+                            span.picker-title { "Put it here" }
+                            span.picker-note { (place_words(f, after, key)) }
+                        }
+                    }
+                }
+            } @else if let Some(add) = add(after, key) {
+                li class=(class) {
+                    a.add-here href=(add.href) aria-label=(add.label) aria-current=[add.selected.then_some("true")] {
+                        @if !way.is_empty() { span.branch { (way) } }
+                        "+ Add a step"
+                    }
+                }
+            }
+        }
+    };
+    let mut led_to = HashSet::new();
+    let joined: HashSet<&str> = f
+        .nodes
+        .values()
+        .flat_map(|n| edit::outputs(n).iter().filter_map(|key| n[*key].as_str()))
+        .filter(|to| f.nodes.contains_key(*to) && !led_to.insert(*to))
+        .collect();
+    // What one way out of a step shows: where it goes if the order cannot, and its +.
+    let out = |node: &str, key: &str, depth: usize| {
+        let way = line_label(&f.nodes[node], key);
+        html! {
+            // A line into a step others lead to too says so.
+            @if let Some(to) = f.nodes[node][key].as_str().filter(|to| joined.contains(to)) {
+                li class=(format!("flow-row depth-{}", depth.min(4))) {
+                    p.t-meta {
+                        @if !way.is_empty() { (way) ": " }
+                        "goes to step " (f.positions.get(to).copied().unwrap_or(0))
+                    }
+                }
+            }
+            (line(node, key, depth, way))
+        }
+    };
+    // Each way out sits just above the steps it leads to. One whose steps come later waits for
+    // them; one that leads nowhere new waits until the path above it has ended.
+    let mut held: Vec<(usize, Option<&str>, &str, &str)> = Vec::new();
+    let mut steps = Vec::new();
+    for (i, ((node, depth, edge), card)) in f.ordered.iter().zip(&f.steps).enumerate() {
+        let mut due = Vec::new();
+        held.retain(|&(d, to, from, key)| {
+            let now = to.map_or(*depth <= d, |to| to == node);
+            if now {
+                due.push((from, key, d));
+            }
+            !now
+        });
+        steps.extend(
+            due.into_iter()
+                .rev()
+                .map(|(from, key, d)| out(from, key, d)),
+        );
+        steps.push(row(card, *depth, format!("{}. ", i + 1), edge, &card.line));
+        let n = &f.nodes[node];
+        let follows = f.ordered.get(i + 1).map(|(id, _, _)| id.as_str());
+        let keys = edit::outputs(n);
+        let (mut here, mut into_next) = (Vec::new(), Vec::new());
+        for key in keys {
+            let to = n[*key].as_str().filter(|to| f.nodes.contains_key(*to));
+            let own = to.filter(|to| !joined.contains(to));
+            if to.is_some() && to == follows {
+                into_next.push(out(node, key, *depth));
+            } else if own.is_none()
+                && (into_next.is_empty() || (keys.contains(&"next") && *key != "next"))
+            {
+                here.push(out(node, key, *depth));
+            } else {
+                held.push((*depth, own, node.as_str(), *key));
+            }
+        }
+        steps.append(&mut here);
+        steps.append(&mut into_next);
+    }
+    steps.extend(
+        held.into_iter()
+            .rev()
+            .map(|(d, _, from, key)| out(from, key, d)),
+    );
+    html! {
+        ol.flow-list aria-label="Steps" {
+            @for card in &f.triggers {
+                (row(card, 0, String::new(), "When", &format!("{}: {}", card.name, card.line)))
+            }
+            @if !f.ordered.is_empty() { (line("", "start", 0, "")) }
+            @for item in &steps { (item) }
+        }
+    }
+}
+
+fn view_tools(page: impl Fn(At) -> String, at: At, add_trigger: Option<String>) -> Markup {
+    let zoom = |z: Option<&'static str>| page(At { zoom: z, ..at });
+    let (out, in_) = match at.zoom {
+        None => (Some("75"), None),
+        Some("75") => (Some("50"), None),
+        Some("50") => (Some("50"), Some("75")),
+        _ => (Some("50"), None),
+    };
+    let view = |v: &'static str| {
+        page(At {
+            view: Some(v),
+            ..at
+        })
+    };
+    html! {
+        nav.flow-tools aria-label="View" {
+            @if let Some(add) = add_trigger {
+                a.btn href=(add) { "Add trigger" }
+            }
+            div.zoom {
+                a.btn href=(zoom(out)) data-zoom="out" aria-label="Zoom out" { "\u{2212}" }
+                a.btn href=(zoom(in_)) data-zoom="in" aria-label="Zoom in" { "+" }
+                a.btn href=(zoom(Some("fit"))) data-zoom="fit" { "Fit" }
+            }
+            div.views {
+                a.btn.to-canvas href=(view("canvas")) aria-current=[(at.view == Some("canvas")).then_some("true")] { "Canvas" }
+                a.btn.to-list href=(view("list")) aria-current=[(at.view == Some("list")).then_some("true")] { "List" }
+            }
+        }
+    }
+}
+
+/// A list of choices. A stored value that is not among them stays chosen, never swapped.
+fn choices(rows: &[(String, String)], shown: &str, none: &str, gone: &str) -> Markup {
+    html! {
+        option value="" selected[shown.is_empty()] { (none) }
+        @if !shown.is_empty() && !rows.iter().any(|(value, _)| value == shown) {
+            option value=(shown) selected { (gone) }
+        }
+        @for (value, label) in rows {
+            option value=(value) selected[value == shown] { (label) }
+        }
+    }
+}
+
+/// A select with no empty choice of its own.
+fn options(rows: &[(&str, &str)], shown: &str) -> Markup {
+    html! {
+        @if !rows.iter().any(|(value, _)| *value == shown) {
+            option value=(shown) selected { "Choose" }
+        }
+        @for (value, label) in rows {
+            option value=(value) selected[*value == shown] { (label) }
+        }
+    }
+}
+
+/// A large box. The parser drops one newline after the tag, so one is written for it.
+fn area_field(name: &str, label: &str, value: &str, can_write: bool) -> Markup {
+    html! {
+        label.field { span.field-label { (label) }
+            textarea.textarea rows="6" name=(name) maxlength="10000" disabled[!can_write] { "\n" (edit::area(value)) }
+        }
+    }
+}
+
+fn line_field(name: &str, label: &str, value: &Value, max: usize, can_write: bool) -> Markup {
+    html! {
+        label.field { span.field-label { (label) }
+            input.input type="text" name=(name) value=(edit::shown_text(value)) maxlength=(max) disabled[!can_write];
+        }
+    }
+}
+
+fn condition_row(
+    c: usize,
+    cond: Option<&Value>,
+    parts: &Parts,
+    values: &[&str],
+    can_write: bool,
+) -> Markup {
+    let shown = edit::shown_condition(cond);
+    let name = |part: &str| format!("cond.{c}.{part}");
+    let saved = !values.is_empty() || shown.field == "value";
+    let fields: Vec<(&str, &str)> = edit::CONDITION_FIELDS
+        .into_iter()
+        .filter(|(field, _)| *field != "value" || saved)
+        .collect();
+    let names: Vec<(String, String)> = values
+        .iter()
+        .map(|v| ((*v).to_owned(), (*v).to_owned()))
+        .collect();
+    html! {
+        div.condition-row data-condition-field=(shown.field) {
+            // Redrawn when saved values are offered: the script knows only the other fields.
+            select.select name=(name("field")) disabled[!can_write] aria-label="Condition field" data-condition-field-select="" data-reload=[saved.then_some("")] {
+                (options(&fields, &shown.field))
+            }
+            @if shown.field == "value" {
+                select.select name=(name("name")) disabled[!can_write] aria-label="Which saved value" {
+                    (choices(&names, &shown.name, "Choose a value", "A value that isn't set here"))
+                }
+            }
+            select.select name=(name("op")) disabled[!can_write] aria-label="Condition" data-condition-op="" {
+                (options(edit::operations(&shown.field), &shown.op))
+            }
+            span.condition-value data-condition-text hidden[!matches!(shown.field.as_str(), "tag" | "owner" | "value")] {
+                input.input type="text" name=(name("valueText")) value=(shown.text) maxlength="200" placeholder="Value" disabled[!can_write] aria-label="Condition value";
+            }
+            span.condition-value data-condition-stage hidden[shown.field != "deal_stage"] {
+                select.select name=(name("valueStage")) disabled[!can_write] aria-label="Stage" {
+                    (choices(&parts.stage_rows(), &shown.stage, "Choose a stage", "A stage that is gone"))
+                }
+            }
+            @if can_write {
+                button.icon-button.condition-remove type="submit" name="cond" value=(format!("remove:{c}")) aria-label="Remove this condition" { "×" }
+            }
+        }
+    }
+}
+
+/// The saved values set on every way to a step of the draft.
+fn values_here<'a>(draft: &'a Value, node: &str) -> Vec<&'a str> {
+    let (Some(nodes), Some(start)) = (draft["nodes"].as_object(), draft["start"].as_str()) else {
+        return Vec::new();
+    };
+    let mut here: Vec<&str> = webstep::available(draft, nodes, start)
+        .remove(node)
+        .into_iter()
+        .flatten()
+        .collect();
+    here.sort_unstable();
+    here
+}
+
+fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup {
+    let kind = n["type"].as_str().unwrap_or("");
+    let values = values_here(&parts.view["draft"], node);
+    let named: Vec<String> = values.iter().map(|v| format!("{{{v}}}")).collect();
+    html! {
+        @if kind == "add_tag" || kind == "remove_tag" {
+            (line_field("tag", "Tag", &n["tag"], 100, can_write))
+        }
+        @if kind == "send_email" {
+            (line_field("subject", "Subject", &n["subject"], 200, can_write))
+        }
+        @if kind == "send_email" || kind == "send_text" {
+            (area_field("body", "Message", n["body"].as_str().unwrap_or(""), can_write))
+        }
+        @if kind == "add_task" {
+            (line_field("title", "Task", &n["title"], 200, can_write))
+            label.field { span.field-label { "Due in days (today if empty)" }
+                input.input type="number" min="0" max="365" name="dueInDays" value=(edit::shown_number(&n["dueInDays"])) disabled[!can_write];
+            }
+        }
+        @if kind == "add_note" {
+            (area_field("body", "Note", n["body"].as_str().unwrap_or(""), can_write))
+        }
+        @if kind == "move_deal" {
+            label.field { span.field-label { "Stage" }
+                select.select name="stageId" disabled[!can_write] {
+                    (choices(&parts.stage_rows(), &edit::shown_id(&n["stageId"]), "Choose a stage", "A stage that is gone"))
+                }
+            }
+        }
+        @if kind == "create_deal" {
+            (line_field("title", "Deal title", &n["title"], 200, can_write))
+            @let currency = edit::shown_currency(n);
+            label.field { span.field-label { "Value (optional)" }
+                input.input type="text" inputmode="decimal" name="value" value=(edit::shown_value(n)) maxlength="32" disabled[!can_write];
+            }
+            @if currency != "USD" {
+                p.t-meta { "Typed in " (currency) ". Deals are in US dollars now: check the value and save." }
+            }
+            label.field { span.field-label { "Stage" }
+                select.select name="stageId" disabled[!can_write] {
+                    (choices(&parts.stage_rows(), &edit::shown_id(&n["stageId"]), "Choose a stage", "A stage that is gone"))
+                }
+            }
+        }
+        @if kind == "assign_owner" {
+            label.field { span.field-label { "Owner" }
+                select.select name="owner" disabled[!can_write] {
+                    @let people: Vec<(String, String)> = parts.staff.iter().filter(|p| !p.email.starts_with("agent:")).map(|p| (p.email.clone(), p.name.clone())).collect();
+                    (choices(&people, &edit::shown_text(&n["owner"]), "Choose someone", &edit::shown_text(&n["owner"])))
+                }
+            }
+        }
+        @if kind == "wait" {
+            @let wait = edit::shown_wait(n);
+            div.wait-row data-wait-row {
+                label.field { span.field-label { "How to wait" }
+                    select.select name="waitKind" disabled[!can_write] data-wait-kind="" data-reload="blank" {
+                        @let before = (wait.kind == "before" || engine::booking_ahead(&parts.view["draft"]))
+                            .then_some(("before", "Wait until this long before the booking"));
+                        (options(&[("for", "Wait for"), ("until", "Wait until"), ("reply", "Wait until they reply, at most"), ("event", "Wait until something happens, at most")].into_iter().chain(before).collect::<Vec<_>>(), wait.kind))
+                    }
+                }
+                div.wait-fields data-wait-for hidden[wait.kind == "until"] {
+                    input.input type="number" min="1" max="525600" name="waitValue" value=(wait.value) disabled[!can_write] aria-label="How long";
+                    select.select name="waitUnit" disabled[!can_write] aria-label="Unit" {
+                        (options(&[("minutes", "minutes"), ("hours", "hours"), ("days", "days")], &wait.unit))
+                    }
+                }
+                div.wait-fields data-wait-until hidden[wait.kind != "until"] {
+                    input.input type="time" name="until" value=(wait.until) disabled[!can_write] aria-label="Time of day";
+                }
+            }
+            @if wait.kind == "event" {
+                (event_fields(&n["event"], parts, can_write))
+            }
+        }
+        @if kind == "if" {
+            @let (mode, rows) = edit::conditions(n);
+            @if rows.len() >= 2 {
+                select.select.when-mode name="whenMode" disabled[!can_write] aria-label="When" {
+                    (options(&[("all", "all of these are true"), ("any", "any of these is true")], mode))
+                }
+            }
+            div.condition-list {
+                @for c in 0..rows.len().max(1) {
+                    (condition_row(c, rows.get(c), parts, &values, can_write))
+                }
+            }
+            @if can_write && rows.len() < 10 {
+                button.btn.condition-add type="submit" name="cond" value="add" { "Add condition" }
+            }
+        }
+        @if kind == "notify" {
+            p.t-meta { "This step is not ready yet." }
+        }
+        @if kind == "web_request" {
+            (web_fields(n, &named, can_write))
+        }
+        @if kind == "ai_reply" {
+            (line_field("goal", "Goal (optional)", &n["goal"], engine::GOAL_MAX, can_write))
+            p.t-meta { "Cx Agent drafts a reply to their latest message. It sends one only where auto-reply may." }
+        }
+        @if matches!(kind, "send_email" | "send_text") {
+            p.t-meta.web-note { "Values you can use: " (fillable(&parts.view["draft"], &named)) }
+        } @else if !named.is_empty() && matches!(kind, "add_note" | "add_task" | "create_deal") {
+            p.t-meta.web-note { "Saved values you can use: " (named.join(" ")) }
+        }
+    }
+}
+
+/// What a message is filled with: the contact's own, a booking's time where a booking starts
+/// it, and the values saved on the way here.
+fn fillable(draft: &Value, named: &[String]) -> String {
+    let booked = draft["triggers"].as_array().is_some_and(|ts| {
+        ts.iter().any(|t| {
+            t["type"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("booking_"))
+        })
+    });
+    crate::send::MERGE_FIELDS
+        .iter()
+        .filter(|f| booked || **f != "booking_time")
+        .map(|f| format!("{{{f}}}"))
+        .chain(named.iter().cloned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Rows of two boxes with one empty row to add the next.
+fn web_rows(
+    title: &str,
+    key: &str,
+    n: &Value,
+    parts: [(&str, &str, usize); 2],
+    most: usize,
+    can_write: bool,
+) -> Markup {
+    let rows = n[key].as_array().map_or(&[][..], Vec::as_slice);
+    // Every row is on the page (the style sheet shows one empty one): an autosave redraws nothing.
+    let shown = if can_write {
+        most.max(rows.len())
+    } else {
+        rows.len()
+    };
+    html! {
+        @if shown > 0 {
+            div.web-rows role="group" aria-label=(title) {
+                span.field-label { (title) }
+                @for i in 0..shown {
+                    div.web-row {
+                        @for (part, hint, max) in parts {
+                            input.input type="text" name=(format!("{key}.{i}.{part}")) value=(rows.get(i).map_or(String::new(), |r| edit::shown_text(&r[part]))) maxlength=(max) placeholder=(hint) aria-label=(format!("{title}, {hint} {}", i + 1)) autocomplete="off" spellcheck="false" disabled[!can_write];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn web_fields(n: &Value, named: &[String], can_write: bool) -> Markup {
+    let headers = n["headers"].as_array().map_or(&[][..], Vec::as_slice);
+    let shown = if can_write {
+        webstep::MAX_HEADERS.max(headers.len())
+    } else {
+        headers.len()
+    };
+    let methods: Vec<(&str, &str)> = webstep::METHODS.iter().map(|m| (*m, *m)).collect();
+    let usable: Vec<String> = webstep::BUILT_IN
+        .iter()
+        .map(|v| format!("{{{v}}}"))
+        .chain(named.iter().cloned())
+        .collect();
+    html! {
+        label.field { span.field-label { "Method" }
+            select.select name="method" disabled[!can_write] { (options(&methods, &edit::shown_text(&n["method"]))) }
+        }
+        label.field { span.field-label { "Address" }
+            input.input type="text" inputmode="url" name="url" data-late="" value=(edit::shown_text(&n["url"])) maxlength="2000" placeholder="https://api.example.com/orders" autocomplete="off" spellcheck="false" disabled[!can_write];
+        }
+        @if shown > 0 {
+            div.web-rows role="group" aria-label="Headers" {
+                span.field-label { "Headers" }
+                @for i in 0..shown {
+                    @let row = headers.get(i);
+                    @let saved = row.is_some_and(|h| h["secret"].is_i64());
+                    div.web-row {
+                        input.input type="text" name=(format!("header.{i}.name")) data-late="" value=(row.map_or(String::new(), |h| edit::shown_text(&h["name"]))) maxlength="64" placeholder="Name" aria-label=(format!("Header name {}", i + 1)) autocomplete="off" spellcheck="false" disabled[!can_write];
+                        // Never filled: a saved value is not shown to anyone again.
+                        input.input type="password" name=(format!("header.{i}.value")) data-late="" maxlength="2000" placeholder=(if saved { "Saved" } else { "Value" }) aria-label=(format!("Header value {}", i + 1)) autocomplete="new-password" disabled[!can_write];
+                    }
+                }
+            }
+        }
+        (web_rows("Fields to send", "send", n, [("name", "Name", 64), ("value", "Value", 500)], webstep::MAX_FIELDS, can_write))
+        @if can_write { p.t-meta.web-note { "Values you can use: " (usable.join(" ")) } }
+        (web_rows("Values to save from the answer", "save", n, [("name", "Name", 30), ("path", "Path, like /id", 200)], webstep::MAX_SAVES, can_write))
+    }
+}
+
+/// "Send a test request", what the last one said, and the fields of its answer to tick.
+fn test_request_fields(id: i64, node: &str, n: &Value, parts: &Parts, at: At) -> Markup {
+    let none = webstep::Example::default();
+    let example = parts.examples.get(node).unwrap_or(&none);
+    let saved: HashSet<&str> = webstep::saves(n).map(|(_, path)| path).collect();
+    html! {
+        div.web-test {
+            button.btn type="submit" formaction=(at.post(id, "try-request")) data-first="" { "Send a test request" }
+            p.t-meta { "This really calls the address." }
+            @if !example.result.is_empty() { p { "Last test: " (example.result) "." } }
+            @if !example.rows.is_empty() {
+                (pick_fields("Fields in the answer", &example.rows, &saved))
+            }
+        }
+    }
+}
+
+/// "/order/id" as a person reads it: "order \u{203a} id".
+fn readable(path: &str) -> String {
+    path.split('/')
+        .skip(1)
+        .map(|part| part.replace("~1", "/").replace("~0", "~"))
+        .collect::<Vec<_>>()
+        .join(" \u{203a} ")
+}
+
+/// The fields of an example, each to tick and name as a value to save.
+fn pick_fields(title: &str, rows: &[(String, String)], saved: &HashSet<&str>) -> Markup {
+    html! {
+        details.web-answer open[saved.is_empty()] {
+            summary { (title) }
+            p.t-meta { "Tick a field to use it in later steps." }
+            div.web-pick.t-meta aria-hidden="true" { span { "Field" } span { "Save as" } }
+            @for (i, (path, sample)) in rows.iter().enumerate() {
+                @if !saved.contains(path.as_str()) {
+                    div.web-pick {
+                        label.choice { input.check type="checkbox" name=(format!("pick.{i}")) value=(path) data-reload=""; span { (readable(path)) ": " (sample) } }
+                        input.input type="text" name=(format!("pickname.{i}")) value=(edit::suggested_name(path)) maxlength="30" aria-label=(format!("Save {} as", readable(path))) autocomplete="off" spellcheck="false";
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The published version starts from a webhook and the draft no longer does, so no trigger
+/// panel shows its address.
+fn live_only_hook(view: &Value) -> bool {
+    flowhook::trigger(&view["draft"]).is_none()
+        && flowhook::trigger(&view["live"]["definition"]).is_some()
+}
+
+/// The webhook's address, shown to admins alone: whoever has it can start the workflow.
+fn address_fields(id: i64, index: usize, parts: &Parts, at: At, is_admin: bool) -> Markup {
+    html! {
+        div.web-test {
+            @if !is_admin {
+                p.t-meta { "Only an admin can see the address." }
+            } @else if let Some(key) = &parts.hook_key {
+                (crate::email_ui::copied("hook-address", "Address", &crate::email_ui::hook_url(&parts.origin, key)))
+                p.t-meta { "Anyone with this address can start this workflow." }
+                div.panel-foot { a.btn href=(at.page(id, &Panel::NewAddress(index))) { "New address" } }
+            }
+        }
+    }
+}
+
+/// Which fields of a post are the contact's, and which to save.
+fn webhook_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
+    let rows = &parts.hook.rows;
+    let saved: HashSet<&str> = webstep::saves(t).map(|(_, path)| path).collect();
+    let unmatched = parts.hook.unmatched;
+    html! {
+        @if rows.is_empty() { p.t-meta { "Send a post to the address, or paste an example below, then pick its fields." } }
+        @for (field, label) in [("email", "Email is in"), ("phone", "Phone is in"), ("name", "Name is in")] {
+            @let chosen = edit::shown_text(&t[field]);
+            label.field { span.field-label { (label) }
+                select.select name=(format!("map.{field}")) disabled[!can_write] {
+                    option value="" selected[chosen.is_empty()] { "Not used" }
+                    @if !chosen.is_empty() && !rows.iter().any(|(path, _)| *path == chosen) {
+                        option value=(chosen) selected { (readable(&chosen)) }
+                    }
+                    @for (path, sample) in rows {
+                        // A post's values help only someone choosing; a viewer sees field names alone.
+                        option value=(path) selected[*path == chosen] { (readable(path)) @if can_write { ": " (sample) } }
+                    }
+                }
+            }
+        }
+        (web_rows("Values to save from the post", "save", t, [("name", "Name", 30), ("path", "Path, like /id", 200)], webstep::MAX_SAVES, can_write))
+        @if can_write && rows.iter().any(|(path, _)| !saved.contains(path.as_str())) {
+            (pick_fields("Fields in the post", rows, &saved))
+        }
+        p.t-meta { "Only what is picked here is kept with a run. The last post is kept for 7 days to pick fields from." }
+        @if unmatched == 1 { p.t-meta { "1 post had no email or phone, so nothing happened." } }
+        @if unmatched > 1 { p.t-meta { (unmatched) " posts had no email or phone, so nothing happened." } }
+    }
+}
+
+/// What a wait waits for, and the one thing to know about it.
+fn event_fields(e: &Value, parts: &Parts, can_write: bool) -> Markup {
+    let kind = edit::shown_text(&e["type"]);
+    html! {
+        label.field { span.field-label { "What happens" }
+            select.select name="event" disabled[!can_write] data-reload="blank" {
+                (options(&edit::EVENTS, &kind))
+            }
+        }
+        @if kind == "tag_added" { (line_field("tag", "Tag", &e["tag"], 100, can_write)) }
+        @if kind == "deal_moved" {
+            label.field { span.field-label { "Stage" }
+                select.select name="stageId" disabled[!can_write] {
+                    (choices(&parts.stage_rows(), &edit::shown_id(&e["stageId"]), "Choose a stage", "A stage that is gone"))
+                }
+            }
+        }
+        @if kind == "form_submitted" {
+            label.field { span.field-label { "Form" }
+                select.select name="formId" disabled[!can_write] {
+                    (choices(&parts.forms, &edit::shown_id(&e["formId"]), "Any form", "A form that is gone"))
+                }
+            }
+        }
+        @if kind == "booking_made" {
+            label.field { span.field-label { "Booking type" }
+                select.select name="typeId" disabled[!can_write] {
+                    (choices(&parts.bookings, &edit::shown_id(&e["typeId"]), "Any booking", "A booking type that is gone"))
+                }
+            }
+        }
+        p.t-meta { "Only what happens after someone reaches this step counts." }
+    }
+}
+
+/// Where each output goes, with a + to put a step on that line.
+fn then_fields(
+    id: i64,
+    draft: &Value,
+    node: &str,
+    f: &Flow,
+    panel: &Panel,
+    at: At,
+    can_write: bool,
+) -> Markup {
+    let n = &f.nodes[node];
+    // A list never offers a loop.
+    let open = edit::joinable(draft, node);
+    html! {
+        @for key in edit::outputs(n) {
+            @let shown = edit::shown_text(&n[*key]);
+            div.then-row {
+                label.field { span.field-label { (then_label(n, key)) }
+                    select.select name=(key) disabled[!can_write] data-reload="" {
+                        option value="" selected[shown.is_empty()] { "Stop here" }
+                        @if !shown.is_empty() && (shown == node || !f.nodes.contains_key(&shown)) {
+                            option value=(shown) selected { "Choose where this goes" }
+                        }
+                        @for (i, (other, _, _)) in f.ordered.iter().enumerate() {
+                            @if other != node && (*other == shown || open.contains(other.as_str())) {
+                                option value=(other) selected[*other == shown] {
+                                    "Step " (i + 1) ": " (step_label(f.nodes[other]["type"].as_str().unwrap_or("")))
+                                }
+                            }
+                        }
+                    }
+                }
+                @if can_write {
+                    @let add = plus(id, f, node, key, panel, at);
+                    a.icon-link href=(add.href) aria-label=(add.label) { "+" }
+                }
+            }
+        }
+    }
+}
+
+fn panel_foot(can_write: bool) -> Markup {
+    html! {
+        @if can_write {
+            div.panel-foot {
+                button.btn type="submit" { "Save" }
+                span.t-meta data-save-status="" aria-live="polite" {}
+            }
+        }
+    }
+}
+
+/// Enter in a box presses a form's first button, which must be Save and not a × beside a row.
+fn enter_saves(can_write: bool) -> Markup {
+    html! {
+        @if can_write { button.sr type="submit" tabindex="-1" aria-hidden="true" data-first="" { "Save" } }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn side_panel(
+    id: i64,
+    parts: &Parts,
+    f: &Flow,
+    problems: &HashMap<String, Vec<String>>,
+    panel: &Panel,
+    at: At,
+    me: &Person,
+    held: bool,
+) -> Option<Markup> {
+    let can_write = me.role.can_write();
+    let is_admin = me.role == crate::auth::Role::Admin;
+    let draft = &parts.view["draft"];
+    let close = at.page(id, &Panel::Closed);
+    let (title, body) = match panel {
+        // `test_panel` draws the test, from what was tried.
+        Panel::Closed | Panel::Move { .. } | Panel::Test(_) => return None,
+        Panel::Step { id: node, removing } => {
+            let n = f.nodes.get(node)?;
+            let number = *f.positions.get(node)?;
+            let title = format!("{number}  {}", step_label(n["type"].as_str().unwrap_or("")));
+            if *removing && can_write {
+                let keep = at.page(id, &step_panel(node));
+                let used = edit::paths(draft, node);
+                let confirm = |path: Option<&str>, words: Markup| {
+                    html! {
+                        form method="post" action=(at.post(id, "remove")) {
+                            input type="hidden" name="step" value=(node);
+                            input type="hidden" name="seen" value=(seal(draft));
+                            @if let Some(path) = path { input type="hidden" name="keep" value=(path); }
+                            button.btn.btn-danger-solid type="submit" { (words) }
+                        }
+                    }
+                };
+                let body = html! {
+                    @if used.len() > 1 {
+                        p { (edit::TWO_PATHS) }
+                        @for (key, _) in &used {
+                            @let label = line_label(n, key);
+                            @let others = edit::branch_loss(draft, node, key).map_or(0, |(_, gone)| gone.len());
+                            div.keep-path {
+                                (confirm(Some(key), html! {
+                                    "Keep the "
+                                    @if label.contains(' ') { "\u{201c}" (label) "\u{201d}" } @else { (label) }
+                                    " path"
+                                }))
+                                p.t-meta {
+                                    "Removes this step"
+                                    @if others == 1 { " and 1 other" } @else if others > 1 { " and " (others) " others" }
+                                    "."
+                                }
+                            }
+                        }
+                        div.panel-foot { a.btn href=(keep) { "Cancel" } }
+                    } @else {
+                        p {
+                            @match edit::heir(draft, node).ok().flatten().and_then(|to| f.positions.get(&to).copied()) {
+                                Some(to) => { "Anything leading here will go on to step " (to) "." }
+                                None => { "Anything leading here will stop instead." }
+                            }
+                        }
+                        div.panel-foot {
+                            (confirm(None, html! { "Yes, remove" }))
+                            a.btn href=(keep) { "Keep" }
+                        }
+                    }
+                };
+                (format!("Remove step {number}?"), body)
+            } else {
+                let web = n["type"] == "web_request";
+                // A web request sends customer data outside: only an admin sets it up.
+                let sets = can_write && (!web || is_admin);
+                let body = html! {
+                    @if n["type"] == "stop" { p.t-meta { "The workflow ends here." } }
+                    div data-live="problems" { (problem_markup(problems, node, is_admin)) }
+                    @if web && !is_admin { p.t-meta { "Only an admin can change this step." } }
+                    form method="post" action=(at.post(id, "step")) data-autosave[sets] {
+                        (enter_saves(can_write))
+                        input type="hidden" name="step" value=(node);
+                        input type="hidden" name="seen" value=(seal(n));
+                        (step_fields(n, node, parts, sets))
+                        @if web && sets { (test_request_fields(id, node, n, parts, at)) }
+                        (then_fields(id, draft, node, f, panel, at, can_write))
+                        (panel_foot(can_write))
+                    }
+                    @if sets {
+                        div.panel-foot {
+                            @if places(draft, f, node).next().is_some() {
+                                a.btn href=(at.page(id, &Panel::Move { id: node.clone() })) { "Move" }
+                            }
+                            a.btn.btn-danger href=(at.page(id, &Panel::Step { id: node.clone(), removing: true })) { "Remove step" }
+                        }
+                    }
+                };
+                (title, body)
+            }
+        }
+        Panel::NewAddress(index) => {
+            let drafted = draft["triggers"][*index]["type"] == "webhook";
+            if !is_admin || !(drafted || live_only_hook(&parts.view)) {
+                return None;
+            }
+            let back = if drafted {
+                Panel::Trigger(*index)
+            } else {
+                Panel::Settings
+            };
+            let body = html! {
+                p { "The old address stops working at once. Update the other service with the new one." }
+                form method="post" action=(at.post(id, "new-address")) {
+                    @if drafted { input type="hidden" name="n" value=(index); }
+                    div.panel-foot {
+                        button.btn.btn-danger-solid type="submit" { "Yes, new address" }
+                        a.btn href=(at.page(id, &back)) { "Keep" }
+                    }
+                }
+            };
+            ("New address?".to_owned(), body)
+        }
+        Panel::Trigger(index) => {
+            let t = draft["triggers"].get(*index)?;
+            let kind = edit::shown_text(&t["type"]);
+            let hook = kind == "webhook";
+            let body = html! {
+                div data-live="problems" {
+                    @if let Some(Some(problem)) = parts.trigger_problems.get(*index) {
+                        div.step-problem role="alert" { (problem_words(problem, is_admin)) }
+                    }
+                }
+                form id="trigger-form" method="post" action=(at.post(id, "trigger")) data-autosave[can_write] {
+                    (enter_saves(can_write))
+                    input type="hidden" name="n" value=(index);
+                    input type="hidden" name="seen" value=(seal(t));
+                    label.field { span.field-label { "Starts when" }
+                        select.select name="type" disabled[!can_write] data-reload="blank" {
+                            (options(&edit::TRIGGERS, &kind))
+                        }
+                    }
+                    @if kind == "tag_added" { (line_field("tag", "Tag", &t["tag"], 100, can_write)) }
+                    @if kind == "deal_moved" {
+                        label.field { span.field-label { "Stage" }
+                            select.select name="stageId" disabled[!can_write] {
+                                (choices(&parts.stage_rows(), &edit::shown_id(&t["stageId"]), "Choose a stage", "A stage that is gone"))
+                            }
+                        }
+                    }
+                    @if kind == "form_submitted" {
+                        label.field { span.field-label { "Form" }
+                            select.select name="formId" disabled[!can_write] {
+                                (choices(&parts.forms, &edit::shown_id(&t["formId"]), "Any form", "A form that is gone"))
+                            }
+                        }
+                    }
+                    @if kind.starts_with("booking_") {
+                        label.field { span.field-label { "Booking type" }
+                            select.select name="typeId" disabled[!can_write] {
+                                (choices(&parts.bookings, &edit::shown_id(&t["typeId"]), "Any booking type", "A booking type that is gone"))
+                            }
+                        }
+                    }
+                    @if kind == "contact_replied" {
+                        label.field { span.field-label { "By" }
+                            select.select name="channel" disabled[!can_write] {
+                                (options(&[("any", "Email or text"), ("email", "Email"), ("text", "Text")], &edit::shown_channel(&t["channel"])))
+                            }
+                        }
+                    }
+                    @if hook {
+                        (address_fields(id, *index, parts, at, is_admin))
+                        (webhook_fields(t, parts, can_write))
+                    }
+                    (panel_foot(can_write))
+                }
+                @if hook && can_write {
+                    details.web-answer open[parts.hook.rows.is_empty()] {
+                        summary { "Paste an example" }
+                        form method="post" action=(at.post(id, "example")) data-guard="" {
+                            input type="hidden" name="n" value=(index);
+                            textarea.textarea.mono name="example" rows="5" maxlength=(flowhook::BODY_CAP) aria-label="Example post" placeholder="{\"email\": \"sam@example.com\"}" spellcheck="false" required {}
+                            button.btn type="submit" { "Use this example" }
+                        }
+                    }
+                }
+                // The trigger's form still, so a save on its way hands its new seal to this too.
+                @if can_write {
+                    button.btn.btn-danger.panel-remove type="submit" form="trigger-form" formaction=(at.post(id, "remove-trigger")) { "Remove trigger" }
+                }
+                @if can_write {
+                    @let add = plus(id, f, "", "start", panel, at);
+                    a.btn.panel-add href=(add.href) { (add.label) }
+                }
+            };
+            ("Trigger".to_owned(), body)
+        }
+        Panel::Add { after, key } => {
+            if !can_write {
+                return None;
+            }
+            let open = edit::line_target(draft, after, key).ok()?.is_none();
+            let email = (!parts.email).then_some("Connect email first.");
+            let text = (!parts.text).then_some("Connect texts first.");
+            let agent = (!parts.agent).then_some("Turn on Cx Agent first.");
+            let admins = (!is_admin).then_some("Only an admin can add this step.");
+            let groups: [(&str, Vec<Pick>); 6] = [
+                (
+                    "Messages",
+                    vec![
+                        ("send_email", "Send email", email),
+                        ("send_text", "Send text", text),
+                        ("ai_reply", "AI reply", agent),
+                    ],
+                ),
+                (
+                    "Contact",
+                    vec![
+                        ("add_tag", "Add tag", None),
+                        ("remove_tag", "Remove tag", None),
+                        ("add_task", "Add task", None),
+                        ("add_note", "Add note", None),
+                        ("assign_owner", "Assign owner", None),
+                    ],
+                ),
+                (
+                    "Deals",
+                    vec![
+                        ("create_deal", "Create deal", None),
+                        ("move_deal", "Move deal", None),
+                    ],
+                ),
+                ("Timing", vec![("wait", "Wait", None)]),
+                ("Logic", vec![("if", "If", None), ("stop", "Stop", None)]),
+                ("Connect", vec![("web_request", "Web request", admins)]),
+            ];
+            let seen = seal(draft);
+            // The end of a path may go on to a step that is already there.
+            let joins: Vec<(usize, &str)> = if open && key != "start" {
+                let can = edit::joinable(draft, after);
+                f.ordered
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (node, _, _))| can.contains(node.as_str()))
+                    .map(|(i, (node, _, _))| (i, node.as_str()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let body = html! {
+                div.picker-list {
+                    @for (group, rows) in &groups {
+                        h3.picker-group { (group) }
+                        @for (kind, label, missing) in rows {
+                            @if *kind != "stop" || open {
+                                @if let Some(missing) = missing {
+                                    // A row with a way out is not marked as dead.
+                                    div.picker-row.picker-disabled aria-disabled=[(!is_admin).then_some("true")] {
+                                        span.picker-title { (label) }
+                                        span.picker-note { (problem_words(missing, is_admin)) }
+                                    }
+                                } @else {
+                                    form.picker-row method="post" action=(at.post(id, "add")) {
+                                        input type="hidden" name="after" value=(after);
+                                        input type="hidden" name="key" value=(key);
+                                        input type="hidden" name="type" value=(kind);
+                                        // Kept over a lost send, or the resend is a second step.
+                                        input type="hidden" name="seen" value=(seen) data-keep="";
+                                        button.picker-button type="submit" { span.picker-title { (label) } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    @if !joins.is_empty() {
+                        h3.picker-group { "Join an existing step" }
+                        @for (i, node) in &joins {
+                            form.picker-row method="post" action=(at.post(id, "join")) {
+                                input type="hidden" name="after" value=(after);
+                                input type="hidden" name="key" value=(key);
+                                input type="hidden" name="to" value=(node);
+                                input type="hidden" name="seen" value=(seen);
+                                button.picker-button type="submit" {
+                                    span.picker-title { "Step " (i + 1) ": " (step_label(f.nodes[*node]["type"].as_str().unwrap_or(""))) }
+                                    span.picker-note { (f.steps[*i].line) }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            ("Add a step".to_owned(), body)
+        }
+        Panel::AddTrigger => {
+            if !can_write || f.triggers.len() >= 5 {
+                return None;
+            }
+            let seen = seal(draft);
+            let body = html! {
+                div.picker-list {
+                    @for (kind, label) in edit::TRIGGERS {
+                        form.picker-row method="post" action=(at.post(id, "add-trigger")) {
+                            input type="hidden" name="type" value=(kind);
+                            input type="hidden" name="seen" value=(seen) data-keep="";
+                            button.picker-button type="submit" { span.picker-title { (label) } }
+                        }
+                    }
+                }
+            };
+            ("Add a trigger".to_owned(), body)
+        }
+        Panel::Discard => {
+            if !can_write || !unpublished(&parts.view) {
+                return None;
+            }
+            let body = html! {
+                p { "The draft goes back to the published version." }
+                div.panel-foot {
+                    form method="post" action=(at.post(id, "discard")) {
+                        input type="hidden" name="seen" value=(seal(draft));
+                        button.btn.btn-danger-solid type="submit" { "Yes, discard" }
+                    }
+                    a.btn href=(close) { "Keep" }
+                }
+            };
+            ("Discard changes?".to_owned(), body)
+        }
+        Panel::Off => {
+            if !is_admin || parts.view["state"] != "on" {
+                return None;
+            }
+            let body = html! {
+                p {
+                    @match parts.partway {
+                        // The last one finished between the click and this page.
+                        0 => { "Nobody is partway through now." }
+                        1 => { "1 person is partway through. They will be stopped." }
+                        n => { (n) " people are partway through. They will be stopped." }
+                    }
+                }
+                div.panel-foot {
+                    form method="post" action=(at.post(id, "off")) {
+                        // Unconfirmed when nobody was named, so someone who joins since is asked about.
+                        @if parts.partway > 0 { input type="hidden" name="confirm" value="yes"; }
+                        button.btn.btn-danger-solid type="submit" { "Yes, turn off" }
+                    }
+                    a.btn href=(close) { "Keep on" }
+                }
+            };
+            ("Turn off?".to_owned(), body)
+        }
+        Panel::Settings => {
+            let settings = &parts.view["settings"];
+            let body = html! {
+                form.reentry-form method="post" action=(format!("/workflows/{id}/settings")) data-autosave[is_admin] {
+                    label.choice {
+                        input.check type="checkbox" name="reentry" value="true" checked[settings["reentry"] == true] disabled[!is_admin];
+                        span { "Start again even when they are already in this workflow" }
+                    }
+                    label.choice {
+                        input.check type="checkbox" name="stopOnReply" value="true" checked[settings["stopOnReply"] != false] disabled[!is_admin];
+                        span { "Stop when they reply" }
+                    }
+                    @if is_admin {
+                        div.panel-foot {
+                            button.btn type="submit" { "Save" }
+                            span.t-meta data-save-status="" aria-live="polite" {}
+                        }
+                    } @else {
+                        p.t-meta { "Only an admin changes these." }
+                    }
+                }
+                @if is_admin && live_only_hook(&parts.view) {
+                    p { "The published version still starts from a webhook, at this address." }
+                    (address_fields(id, 0, parts, at, is_admin))
+                }
+            };
+            ("Settings".to_owned(), body)
+        }
+    };
+    Some(panel_frame(&title, &close, held, body))
+}
+
+/// `held`: a refused save drawn again, so Escape must not close over what was typed (hw.js
+/// presses a `held` close only once no typed words are left).
+fn panel_frame(title: &str, close: &str, held: bool, body: Markup) -> Markup {
+    html! {
+        aside.panel id="panel" role="region" aria-labelledby="panel-title" tabindex="-1" autofocus {
+            div.panel-head {
+                h2.t-section id="panel-title" { (title) }
+                a.btn href=(close) data-close=(if held { "held" } else { "" }) { "Close" }
+            }
+            (body)
+        }
+    }
+}
+
+/// A sentence above the workflow: what was saved, or why nothing was.
+struct Notice {
+    text: &'static str,
+    refused: bool,
+}
+
+/// Whether the draft differs from a published version.
+fn unpublished(view: &Value) -> bool {
+    view["live"].is_object() && view["draft"] != view["live"]["definition"]
+}
+
+const CHANGED: &str =
+    "This workflow changed in another tab. Reload the page and make your edit again.";
+
+#[allow(clippy::too_many_arguments)]
+fn editor(
+    me: &Person,
+    h: &HeaderMap,
+    id: i64,
+    parts: &Parts,
+    panel: &Panel,
+    at: At,
+    notice: Option<Notice>,
+    fresh: bool,
+    tested: Option<&Tested>,
+) -> Markup {
+    let view = &parts.view;
+    let draft = &view["draft"];
+    let can_write = me.role.can_write();
+    let is_admin = me.role == crate::auth::Role::Admin;
+    // A test shows what it tried, which may be the published version, and edits nothing on it.
+    let shown = tested.map_or(draft, |t| &t.definition);
+    let live = tested.is_some_and(|t| t.version.is_some());
+    let problems = if live { HashMap::new() } else { problems(view) };
+    let mut f = flow(id, parts, shown, &problems, panel, at);
+    let edits = can_write && tested.is_none();
+    let held = notice.as_ref().is_some_and(|n| n.refused);
+    let side = match (panel, tested) {
+        (Panel::Test(test), Some(tested)) => {
+            if live {
+                f.triggers.iter_mut().for_each(|card| card.problems = 0);
+            }
+            colour(id, &mut f, test, tested, parts, at);
+            Some(panel_frame(
+                "Test",
+                &at.page(id, &Panel::Closed),
+                held,
+                test_panel(id, parts, &f, &problems, test, tested, at, is_admin),
+            ))
+        }
+        _ => side_panel(id, parts, &f, &problems, panel, at, me, held),
+    };
+    // A person's own edits need no byline; a key's or an agent's do.
+    let by_person = view["draftChangedBy"]
+        .as_str()
+        .is_some_and(|a| a.starts_with("person:"));
+    let changed = match by_person {
+        true => String::new(),
+        false => changed_by(view, me, &parts.staff),
+    };
+    let has_live = view["live"].is_object();
+    let differs = !has_live || unpublished(view);
+    let moving = match panel {
+        Panel::Move { id: node } if can_write => Some(Moving {
+            id: node,
+            places: places(draft, &f, node).collect(),
+        })
+        .filter(|m| !m.places.is_empty()),
+        _ => None,
+    };
+    let views = html! {
+        div.canvas data-canvas="" { (drawing(id, shown["start"].as_str(), &f, panel, at, edits, moving.as_ref())) }
+        (list_view(&f, moving.as_ref(), |after, key| edits.then(|| plus(id, &f, after, key, panel, at))))
+    };
+    let on = txt(view, "state") == "on";
+    let name = txt(view, "name");
+    // Problems that belong to no box.
+    let whole: Vec<&String> = problems
+        .get("")
+        .into_iter()
+        .chain(problems.get("trigger").filter(|_| f.triggers.is_empty()))
+        .flatten()
+        // The empty state already says it.
+        .filter(|message| !(f.ordered.is_empty() && *message == "Add a step."))
+        .collect();
+    // Primary only to turn a published workflow on; stopping one is never the main thing to do.
+    let power = if differs || on {
+        "btn"
+    } else {
+        "btn btn-primary"
+    };
+    let mut body_class = "flow-body".to_owned();
+    if side.is_some() {
+        body_class.push_str(" has-panel");
+    }
+    if fresh {
+        body_class.push_str(" just-added");
+    }
+    let body = html! {
+        main class=(format!("page flow-page view-{}", at.view.unwrap_or("auto"))) {
+            link rel="stylesheet" href=(assets::url("canvas.css"));
+            script src=(assets::url("canvas.js")) defer {}
+            h1.sr { (name) }
+            div.flow-top {
+                @if can_write {
+                    form.name-form method="post" action=(at.post(id, "name")) data-autosave {
+                        input type="hidden" name="seen" value=(seal(&Value::from(name.as_str())));
+                        input.input.workflow-name type="text" name="name" value=(edit::line(&name)) maxlength="100" aria-label="Name";
+                        button.btn type="submit" { "Rename" }
+                        span.t-meta data-save-status="" aria-live="polite" {}
+                    }
+                } @else {
+                    // Someone who can't rename it gets the name, not a box.
+                    strong.name-form { (name) }
+                }
+                span class=(if on { "state-chip state-running" } else { "state-chip" }) { @if on { "On" } @else { "Off" } }
+                @if !changed.is_empty() { span.t-meta { "Changed by " (changed) } }
+                (tabs(id, "builder"))
+                div.workflow-actions data-live="actions" {
+                    a.btn href=(at.page(id, &Panel::Settings)) { "Settings" }
+                    @if can_write { a.btn href=(at.page(id, &Panel::Test(Test::default()))) { "Test" } }
+                    @if can_write && unpublished(view) {
+                        a.btn href=(at.page(id, &Panel::Discard)) { "Discard changes" }
+                    }
+                    @if !can_write {
+                        span.t-meta { "You can see workflows but not change them." }
+                    } @else if !is_admin {
+                        span.t-meta { @if !has_live || differs { "An admin publishes this." } @else { "An admin publishes changes." } }
+                    }
+                    @if is_admin {
+                        @if !has_live {
+                            a.btn.btn-primary href=(format!("/workflows/{id}/publish")) { "Publish" }
+                        } @else {
+                            @if differs {
+                                a.btn.btn-primary href=(format!("/workflows/{id}/publish")) { "Publish changes" }
+                            }
+                            form method="post" action=(at.post(id, if on { "off" } else { "on" })) {
+                                button class=(power) type="submit" { @if on { "Turn off" } @else { "Turn on" } }
+                            }
+                        }
+                    }
+                    @if can_write && starts_by_hand(view) {
+                        // The one thing left to do with a published workflow that waits to be started.
+                        a class=(if differs { "btn" } else { "btn btn-primary" }) href=(format!("/workflows/{id}/start")) { "Start for a contact" }
+                    }
+                }
+            }
+            @if parts.form_gone {
+                div.notice.notice-danger role="status" {
+                    (icon(ALERT))
+                    div.notice-body { span.notice-title { "A form that starts this workflow was deleted, so nothing starts it from that form. Change the trigger and publish." } }
+                }
+            }
+            @if let Some(notice) = &notice {
+                @if notice.refused {
+                    p.notice.notice-bad role="alert" data-refusal="" { (notice.text) }
+                } @else {
+                    p.notice role="status" { (notice.text) }
+                }
+            }
+            div class=(body_class) {
+                div.flow-main {
+                    (view_tools(
+                        |at| at.page(id, panel),
+                        at,
+                        (edits && f.triggers.len() < 5).then(|| at.page(id, &Panel::AddTrigger)),
+                    ))
+                    @if edits && f.triggers.len() >= 5 { p.t-meta { "Five triggers is the most." } }
+                    @if let Some(moving) = &moving {
+                        div.move-bar tabindex="-1" autofocus {
+                            p { "Choose where step " (f.positions.get(moving.id).copied().unwrap_or(0)) " goes." }
+                            a.btn href=(at.page(id, &step_panel(moving.id))) data-close="" { "Cancel" }
+                        }
+                    }
+                    div.flow data-live="flow" {
+                        @for message in &whole { div.step-problem role="alert" { (problem_words(message, is_admin)) } }
+                        @if f.ordered.is_empty() {
+                            div.flow-empty {
+                                h2.t-section { "No steps yet" }
+                                @if edits {
+                                    a.btn href=(at.page(id, &add_panel("", "start"))) { "Add the first step" }
+                                }
+                            }
+                        }
+                        @if let Some(moving) = &moving {
+                            form.flow-move method="post" action=(at.post(id, "move")) {
+                                input type="hidden" name="step" value=(moving.id);
+                                input type="hidden" name="seen" value=(seal(draft));
+                                (views)
+                            }
+                        } @else {
+                            (views)
+                        }
+                    }
+                }
+                @if let Some(side) = side { (side) }
+            }
+        }
+    };
+    shell(
+        me,
+        theme_of(h),
+        &at.page(id, panel),
+        &name,
+        &[("Workflows", "/workflows"), (&name, "")],
+        body,
+    )
+}
+
+/// On, and what is published waits for a person to start it.
+fn starts_by_hand(view: &Value) -> bool {
+    view["state"] == "on"
+        && view["live"]["definition"]["triggers"]
+            .as_array()
+            .is_some_and(|triggers| triggers.iter().any(|t| t["type"] == "started_by_hand"))
+}
+
+#[derive(Deserialize, Default)]
+pub struct StartForm {
+    #[serde(default)]
+    contact_id: String,
+    /// What is typed in "Find a contact"; it only narrows the list.
+    #[serde(default)]
+    contact_q: String,
+}
+
+fn start_refused() -> Response {
+    bare(
+        StatusCode::FORBIDDEN,
+        "You can see workflows but not change them.",
+    )
+}
+
+async fn start_form(
+    s: &AppState,
+    me: &Person,
+    h: &HeaderMap,
+    id: i64,
+    f: &StartForm,
+    problem: Option<&str>,
+) -> Response {
+    let Some(parts) = workflow_parts(s, id).await else {
+        return not_found().await;
+    };
+    let (q, chosen) = (f.contact_q.trim().to_owned(), f.contact_id.parse().ok());
+    let Ok((contacts, search)) = s.db.call(move |c| contact_choices(c, q, chosen)).await else {
+        return oops();
+    };
+    let name = txt(&parts.view, "name");
+    let ready = starts_by_hand(&parts.view);
+    let problem = problem.or_else(|| {
+        (!ready).then_some(if parts.view["state"] != "on" {
+            "Turn the workflow on first."
+        } else {
+            "This workflow does not start by hand."
+        })
+    });
+    let back = format!("/workflows/{id}");
+    let here = format!("/workflows/{id}/start");
+    let body = html! {
+        main.page.page-form {
+            div.page-head { h1.t-page { "Start for a contact" } }
+            @if let Some(problem) = problem {
+                div.notice.notice-danger role="alert" { (icon(ALERT)) div.notice-body { span.notice-title { (problem) } } }
+            }
+            @if ready {
+                form.stack method="post" action=(here) {
+                    // Enter anywhere still starts it, though Search comes first.
+                    button type="submit" hidden {}
+                    @if search {
+                        div.field {
+                            label for="contact_q" { "Find a contact" }
+                            div.toolbar {
+                                div.search {
+                                    (icon(SEARCH))
+                                    input.input id="contact_q" type="search" name="contact_q" value=(f.contact_q) autocomplete="off" data-find="find-contact";
+                                }
+                                button.btn id="find-contact" type="submit" formmethod="get" formaction=(here) { "Search" }
+                            }
+                        }
+                    }
+                    div.field {
+                        label for="contact_id" { "Contact" }
+                        select.select id="contact_id" name="contact_id" {
+                            option value="" selected[f.contact_id.is_empty()] { "Choose a contact" }
+                            @for c in &contacts {
+                                option value=(c.id) selected[c.id.to_string() == f.contact_id] { (contact_choice_title(c)) }
+                            }
+                        }
+                    }
+                    div.form-actions {
+                        button.btn.btn-primary type="submit" { "Start" }
+                        a.btn href=(back) { "Cancel" }
+                    }
+                }
+            } @else {
+                div.form-actions { a.btn href=(back) { "Back to the workflow" } }
+            }
+        }
+    };
+    let status = if problem.is_some() {
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else {
+        StatusCode::OK
+    };
+    let page = shell(
+        me,
+        theme_of(h),
+        &here,
+        "Start for a contact",
+        &[
+            ("Workflows", "/workflows"),
+            (&name, &back),
+            ("Start for a contact", &here),
+        ],
+        body,
+    );
+    (status, page).into_response()
+}
+
+pub async fn start_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(f): Query<StartForm>,
+) -> Response {
+    if !me.role.can_write() {
+        return start_refused();
+    }
+    start_form(&s, &me, &h, id, &f, None).await
+}
+
+/// The page's way to the one start by hand there is, so every rule of a run applies.
+pub async fn start_for_contact(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<StartForm>,
+) -> Response {
+    if !me.role.can_write() {
+        return start_refused();
+    }
+    let Some(contact) = f.contact_id.parse::<i64>().ok().filter(|c| *c > 0) else {
+        return start_form(&s, &me, &h, id, &f, Some("Pick a contact.")).await;
+    };
+    let actor = actor_of(&me);
+    let now = now_ms();
+    let started =
+        s.db.call(move |c| engine::start_by_hand(c, id, contact, &actor, now))
+            .await;
+    let problem: String = match started {
+        // A start the engine refused is a run too, and its page says why: sent again, the form
+        // gets the same answer instead of recording a second one.
+        Ok(engine::HandStart::Started { run, .. } | engine::HandStart::Refused { run, .. }) => {
+            return Redirect::to(&format!("/runs/{run}")).into_response();
+        }
+        Ok(engine::HandStart::MissingWorkflow) => return not_found().await,
+        Ok(engine::HandStart::MissingContact) => "That contact doesn't exist.".into(),
+        Ok(engine::HandStart::NotOn) => "Turn the workflow on first.".into(),
+        Ok(engine::HandStart::WrongTrigger) => "This workflow does not start by hand.".into(),
+        Ok(engine::HandStart::AlreadyRunning) => "This contact is already in the workflow.".into(),
+        Err(_) => return oops(),
+    };
+    start_form(&s, &me, &h, id, &f, Some(&problem)).await
+}
+
+pub async fn workflow_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    let panel = Panel::of(&q);
+    let test = match &panel {
+        Panel::Test(test) => {
+            if !me.role.can_write() {
+                return bare(StatusCode::FORBIDDEN, ONLY_TESTERS);
+            }
+            // Picking a contact tries nothing yet.
+            if !test.contact.is_empty() && !s.tests.allow(&me.email, Instant::now()) {
+                return bare(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_TESTS);
+            }
+            Some(test.clone())
+        }
+        _ => None,
+    };
+    let actor = format!("person:{}", me.email);
+    // The page and what a test takes are read in one call, so they show the same workflow.
+    let read =
+        s.db.call(move |c| match test {
+            None => Ok(read_parts(c, id)?.map(|parts| (parts, None))),
+            Some(test) => {
+                let real = trial::ReadOnly::new(c)?;
+                let Some(parts) = read_parts(&real, id)? else {
+                    return Ok(None);
+                };
+                let tried = try_out(&real, id, &parts.view, &test, &actor, now_ms())?;
+                Ok(Some((parts, Some(tried))))
+            }
+        })
+        .await;
+    let (mut parts, tried) = match read {
+        Ok(Some(read)) => read,
+        Ok(None) => return bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
+        Err(_) => return oops(),
+    };
+    parts.origin = s.origin.clone();
+    if me.role == crate::auth::Role::Admin
+        && matches!(panel, Panel::Trigger(_))
+        && flowhook::trigger(&parts.view["draft"]).is_some()
+    {
+        // A draft stored before it had one gets its address here.
+        if parts.hook_key.is_none() {
+            let made =
+                s.db.call(move |c| {
+                    flowhook::ensure(c, id)?;
+                    flowhook::key_of(c, id)
+                })
+                .await;
+            let Ok(made) = made else { return oops() };
+            parts.hook_key = made;
+        }
+        if let Some(key) = &parts.hook_key {
+            s.known.set(Class::Flow, key, true);
+        }
+    }
+    let tested = match tried {
+        None => None,
+        Some((tested, None)) => Some(tested),
+        // The walk needs only what was taken, so others have the database while it runs.
+        Some((tested, Some(pending))) => {
+            match tokio::task::spawn_blocking(move || pending.run(tested)).await {
+                Ok(Ok(tested)) => Some(tested),
+                _ => return oops(),
+            }
+        }
+    };
+    let notice = if q.published.is_some() {
+        Some("Published.")
+    } else {
+        // A new step shows itself; a banner would only push the canvas down.
+        (q.saved.is_some() && q.added.is_none()).then_some("Draft saved.")
+    }
+    .map(|text| Notice {
+        text,
+        refused: false,
+    });
+    // "2" is canvas.js after a kind was switched: its fields have nothing in them yet.
+    let switched = q.added.as_deref() == Some("2");
+    let fresh = q.added.is_some()
+        && match &panel {
+            Panel::Step {
+                id,
+                removing: false,
+            } => switched || edit::untouched(&parts.view["draft"]["nodes"][id], &parts.stages),
+            Panel::Trigger(i) => {
+                switched || edit::untouched_trigger(&parts.view["draft"]["triggers"][*i])
+            }
+            _ => false,
+        };
+    editor(
+        &me,
+        &h,
+        id,
+        &parts,
+        &panel,
+        At::of(&q),
+        notice,
+        fresh,
+        tested.as_ref(),
+    )
+    .into_response()
+}
+
+// ---- Test with a sample contact ---------------------------------------
+
+/// Contacts offered at once while one is being picked.
+const OFFERED: usize = 8;
+pub(crate) const TOO_MANY_TESTS: &str =
+    "That's a lot of tests at once. Wait a minute, then try again.";
+pub(crate) const ONLY_TESTERS: &str = "Only members and admins can test a workflow.";
+/// Said when a step makes something another workflow can start on; the test runs no other.
+const THIS_ONE_ONLY: &str =
+    "This shows this workflow only. A step that starts another workflow can send more.";
+
+struct Tested {
+    /// What is on the canvas: the draft, or the published version being tried.
+    definition: Value,
+    /// The published version's number; None is the draft.
+    version: Option<i64>,
+    /// Why nothing was tried.
+    refusal: Option<&'static str>,
+    /// The trigger it was tried as, kept inside the triggers there are.
+    starts: usize,
+    trial: Trial,
+    zone: String,
+    now: i64,
+}
+
+enum Trial {
+    Nothing,
+    Pick(Vec<db::ContactRow>),
+    Ran { name: String, walk: trial::Walk },
+}
+
+fn contact_name(first: &str, last: &str, email: Option<&str>, phone: Option<&str>) -> String {
+    crate::web::title_of(first, last, email, phone)
+}
+
+/// A test that has read all it needs and has yet to walk.
+struct Pending {
+    taken: trial::Taken,
+    name: String,
+    workflow: i64,
+    contact: Option<i64>,
+    trigger: String,
+    actor: String,
+    replied: HashSet<String>,
+    stop_at: HashMap<String, Vec<String>>,
+}
+
+impl Pending {
+    fn run(self, mut tested: Tested) -> rusqlite::Result<Tested> {
+        let walk = trial::run(
+            self.taken,
+            &trial::Ask {
+                workflow: self.workflow,
+                definition: &tested.definition,
+                contact: self.contact,
+                trigger: &self.trigger,
+                actor: &self.actor,
+                replied: &self.replied,
+                stop_at: &self.stop_at,
+            },
+        )?;
+        tested.trial = Trial::Ran {
+            name: self.name,
+            walk,
+        };
+        Ok(tested)
+    }
+}
+
+/// Reads what a test needs; walking it comes after, off the database.
+fn try_out(
+    c: &trial::ReadOnly,
+    id: i64,
+    view: &Value,
+    test: &Test,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<(Tested, Option<Box<Pending>>)> {
+    let published = view["live"].is_object();
+    let live = test.live && published;
+    let definition = if live {
+        view["live"]["definition"].clone()
+    } else {
+        view["draft"].clone()
+    };
+    let triggers: Vec<&str> = definition["triggers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| t["type"].as_str().unwrap_or(""))
+        .collect();
+    let starts = if test.starts < triggers.len() {
+        test.starts
+    } else {
+        0
+    };
+    let trigger = triggers
+        .get(starts)
+        .filter(|kind| edit::TRIGGERS.iter().any(|(known, _)| known == *kind))
+        .map(|kind| (*kind).to_owned());
+    let mut tested = Tested {
+        version: live.then(|| view["live"]["version"].as_i64().unwrap_or(0)),
+        refusal: None,
+        starts,
+        trial: Trial::Nothing,
+        zone: db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into()),
+        now,
+        definition,
+    };
+    tested.refusal = if test.live && !published {
+        Some("This workflow isn't published yet.")
+    } else if tested.definition["nodes"]
+        .as_object()
+        .is_none_or(Map::is_empty)
+    {
+        Some("Add a step first.")
+    } else if engine::lines_start(&tested.definition).is_none() {
+        Some("Fix the lines between the steps before testing.")
+    } else if trigger.is_none() {
+        Some("Choose what starts this workflow before testing.")
+    } else {
+        None
+    };
+    let (Some(trigger), None) = (trigger, tested.refusal) else {
+        return Ok((tested, None));
+    };
+    let contact = match test.contact.as_str() {
+        "" => None,
+        "sample" => Some((None, "Sample person".to_owned())),
+        raw => match raw.parse().ok().map(|id| db::contact(c, id)).transpose()? {
+            Some(Some(k)) if k.archived_at.is_none() => Some((
+                Some(k.id),
+                contact_name(
+                    &k.first_name,
+                    &k.last_name,
+                    k.email.as_deref(),
+                    k.phone.as_deref(),
+                ),
+            )),
+            Some(Some(_)) => {
+                tested.refusal = Some("That contact is archived. Pick another.");
+                None
+            }
+            _ => {
+                tested.refusal = Some("That contact doesn't exist.");
+                None
+            }
+        },
+    };
+    let Some((contact, name)) = contact else {
+        let mut rows = db::contacts_page(
+            c,
+            &db::ContactFilter {
+                q: test.q.chars().take(200).collect(),
+                limit: OFFERED,
+                ..Default::default()
+            },
+        )?;
+        rows.truncate(OFFERED);
+        tested.trial = Trial::Pick(rows);
+        return Ok((tested, None));
+    };
+    // A draft with a problem on a step can't be published, so the test goes no further than it.
+    // A published version is tried as the engine would run it today.
+    let mut stop_at: HashMap<String, Vec<String>> = HashMap::new();
+    if !live {
+        for (node, problem) in engine::validate_for(c, Some(id), &tested.definition)? {
+            if tested.definition["nodes"].get(&node).is_some() {
+                stop_at.entry(node).or_default().push(problem.to_owned());
+            }
+        }
+    }
+    let replied: HashSet<String> = test.replied.iter().cloned().collect();
+    let taken = trial::take(
+        c,
+        &trial::Ask {
+            workflow: id,
+            definition: &tested.definition,
+            contact,
+            trigger: &trigger,
+            actor,
+            replied: &replied,
+            stop_at: &stop_at,
+        },
+        now,
+    )?;
+    let pending = Pending {
+        taken,
+        name,
+        workflow: id,
+        contact,
+        trigger,
+        actor: actor.to_owned(),
+        replied,
+        stop_at,
+    };
+    Ok((tested, Some(Box::new(pending))))
+}
+
+/// A test asked for by a tool.
+pub(crate) struct DryRun {
+    pub workflow: i64,
+    pub contact: i64,
+    pub published: bool,
+    pub trigger: usize,
+    pub replied: BTreeSet<String>,
+}
+
+/// What is left of a tool's test once the database has been read.
+pub(crate) type Walking = Box<dyn FnOnce() -> rusqlite::Result<Value> + Send>;
+
+/// The editor's own test, answered as data, with the address that shows it: `Err` is the
+/// sentence the screen would show instead.
+pub(crate) fn dry_run(
+    c: &rusqlite::Connection,
+    ask: DryRun,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<Option<Result<(String, Walking), &'static str>>> {
+    let real = trial::ReadOnly::new(c)?;
+    let Some(view) = engine::view(&real, ask.workflow)? else {
+        return Ok(None);
+    };
+    let test = Test {
+        live: ask.published,
+        contact: ask.contact.to_string(),
+        starts: ask.trigger,
+        replied: ask.replied,
+        q: String::new(),
+    };
+    let (tested, pending) = try_out(&real, ask.workflow, &view, &test, actor, now)?;
+    let Some(pending) = pending else {
+        return Ok(Some(Err(tested
+            .refusal
+            .unwrap_or("That contact doesn't exist."))));
+    };
+    let parts = names(&real)?;
+    let walk: Walking = Box::new(move || Ok(told(&pending.run(tested)?, &parts)));
+    Ok(Some(Ok((test.query(), walk))))
+}
+
+/// A finished test as a tool's answer. Step ids and every sentence that quotes the workflow or
+/// the contact are under `untrusted`.
+fn told(tested: &Tested, parts: &Parts) -> Value {
+    let Trial::Ran { name, walk } = &tested.trial else {
+        return Value::Null;
+    };
+    let nodes = &tested.definition["nodes"];
+    let steps: Vec<Value> = walk
+        .steps
+        .iter()
+        .map(|step| {
+            let n = &nodes[&step.node];
+            let w = would(step, &step.shown, parts, &tested.zone);
+            json!({
+                "node": step.node,
+                "type": n["type"],
+                "would": w.mark,
+                "says": w.long,
+                "at": jiff::Timestamp::from_millisecond(step.at).ok().map(|t| t.to_string()),
+                "message": step.message.as_ref().map(|m| json!({
+                    "channel": m.channel,
+                    "to": m.to,
+                    "subject": m.subject,
+                    "body": m.body,
+                })),
+                "request": step.request.as_ref().map(|r| json!({
+                    "method": r.method,
+                    "url": r.url,
+                    "headers": r.headers,
+                    "body": r.body,
+                })),
+            })
+        })
+        .collect();
+    let (end, stopped_at) = match &walk.end {
+        End::Finished => ("finished", None),
+        End::StoppedByStep => ("stopped_by_a_step", None),
+        End::Failed => ("failed", None),
+        End::Problem(node) => ("step_has_a_problem", Some(node)),
+    };
+    json!({
+        "version": tested.version,
+        "trigger": tested.definition["triggers"][tested.starts]["type"],
+        "end": end,
+        "note": starts_others(&tested.definition).then_some(THIS_ONE_ONLY),
+        "untrusted": { "contactName": name, "problemStep": stopped_at, "steps": steps },
+    })
+}
+
+/// A tag added or a deal moved is what a step can start another workflow with.
+fn starts_others(definition: &Value) -> bool {
+    definition["nodes"]
+        .as_object()
+        .into_iter()
+        .flat_map(Map::values)
+        .any(|n| matches!(n["type"].as_str(), Some("add_tag" | "move_deal")))
+}
+
+/// What one tried step says: its box's colour and line, and the sentence in the panel.
+struct Would {
+    mark: &'static str,
+    short: String,
+    long: String,
+}
+
+fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
+    let stages = &parts.stages;
+    let say = |mark, short: &str, long: String| Would {
+        mark,
+        short: short.to_owned(),
+        long,
+    };
+    if n["type"] == "ai_reply" {
+        let (short, shown) = if step.result.starts_with(engine::HANDED) {
+            ("Handed to you", "it hands to you")
+        } else {
+            ("Would ask the Cx Agent", "it replies")
+        };
+        return say(
+            "would",
+            short,
+            format!("Would ask the Cx Agent. Shown: {shown}."),
+        );
+    }
+    if n["type"] == "web_request" {
+        let to = webstep::host(n).unwrap_or_else(|| "the address".into());
+        let (mark, short, shown) = if step.state == "failed" {
+            ("fails", "It fails", "it fails")
+        } else {
+            ("would", "It works", "it works")
+        };
+        return say(mark, short, format!("Would call {to}. Shown: {shown}."));
+    }
+    if step.state == "failed" {
+        return say(
+            "fails",
+            "Would fail",
+            format!("Would fail: {}.", step.result),
+        );
+    }
+    if step.state == "skipped" && step.message.is_none() {
+        return say(
+            "skipped",
+            &format!("Skipped: {}", step.result),
+            format!("Would be skipped: {}.", step.result),
+        );
+    }
+    let tag = txt(n, "tag").trim().to_lowercase();
+    let (short, long) = match n["type"].as_str().unwrap_or("") {
+        "wait" if !n["reply"].is_null() => {
+            if step.result == engine::REPLIED {
+                (
+                    "They reply".to_owned(),
+                    "Would wait for a reply. Shown: they reply.".to_owned(),
+                )
+            } else {
+                let (value, unit) = duration_parts(&n["reply"]);
+                (
+                    "Time runs out".to_owned(),
+                    format!(
+                        "Would wait for a reply, at most {}. Shown: time runs out.",
+                        plural(value, unit)
+                    ),
+                )
+            }
+        }
+        "wait" if !n["event"].is_null() => {
+            let (value, unit) = duration_parts(&n["limit"]);
+            let (short, shown) = if step.result == engine::HAPPENED {
+                ("It happens", "it happens")
+            } else {
+                ("Time runs out", "time runs out")
+            };
+            (
+                short.to_owned(),
+                format!(
+                    "Would wait for {}, at most {}. Shown: {shown}.",
+                    awaited_words(&n["event"], parts),
+                    plural(value, unit)
+                ),
+            )
+        }
+        "wait" => {
+            let until = step
+                .until
+                .map(|at| time::moment_label(at, zone))
+                .unwrap_or_default();
+            (
+                "Would wait".to_owned(),
+                format!("Would wait until {until}."),
+            )
+        }
+        "if" => {
+            let way = if step.result == "yes" { "Yes" } else { "No" };
+            (format!("Takes {way}"), format!("Takes the {way} path."))
+        }
+        "stop" => ("Would stop here".into(), "Would stop here.".into()),
+        "add_tag" => (
+            "Would add the tag".into(),
+            format!("Would add the tag {tag}."),
+        ),
+        "remove_tag" => (
+            "Would remove the tag".into(),
+            format!("Would remove the tag {tag}."),
+        ),
+        "add_task" => {
+            let due = step.due.as_deref().map_or(String::new(), |due| {
+                format!(", due {}", due_label(due, step.at, zone))
+            });
+            (
+                "Would add the task".into(),
+                format!(
+                    "Would add the task \u{201c}{}\u{201d}{due}.",
+                    txt(n, "title").trim()
+                ),
+            )
+        }
+        "add_note" => ("Would add a note".into(), "Would add this note.".into()),
+        "assign_owner" => (
+            "Would assign the owner".into(),
+            format!(
+                "Would make {} their owner.",
+                owner_name(&txt(n, "owner"), parts)
+            ),
+        ),
+        "create_deal" => (
+            "Would create the deal".into(),
+            format!(
+                "Would create the deal \u{201c}{}\u{201d} in {}.",
+                txt(n, "title").trim(),
+                stage_name(stages, n["stageId"].as_i64().unwrap_or(0))
+            ),
+        ),
+        "move_deal" => (
+            "Would move the deal".into(),
+            format!(
+                "Would move their deal to {}.",
+                stage_name(stages, n["stageId"].as_i64().unwrap_or(0))
+            ),
+        ),
+        _ => return would_send(step, zone),
+    };
+    Would {
+        mark: "would",
+        short,
+        long,
+    }
+}
+
+/// A message step: what the step decides, then what the sender's checks would do with it.
+fn would_send(step: &trial::Step, zone: &str) -> Would {
+    let Some(m) = &step.message else {
+        return Would {
+            mark: "skipped",
+            short: format!("Skipped: {}", step.result),
+            long: format!("Would be skipped: {}.", step.result),
+        };
+    };
+    let text = m.channel == "text";
+    let verb = if text { "text" } else { "email" };
+    let (mark, short, fate) = match (m.state.as_str(), m.sent_at) {
+        ("sent", Some(sent)) if sent > step.at => (
+            "would",
+            format!("Would {verb} {}", m.to),
+            format!(
+                "Would {verb} {} on {}, when sending hours open.",
+                m.to,
+                time::moment_label(sent, zone)
+            ),
+        ),
+        ("sent", _) => (
+            "would",
+            format!("Would {verb} {}", m.to),
+            format!("Would {verb} {}.", m.to),
+        ),
+        ("failed", _) => {
+            let why = send::reason(&m.channel, m.error.as_deref().unwrap_or(""));
+            (
+                "skipped",
+                format!("Not sent: {why}"),
+                format!("Would not {verb} {}: {why}.", m.to),
+            )
+        }
+        _ => (
+            "waits",
+            "Would be held".to_owned(),
+            format!(
+                "Would {verb} {} once the {verb} connection is working again.",
+                m.to
+            ),
+        ),
+    };
+    match &step.waits {
+        Some(why) => Would {
+            mark: "waits",
+            short: "Waits on Today".into(),
+            long: format!(
+                "Would wait on Today: {why}. The test goes on as if a person sent it at once. {fate}"
+            ),
+        },
+        None => Would {
+            mark,
+            short,
+            long: fate,
+        },
+    }
+}
+
+// A test and a past run colour the canvas the same way.
+
+/// Nothing reached yet but the trigger the run starts by, and the line from it.
+fn start_colouring(f: &mut Flow, trigger: Option<usize>) {
+    if let Some(card) = trigger.and_then(|n| f.triggers.get_mut(n)) {
+        card.mark = "would";
+        card.took = Some("start");
+    }
+    for card in &mut f.steps {
+        card.mark = "unreached";
+    }
+}
+
+/// One reached step's box: its colour, the line the run left it by, and what happened there.
+fn paint(
+    card: &mut canvas::Card,
+    number: usize,
+    mark: &'static str,
+    took: Option<&'static str>,
+    short: String,
+    long: &str,
+) {
+    card.mark = mark;
+    card.took = took;
+    card.link.label = format!("Step {number}, {}. {long}", card.line);
+    card.line = short;
+}
+
+/// Colours the boxes and lines with what was tried.
+fn colour(id: i64, f: &mut Flow, test: &Test, tested: &Tested, parts: &Parts, at: At) {
+    let here = at.page(id, &Panel::Test(test.clone()));
+    for card in f.triggers.iter_mut().chain(f.steps.iter_mut()) {
+        card.link.href = here.clone();
+    }
+    let Trial::Ran { walk, .. } = &tested.trial else {
+        return;
+    };
+    start_colouring(f, Some(tested.starts));
+    for step in &walk.steps {
+        let Some(i) = f.positions.get(&step.node).map(|n| n - 1) else {
+            continue;
+        };
+        let n = &f.nodes[&step.node];
+        let w = would(step, &step.shown, parts, &tested.zone);
+        let kind = n["type"].as_str().unwrap_or("");
+        let card = &mut f.steps[i];
+        card.link.href = format!("{here}#t-{}", i + 1);
+        let took = engine::followed(kind, &step.state, &step.result);
+        paint(card, i + 1, w.mark, took, w.short, &w.long);
+    }
+    if let End::Problem(node) = &walk.end
+        && let Some(i) = f.positions.get(node).map(|n| n - 1)
+    {
+        f.steps[i].mark = "fails";
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn test_panel(
+    id: i64,
+    parts: &Parts,
+    f: &Flow,
+    problems: &HashMap<String, Vec<String>>,
+    test: &Test,
+    tested: &Tested,
+    at: At,
+    is_admin: bool,
+) -> Markup {
+    let view = &parts.view;
+    let page = |change: Test| at.page(id, &Panel::Test(change));
+    // Another version or trigger is another run: which waits were answered starts over.
+    let fresh = || Test {
+        replied: BTreeSet::new(),
+        ..test.clone()
+    };
+    let published = view["live"].is_object();
+    let number = view["live"]["version"].as_i64().unwrap_or(0);
+    let triggers: Vec<&str> = tested.definition["triggers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(trigger_label)
+        .collect();
+    html! {
+        p {
+            @match tested.version {
+                Some(n) => { "Testing version " (n) ", the published one." }
+                None => { "Testing the draft." }
+            }
+        }
+        @if tested.version.is_some() {
+            a.btn.panel-add href=(page(Test { live: false, ..fresh() })) { "Test the draft" }
+        } @else if published && view["draft"] != view["live"]["definition"] {
+            a.btn.panel-add href=(page(Test { live: true, ..fresh() })) { "Test version " (number) }
+        }
+        @if triggers.len() > 1 {
+            nav.test-starts aria-label="As if started by" {
+                span.t-meta { "As if started by" }
+                @for (i, label) in triggers.iter().enumerate() {
+                    a.btn href=(page(Test { starts: i, ..fresh() })) aria-current=[(i == tested.starts).then_some("true")] { (label) }
+                }
+            }
+        } @else if let Some(label) = triggers.first() {
+            p.t-meta { "As if started by: " (label) }
+        }
+        @if let Some(refusal) = tested.refusal {
+            div.step-problem role="alert" { (refusal) }
+        }
+        @match &tested.trial {
+            Trial::Nothing => {}
+            Trial::Pick(rows) => {
+                form.test-search method="get" action=(format!("/workflows/{id}")) {
+                    input type="hidden" name="panel" value="test";
+                    @if test.live { input type="hidden" name="version" value="live"; }
+                    @if tested.starts > 0 { input type="hidden" name="starts" value=(tested.starts); }
+                    @if let Some(zoom) = at.zoom { input type="hidden" name="zoom" value=(zoom); }
+                    @if let Some(view) = at.view { input type="hidden" name="view" value=(view); }
+                    input.input type="search" name="q" value=(test.q) maxlength="200" autocomplete="off" aria-label="Search contacts" placeholder="Search contacts";
+                    button.btn type="submit" { "Search" }
+                }
+                div.picker-list {
+                    @let pick = |contact: String| page(Test { contact, q: String::new(), ..fresh() });
+                    a.picker-button href=(pick("sample".into())) {
+                        span.picker-title { "Sample person" }
+                        span.picker-note { "Never saved" }
+                    }
+                    @for row in rows {
+                        a.picker-button href=(pick(row.id.to_string())) {
+                            span.picker-title { (contact_name(&row.first_name, &row.last_name, row.email.as_deref(), row.phone.as_deref())) }
+                            span.picker-note { (crate::web::shown_phone(row.email.as_deref().or(row.phone.as_deref()).unwrap_or(""))) }
+                        }
+                    }
+                }
+                @if rows.is_empty() && !test.q.is_empty() { p.t-meta { "No contacts match." } }
+            }
+            Trial::Ran { name, walk } => {
+                div.test-who {
+                    p { "Tried with " strong { (name) } }
+                    a.btn href=(page(Test { contact: String::new(), ..fresh() })) { "Change" }
+                }
+                ol.test-steps {
+                    @for step in &walk.steps {
+                        @if let Some(&number) = f.positions.get(&step.node) {
+                            @let n = &step.shown;
+                            @let w = would(step, n, parts, &tested.zone);
+                            li id=(format!("t-{number}")) class=(w.mark) {
+                                strong { (number) "  " (step_label(n["type"].as_str().unwrap_or(""))) }
+                                @if step.at > tested.now { span.t-meta { (time::moment_label(step.at, &tested.zone)) } }
+                                p { (w.long) }
+                                @if let Some(m) = &step.message {
+                                    @if !m.subject.is_empty() { p.test-subject { (m.subject) } }
+                                    p.msg-body { (m.body) }
+                                }
+                                @if n["type"] == "add_note" { p.msg-body { (txt(n, "body")) } }
+                                @if let Some(r) = &step.request {
+                                    p.msg-body { (r.method) " " (r.url) }
+                                    @if !r.headers.is_empty() { p.t-meta { "Headers, values hidden: " (r.headers.join(", ")) } }
+                                    @if let Some(body) = &r.body { p.msg-body { (body) } }
+                                    (saved_values(&r.saved))
+                                    @if step.state == "done" && r.saved.is_empty() && webstep::saves(n).next().is_some() {
+                                        p.t-meta { "Send a test request from this step to see its values here." }
+                                    }
+                                }
+                                @if matches!(n["type"].as_str(), Some("wait" | "web_request" | "ai_reply")) && edit::outputs(n).len() > 1 {
+                                    @let mut replied = test.replied.clone();
+                                    @let answered = !replied.insert(step.node.clone());
+                                    @if answered { @let _ = replied.remove(&step.node); }
+                                    a.btn href=(page(Test { replied, ..test.clone() })) { "Show the other path" }
+                                }
+                            }
+                        }
+                    }
+                }
+                @match &walk.end {
+                    End::Finished => { p { "The run would finish here." } }
+                    // The step itself already reads "Would stop here."
+                    End::StoppedByStep => {}
+                    End::Failed => { div.step-problem role="alert" { "The run would need attention." } }
+                    End::Problem(node) => {
+                        @let number = f.positions.get(node).copied().unwrap_or(0);
+                        p { "The test stops at step " (number) "." }
+                        (problem_markup(problems, node, is_admin))
+                        a.btn.panel-add href=(at.page(id, &step_panel(node))) { "Open step " (number) }
+                    }
+                }
+                @if starts_others(&tested.definition) { p { (THIS_ONE_ONLY) } }
+                p.t-meta { "Nothing was saved or sent." }
+            }
+        }
+    }
+}
+
+// ---- Changing the draft -------------------------------------------------------------------
+
+enum Change {
+    /// Saved, or nothing to save: the new seal, and what to show next.
+    Done(String, Panel),
+    /// Done, and the panel shows the step this added.
+    Added(String, Panel),
+    Stale(Panel),
+    Refused(&'static str, Panel),
+    Missing,
+}
+
+/// One change to a draft. Read, check and write happen in one call on the database thread, so
+/// nothing can move between the check and the write.
+async fn change(
+    s: &AppState,
+    me: &Person,
+    h: &HeaderMap,
+    id: i64,
+    q: &PageQuery,
+    apply: impl FnOnce(&mut rusqlite::Connection, &Value, &str) -> rusqlite::Result<Change>
+    + Send
+    + 'static,
+) -> Response {
+    if let Some(no) = need_member(me) {
+        return no;
+    }
+    let actor = format!("person:{}", me.email);
+    let admin = me.role == crate::auth::Role::Admin;
+    let result =
+        s.db.call(move |c| match engine::view(c, id)? {
+            Some(view) if admin => apply(c, &view, &actor),
+            Some(view) => keeping_web_steps(c, id, &view, |c| apply(c, &view, &actor)),
+            None => Ok(Change::Missing),
+        })
+        .await;
+    answer_change(s, me, h, id, q, result).await
+}
+
+const ADMINS_STEP: &str = "Only an admin can change a web request step.";
+
+/// A change by someone who is not an admin: undone if it adds, changes or removes a web
+/// request's settings. Going back to what an admin published is allowed.
+fn keeping_web_steps(
+    c: &mut rusqlite::Connection,
+    id: i64,
+    view: &Value,
+    apply: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<Change>,
+) -> rusqlite::Result<Change> {
+    c.execute_batch("SAVEPOINT web_steps")?;
+    let done = apply(c).and_then(|done| {
+        let after = engine::view(c, id)?.map(|v| v["draft"].clone());
+        let refused = after.is_some_and(|after| {
+            webstep::changed(&view["draft"], &after) && after != view["live"]["definition"]
+        });
+        Ok(match done {
+            Change::Done(_, panel) | Change::Added(_, panel) if refused => {
+                (Change::Refused(ADMINS_STEP, panel), true)
+            }
+            done => (done, false),
+        })
+    });
+    match &done {
+        Ok((_, false)) => c.execute_batch("RELEASE web_steps")?,
+        _ => c.execute_batch("ROLLBACK TO web_steps; RELEASE web_steps")?,
+    }
+    done.map(|(done, _)| done)
+}
+
+/// The page or redirect that says how a change went.
+async fn answer_change(
+    s: &AppState,
+    me: &Person,
+    h: &HeaderMap,
+    id: i64,
+    q: &PageQuery,
+    result: Result<Change, db::DbError>,
+) -> Response {
+    let at = At::of(q);
+    let added = match &result {
+        Ok(Change::Added(..)) => "&added=1",
+        _ => "",
+    };
+    let (status, text, panel) = match result {
+        Ok(Change::Done(seen, panel) | Change::Added(seen, panel)) => {
+            // canvas.js saves as the person types and carries the new seal on.
+            if h.contains_key("x-hw-auto") {
+                return (StatusCode::NO_CONTENT, [("x-hw-seen", seen)]).into_response();
+            }
+            let to = match &panel {
+                Panel::Closed => at.page(id, &panel),
+                _ => at.url(
+                    format!("/workflows/{id}"),
+                    &format!("{}&saved=1{added}", panel.query()),
+                ),
+            };
+            return ([("x-hw-seen", seen)], Redirect::to(&to)).into_response();
+        }
+        Ok(Change::Stale(panel)) => (StatusCode::CONFLICT, CHANGED, panel),
+        Ok(Change::Refused(text, panel)) => (StatusCode::UNPROCESSABLE_ENTITY, text, panel),
+        Ok(Change::Missing) => return bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
+        Err(_) => return oops(),
+    };
+    let Some(parts) = workflow_parts(s, id).await else {
+        return bare(StatusCode::NOT_FOUND, "This page doesn't exist.");
+    };
+    let notice = Notice {
+        text,
+        refused: true,
+    };
+    let page = editor(me, h, id, &parts, &panel, at, Some(notice), false, None);
+    (status, page).into_response()
+}
+
+/// A builder tab opened before the canvas still sends to the old addresses.
+pub async fn old_builder_page() -> Response {
+    bare(
+        StatusCode::CONFLICT,
+        "HighWest was updated while this page was open. Reload the page and make your edit again.",
+    )
+}
+
+/// The old builder's "Add a step" link.
+pub async fn old_add_link(Path(id): Path<i64>) -> Response {
+    Redirect::to(&format!("/workflows/{id}")).into_response()
+}
+
+fn field(form: &edit::Fields, name: &str) -> String {
+    form.get(name).cloned().unwrap_or_default()
+}
+
+/// Seals each header value just typed and leaves only its number in the form. A number sent by
+/// the browser is thrown away first.
+fn seal_typed(
+    c: &rusqlite::Connection,
+    key: Option<&crate::email::SealKey>,
+    workflow: i64,
+    form: &mut edit::Fields,
+) -> rusqlite::Result<Result<(), &'static str>> {
+    form.retain(|name, _| !(name.starts_with("header.") && name.ends_with(".secret")));
+    let host = webstep::host(&json!({ "url": clean(&field(form, "url")) }));
+    for i in 0..webstep::MAX_HEADERS {
+        let Some(typed) = form.remove(&format!("header.{i}.value")) else {
+            continue;
+        };
+        let value = typed.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if field(form, &format!("header.{i}.name")).trim().is_empty() {
+            return Ok(Err("Name the header before typing its value."));
+        }
+        if !webstep::header_value_ok(value) {
+            return Ok(Err(
+                "A header value is one line of ordinary characters, with no accents or symbols outside the keyboard.",
+            ));
+        }
+        let Some(host) = &host else {
+            return Ok(Err("Finish the address before typing a header value."));
+        };
+        let Some(key) = key else {
+            return Ok(Err(
+                "Header values can't be saved until HighWest has its secret key.",
+            ));
+        };
+        let id = webstep::keep_secret(c, key, workflow, host, value)?;
+        form.insert(format!("header.{i}.secret"), id.to_string());
+    }
+    Ok(Ok(()))
+}
+
+/// One step's panel, saved.
+fn save_step(
+    c: &mut rusqlite::Connection,
+    key: Option<&crate::email::SealKey>,
+    id: i64,
+    view: &Value,
+    mut form: edit::Fields,
+    actor: &str,
+) -> rusqlite::Result<Change> {
+    let (node, seen) = (field(&form, "step"), field(&form, "seen"));
+    let mut draft = view["draft"].clone();
+    let panel = step_panel(&node);
+    let Some(was) = draft["nodes"]
+        .get(&node)
+        .filter(|n| seal(n) == seen)
+        .cloned()
+    else {
+        return Ok(Change::Stale(panel));
+    };
+    let stages = db::stage_list(c)?;
+    let forms: Vec<i64> = crate::inbox::forms(c)?.iter().map(|f| f.id).collect();
+    let bookings: Vec<i64> = crate::calendar::booking_types(c)?
+        .iter()
+        .map(|t| t.id)
+        .collect();
+    let picks = edit::Picks {
+        stages: &stages,
+        forms: &forms,
+        bookings: &bookings,
+    };
+    // The sealed values are kept only if the step is.
+    let tx = db::unit(c)?;
+    if was["type"] == "web_request"
+        && let Err(text) = seal_typed(&tx, key, id, &mut form)?
+    {
+        return Ok(Change::Refused(text, panel));
+    }
+    let new = match edit::apply_step(&obj(&draft["nodes"]), &node, &form, &picks) {
+        Ok(new) => new,
+        Err(text) => return Ok(Change::Refused(text, panel)),
+    };
+    let seen = seal(&new);
+    // Nothing changed, nothing written: not even who changed the draft last.
+    if new != was {
+        draft["nodes"][&node] = new;
+        edit::upgrade(&mut draft, &node, &was);
+        engine::save_draft(&tx, id, None, &draft, actor, now_ms())?;
+    }
+    tx.commit()?;
+    Ok(Change::Done(seen, panel))
+}
+
+pub async fn save_step_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    let key = s.seal.clone();
+    change(&s, &me, &h, id, &q, move |c, view, actor| {
+        save_step(c, key.as_ref(), id, view, form, actor)
+    })
+    .await
+}
+
+/// "Send a test request": saves what the panel holds, then really calls the address once.
+pub async fn try_request_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    if me.role != crate::auth::Role::Admin {
+        return bare(StatusCode::FORBIDDEN, ADMINS_STEP);
+    }
+    let node = field(&form, "step");
+    let (key, actor) = (s.seal.clone(), format!("person:{}", me.email));
+    let saved =
+        s.db.call(move |c| match engine::view(c, id)? {
+            Some(view) => save_step(c, key.as_ref(), id, &view, form, &actor),
+            None => Ok(Change::Missing),
+        })
+        .await;
+    if !matches!(saved, Ok(Change::Done(..))) {
+        return answer_change(&s, &me, &h, id, &q, saved).await;
+    }
+    let refused = match webstep::test_request(&s, id, node.clone(), now_ms()).await {
+        // The panel says what it answered.
+        Ok(webstep::Tried::Said { .. }) => {
+            let at = At::of(&q);
+            let to = at.url(
+                format!("/workflows/{id}"),
+                &format!("{}&saved=1", step_panel(&node).query()),
+            );
+            return Redirect::to(&to).into_response();
+        }
+        Ok(webstep::Tried::NotReady(why)) => why,
+        Ok(webstep::Tried::TooMany) => "Too many web requests just now. Try again in a minute.",
+        Err(_) => return oops(),
+    };
+    let refused = Ok(Change::Refused(refused, step_panel(&node)));
+    answer_change(&s, &me, &h, id, &q, refused).await
+}
+
+pub async fn save_trigger_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    change(&s, &me, &h, id, &q, move |c, view, actor| {
+        let Ok(index) = field(&form, "n").parse::<usize>() else {
+            return Ok(Change::Refused(edit::UNREADABLE, Panel::Closed));
+        };
+        let seen = field(&form, "seen");
+        let mut draft = view["draft"].clone();
+        let panel = Panel::Trigger(index);
+        let Some(was) = draft["triggers"]
+            .get(index)
+            .filter(|t| seal(t) == seen)
+            .cloned()
+        else {
+            return Ok(Change::Stale(panel));
+        };
+        let stages = db::stage_list(c)?;
+        let forms: Vec<i64> = crate::inbox::forms(c)?.iter().map(|f| f.id).collect();
+        let bookings: Vec<i64> = crate::calendar::booking_types(c)?
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        let picks = edit::Picks {
+            stages: &stages,
+            forms: &forms,
+            bookings: &bookings,
+        };
+        let new = match edit::apply_trigger(&was, &form, &picks) {
+            Ok(new) => new,
+            Err(text) => return Ok(Change::Refused(text, panel)),
+        };
+        let seen = seal(&new);
+        if new != was {
+            draft["triggers"][index] = new;
+            edit::fit_version(&mut draft);
+            engine::save_draft(c, id, None, &draft, actor, now_ms())?;
+        }
+        Ok(Change::Done(seen, panel))
+    })
+    .await
+}
+
+pub async fn save_name_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    change(&s, &me, &h, id, &q, move |c, view, actor| {
+        let was = txt(view, "name");
+        if field(&form, "seen") != seal(&Value::from(was.as_str())) {
+            return Ok(Change::Stale(Panel::Closed));
+        }
+        let sent = field(&form, "name");
+        if sent.chars().count() > 100 {
+            return Ok(Change::Refused(
+                "Name it in under 100 characters.",
+                Panel::Closed,
+            ));
+        }
+        let name = clean(&sent);
+        if sent == edit::line(&was) || name.is_empty() {
+            return Ok(Change::Done(seal(&Value::from(was)), Panel::Closed));
+        }
+        engine::save_draft(c, id, Some(&name), &view["draft"], actor, now_ms())?;
+        Ok(Change::Done(seal(&Value::from(name)), Panel::Closed))
+    })
+    .await
+}
+
+/// "New address": the old one stops at once.
+pub async fn new_address(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    if me.role != crate::auth::Role::Admin {
+        return bare(
+            StatusCode::FORBIDDEN,
+            "Only an admin can change the address.",
+        );
+    }
+    let actor = format!("person:{}", me.email);
+    match s
+        .db
+        .call(move |c| flowhook::rotate(c, id, &actor, now_ms()))
+        .await
+    {
+        Ok(Some((old, new))) => {
+            s.known.set(Class::Flow, &old, false);
+            s.known.set(Class::Flow, &new, true);
+            let panel = field(&form, "n")
+                .parse()
+                .map_or(Panel::Settings, Panel::Trigger);
+            Redirect::to(&At::of(&q).page(id, &panel)).into_response()
+        }
+        Ok(None) => bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
+        Err(_) => oops(),
+    }
+}
+
+/// "Use this example": fields to pick from without waiting for a post.
+pub async fn paste_example(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    if let Some(no) = need_member(&me) {
+        return no;
+    }
+    let text = field(&form, "example");
+    let read = (text.len() <= flowhook::BODY_CAP)
+        .then(|| flowhook::parse("application/json", text.as_bytes()).ok())
+        .flatten();
+    let Some(post) = read else {
+        return bare(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "That example couldn't be read. Paste what the other service sends, up to 100 fields and 5 levels.",
+        );
+    };
+    let done =
+        s.db.call(move |c| {
+            // Pasting makes the address, so only a workflow that shows one may.
+            let hooked = engine::view(c, id)?.map(|v| flowhook::trigger(&v["draft"]).is_some());
+            if hooked == Some(true) {
+                flowhook::paste(c, id, &post, now_ms())?;
+            }
+            Ok(hooked)
+        })
+        .await;
+    match done {
+        Ok(Some(true)) => {
+            let panel = Panel::Trigger(field(&form, "n").parse().unwrap_or(0));
+            Redirect::to(&At::of(&q).page(id, &panel)).into_response()
+        }
+        Ok(Some(false)) => bare(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This workflow doesn't start from a webhook.",
+        ),
+        Ok(None) => bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
+        Err(_) => oops(),
+    }
+}
+
+/// Whether email and texts are connected.
+fn channels_connected(c: &rusqlite::Connection) -> rusqlite::Result<(bool, bool)> {
+    let on = |channel: &str| -> rusqlite::Result<bool> {
+        c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM connections WHERE channel = ?1 AND state != 'removed')",
+            [channel],
+            |r| r.get(0),
+        )
+    };
+    Ok((on("email")?, on("text")?))
+}
+
+pub async fn add_step(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    change(&s, &me, &h, id, &q, move |c, view, actor| {
+        let (after, key, kind) = (
+            field(&form, "after"),
+            field(&form, "key"),
+            field(&form, "type"),
+        );
+        let (email, text) = channels_connected(c)?;
+        let ready = match kind.as_str() {
+            "add_tag" | "remove_tag" | "add_task" | "add_note" | "assign_owner" | "create_deal"
+            | "move_deal" | "wait" | "if" | "stop" | "web_request" => true,
+            "send_email" => email,
+            "send_text" => text,
+            "ai_reply" => crate::cx::ready(c)?,
+            _ => false,
+        };
+        if !ready {
+            return Ok(Change::Refused(
+                "That step is not ready yet.",
+                Panel::Closed,
+            ));
+        }
+        let mut draft = view["draft"].clone();
+        if field(&form, "seen") != seal(&draft) {
+            return Ok(Change::Stale(Panel::Closed));
+        }
+        let stages = db::stage_list(c)?;
+        match edit::add_step(&mut draft, &after, &key, &kind, &stages) {
+            Ok(new) => {
+                engine::save_draft(c, id, None, &draft, actor, now_ms())?;
+                Ok(Change::Added(seal(&draft), step_panel(&new)))
+            }
+            Err(text) => Ok(Change::Refused(text, add_panel(&after, &key))),
+        }
+    })
+    .await
+}
+
+/// "Join an existing step": the open end of a path goes on to a step that is already there.
+pub async fn join_step(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    change(&s, &me, &h, id, &q, move |c, view, actor| {
+        let (after, key, to) = (
+            field(&form, "after"),
+            field(&form, "key"),
+            field(&form, "to"),
+        );
+        let mut draft = view["draft"].clone();
+        if field(&form, "seen") != seal(&draft) {
+            return Ok(Change::Stale(Panel::Closed));
+        }
+        if let Err(text) = edit::join(&mut draft, &after, &key, &to) {
+            return Ok(Change::Refused(text, add_panel(&after, &key)));
+        }
+        engine::save_draft(c, id, None, &draft, actor, now_ms())?;
+        Ok(Change::Done(seal(&draft), step_panel(&after)))
+    })
+    .await
+}
+
+pub async fn remove_step(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    change(&s, &me, &h, id, &q, move |c, view, actor| {
+        let node = field(&form, "step");
+        let mut draft = view["draft"].clone();
+        let panel = Panel::Step {
+            id: node.clone(),
+            removing: true,
+        };
+        if field(&form, "seen") != seal(&draft) {
+            return Ok(Change::Stale(step_panel(&node)));
+        }
+        let keep = form.get("keep").map(String::as_str);
+        if let Err(text) = edit::remove_step(&mut draft, &node, keep) {
+            return Ok(Change::Refused(text, panel));
+        }
+        engine::save_draft(c, id, None, &draft, actor, now_ms())?;
+        Ok(Change::Done(seal(&draft), Panel::Closed))
+    })
+    .await
+}
+
+pub async fn move_step(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    change(&s, &me, &h, id, &q, move |c, view, actor| {
+        let (node, to) = (field(&form, "step"), field(&form, "to"));
+        let mut draft = view["draft"].clone();
+        if field(&form, "seen") != seal(&draft) {
+            return Ok(Change::Stale(step_panel(&node)));
+        }
+        let moved = to
+            .split_once(':')
+            .ok_or(edit::UNREADABLE)
+            .and_then(|(key, after)| edit::move_step(&mut draft, &node, after, key));
+        if let Err(text) = moved {
+            return Ok(Change::Refused(text, Panel::Move { id: node }));
+        }
+        engine::save_draft(c, id, None, &draft, actor, now_ms())?;
+        Ok(Change::Done(seal(&draft), step_panel(&node)))
+    })
+    .await
+}
+
+pub async fn add_trigger(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    change(&s, &me, &h, id, &q, move |c, view, actor| {
+        let mut draft = view["draft"].clone();
+        if field(&form, "seen") != seal(&draft) {
+            return Ok(Change::Stale(Panel::Closed));
+        }
+        match edit::add_trigger(&mut draft, &field(&form, "type")) {
+            Ok(index) => {
+                engine::save_draft(c, id, None, &draft, actor, now_ms())?;
+                Ok(Change::Added(seal(&draft), Panel::Trigger(index)))
+            }
+            Err(text) => Ok(Change::Refused(text, Panel::Closed)),
+        }
+    })
+    .await
+}
+
+/// Sent from the trigger's own panel, so what the person saw is that trigger.
+pub async fn remove_trigger(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    change(&s, &me, &h, id, &q, move |c, view, actor| {
+        let Ok(index) = field(&form, "n").parse::<usize>() else {
+            return Ok(Change::Refused(edit::UNREADABLE, Panel::Closed));
+        };
+        let seen = field(&form, "seen");
+        let mut draft = view["draft"].clone();
+        let Some(rows) = draft
+            .get_mut("triggers")
+            .and_then(Value::as_array_mut)
+            .filter(|rows| rows.get(index).is_some_and(|t| seal(t) == seen))
+        else {
+            return Ok(Change::Stale(Panel::Trigger(index)));
+        };
+        rows.remove(index);
+        engine::save_draft(c, id, None, &draft, actor, now_ms())?;
+        Ok(Change::Done(seal(&draft), Panel::Closed))
+    })
+    .await
+}
+
+/// "Discard changes": the draft goes back to the published version.
+pub async fn discard_changes(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    change(&s, &me, &h, id, &q, move |c, view, actor| {
+        if field(&form, "seen") != seal(&view["draft"]) {
+            return Ok(Change::Stale(Panel::Closed));
+        }
+        if !view["live"].is_object() {
+            return Ok(Change::Refused(
+                "There is no published version to go back to.",
+                Panel::Closed,
+            ));
+        }
+        if unpublished(view) {
+            engine::discard_draft(c, id, actor, now_ms())?;
+        }
+        Ok(Change::Done(
+            seal(&view["live"]["definition"]),
+            Panel::Closed,
+        ))
+    })
+    .await
+}
+
+fn value_text(v: &Value) -> String {
+    match v {
+        Value::Null => "nothing".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        other => {
+            let s = other.to_string();
+            s.chars().take(120).collect()
+        }
+    }
+}
+
+struct DiffLine {
+    kind: &'static str,
+    key: String,
+    label: String,
+    text: String,
+    /// An added message's subject and first lines.
+    detail: String,
+}
+
+fn added_step(n: &Value, key: &str, label: String, parts: &Parts) -> DiffLine {
+    let message = matches!(n["type"].as_str(), Some("send_email" | "send_text"));
+    DiffLine {
+        kind: "Added step",
+        key: key.to_owned(),
+        label,
+        text: match message {
+            true => step_label(n["type"].as_str().unwrap_or("")).into(),
+            false => step_sentence(n, parts),
+        },
+        detail: if message {
+            message_words(n)
+        } else {
+            String::new()
+        },
+    }
+}
+
+fn position_labels(def: &Value) -> HashMap<String, usize> {
+    position_map(&ordered_nodes(def))
+}
+
+fn step_position(positions: &HashMap<String, usize>, id: &str, prefix: &str) -> String {
+    positions.get(id).map_or_else(
+        || prefix.trim_end().to_owned(),
+        |pos| format!("{prefix}{pos}"),
+    )
+}
+
+fn diff_link_text(
+    v: &Value,
+    draft_positions: &HashMap<String, usize>,
+    live_positions: &HashMap<String, usize>,
+    draft_nodes: &Map<String, Value>,
+    live_nodes: &Map<String, Value>,
+) -> String {
+    let Some(id) = v.as_str().filter(|id| !id.is_empty()) else {
+        return "Stop here".into();
+    };
+    let position = draft_positions.get(id).or_else(|| live_positions.get(id));
+    let kind = draft_nodes
+        .get(id)
+        .or_else(|| live_nodes.get(id))
+        .map_or("", |node| node["type"].as_str().unwrap_or(""));
+    position.map_or_else(
+        || "a removed step".to_owned(),
+        |pos| format!("Step {pos}: {}", step_label(kind)),
+    )
+}
+
+fn diff_value_text(field: &str, v: &Value, node: &Value, parts: &Parts) -> String {
+    // Before the rest, which would name a stage or a length of time that is not there.
+    if v.is_null() {
+        return value_text(v);
+    }
+    match field {
+        "stageId" => stage_name(&parts.stages, v.as_i64().unwrap_or(0)),
+        "when" => "the conditions".into(),
+        "for" | "reply" | "limit" => {
+            let (value, unit) = duration_parts(v);
+            plural(value, unit)
+        }
+        "event" => awaited_words(v, parts),
+        "headers" | "send" | "save" => row_words(field, v),
+        "valueCents" => v.as_i64().map_or_else(
+            || value_text(v),
+            |cents| format_money(cents, &edit::shown_currency(node)),
+        ),
+        "owner" => v
+            .as_str()
+            .map_or_else(|| value_text(v), |owner| owner_name(owner, parts)),
+        _ => value_text(v),
+    }
+}
+
+/// A web request's rows, in words. A header's value is never among them.
+fn row_words(field: &str, v: &Value) -> String {
+    let rows: Vec<String> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| match field {
+            "send" => format!("{}: {}", txt(row, "name"), txt(row, "value")),
+            "save" => format!("{} from {}", txt(row, "name"), txt(row, "path")),
+            _ => txt(row, "name"),
+        })
+        .collect();
+    if rows.is_empty() {
+        "nothing".into()
+    } else {
+        rows.join(", ")
+    }
+}
+
+fn diff_field_label<'a>(field: &'a str, kind: &str) -> &'a str {
+    match field {
+        "next" if kind == "web_request" => "if it works",
+        "next" if kind == "ai_reply" => "if it replies",
+        "handoff" => "if it hands to you",
+        "next" => "then",
+        "failed" => "if it fails",
+        "url" => "address",
+        "send" => "fields sent",
+        "save" => "values saved",
+        "yes" => "if yes",
+        "no" => "if no",
+        "stageId" => "stage",
+        "dueInDays" => "due in days",
+        "when" => "conditions",
+        "for" => "wait",
+        "reply" => "wait for a reply, at most",
+        "replied" => "if they reply",
+        "event" => "waits for",
+        "limit" => "at most",
+        "happened" => "if it happens",
+        "valueCents" => "value",
+        "channel" => "by",
+        "until" => "time",
+        "tag" => "tag",
+        "owner" => "owner",
+        "subject" => "subject",
+        "title" if kind == "create_deal" => "title",
+        "title" => "task",
+        "body" if kind == "add_note" => "note",
+        "body" => "message",
+        other => other,
+    }
+}
+
+/// A definition's triggers in the words the editor uses.
+fn trigger_words(def: &Value, parts: &Parts) -> String {
+    let words: Vec<String> = def["triggers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| {
+            let line = trigger_line(t, parts);
+            format!("{} ({line})", trigger_label(t))
+        })
+        .collect();
+    if words.is_empty() {
+        "nothing".into()
+    } else {
+        words.join(" or ")
+    }
+}
+
+fn diff_lines(draft: &Value, live: Option<&Value>, parts: &Parts) -> Vec<DiffLine> {
+    let draft_positions = position_labels(draft);
+    let mut out = Vec::new();
+    let Some(live) = live else {
+        if draft["triggers"].as_array().is_some_and(|t| !t.is_empty()) {
+            out.push(DiffLine {
+                kind: "Starts on",
+                key: String::new(),
+                label: "Trigger".into(),
+                text: trigger_words(draft, parts),
+                detail: String::new(),
+            });
+        }
+        for (id, _, _) in ordered_nodes(draft) {
+            let label = step_position(&draft_positions, &id, "Step ");
+            out.push(added_step(&draft["nodes"][&id], &id, label, parts));
+        }
+        return out;
+    };
+    let live_positions = position_labels(live);
+    let draft_nodes = obj(&draft["nodes"]);
+    let live_nodes = obj(&live["nodes"]);
+    if draft["triggers"] != live["triggers"] {
+        out.push(DiffLine {
+            kind: "Changed trigger",
+            key: String::new(),
+            label: "Trigger".into(),
+            text: format!(
+                "Starts on {}, was {}",
+                trigger_words(draft, parts),
+                trigger_words(live, parts)
+            ),
+            detail: String::new(),
+        });
+    }
+    let keys: BTreeSet<String> = live_nodes
+        .keys()
+        .chain(draft_nodes.keys())
+        .cloned()
+        .collect();
+    for id in keys {
+        match (live_nodes.get(&id), draft_nodes.get(&id)) {
+            (None, Some(n)) => {
+                let label = step_position(&draft_positions, &id, "Step ");
+                out.push(added_step(n, &id, label, parts));
+            }
+            (Some(n), None) => out.push(DiffLine {
+                kind: "Removed step",
+                key: id.clone(),
+                label: step_position(&live_positions, &id, "Was step "),
+                text: step_sentence(n, parts),
+                detail: String::new(),
+            }),
+            (Some(old), Some(new)) if old != new => {
+                let mut changes = Vec::new();
+                if old["type"] != new["type"] {
+                    changes.push(format!(
+                        "kind changed from {} to {}",
+                        step_label(old["type"].as_str().unwrap_or("")),
+                        step_label(new["type"].as_str().unwrap_or(""))
+                    ));
+                }
+                let fields: BTreeSet<String> =
+                    obj(old).keys().chain(obj(new).keys()).cloned().collect();
+                for field in fields {
+                    // Read through the node: a setting one side lacks is null, not a missing key.
+                    let (was, now) = (&old[field.as_str()], &new[field.as_str()]);
+                    if matches!(
+                        field.as_str(),
+                        "type"
+                            | "next"
+                            | "yes"
+                            | "no"
+                            | "replied"
+                            | "happened"
+                            | "failed"
+                            | "handoff"
+                    ) || was == now
+                    {
+                        continue;
+                    }
+                    // Same names with another value reads as no change, so it is said.
+                    if field == "headers" && row_words("headers", was) == row_words("headers", now)
+                    {
+                        changes.push(format!(
+                            "a new header value for {}",
+                            row_words("headers", now)
+                        ));
+                        continue;
+                    }
+                    changes.push(format!(
+                        "{} changed from {} to {}",
+                        diff_field_label(&field, new["type"].as_str().unwrap_or("")),
+                        diff_value_text(&field, was, old, parts),
+                        diff_value_text(&field, now, new, parts)
+                    ));
+                }
+                for key in [
+                    "next", "yes", "no", "replied", "happened", "failed", "handoff",
+                ] {
+                    if old[key] != new[key] {
+                        changes.push(format!(
+                            "{} changed from {} to {}",
+                            diff_field_label(key, new["type"].as_str().unwrap_or("")),
+                            diff_link_text(
+                                &old[key],
+                                &draft_positions,
+                                &live_positions,
+                                &draft_nodes,
+                                &live_nodes
+                            ),
+                            diff_link_text(
+                                &new[key],
+                                &draft_positions,
+                                &live_positions,
+                                &draft_nodes,
+                                &live_nodes
+                            )
+                        ));
+                    }
+                }
+                if changes.is_empty() {
+                    changes.push("the step changed".into());
+                }
+                out.push(DiffLine {
+                    kind: "Changed step",
+                    key: id.clone(),
+                    label: step_position(&draft_positions, &id, "Step "),
+                    text: changes.join("; "),
+                    detail: String::new(),
+                });
+            }
+            _ => {}
+        }
+    }
+    let old_order: Vec<String> = ordered_nodes(live)
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    let new_order: Vec<String> = ordered_nodes(draft)
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    if old_order == new_order && out.is_empty() {
+        out.push(DiffLine {
+            kind: "No changes",
+            key: String::new(),
+            label: String::new(),
+            text: "The draft is the same as the live workflow".into(),
+            detail: String::new(),
+        });
+    }
+    out
+}
+
+fn links_in(v: &Value, out: &mut BTreeSet<String>) {
+    match v {
+        Value::String(s) => {
+            for word in s.split_whitespace() {
+                let clean = word
+                    .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\''));
+                // Bare domains too ("evil.example/pay"), by the merge-field cleaning rule.
+                let host = clean.split('/').next().unwrap_or("");
+                if (clean.starts_with("https://")
+                    || clean.starts_with("http://")
+                    || clean.starts_with("www.")
+                    || crate::send::dotted_host(host.trim_end_matches(['.', '!', '?', ':'])))
+                    && clean.len() <= 500
+                {
+                    out.insert(clean.to_owned());
+                }
+            }
+        }
+        Value::Array(rows) => rows.iter().for_each(|v| links_in(v, out)),
+        // An owner is a team member's address, which publishing checks, not a link anyone is sent.
+        Value::Object(o) => o
+            .iter()
+            .filter(|(key, _)| *key != "owner")
+            .for_each(|(_, v)| links_in(v, out)),
+        _ => {}
+    }
+}
+
+/// Why a run ended, where that says more than its state. Reaching the end, by running out of
+/// steps or through a Stop step, is just "Finished".
+fn end_reason(run: &Value) -> Option<&str> {
+    run["endReason"]
+        .as_str()
+        .filter(|r| !matches!(*r, "" | "finished" | "stopped by a step"))
+}
+
+fn admin_page(me: &Person) -> Option<Response> {
+    (me.role != crate::auth::Role::Admin).then(|| {
+        bare(
+            StatusCode::FORBIDDEN,
+            "Only an admin can publish or turn workflows on and off.",
+        )
+    })
+}
+
+/// The contact's own details a web request sends, in words: an owner reads this, not `{email}`.
+fn shared_fields(n: &Value) -> Vec<&'static str> {
+    let mut texts = vec![txt(n, "url")];
+    texts.extend(
+        n["send"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| txt(f, "value")),
+    );
+    [
+        ("first_name", "first name"),
+        ("last_name", "last name"),
+        ("company", "company"),
+        ("email", "email"),
+        ("phone", "phone"),
+    ]
+    .into_iter()
+    .filter(|(name, _)| texts.iter().any(|t| t.contains(&format!("{{{name}}}"))))
+    .map(|(_, words)| words)
+    .collect()
+}
+
+/// Every place the draft sends customer data, whoever wrote it, and what publishing can't do.
+fn web_requests_section(draft: &Value) -> Markup {
+    let steps: Vec<(usize, &Value)> = ordered_nodes(draft)
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (id, _, _))| {
+            let n = draft["nodes"].get(id)?;
+            (n["type"] == "web_request").then_some((i + 1, n))
+        })
+        .collect();
+    html! {
+        @if !steps.is_empty() {
+            section.builder-section {
+                h2.t-section { "Web requests in this draft" }
+                ul.plain-list {
+                    @for (number, n) in steps {
+                        li {
+                            p { "Step " (number) ": " (txt(n, "method")) " " (txt(n, "url")) }
+                            @let shared = shared_fields(n);
+                            @if !shared.is_empty() { p { "Sends each person's " (shared.join(", ")) " to " (webstep::host(n).unwrap_or_default()) "." } }
+                            @for (key, label) in [("headers", "Headers"), ("send", "Sends"), ("save", "Saves")] {
+                                @if n[key].as_array().is_some_and(|rows| !rows.is_empty()) {
+                                    p.t-meta { (label) ": " (row_words(key, &n[key])) }
+                                }
+                            }
+                        }
+                    }
+                }
+                p { "A web request is not a message. HighWest can't apply opt outs, consent or approval to what the other service does, and runs started by a form, a webhook or an agent make it without anyone approving." }
+            }
+        }
+    }
+}
+
+/// Every "AI reply" step in the draft, with its goal, and when one sends with nobody reading.
+fn ai_replies_section(draft: &Value) -> Markup {
+    let steps: Vec<(usize, &Value)> = ordered_nodes(draft)
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (id, _, _))| {
+            let n = draft["nodes"].get(id)?;
+            (n["type"] == "ai_reply").then_some((i + 1, n))
+        })
+        .collect();
+    html! {
+        @if !steps.is_empty() {
+            section.builder-section {
+                h2.t-section { "AI replies in this draft" }
+                ul.plain-list {
+                    @for (number, n) in steps {
+                        li { p { "Step " (number) ": " @if txt(n, "goal").is_empty() { "no goal" } @else { "goal \u{201c}" (txt(n, "goal")) "\u{201d}" } } }
+                    }
+                }
+                p { "Each reply waits as a draft unless auto-reply is on and its rules allow it. In runs started or moved on by a form, a webhook, a booking page, an import, a key or an agent, it always waits." }
+            }
+        }
+    }
+}
+
+fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
+    let (view, staff) = (&parts.view, &parts.staff);
+    let draft = &view["draft"];
+    let live = view["live"]["definition"]
+        .as_object()
+        .map(|_| &view["live"]["definition"]);
+    let lines = diff_lines(draft, live, parts);
+    let problem_map = problems(view);
+    let changed = changed_by(view, me, staff);
+    // Every link in the draft, whoever last saved it: a person's save must not hide a link an
+    // agent wrote earlier.
+    let mut links = BTreeSet::new();
+    links_in(draft, &mut links);
+    html! {
+        div.workflow-top {
+            div.workflow-title {
+                h1.t-page { "What changes" }
+                // A phone shows no breadcrumb, so the page says whose changes these are.
+                span.t-meta { (txt(view, "name")) }
+                @if !changed.is_empty() { span.t-meta { "Changed by " (changed) } }
+            }
+        }
+        (tabs(id, "publish"))
+        @if !problem_map.is_empty() {
+            div.notice.notice-bad {
+                "This draft can't be published yet."
+                // A step that has not changed has no row below, so its problem is said here.
+                @for (node, messages) in problem_map.iter().collect::<BTreeMap<_, _>>() {
+                    @if !lines.iter().any(|line| !node.is_empty() && line.key == *node) {
+                        @for message in messages {
+                            p { (problem_words(message, true)) }
+                        }
+                    }
+                }
+            }
+        }
+        div.diff-list {
+            @for line in &lines {
+                div.diff-row {
+                    span.diff-kind { (line.kind) }
+                    div.diff-main {
+                        span.diff-node { (line.label) }
+                        span.diff-text { (sentence_case(&line.text)) }
+                        @if !line.detail.is_empty() { span.diff-detail { (line.detail) } }
+                        @if !line.key.is_empty() { (problem_markup(&problem_map, &line.key, true)) }
+                    }
+                }
+            }
+        }
+        @if flowhook::trigger(draft).is_some() {
+            section.builder-section {
+                h2.t-section { "Webhook" }
+                p { "Anyone with the webhook's address can start this workflow. Every message a webhook leads to waits for approval on Today." }
+            }
+        }
+        (web_requests_section(draft))
+        (ai_replies_section(draft))
+        @if !links.is_empty() {
+            section.builder-section {
+                h2.t-section { "Links in this draft" }
+                ul.plain-list {
+                    @for link in links.iter().take(20) { li { (link) } }
+                }
+            }
+        }
+        div.diff-actions {
+            form method="post" action=(format!("/workflows/{id}/publish")) {
+                input type="hidden" name="seen" value=(seal(draft));
+                button.btn.btn-primary type="submit" disabled[!problem_map.is_empty()] { "Publish" }
+            }
+            a.btn href=(format!("/workflows/{id}")) { "Back" }
+        }
+    }
+}
+
+pub async fn publish_diff_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(no) = admin_page(&me) {
+        return no;
+    }
+    let Some(parts) = workflow_parts(&s, id).await else {
+        return bare(StatusCode::NOT_FOUND, "This page doesn't exist.");
+    };
+    let view = &parts.view;
+    let body = html! { main.page.builder-page { (publish_page_markup(id, &parts, &me)) } };
+    shell(
+        &me,
+        theme_of(&h),
+        &format!("/workflows/{id}/publish"),
+        "What changes",
+        &[
+            ("Workflows", "/workflows"),
+            (&txt(view, "name"), &format!("/workflows/{id}")),
+            ("Publish", ""),
+        ],
+        body,
+    )
+    .into_response()
+}
+
+pub async fn publish_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<BTreeMap<String, String>>,
+) -> Response {
+    if let Some(no) = admin_page(&me) {
+        return no;
+    }
+    let actor = format!("person:{}", me.email);
+    let seen = form.get("seen").cloned().unwrap_or_default();
+    // One call on the database thread, so nothing can change the draft between the check and the publish.
+    let result =
+        s.db.call(move |c| {
+            let Some(view) = engine::view(c, id)? else {
+                return Ok(None);
+            };
+            if seal(&view["draft"]) != seen {
+                return Ok(Some(Err(())));
+            }
+            engine::publish(c, id, &actor, now_ms()).map(|p| Some(Ok(p)))
+        })
+        .await;
+    let changed = matches!(result, Ok(Some(Err(()))));
+    match result {
+        Ok(Some(Ok(engine::Published::Yes(_)))) => {
+            Redirect::to(&format!("/workflows/{id}?published=1")).into_response()
+        }
+        Ok(Some(Err(()) | Ok(engine::Published::Invalid(_)))) => {
+            let Some(parts) = workflow_parts(&s, id).await else {
+                return bare(StatusCode::NOT_FOUND, "This page doesn't exist.");
+            };
+            let view = &parts.view;
+            let body = html! { main.page.builder-page {
+                @if changed { p.notice.notice-bad role="alert" { "This draft changed. Check what changes again." } }
+                (publish_page_markup(id, &parts, &me))
+            } };
+            (
+                if changed {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                },
+                shell(
+                    &me,
+                    theme_of(&h),
+                    &format!("/workflows/{id}/publish"),
+                    "What changes",
+                    &[
+                        ("Workflows", "/workflows"),
+                        (&txt(view, "name"), &format!("/workflows/{id}")),
+                        ("Publish", ""),
+                    ],
+                    body,
+                ),
+            )
+                .into_response()
+        }
+        Ok(None | Some(Ok(engine::Published::Missing))) => {
+            bare(StatusCode::NOT_FOUND, "This page doesn't exist.")
+        }
+        Err(_) => oops(),
+    }
+}
+
+pub async fn workflow_switch(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path((id, on)): Path<(i64, String)>,
+    Query(q): Query<PageQuery>,
+    Form(form): Form<edit::Fields>,
+) -> Response {
+    if let Some(no) = admin_page(&me) {
+        return no;
+    }
+    if !matches!(on.as_str(), "on" | "off") {
+        return bare(StatusCode::NOT_FOUND, "This page doesn't exist.");
+    }
+    let actor = format!("person:{}", me.email);
+    let on_value = on == "on";
+    let confirmed = form.get("confirm").is_some_and(|v| v == "yes");
+    let at = At::of(&q);
+    // One call, so nobody can join between the count and the switch.
+    let result =
+        s.db.call(move |c| {
+            if !on_value && !confirmed && engine::partway(c, id)? > 0 {
+                return Ok(None);
+            }
+            engine::switch(c, id, on_value, &actor, now_ms()).map(Some)
+        })
+        .await;
+    match result {
+        // People are partway through: ask first, change nothing.
+        Ok(None) => Redirect::to(&at.page(id, &Panel::Off)).into_response(),
+        Ok(Some(engine::Switched::Yes)) => {
+            Redirect::to(&at.page(id, &Panel::Closed)).into_response()
+        }
+        Ok(Some(engine::Switched::NotPublished)) => {
+            bare(StatusCode::UNPROCESSABLE_ENTITY, "Publish it first.")
+        }
+        Ok(Some(engine::Switched::Missing)) => {
+            bare(StatusCode::NOT_FOUND, "This page doesn't exist.")
+        }
+        Err(_) => oops(),
+    }
+}
+
+pub async fn save_settings_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<BTreeMap<String, String>>,
+) -> Response {
+    // Re-entry changes how the live workflow behaves without a publish, so it is an admin's call.
+    if let Some(no) = admin_page(&me) {
+        return no;
+    }
+    let reentry = form.get("reentry").is_some_and(|v| v == "true");
+    let stop = form.get("stopOnReply").is_some_and(|v| v == "true");
+    let actor = format!("person:{}", me.email);
+    match s
+        .db
+        .call(move |c| {
+            let now = now_ms();
+            match engine::set_switch(c, id, "reentry", reentry, &actor, now)? {
+                engine::SettingSaved::Yes => {
+                    engine::set_switch(c, id, "stopOnReply", stop, &actor, now)
+                }
+                missing => Ok(missing),
+            }
+        })
+        .await
+    {
+        Ok(engine::SettingSaved::Yes) if h.contains_key("x-hw-auto") => {
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(engine::SettingSaved::Yes) => Redirect::to(&format!("/workflows/{id}")).into_response(),
+        Ok(engine::SettingSaved::Missing) => {
+            bare(StatusCode::NOT_FOUND, "This page doesn't exist.")
+        }
+        Err(_) => oops(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct RunsQuery {
+    state: Option<String>,
+    before: Option<i64>,
+}
+
+pub async fn run_history_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<RunsQuery>,
+) -> Response {
+    let state = q
+        .state
+        .as_deref()
+        .filter(|v| matches!(*v, "waiting" | "done" | "stopped" | "refused" | "trouble"))
+        .map(str::to_owned);
+    let before = q.before;
+    let state_for_query = state.clone();
+    let result =
+        s.db.call(move |c| {
+            let Some(view) = engine::view(c, id)? else {
+                return Ok(None);
+            };
+            let page = engine::runs_screen(c, id, state_for_query.as_deref(), before)?;
+            let time_zone = db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into());
+            let staff = db::names_list(c)?;
+            Ok(Some((view, page, time_zone, staff)))
+        })
+        .await;
+    let Ok(Some((view, page, time_zone, staff))) = result else {
+        return if matches!(result, Ok(None)) {
+            bare(StatusCode::NOT_FOUND, "This page doesn't exist.")
+        } else {
+            oops()
+        };
+    };
+    let rows = page
+        .as_ref()
+        .and_then(|p| p["runs"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let next = page.as_ref().and_then(|p| p["next"].as_i64());
+    let state_now = state.as_deref().unwrap_or("");
+    let body = html! {
+        main.page {
+            div.page-head {
+                h1.t-page { (txt(&view, "name")) }
+            }
+            (tabs(id, "runs"))
+            div.toolbar { (run_filter(id, state_now)) }
+            @if rows.is_empty() {
+                div.state {
+                    h2.t-section { "No runs" }
+                    @if state_now.is_empty() { p.t-meta { "Each time this workflow runs for someone, it shows here." } }
+                }
+            } @else {
+                div.rows.run-rows {
+                    @for run in &rows {
+                        a.row.run-row href=(format!("/runs/{}", run["id"])) {
+                            div.row-main {
+                                span.row-title { span { (workflow_name(run)) } }
+                                span.row-sub {
+                                    (start_text(run, &staff))
+                                    " · " (time::moment_label(run["startedAt"].as_i64().unwrap_or(0), &time_zone))
+                                }
+                                @if let Some(reason) = end_reason(run) {
+                                    span.row-sub.run-reason { (end_reason_text(reason, &staff)) }
+                                }
+                            }
+                            span class=(format!("state-chip state-{}", txt(run, "state"))) { (state_word(&txt(run, "state"))) }
+                        }
+                    }
+                }
+                @if let Some(next) = next {
+                    @let state_part = if state_now.is_empty() { String::new() } else { format!("&state={state_now}") };
+                    div.pager { a.btn href=(format!("/workflows/{id}/runs?before={next}{state_part}")) { "Next page" } }
+                }
+            }
+        }
+    };
+    shell(
+        &me,
+        theme_of(&h),
+        &format!("/workflows/{id}/runs"),
+        "Runs",
+        &[
+            ("Workflows", "/workflows"),
+            (&txt(&view, "name"), &format!("/workflows/{id}")),
+            ("Runs", ""),
+        ],
+        body,
+    )
+    .into_response()
+}
+
+fn end_reason_text(reason: &str, staff: &[StaffRow]) -> String {
+    if let Some(actor) = reason.strip_prefix("stopped by ") {
+        return format!("Stopped by {}", change_actor_label(actor, staff));
+    }
+    sentence_case(reason)
+}
+
+// ---- A past run -------------------------------------------------------
+
+/// How long something took, in words short enough for a box.
+fn lasted(ms: i64) -> String {
+    let (minutes, hours, days) = (ms / 60_000, ms / 3_600_000, ms / 86_400_000);
+    let and = |first: String, rest: i64, unit: &str| match rest {
+        0 => first,
+        _ => format!("{first} {}", plural(rest, unit)),
+    };
+    if ms < 1_000 {
+        "under a second".into()
+    } else if minutes == 0 {
+        plural(ms / 1_000, "second")
+    } else if hours == 0 {
+        plural(minutes, "minute")
+    } else if hours < 10 {
+        and(plural(hours, "hour"), minutes % 60, "minute")
+    } else if hours < 48 {
+        plural(hours, "hour")
+    } else {
+        and(plural(days, "day"), hours % 24, "hour")
+    }
+}
+
+/// What a past run shows for one step of the version it ran on.
+#[derive(Default)]
+struct Past {
+    /// The box's colour class.
+    mark: &'static str,
+    /// The line the run left it by.
+    followed: Option<&'static str>,
+    /// What happened, for the box; None keeps the step's own sentence.
+    short: Option<String>,
+    long: String,
+    /// How long it took, or has been waiting.
+    took: String,
+    late: Option<String>,
+    started: Option<i64>,
+    /// The state chip beside it in the list.
+    chip: String,
+    /// What a web request saved from the answer.
+    values: Vec<(String, String)>,
+}
+
+/// What became of the message a send step made: the run only records that it was queued.
+fn message_fate(m: &Value, zone: &str) -> (&'static str, String, String) {
+    let say = |mark, short: &str, long: &str| (mark, short.to_owned(), long.to_owned());
+    match m["state"].as_str().unwrap_or("") {
+        "sent" | "delivered" => {
+            let when = m["sentAt"].as_i64().map_or(String::new(), |at| {
+                format!(" {}", time::moment_label(at, zone))
+            });
+            say("would", "Sent", &format!("Sent{when}."))
+        }
+        "queued" | "sending" => say("waits", "Not sent yet", "Not sent yet."),
+        "waiting" | "unconfirmed" => say("waits", "Waits on Today", "Waits for a person on Today."),
+        "failed" => {
+            let why = send::reason(&txt(m, "channel"), &txt(m, "error"));
+            let said = format!("Not sent: {why}");
+            say("fails", &said, &format!("{said}."))
+        }
+        _ => say("skipped", "Not sent", "It was not sent."),
+    }
+}
+
+/// What happened at the step `node`, from the run's record of it, if it has one.
+fn past_step(run: &Value, node: &str, n: &Value, zone: &str, now: i64) -> Past {
+    let active = matches!(run["state"].as_str(), Some("running" | "waiting"));
+    let here = run["node"] == node;
+    let row = run["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["node"] == node);
+    let Some(row) = row else {
+        let (mark, short, long) = match run["state"].as_str() {
+            Some("running") if here => ("waits", Some("Up next"), "This step runs next."),
+            Some("failed") if here => (
+                "fails",
+                Some("Needs attention"),
+                "The run needs attention at this step.",
+            ),
+            _ => ("unreached", None, "Not reached."),
+        };
+        return Past {
+            mark,
+            short: short.map(str::to_owned),
+            long: long.into(),
+            chip: txt(run, "state"),
+            ..Default::default()
+        };
+    };
+    let kind = n["type"].as_str().unwrap_or("");
+    let (state, result) = (txt(row, "state"), txt(row, "result"));
+    let started = row["startedAt"].as_i64().unwrap_or(0);
+    // Steps recorded before `took` was kept are read from how they ended.
+    let followed = row["took"]
+        .as_str()
+        .and_then(|took| edit::outputs(n).iter().copied().find(|key| *key == took))
+        .or_else(|| engine::followed(kind, &state, &result));
+    let mut past = Past {
+        followed,
+        started: Some(started),
+        // A step that failed after its retries is recorded only at the end: no time to tell.
+        took: row["endedAt"]
+            .as_i64()
+            .filter(|ended| state != "failed" || *ended > started)
+            .map_or(String::new(), |ended| {
+                format!("Took {}", lasted(ended - started))
+            }),
+        late: row["lateMs"]
+            .as_i64()
+            .filter(|ms| *ms >= 60_000)
+            .map(|ms| format!("Ran {} late", lasted(ms))),
+        chip: state.clone(),
+        values: row["values"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, v)| (name.clone(), v.as_str().unwrap_or("").to_owned()))
+            .collect(),
+        ..Default::default()
+    };
+    let said = |mark, short: String| {
+        let long = format!("{short}.");
+        (mark, short, long)
+    };
+    let (mark, short, long) = match state.as_str() {
+        "waiting" if !(active && here) => {
+            let ended = run["endedAt"].as_i64().unwrap_or(now);
+            past.took = format!("Waited {}", lasted(ended - started));
+            past.chip = "stopped".into();
+            (
+                "skipped",
+                "Stopped while waiting".into(),
+                "The run ended while this step was waiting.".into(),
+            )
+        }
+        "waiting" if kind == "ai_reply" => {
+            past.took = format!("Waiting {}", lasted(now - started));
+            said("waits", "Waiting for the Cx Agent".into())
+        }
+        "waiting" if kind == "web_request" => {
+            past.took = format!("Waiting {}", lasted(now - started));
+            match row["nextTry"].as_i64() {
+                Some(at) => (
+                    "waits",
+                    format!("Next try {}", time::short_moment_label(at, zone)),
+                    format!(
+                        "It didn't get through. The next try is {}.",
+                        time::moment_label(at, zone)
+                    ),
+                ),
+                None => said("waits", "Waiting for the other service".into()),
+            }
+        }
+        "waiting" => {
+            past.took = format!("Waiting {}", lasted(now - started));
+            let due = run["dueAt"].as_i64();
+            match (run["waitingFor"].as_str(), due) {
+                (Some("person"), _) => (
+                    "waits",
+                    "Waits on Today".into(),
+                    "Waits for a person on Today.".into(),
+                ),
+                (waiting, Some(due)) => {
+                    let what = if waiting == Some("reply") {
+                        "Waiting for a reply"
+                    } else if !n["event"].is_null() {
+                        "Waiting for it to happen"
+                    } else {
+                        "Waiting"
+                    };
+                    (
+                        "waits",
+                        format!("Until {}", time::short_moment_label(due, zone)),
+                        format!("{what} until {}.", time::moment_label(due, zone)),
+                    )
+                }
+                _ => said("waits", "Waiting".into()),
+            }
+        }
+        "failed" => said("fails", format!("Failed: {result}")),
+        "skipped" => said("skipped", format!("Skipped: {result}")),
+        _ if row["message"].is_object() => message_fate(&row["message"], zone),
+        _ => match kind {
+            "wait" if result == engine::REPLIED => said("would", engine::REPLIED.into()),
+            "wait" if result == engine::HAPPENED => said("would", engine::HAPPENED.into()),
+            "wait" if edit::outputs(n).len() > 1 => said("would", "Time ran out".into()),
+            "wait" => said("would", "Waited".into()),
+            "if" => {
+                let way = if result == "yes" { "Yes" } else { "No" };
+                (
+                    "would",
+                    format!("Took {way}"),
+                    format!("Took the {way} path."),
+                )
+            }
+            "stop" => said("would", "Stopped the run".into()),
+            "add_tag" => said("would", "Added the tag".into()),
+            "remove_tag" => said("would", "Removed the tag".into()),
+            "add_task" => said("would", "Added the task".into()),
+            "add_note" => said("would", "Added a note".into()),
+            "move_deal" => said("would", "Moved the deal".into()),
+            "assign_owner" => said("would", "Assigned the owner".into()),
+            "create_deal" => said("would", "Created the deal".into()),
+            _ if result.is_empty() => said("would", "Done".into()),
+            _ => said("would", result.clone()),
+        },
+    };
+    // A step that made a message is not "Finished" while the message is still to go.
+    if row["message"].is_object() {
+        past.chip = match mark {
+            "waits" => "waiting".into(),
+            "fails" => "failed".into(),
+            _ => past.chip,
+        };
+    }
+    Past {
+        mark,
+        short: Some(short),
+        long,
+        ..past
+    }
+}
+
+/// Values a web request saved, as the plain text they are.
+fn saved_values(values: &[(String, String)]) -> Markup {
+    html! {
+        @for (name, value) in values {
+            span.t-meta.web-note { "Saved " (name) ": " (value) }
+        }
+    }
+}
+
+/// The run as a list, in the order its steps ran: the phone's view, and the screen reader's.
+fn run_list(run: &Value, f: &Flow, past: &[Past], zone: &str) -> Markup {
+    let ran = run["steps"].as_array().into_iter().flatten();
+    // The step a run stands on without a record of it is listed too, as the canvas marks it.
+    let stands = Some(txt(run, "node")).filter(|node| {
+        f.positions.get(node).is_some_and(|n| {
+            let p = &past[n - 1];
+            p.started.is_none() && p.mark != "unreached"
+        })
+    });
+    let mut listed = ran.map(|row| txt(row, "node")).chain(stands).peekable();
+    html! {
+        div.flow-list.step-flow.run-steps {
+            @if listed.peek().is_none() { p.t-meta { "This run didn't reach a step." } }
+            @for node in listed {
+                @if let Some(&number) = f.positions.get(&node) {
+                    @let p = &past[number - 1];
+                    div.step-card.run-step {
+                        div.step-head {
+                            span.step-kind { (number) "  " (step_label(f.nodes[&node]["type"].as_str().unwrap_or(""))) }
+                            span class=(format!("state-chip state-{}", p.chip)) { (state_word(&p.chip)) }
+                        }
+                        div.run-step-detail {
+                            @if let Some(at) = p.started { span.t-meta { (time::moment_label(at, zone)) } }
+                            @if !p.took.is_empty() { span.t-meta { (p.took) } }
+                            @if let Some(late) = &p.late { span.t-meta { (late) } }
+                            span class=(if p.mark == "fails" { "run-reason" } else { "t-meta" }) { (p.long) }
+                            (saved_values(&p.values))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub async fn run_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    // Every read is by key, so a long history costs this page nothing.
+    let (run, parts, zone) = match s
+        .db
+        .call(move |c| {
+            let Some(run) = engine::run_screen(c, id)? else {
+                return Ok(None);
+            };
+            let parts = names(c)?;
+            let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into());
+            Ok(Some((run, parts, zone)))
+        })
+        .await
+    {
+        Ok(Some(read)) => read,
+        Ok(None) => return bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
+        Err(_) => return oops(),
+    };
+    // The version the run is pinned to, never the draft: it is what this run followed.
+    let definition: Value =
+        serde_json::from_str(run["definition"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+    let workflow_id = run["workflowId"].as_i64().unwrap_or(0);
+    let state = txt(&run, "state");
+    let can_stop = me.role.can_write() && matches!(state.as_str(), "running" | "waiting");
+    let started = run["startedAt"].as_i64().unwrap_or(0);
+    let at = At::of(&q);
+    let panel = Panel::of(&q);
+    let page = |at: At, panel: &Panel| at.url(format!("/runs/{id}"), &panel.query());
+
+    let mut f = flow(
+        workflow_id,
+        &parts,
+        &definition,
+        &HashMap::new(),
+        &panel,
+        at,
+    );
+    let kind = txt(&run, "eventType");
+    let data = serde_json::from_str(&txt(&run, "eventData")).unwrap_or(Value::Null);
+    let trigger = engine::started_by(&definition, workflow_id, &kind, &data);
+    start_colouring(&mut f, trigger);
+    for (n, card) in f.triggers.iter_mut().enumerate() {
+        card.link.href = page(at, &Panel::Trigger(n));
+        card.link.label = format!("Trigger, {}, {}", card.name, card.line);
+        if trigger == Some(n) {
+            card.link.label.push_str(". The run started here.");
+            // A start that was refused went no further.
+            if state == "refused" {
+                card.took = None;
+            }
+        }
+    }
+    let now = now_ms();
+    let past: Vec<Past> = f
+        .ordered
+        .iter()
+        .map(|(node, _, _)| past_step(&run, node, &f.nodes[node], &zone, now))
+        .collect();
+    let sentences: Vec<String> = f.steps.iter().map(|card| card.line.clone()).collect();
+    for (i, (card, p)) in f.steps.iter_mut().zip(&past).enumerate() {
+        card.link.href = page(at, &step_panel(&f.ordered[i].0));
+        let short = p.short.clone().unwrap_or_else(|| card.line.clone());
+        paint(card, i + 1, p.mark, p.followed, short, &p.long);
+        card.foot = p.took.clone();
+        card.badge = match p.mark {
+            "would" => Some("done"),
+            "waits" => Some("waiting"),
+            _ => None,
+        };
+    }
+
+    let close = page(at, &Panel::Closed);
+    let side = match &panel {
+        Panel::Step { id: node, .. } => f.positions.get(node).map(|&number| {
+            let p = &past[number - 1];
+            let title = format!(
+                "{number}  {}",
+                step_label(f.nodes[node]["type"].as_str().unwrap_or(""))
+            );
+            panel_frame(
+                &title,
+                &close,
+                false,
+                html! {
+                    p { (sentences[number - 1]) }
+                    @if p.mark == "fails" { div.step-problem role="alert" { (p.long) } } @else { p { (p.long) } }
+                    @if let Some(at) = p.started { p.t-meta { "Started " (time::moment_label(at, &zone)) } }
+                    @if !p.took.is_empty() { p.t-meta { (p.took) } }
+                    @if let Some(late) = &p.late { p.t-meta { (late) } }
+                    @for (name, value) in &p.values { p.t-meta.web-note { "Saved " (name) ": " (value) } }
+                },
+            )
+        }),
+        Panel::Trigger(n) => definition["triggers"].get(*n).map(|t| {
+            panel_frame(
+                "Trigger",
+                &close,
+                false,
+                html! {
+                    p { (trigger_label(t)) ": " (trigger_line(t, &parts)) }
+                    @if trigger == Some(*n) {
+                        @let by = start_text(&run, &parts.staff);
+                        // By hand, the trigger's own name has already said it.
+                        @if by != trigger_label(t) { p { (by) } }
+                        p.t-meta { "Started " (time::moment_label(started, &zone)) }
+                        @for (name, value) in data["values"].as_object().into_iter().flatten() {
+                            p.t-meta.web-note { "Saved " (name) ": " (value.as_str().unwrap_or("")) }
+                        }
+                    } @else {
+                        p { "The run did not start here." }
+                    }
+                },
+            )
+        }),
+        _ => None,
+    };
+
+    let body = html! {
+        main class=(format!("page flow-page run-page view-{}", at.view.unwrap_or("auto"))) {
+            link rel="stylesheet" href=(assets::url("canvas.css"));
+            script src=(assets::url("canvas.js")) defer {}
+            div.page-head {
+                h1.t-page { (workflow_name(&run)) }
+                @if can_stop {
+                    form method="post" action=(format!("/runs/{id}/stop")) {
+                        button.btn type="submit" { "Stop run" }
+                    }
+                }
+            }
+            div.run-summary {
+                span class=(format!("state-chip state-{state}")) { (state_word(&state)) }
+                span.t-meta { (start_text(&run, &parts.staff)) }
+                span.t-meta { "Started " (time::moment_label(started, &zone)) }
+                span.t-meta { "Version " (run["version"]) }
+                @if let Some(reason) = end_reason(&run) {
+                    span.run-reason { (end_reason_text(reason, &parts.staff)) }
+                }
+                @if state == "waiting" {
+                    @if let Some(due) = run["dueAt"].as_i64() {
+                        span.t-meta { "Next at " (time::moment_label(due, &zone)) }
+                    }
+                }
+            }
+            div class=(if side.is_some() { "flow-body has-panel" } else { "flow-body" }) {
+                div.flow-main {
+                    (view_tools(|at| page(at, &panel), at, None))
+                    div.flow {
+                        div.canvas data-canvas="" {
+                            (drawing(workflow_id, definition["start"].as_str(), &f, &panel, at, false, None))
+                        }
+                        (run_list(&run, &f, &past, &zone))
+                    }
+                }
+                @if let Some(side) = side { (side) }
+            }
+            div.pager { a.btn href=(format!("/workflows/{workflow_id}/runs")) { "All runs" } }
+        }
+    };
+    shell(
+        &me,
+        theme_of(&h),
+        &format!("/runs/{id}"),
+        &workflow_name(&run),
+        &[
+            ("Workflows", "/workflows"),
+            (
+                &txt(&run, "workflowName"),
+                &format!("/workflows/{workflow_id}"),
+            ),
+            ("Run", ""),
+        ],
+        body,
+    )
+    .into_response()
+}
+
+pub async fn stop_run_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(no) = need_member(&me) {
+        return no;
+    }
+    let actor = format!("person:{}", me.email);
+    match s
+        .db
+        .call(move |c| engine::stop_run(c, id, &actor, now_ms()))
+        .await
+    {
+        Ok(engine::RunStopped::Yes) => Redirect::to(&format!("/runs/{id}")).into_response(),
+        Ok(engine::RunStopped::AlreadyEnded) => bare(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "That run has already ended.",
+        ),
+        Ok(engine::RunStopped::Missing) => bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
+        Err(_) => oops(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn how_long_a_step_took_is_said_in_words_that_fit_a_box() {
+        const HOUR: i64 = 3_600_000;
+        for (ms, words) in [
+            (-5, "under a second"),
+            (999, "under a second"),
+            (1_000, "1 second"),
+            (59_999, "59 seconds"),
+            (60_000, "1 minute"),
+            (HOUR, "1 hour"),
+            (9 * HOUR + 59 * 60_000, "9 hours 59 minutes"),
+            (10 * HOUR + 59 * 60_000, "10 hours"),
+            (47 * HOUR, "47 hours"),
+            (48 * HOUR, "2 days"),
+            (365 * 24 * HOUR + 23 * HOUR, "365 days 23 hours"),
+        ] {
+            assert_eq!(lasted(ms), words, "{ms}");
+            assert!(format!("Waiting {words}").len() <= 26, "{words}");
+        }
+        // A box reads the clock as the rest of the page does, and the longest moment still fits.
+        let longest = time::short_moment_label(1_798_462_740_000, "Etc/UTC");
+        assert_eq!(longest, "28 Dec at 12:59 PM");
+        assert!(format!("Until {longest}").len() <= 25);
+    }
+
+    /// Every step kind carrying every shape of settings, and nodes that are not steps at all.
+    fn every_shape() -> Vec<Value> {
+        let kinds = [
+            "wait",
+            "send_email",
+            "send_text",
+            "notify",
+            "add_tag",
+            "remove_tag",
+            "add_task",
+            "add_note",
+            "move_deal",
+            "assign_owner",
+            "create_deal",
+            "if",
+            "stop",
+            "webhook",
+        ];
+        let settings = [
+            json!({}),
+            json!({ "next": "b" }),
+            json!({ "for": { "days": 3 }, "next": null }),
+            json!({ "for": "junk" }),
+            json!({ "until": "09:00" }),
+            json!({ "reply": { "days": 3 }, "replied": "b", "next": null }),
+            json!({ "reply": 7 }),
+            json!({ "event": { "type": "tag_added", "tag": "x" }, "limit": { "days": 1 }, "happened": "b", "next": null }),
+            json!({ "event": 7, "limit": "soon" }),
+            json!({ "title": "Deal", "valueCents": 1200, "currency": "JPY", "stageId": 3 }),
+            json!({ "valueCents": "x", "currency": 5 }),
+            json!({ "when": { "all": [] }, "yes": "b", "no": null }),
+            json!({ "tag": "lead" }),
+            json!({ "subject": "Hi", "body": "There" }),
+            json!({ "body": "x".repeat(200) }),
+            json!({ "title": "Call", "dueInDays": 2 }),
+            json!({ "stageId": 3 }),
+            json!({ "stageId": "3" }),
+            json!({ "owner": "a@example.com" }),
+            json!({ "channel": "text", "to": [1], "extra": { "kept": true } }),
+            json!({ "tag": null, "for": null, "next": 5 }),
+        ];
+        let mut out = vec![json!(null), json!(5), json!("x"), json!([]), json!({})];
+        for kind in kinds {
+            for set in &settings {
+                let mut n = set.clone();
+                n["type"] = kind.into();
+                out.push(n);
+            }
+        }
+        out
+    }
+
+    fn one(n: &Value) -> Value {
+        json!({ "triggers": [], "start": "a",
+            "nodes": { "a": n, "b": { "type": "stop" } } })
+    }
+
+    #[test]
+    fn any_step_compares_with_any_other() {
+        let shapes = every_shape();
+        for old in &shapes {
+            for new in &shapes {
+                let lines = diff_lines(&one(new), Some(&one(old)), &Parts::default());
+                assert!(!lines.is_empty(), "{old} {new}");
+                assert_eq!(
+                    lines.iter().any(|l| l.kind == "Changed step"),
+                    old != new,
+                    "{old} {new}"
+                );
+                assert!(lines.iter().all(|l| !l.text.is_empty()), "{old} {new}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_setting_a_step_gains_or_loses_reads_as_nothing_on_the_other_side() {
+        let said = |old: Value, new: Value| {
+            diff_lines(&one(&new), Some(&one(&old)), &Parts::default())[0]
+                .text
+                .clone()
+        };
+        let timed = json!({ "type": "wait", "for": { "days": 3 } });
+        let reply = json!({ "type": "wait", "reply": { "hours": 4 } });
+        assert_eq!(
+            said(timed.clone(), reply.clone()),
+            "wait changed from 3 days to nothing; wait for a reply, at most changed from nothing to 4 hours"
+        );
+        assert_eq!(
+            said(reply, timed),
+            "wait changed from nothing to 3 days; wait for a reply, at most changed from 4 hours to nothing"
+        );
+        assert_eq!(
+            said(
+                json!({ "type": "move_deal" }),
+                json!({ "type": "move_deal", "stageId": 3 })
+            ),
+            "stage changed from nothing to that stage"
+        );
+    }
+}

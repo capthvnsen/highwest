@@ -1,0 +1,918 @@
+//! Texts through the customer's own provider account: Twilio and Telnyx behind one
+//! small interface, the stop and start words, which numbers may get a text, and how many texts
+//! a message takes. Calls block (ureq), so callers run them off the async threads. Errors carry
+//! fixed codes only, never provider text, which could echo a key.
+
+use crate::email::{
+    Found, HeldRequest, Hook, Incoming, Page, ProviderError, Secret, SetUp, agent, answer, header,
+    json_of, json_send, same,
+};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use hmac::{Hmac, Mac};
+use serde_json::{Value, json};
+
+pub struct OutText<'a> {
+    pub from: &'a str,
+    pub to: &'a str,
+    pub body: &'a str,
+    /// Where the provider reports what became of this text: HighWest's hook address.
+    pub status_url: &'a str,
+}
+
+pub trait TextProvider: Send + Sync {
+    /// The key works and the business's number is in this account.
+    fn check(&self) -> Result<(), ProviderError>;
+    /// Points the number's incoming texts at HighWest's hook address where the key allows it.
+    fn set_up(&self, hook_url: &str) -> Result<SetUp, ProviderError>;
+    /// Sends one text; the provider's id for it.
+    fn send(&self, m: &OutText) -> Result<String, ProviderError>;
+    /// Looks for a text sent at or after `sent_at`. Only `Found` is ever acted on.
+    fn find(&self, m: &OutText, sent_at: i64) -> Found;
+    /// Checks the signature against the original URL, raw body and receipt time, then parses.
+    fn read_hook(&self, held: &HeldRequest) -> Result<Hook, ProviderError>;
+    /// One page of texts in (Twilio) or blocked numbers (Telnyx) since `since`, from the
+    /// provider's own list, for the start-up backstop; `page` is what an earlier call gave as
+    /// the next one.
+    /// None when the provider keeps no such list.
+    fn since(&self, since: i64, page: Option<&str>) -> Option<Result<Page, ProviderError>>;
+}
+
+// ---- Numbers, words and length ----------------------------------------------------------------
+
+/// Area codes in +1 that belong to other countries (the Caribbean and Bermuda): texts there are
+/// international, and they are the usual ground for premium and pumping fraud.
+const NOT_US_OR_CANADA: [&str; 21] = [
+    "242", "246", "264", "268", "284", "345", "441", "473", "649", "658", "664", "721", "758",
+    "767", "784", "809", "829", "849", "868", "869", "876",
+];
+
+/// Area codes in +1 that are nobody's mobile: toll-free (8YY and the reserved 88x), personal
+/// and service codes (5YY), and the non-geographic 456, 600, 622, 700 and 710.
+fn not_a_mobile(area: &str) -> bool {
+    let b = area.as_bytes();
+    (b[0] == b'8' && (b[1] == b[2] || b[1] == b'8'))
+        || (b[0] == b'5' && (b[1] == b[2] || ("521"..="533").contains(&area)))
+        || matches!(area, "456" | "600" | "622" | "700" | "710")
+}
+
+/// A number HighWest may text: a ten-digit US or Canadian number, US territories included.
+/// Short codes, premium (900, 976), service and emergency codes (N11), toll-free and other
+/// non-geographic codes, other countries in +1 and anything outside +1 are refused.
+pub fn textable(number: &str) -> bool {
+    let Some(d) = number.strip_prefix("+1") else {
+        return false;
+    };
+    let b = d.as_bytes();
+    b.len() == 10
+        && b.iter().all(u8::is_ascii_digit)
+        && b[0] >= b'2'
+        && b[3] >= b'2'
+        && !(b[1] == b'1' && b[2] == b'1')
+        && !(b[4] == b'1' && b[5] == b'1')
+        && !matches!(&d[..3], "900" | "976")
+        && !NOT_US_OR_CANADA.contains(&&d[..3])
+        && !not_a_mobile(&d[..3])
+        && &d[3..6] != "976"
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keyword {
+    Stop,
+    Start,
+}
+
+/// A stop or start word, alone, in any case, with any spaces or punctuation around it.
+pub fn keyword(body: &str) -> Option<Keyword> {
+    let word = body
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_uppercase();
+    match word.as_str() {
+        "STOP" | "STOPALL" | "UNSUBSCRIBE" | "END" | "QUIT" | "CANCEL" | "REVOKE" | "OPTOUT" => {
+            Some(Keyword::Stop)
+        }
+        "START" | "UNSTOP" | "YES" => Some(Keyword::Start),
+        _ => None,
+    }
+}
+
+/// Words that may mean "stop texting me" without being a stop word: a person decides.
+pub fn asks_to_stop(body: &str) -> bool {
+    let lower = body.to_lowercase().replace(['\u{2019}', '\''], "");
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has = |w: &str| words.contains(&w);
+    let phrase = |p: &str| words.join(" ").contains(p);
+    has("stop")
+        || has("unsubscribe")
+        || has("optout")
+        || phrase("opt out")
+        || phrase("remove me")
+        || phrase("take me off")
+        || phrase("dont text")
+        || phrase("do not text")
+        || phrase("no more texts")
+        || phrase("leave me alone")
+        || phrase("wrong number")
+}
+
+const GSM: &str = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
+const GSM_EXT: &str = "^{}\\[~]|€\u{c}";
+/// The most texts one message may take.
+pub const MAX_SEGMENTS: usize = 10;
+
+/// Characters and texts a message takes: 160 plain characters in one text, 153 each once it is
+/// split; with any character outside the plain set, 70 and then 67.
+pub fn segments(body: &str) -> (usize, usize) {
+    let chars = body.chars().count();
+    if chars == 0 {
+        return (0, 0);
+    }
+    let plain = body.chars().all(|c| GSM.contains(c) || GSM_EXT.contains(c));
+    let (units, one, each): (Vec<usize>, usize, usize) = if plain {
+        (
+            body.chars()
+                .map(|c| 1 + usize::from(GSM_EXT.contains(c)))
+                .collect(),
+            160,
+            153,
+        )
+    } else {
+        (body.chars().map(|c| c.len_utf16()).collect(), 70, 67)
+    };
+    if units.iter().sum::<usize>() <= one {
+        return (chars, 1);
+    }
+    // A concatenated text never splits an escaped plain character or a surrogate pair. The
+    // space that leaves unused at a boundary still counts, so this is not simply units / 153.
+    let mut texts = 1;
+    let mut used = 0;
+    for units in units {
+        if used + units > each {
+            texts += 1;
+            used = 0;
+        }
+        used += units;
+    }
+    (chars, texts)
+}
+
+/// "48 characters, 1 text"; nothing while nothing is written.
+pub fn length_words(body: &str) -> String {
+    let (chars, texts) = segments(body);
+    if chars == 0 {
+        return String::new();
+    }
+    format!(
+        "{chars} {}, {texts} {}",
+        if chars == 1 {
+            "character"
+        } else {
+            "characters"
+        },
+        if texts == 1 { "text" } else { "texts" }
+    )
+}
+
+// ---- Twilio -----------------------------------------------------------------------------------
+
+pub struct Twilio {
+    pub base: String,
+    pub account: String,
+    pub token: Secret,
+    pub number: String,
+}
+
+impl Twilio {
+    fn auth(&self) -> String {
+        format!(
+            "Basic {}",
+            STANDARD.encode(format!("{}:{}", self.account, self.token.0))
+        )
+    }
+
+    fn path(&self, rest: &str) -> String {
+        format!(
+            "{}/2010-04-01/Accounts/{}{rest}",
+            self.base,
+            crate::web::url_encode(&self.account)
+        )
+    }
+
+    fn get(&self, rest: &str) -> ureq::Request {
+        agent()
+            .get(&self.path(rest))
+            .set("Authorization", &self.auth())
+    }
+
+    fn post(&self, rest: &str) -> ureq::Request {
+        agent()
+            .post(&self.path(rest))
+            .set("Authorization", &self.auth())
+    }
+
+    /// The business number's own id in this account.
+    fn number_id(&self) -> Result<String, ProviderError> {
+        let q = format!(
+            "/IncomingPhoneNumbers.json?PhoneNumber={}",
+            crate::web::url_encode(&self.number)
+        );
+        let res = answer(self.get(&q).call(), false).map_err(|(e, _)| e)?;
+        json_of(res)["incoming_phone_numbers"][0]["sid"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(ProviderError::Permanent("unknown_number"))
+    }
+
+    /// Twilio's signature: HMAC-SHA1 with the auth token over the full URL it called, then every
+    /// posted name and value in name order, base64.
+    fn signed(&self, held: &HeldRequest) -> bool {
+        let Ok(mut mac) = <Hmac<sha1::Sha1> as Mac>::new_from_slice(self.token.0.as_bytes()) else {
+            return false;
+        };
+        let mut pairs: Vec<(String, String)> = form_urlencoded::parse(held.body)
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        pairs.sort();
+        mac.update(held.url.as_bytes());
+        for (k, v) in &pairs {
+            mac.update(k.as_bytes());
+            mac.update(v.as_bytes());
+        }
+        let expected = STANDARD.encode(mac.finalize().into_bytes());
+        same(
+            header(held, "x-twilio-signature").as_bytes(),
+            expected.as_bytes(),
+        )
+    }
+
+    /// One page of messages, and the next page's address, which is only ever Twilio's own path
+    /// for this account. A page or next address it cannot read is an error, never the end.
+    fn page(&self, rest: &str) -> Result<(Vec<Value>, Option<String>), ProviderError> {
+        let prefix = format!(
+            "/2010-04-01/Accounts/{}/Messages.json?",
+            crate::web::url_encode(&self.account)
+        );
+        let v = json_of(answer(self.get(rest).call(), false).map_err(|(e, _)| e)?);
+        let Some(messages) = v["messages"].as_array() else {
+            return Err(ProviderError::Temporary("unreadable"));
+        };
+        let next = match &v["next_page_uri"] {
+            Value::Null => None,
+            u => match u.as_str().and_then(|u| u.strip_prefix(&prefix)) {
+                Some(q) => Some(format!("/Messages.json?{q}")),
+                None => return Err(ProviderError::Temporary("bad_next_page")),
+            },
+        };
+        Ok((messages.clone(), next))
+    }
+
+    fn list(&self, q: &str) -> Result<Vec<Value>, ProviderError> {
+        let mut out = Vec::new();
+        let mut rest = format!("/Messages.json?{q}");
+        for _ in 0..10 {
+            let (messages, next) = self.page(&rest)?;
+            out.extend(messages);
+            let Some(next) = next else { return Ok(out) };
+            rest = next;
+        }
+        // A list cut short is not a complete one.
+        Err(ProviderError::Temporary("too_many"))
+    }
+}
+
+/// Twilio's error codes, as HighWest's own.
+fn twilio_code(code: i64) -> &'static str {
+    match code {
+        21610 => "opted_out_at_provider",
+        21211 | 21614 | 21612 | 21408 => "bad_number",
+        21606 | 21659 | 21660 => "sender_not_ready",
+        _ => "refused",
+    }
+}
+
+fn twilio_time(s: &str) -> Option<i64> {
+    jiff::fmt::rfc2822::parse(s)
+        .ok()
+        .map(|z| z.timestamp().as_millisecond())
+}
+
+fn date(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms)
+        .map(|t| t.strftime("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+impl TextProvider for Twilio {
+    fn check(&self) -> Result<(), ProviderError> {
+        self.number_id().map(|_| ())
+    }
+
+    fn set_up(&self, hook_url: &str) -> Result<SetUp, ProviderError> {
+        let Ok(id) = self.number_id() else {
+            return Ok(SetUp { automatic: false });
+        };
+        let made = answer(
+            self.post(&format!(
+                "/IncomingPhoneNumbers/{}.json",
+                crate::web::url_encode(&id)
+            ))
+            .send_form(&[("SmsUrl", hook_url), ("SmsMethod", "POST")]),
+            false,
+        );
+        Ok(SetUp {
+            automatic: made.is_ok(),
+        })
+    }
+
+    fn send(&self, m: &OutText) -> Result<String, ProviderError> {
+        let res = answer(
+            self.post("/Messages.json").send_form(&[
+                ("To", m.to),
+                ("From", m.from),
+                ("Body", m.body),
+                ("StatusCallback", m.status_url),
+            ]),
+            true,
+        );
+        match res {
+            Ok(res) => match json_of(res)["sid"].as_str() {
+                Some(id) if !id.is_empty() => Ok(id.to_owned()),
+                _ => Err(ProviderError::Unknown("no_id")),
+            },
+            Err((ProviderError::Permanent(_), body)) => Err(ProviderError::Permanent(twilio_code(
+                body["code"].as_i64().unwrap_or(0),
+            ))),
+            Err((e, _)) => Err(e),
+        }
+    }
+
+    fn find(&self, m: &OutText, sent_at: i64) -> Found {
+        // Twilio keeps no metadata of ours: the same text, to the same number, from ours, made
+        // after the call began.
+        let q = format!(
+            "To={}&From={}&DateSent%3E={}&PageSize=50",
+            crate::web::url_encode(m.to),
+            crate::web::url_encode(m.from),
+            date(sent_at - 86_400_000)
+        );
+        match self.list(&q) {
+            Ok(list) => list
+                .iter()
+                .find(|x| {
+                    x["body"] == m.body
+                        && x["date_created"]
+                            .as_str()
+                            .and_then(twilio_time)
+                            .is_some_and(|t| t >= sent_at - 120_000)
+                })
+                .and_then(|x| x["sid"].as_str())
+                .map_or(Found::NotSent, |id| Found::Found(id.to_owned())),
+            Err(_) => Found::CannotTell,
+        }
+    }
+
+    fn read_hook(&self, held: &HeldRequest) -> Result<Hook, ProviderError> {
+        if held.method != "POST" || !self.signed(held) {
+            return Err(ProviderError::Permanent("bad_signature"));
+        }
+        let f = crate::email::form_fields(header(held, "content-type"), held.body);
+        let get = |k: &str| f.get(k).map_or("", String::as_str);
+        if get("AccountSid") != self.account {
+            return Err(ProviderError::Permanent("bad_signature"));
+        }
+        let sid = get("MessageSid");
+        let status = get("MessageStatus");
+        if status.is_empty() || status == "received" {
+            // A text in. Twilio's signature carries no time: our receipt time is when it
+            // happened, and its id is never taken twice.
+            return Ok(Hook {
+                once: (!sid.is_empty()).then(|| sid.to_owned()),
+                items: vec![Incoming::Reply {
+                    from: get("From").to_owned(),
+                    name: String::new(),
+                    to: get("To").to_owned(),
+                    subject: String::new(),
+                    body: get("Body").to_owned(),
+                    in_reply_to: None,
+                    mail_id: None,
+                    mail_refs: None,
+                    automated: false,
+                    auto_reply: false,
+                    no_auto: false,
+                    provider_id: (!sid.is_empty()).then(|| sid.to_owned()),
+                    at: held.received_at,
+                    checked: true,
+                }],
+            });
+        }
+        let code = get("ErrorCode").parse::<i64>().unwrap_or(0);
+        let mut items = Vec::new();
+        let provider_id = (!sid.is_empty()).then(|| sid.to_owned());
+        match status {
+            "delivered" => items.push(Incoming::Status {
+                provider_id,
+                our_id: None,
+                delivered: true,
+                error_code: None,
+                at: held.received_at,
+            }),
+            "undelivered" | "failed" => {
+                items.push(Incoming::Status {
+                    provider_id,
+                    our_id: None,
+                    delivered: false,
+                    error_code: Some(twilio_code(code)),
+                    at: held.received_at,
+                });
+                if code == 21610 {
+                    items.push(Incoming::OptOut {
+                        address: get("To").to_owned(),
+                        at: held.received_at,
+                    });
+                }
+            }
+            _ => {}
+        }
+        // Each status is taken once: a replayed 21610 cannot re-apply an old opt-out.
+        let once = (!sid.is_empty()).then(|| format!("{sid}:{status}"));
+        Ok(Hook { once, items })
+    }
+
+    fn since(&self, since: i64, page: Option<&str>) -> Option<Result<Page, ProviderError>> {
+        let q = format!(
+            "/Messages.json?To={}&DateSent%3E={}&PageSize=100",
+            crate::web::url_encode(&self.number),
+            date(since)
+        );
+        Some(self.page(page.unwrap_or(&q)).map(|(list, next)| {
+            let items = list
+                .iter()
+                .filter(|x| x["direction"] == "inbound")
+                .filter_map(|x| {
+                    let at = x["date_created"].as_str().and_then(twilio_time)?;
+                    (at >= since).then(|| Incoming::Reply {
+                        from: x["from"].as_str().unwrap_or("").to_owned(),
+                        name: String::new(),
+                        to: x["to"].as_str().unwrap_or("").to_owned(),
+                        subject: String::new(),
+                        body: x["body"].as_str().unwrap_or("").to_owned(),
+                        in_reply_to: None,
+                        mail_id: None,
+                        mail_refs: None,
+                        automated: false,
+                        auto_reply: false,
+                        no_auto: false,
+                        provider_id: x["sid"].as_str().map(str::to_owned),
+                        at,
+                        checked: true,
+                    })
+                })
+                .collect();
+            (items, next)
+        }))
+    }
+}
+
+// ---- Telnyx -----------------------------------------------------------------------------------
+
+/// Telnyx says to refuse a post signed more than five minutes ago.
+const TELNYX_WINDOW_MS: i64 = 5 * 60_000;
+
+pub struct Telnyx {
+    pub base: String,
+    pub api_key: Secret,
+    /// Telnyx's public key for webhook signatures, base64.
+    pub public_key: String,
+    pub number: String,
+}
+
+impl Telnyx {
+    fn req(&self, method: &str, path: &str) -> ureq::Request {
+        agent()
+            .request(method, &format!("{}{path}", self.base))
+            .set("Accept", "application/json")
+            .set("Authorization", &format!("Bearer {}", self.api_key.0))
+    }
+
+    fn number_row(&self) -> Result<Value, ProviderError> {
+        // Telnyx's filter finds nothing for anything but digits, and may match part of a number.
+        let q = format!(
+            "/v2/phone_numbers?filter%5Bphone_number%5D={}",
+            crate::web::url_encode(self.number.trim_start_matches('+'))
+        );
+        let v = json_of(answer(self.req("GET", &q).call(), false).map_err(|(e, _)| e)?);
+        v["data"]
+            .as_array()
+            .and_then(|all| {
+                all.iter()
+                    .find(|n| n["phone_number"] == self.number.as_str())
+            })
+            .cloned()
+            .ok_or(ProviderError::Permanent("unknown_number"))
+    }
+
+    /// One page of the numbers Telnyx has blocked after a stop, since `since`.
+    fn opt_outs(&self, since: i64, page: u32) -> Result<Page, ProviderError> {
+        let from = jiff::Timestamp::from_millisecond(since)
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+        let q = format!(
+            "/v2/messaging_optouts?created_at%5Bgte%5D={}&redaction_enabled=false&page%5Bnumber%5D={page}&page%5Bsize%5D=250",
+            crate::web::url_encode(&from)
+        );
+        let v = json_of(answer(self.req("GET", &q).call(), false).map_err(|(e, _)| e)?);
+        // A page it cannot read is an error, never the end of the list.
+        let unreadable = ProviderError::Temporary("unreadable");
+        let (Some(list), Some(pages)) = (v["data"].as_array(), v["meta"]["total_pages"].as_u64())
+        else {
+            return Err(unreadable);
+        };
+        let now = crate::now_ms();
+        let items = list
+            .iter()
+            .map(|x| {
+                Some(Incoming::OptOut {
+                    address: x["to"].as_str()?.to_owned(),
+                    // Never in the future, where it would outrank a later start.
+                    at: x["created_at"]
+                        .as_str()
+                        .and_then(crate::email::rfc3339_ms)
+                        .unwrap_or(now)
+                        .min(now),
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(unreadable)?;
+        // shortcut: pages are by position, so a block lifted while a list of more than 250 is
+        // being read can shift one past; Telnyx offers no cursor to page by.
+        Ok((
+            items,
+            (u64::from(page) < pages).then(|| (page + 1).to_string()),
+        ))
+    }
+
+    /// Ed25519 over `timestamp|body` with Telnyx's public key, within the window of our
+    /// receipt time.
+    fn signed(&self, held: &HeldRequest) -> bool {
+        use ed25519_dalek::{Signature, VerifyingKey};
+        let ts = header(held, "telnyx-timestamp");
+        let fresh = ts.parse::<i64>().is_ok_and(|t| {
+            t.checked_mul(1000)
+                .and_then(|ms| held.received_at.checked_sub(ms))
+                .is_some_and(|age| age.unsigned_abs() <= TELNYX_WINDOW_MS as u64)
+        });
+        let key = STANDARD
+            .decode(self.public_key.trim())
+            .ok()
+            .and_then(|k| <[u8; 32]>::try_from(k).ok())
+            .and_then(|k| VerifyingKey::from_bytes(&k).ok())
+            .filter(|k| !k.is_weak());
+        let sig = STANDARD
+            .decode(header(held, "telnyx-signature-ed25519"))
+            .ok()
+            .and_then(|s| <[u8; 64]>::try_from(s).ok())
+            .map(|s| Signature::from_bytes(&s));
+        let (Some(key), Some(sig)) = (key, sig) else {
+            return false;
+        };
+        let message = [ts.as_bytes(), b"|", held.body].concat();
+        // Strict: a small-order key or R would let a made-up signature pass plain `verify`.
+        fresh && key.verify_strict(&message, &sig).is_ok()
+    }
+}
+
+/// Telnyx's error codes, as HighWest's own.
+fn telnyx_code(code: &str) -> &'static str {
+    match code {
+        "40300" => "opted_out_at_provider",
+        "40001" | "40012" | "40310" => "bad_number",
+        "40010" | "40013" | "40100" | "40305" | "40320" => "sender_not_ready",
+        "40302" => "too_long",
+        _ => "refused",
+    }
+}
+
+impl TextProvider for Telnyx {
+    fn check(&self) -> Result<(), ProviderError> {
+        self.number_row().map(|_| ())
+    }
+
+    fn set_up(&self, hook_url: &str) -> Result<SetUp, ProviderError> {
+        let profile = self
+            .number_row()
+            .ok()
+            .and_then(|n| n["messaging_profile_id"].as_str().map(str::to_owned));
+        let Some(profile) = profile else {
+            return Ok(SetUp { automatic: false });
+        };
+        let made = answer(
+            json_send(
+                self.req(
+                    "PATCH",
+                    &format!(
+                        "/v2/messaging_profiles/{}",
+                        crate::web::url_encode(&profile)
+                    ),
+                ),
+                json!({ "webhook_url": hook_url, "webhook_api_version": "2" }),
+            ),
+            false,
+        );
+        Ok(SetUp {
+            automatic: made.is_ok(),
+        })
+    }
+
+    fn send(&self, m: &OutText) -> Result<String, ProviderError> {
+        let res = answer(
+            json_send(
+                self.req("POST", "/v2/messages"),
+                json!({
+                    "from": m.from,
+                    "to": m.to,
+                    "text": m.body,
+                    "webhook_url": m.status_url,
+                    "use_profile_webhooks": false,
+                }),
+            ),
+            true,
+        );
+        match res {
+            Ok(res) => match json_of(res)["data"]["id"].as_str() {
+                Some(id) if !id.is_empty() => Ok(id.to_owned()),
+                _ => Err(ProviderError::Unknown("no_id")),
+            },
+            Err((ProviderError::Permanent(_), body)) => Err(ProviderError::Permanent(telnyx_code(
+                body["errors"][0]["code"].as_str().unwrap_or(""),
+            ))),
+            Err((e, _)) => Err(e),
+        }
+    }
+
+    /// Telnyx has no search HighWest can match a send by: an unknown outcome always waits for a
+    /// person.
+    fn find(&self, _m: &OutText, _sent_at: i64) -> Found {
+        Found::CannotTell
+    }
+
+    fn read_hook(&self, held: &HeldRequest) -> Result<Hook, ProviderError> {
+        if held.method != "POST" || !self.signed(held) {
+            return Err(ProviderError::Permanent("bad_signature"));
+        }
+        let v: Value = serde_json::from_slice(held.body)
+            .map_err(|_| ProviderError::Permanent("unreadable"))?;
+        let d = &v["data"];
+        let p = &d["payload"];
+        // Never later than it arrived: a provider clock running ahead cannot make an
+        // event outrank later real ones.
+        let at = d["occurred_at"]
+            .as_str()
+            .and_then(crate::email::rfc3339_ms)
+            .unwrap_or(held.received_at)
+            .min(held.received_at);
+        let once = d["id"].as_str().map(str::to_owned);
+        let provider_id = p["id"].as_str().map(str::to_owned);
+        let to = p["to"][0]["phone_number"].as_str().unwrap_or("").to_owned();
+        let items = match d["event_type"].as_str().unwrap_or("") {
+            "message.received" => {
+                let from = p["from"]["phone_number"].as_str().unwrap_or("").to_owned();
+                let mut items = vec![Incoming::Reply {
+                    from: from.clone(),
+                    name: String::new(),
+                    to,
+                    subject: String::new(),
+                    body: p["text"].as_str().unwrap_or("").to_owned(),
+                    in_reply_to: None,
+                    mail_id: None,
+                    mail_refs: None,
+                    automated: false,
+                    auto_reply: false,
+                    no_auto: false,
+                    provider_id,
+                    at,
+                    checked: true,
+                }];
+                // Telnyx has blocked this number, for words of its own or the account's that
+                // HighWest's stop words do not cover: the record here says the same.
+                if p["autoresponse_type"] == "STOP" {
+                    items.push(Incoming::OptOut { address: from, at });
+                }
+                items
+            }
+            "message.finalized" => {
+                let status = p["to"][0]["status"].as_str().unwrap_or("");
+                let code = p["errors"][0]["code"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| p["errors"][0]["code"].as_i64().map(|c| c.to_string()))
+                    .unwrap_or_default();
+                // Anything else, "sent" and "delivery_unconfirmed" among them, is no outcome:
+                // the text stays as it is.
+                let delivered = matches!(status, "delivered" | "read");
+                let failed = matches!(status, "sending_failed" | "delivery_failed" | "expired");
+                let mut items = Vec::new();
+                if delivered || failed {
+                    items.push(Incoming::Status {
+                        provider_id,
+                        our_id: None,
+                        delivered,
+                        error_code: failed.then(|| telnyx_code(&code)),
+                        at,
+                    });
+                }
+                if failed && code == "40300" {
+                    items.push(Incoming::OptOut { address: to, at });
+                }
+                items
+            }
+            _ => vec![],
+        };
+        Ok(Hook { once, items })
+    }
+
+    /// Telnyx lists no texts in with their words, only the numbers it has blocked after a stop:
+    /// those are read before anything goes. A reply or start word the inbox lost is not found.
+    fn since(&self, since: i64, page: Option<&str>) -> Option<Result<Page, ProviderError>> {
+        let page = page.and_then(|p| p.parse().ok()).unwrap_or(1);
+        Some(self.opt_outs(since, page))
+    }
+}
+
+// ---- Connections ------------------------------------------------------------------------------
+
+pub const PROVIDERS: [(&str, &str); 2] = [("twilio", "Twilio"), ("telnyx", "Telnyx")];
+
+/// The provider for a text connection, from its non-secret settings and its unsealed secret.
+/// Hosts are fixed: nothing in the settings can name another.
+pub fn provider(
+    kind: &str,
+    settings: &Value,
+    secret: &Value,
+    endpoints: &crate::email::Endpoints,
+) -> Option<Box<dyn TextProvider>> {
+    let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_owned();
+    match kind {
+        "twilio" => Some(Box::new(Twilio {
+            base: endpoints.twilio.clone(),
+            account: s(settings, "account"),
+            token: Secret(s(secret, "authToken")),
+            number: s(settings, "number"),
+        })),
+        "telnyx" => Some(Box::new(Telnyx {
+            base: endpoints.telnyx.clone(),
+            api_key: Secret(s(secret, "apiKey")),
+            public_key: s(settings, "publicKey"),
+            number: s(settings, "number"),
+        })),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_and_start_words_in_any_case_and_punctuation() {
+        for stop in [
+            "STOP",
+            "stop",
+            "Stop",
+            "sToP",
+            "  stop  ",
+            "STOP.",
+            "stop!!",
+            "\"Stop\"",
+            "\nUnsubscribe\n",
+            "end",
+            "Quit",
+            "cancel",
+            "revoke",
+            "optout",
+            "STOPALL",
+            "¡stop!",
+        ] {
+            assert_eq!(keyword(stop), Some(Keyword::Stop), "{stop:?}");
+        }
+        for start in ["START", "start", " Unstop ", "yes!", "Yes."] {
+            assert_eq!(keyword(start), Some(Keyword::Start), "{start:?}");
+        }
+        for neither in [
+            "stop texting me",
+            "please stop",
+            "s t o p",
+            "stopp",
+            "",
+            "STOP ME",
+        ] {
+            assert_eq!(keyword(neither), None, "{neither:?}");
+        }
+        assert!(asks_to_stop("Please stop texting me"));
+        assert!(asks_to_stop("don’t text this number"));
+        assert!(asks_to_stop("Remove me from your list"));
+        assert!(!asks_to_stop("See you tomorrow at 9"));
+        assert!(!asks_to_stop("I'll stopover on Friday"));
+    }
+
+    #[test]
+    fn only_real_us_and_canadian_numbers_get_texts() {
+        // US territories stay textable: Puerto Rico, the US Virgin Islands, the Northern
+        // Mariana Islands, Guam, American Samoa.
+        for ok in [
+            "+14155550123",
+            "+12125550199",
+            "+16045550100",
+            "+17875550100",
+            "+19395550100",
+            "+13405550100",
+            "+16705550100",
+            "+16715550100",
+            "+16845550100",
+        ] {
+            assert!(textable(ok), "{ok}");
+        }
+        for bad in [
+            "+911",
+            "+1911",
+            "+19005550123",
+            "+19765550123",
+            "+14159765555",
+            "+18005550100",
+            "+18885550100",
+            "+18335550100",
+            "+18225550100",
+            "+18805550100",
+            "+15005550100",
+            "+15215550100",
+            "+15335550100",
+            "+15885550100",
+            "+14565550100",
+            "+16005550100",
+            "+16225550100",
+            "+17005550100",
+            "+17105550100",
+            "+12115550123",
+            "+14159115555",
+            "+10155550123",
+            "+14150555012",
+            "+141555501234",
+            "+1415555012",
+            "+447700900123",
+            "+33612345678",
+            "4155550123",
+            "+1415555012a",
+            "+12345",
+            "",
+        ] {
+            assert!(!textable(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn telnyx_error_codes_mean_what_its_error_reference_says() {
+        for (codes, ours) in [
+            (&["40300"][..], "opted_out_at_provider"),
+            (&["40001", "40012", "40310"][..], "bad_number"),
+            (
+                &["40010", "40013", "40100", "40305", "40320"][..],
+                "sender_not_ready",
+            ),
+            (&["40302"][..], "too_long"),
+            // 40311 is a wrong profile secret, nothing to do with the number.
+            (&["40311", "40008", ""][..], "refused"),
+        ] {
+            for code in codes {
+                assert_eq!(telnyx_code(code), ours, "{code}");
+            }
+        }
+    }
+
+    #[test]
+    fn length_counts_plain_and_other_characters() {
+        assert_eq!(segments(""), (0, 0));
+        assert_eq!(segments(&"a".repeat(160)), (160, 1));
+        assert_eq!(segments(&"a".repeat(161)), (161, 2));
+        assert_eq!(segments(&"a".repeat(306)), (306, 2));
+        assert_eq!(segments(&"a".repeat(307)), (307, 3));
+        // Each of these takes two places in a plain text.
+        assert_eq!(segments(&"€".repeat(80)), (80, 1));
+        assert_eq!(segments(&"€".repeat(81)), (81, 2));
+        assert_eq!(segments(&"é".repeat(160)), (160, 1));
+        // Outside the plain set: 70 a text, then 67.
+        assert_eq!(segments(&"ç".repeat(70)), (70, 1));
+        assert_eq!(segments(&"ç".repeat(71)), (71, 2));
+        assert_eq!(segments("Hi 👋"), (4, 1));
+        // 134 UTF-16 units can still take three texts when a surrogate pair may not be split:
+        // the first text closes one unit early, and the last unit moves to a third.
+        let boundary = format!("{}👋{}", "a".repeat(66), "b".repeat(66));
+        assert_eq!(segments(&boundary), (133, 3));
+        // The same is true of an escaped character in the plain set.
+        let boundary = format!("{}€{}", "a".repeat(152), "b".repeat(152));
+        assert_eq!(segments(&boundary), (305, 3));
+        assert_eq!(length_words("Hi"), "2 characters, 1 text");
+        assert_eq!(length_words(""), "");
+    }
+}

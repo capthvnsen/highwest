@@ -1,0 +1,7 @@
+target/
+.cargo-home/
+.env
+*.db
+*.db-wal
+*.db-shm
+!tests/fixtures/h10-highwest.db

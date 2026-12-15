@@ -1,0 +1,59 @@
+[workspace]
+members = [".", "dev/signer"]
+resolver = "3"
+
+[package]
+name = "highwest"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "AGPL-3.0-only"
+
+[dependencies]
+# Provider keys sealed at rest: AES-256-GCM under a key derived with HKDF.
+aes-gcm = "0.10"
+axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.22"
+# CSV import and export, streaming row by row with no spreadsheeting of values.
+csv = "1"
+# Already in the tree through axum: parses public form posts and webhooks, and makes form keys.
+form_urlencoded = "1"
+getrandom = "0.2"
+hkdf = "0.12"
+# Already in the tree through axum: serves with a time limit on request headers.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server-graceful", "service", "tokio"] }
+# Mailgun signs its webhooks with HMAC-SHA256.
+hmac = "0.12"
+# Telnyx signs its webhooks with Ed25519.
+ed25519-dalek = "3"
+maud = { version = "0.27", features = ["axum"] }
+p256 = { version = "0.14", features = ["ecdsa"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Twilio signs its webhooks with HMAC-SHA1.
+sha1 = "0.10"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tower-http = { version = "0.6", features = ["catch-panic", "compression-gzip", "timeout"] }
+# rustls with its bundled root certificates, so provider calls need nothing from the image.
+ureq = { version = "2", default-features = false, features = ["tls"] }
+# Already in the tree through ureq: the same root certificates for webhook requests, whose
+# connection HighWest wraps to hold it to a deadline and a size.
+webpki-roots = "0.26"
+# Tasks are civil dates in the business time zone; the bundled zone database keeps
+# distroless release images correct. cargo deny covers the added tree.
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util"] }
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"

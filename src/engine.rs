@@ -1,0 +1,2864 @@
+//! The workflow engine: definitions and their validator, published
+//! versions, runs started from events in the event's own transaction with the cause inherited
+//! down a chain, and a scheduler that runs internal steps. All state is in SQLite.
+//!
+//! Nothing here sends a message. A "Send email" or "Send text" step puts one in the outbox
+//! (`send.rs`), or on Today when anything but a person caused the run; the sender does the rest.
+
+use crate::db::{self, DbError, Origin};
+use crate::{now_ms, time, webstep};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Map, Value, json};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Notify;
+
+pub const MAX_NODES: usize = 50;
+/// The largest value a "Create deal" step takes, in minor units.
+pub const MAX_DEAL_VALUE: i64 = 999_999_999_999;
+/// Events at this depth or less start runs: four workflows deep at most.
+pub const MAX_DEPTH: i64 = 3;
+/// Runs started in the last hour, across the whole app (one app per workspace).
+pub const RUNS_PER_HOUR: i64 = 500;
+pub const MAX_ACTIVE: i64 = 5_000;
+/// The recorded reason for a start refused by the hourly cap.
+pub const REFUSED_HOURLY: &str = "paused: too many runs this hour";
+/// Due runs taken per scheduler pass; other requests get the database between passes.
+pub const BATCH: usize = 20;
+const MINUTE: i64 = 60_000;
+const DAY: i64 = 24 * 60 * MINUTE;
+const MAX_ATTEMPTS: i64 = 3;
+const PASS_BUDGET: Duration = Duration::from_millis(1);
+const PASS_GAP: Duration = Duration::from_millis(2);
+const PAUSED: &str = "paused_after_restore";
+/// The result of a wait that a reply ended.
+pub const REPLIED: &str = "They replied";
+/// The result of a wait that the awaited event ended.
+pub const HAPPENED: &str = "It happened";
+/// How the result of an "AI reply" step begins when no reply was made.
+pub const HANDED: &str = "Handed to you";
+pub const GOAL_MAX: usize = 300;
+pub const RESTORED_AT: &str = "restored_at";
+
+pub type Problems = Vec<(String, &'static str)>;
+
+pub(crate) fn connected(c: &Connection, channel: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM connections WHERE state != 'removed' AND (?1 = 'any' OR channel = ?1))",
+        [channel],
+        |r| r.get(0),
+    )
+}
+
+/// The merge fields and saved values a message step may use, or the sentence saying so.
+fn merge_problem(texts: &[Option<&str>], here: &HashSet<&str>) -> Option<&'static str> {
+    texts
+        .iter()
+        .flatten()
+        .any(|t| crate::send::unknown_fields(&webstep::filled(t, here.iter().copied())))
+        .then_some(
+            "Use only {first_name}, {last_name}, {company}, {owner_name} or {business_name}.",
+        )
+}
+
+pub(crate) fn tag_of(v: &Value) -> Option<String> {
+    let tag = v.as_str()?.trim().to_lowercase();
+    (!tag.is_empty() && tag.chars().count() <= 100 && !tag.chars().any(char::is_control))
+        .then_some(tag)
+}
+
+pub(crate) fn duration_ms(v: &Value) -> Option<i64> {
+    let o = v.as_object()?;
+    let mut total = 0i64;
+    for (unit, n) in o {
+        let n = n.as_i64().filter(|n| (0..=1_000_000).contains(n))?;
+        total += n * match unit.as_str() {
+            "days" => DAY,
+            "hours" => 60 * MINUTE,
+            "minutes" => MINUTE,
+            _ => return None,
+        };
+    }
+    Some(total)
+}
+
+fn time_of_day(v: &Value) -> Option<(i8, i8)> {
+    let s = v.as_str()?;
+    let (h, m) = s.split_once(':')?;
+    if h.len() != 2 || m.len() != 2 || !s.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+        return None;
+    }
+    let (h, m) = (h.parse::<i8>().ok()?, m.parse::<i8>().ok()?);
+    (h < 24 && m < 60).then_some((h, m))
+}
+
+fn blank(v: &Value) -> bool {
+    v.as_str().is_none_or(|s| s.trim().is_empty())
+}
+
+fn text(v: &Value, max: usize) -> Option<&str> {
+    v.as_str()
+        .filter(|s| !s.trim().is_empty() && s.chars().count() <= max)
+}
+
+/// The keys that point at a following step, in the order they are drawn.
+pub fn outputs(n: &Value) -> &'static [&'static str] {
+    match n["type"].as_str() {
+        Some("if") => &["yes", "no"],
+        Some("stop") => &[],
+        Some("web_request") => &["next", "failed"],
+        Some("ai_reply") => &["next", "handoff"],
+        Some("wait") if !n["reply"].is_null() => &["replied", "next"],
+        Some("wait") if !n["event"].is_null() => &["happened", "next"],
+        _ => &["next"],
+    }
+}
+
+/// Whether a step is one only a version 2 definition may hold.
+pub fn needs_version_2(n: &Value) -> bool {
+    match n["type"].as_str() {
+        Some("assign_owner" | "create_deal" | "web_request" | "ai_reply") => true,
+        Some("wait") => !n["event"].is_null() || !n["before"].is_null(),
+        Some("if") => ["all", "any"].iter().any(|k| {
+            n["when"][k]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c["field"] == "value"))
+        }),
+        _ => false,
+    }
+}
+
+/// The steps whose lines lead to `to`, itself included: a line from `to` to any of them
+/// would make a loop.
+pub fn leading_to<'a>(nodes: &'a Map<String, Value>, to: &'a str) -> HashSet<&'a str> {
+    let mut before: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (id, n) in nodes {
+        for key in outputs(n) {
+            if let Some(next) = n[*key].as_str() {
+                before.entry(next).or_default().push(id);
+            }
+        }
+    }
+    let (mut seen, mut todo) = (HashSet::from([to]), vec![to]);
+    while let Some(id) = todo.pop() {
+        for from in before.get(id).into_iter().flatten() {
+            if seen.insert(*from) {
+                todo.push(from);
+            }
+        }
+    }
+    seen
+}
+
+fn stage_exists(c: &Connection, v: &Value) -> rusqlite::Result<bool> {
+    match v.as_i64() {
+        Some(id) => Ok(db::stage(c, id)?.is_some()),
+        None => Ok(false),
+    }
+}
+
+fn condition_ok(c: &Connection, cond: &Value, here: &HashSet<&str>) -> rusqlite::Result<bool> {
+    let op = cond["op"].as_str().unwrap_or("");
+    Ok(match cond["field"].as_str().unwrap_or("") {
+        "value" => {
+            cond["name"].as_str().is_some_and(|n| here.contains(n))
+                && (op == "set"
+                    || matches!(op, "is" | "contains")
+                        && text(&cond["value"], webstep::VALUE_CHARS).is_some())
+        }
+        "tag" => matches!(op, "has" | "lacks") && tag_of(&cond["value"]).is_some(),
+        "email" | "phone" => matches!(op, "set" | "unset"),
+        "owner" => op == "is" && cond["value"].is_string(),
+        "deal_stage" => op == "is" && stage_exists(c, &cond["value"])?,
+        "text_consent" => matches!(op, "yes" | "no"),
+        _ => false,
+    })
+}
+
+/// What is wrong with one trigger, if anything.
+pub fn trigger_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'static str>> {
+    Ok(match t["type"].as_str() {
+        Some("contact_added" | "started_by_hand") => None,
+        Some("tag_added") => tag_of(&t["tag"]).is_none().then_some("Name the tag."),
+        Some("deal_moved") => (!stage_exists(c, &t["stageId"])?).then_some("Pick a stage."),
+        Some("form_submitted") => match &t["formId"] {
+            Value::Null => None,
+            id => match id.as_i64() {
+                Some(id) if crate::inbox::form_exists(c, id)? => None,
+                _ => Some("That form doesn't exist."),
+            },
+        },
+        Some("contact_replied") => match t["channel"].as_str().unwrap_or("any") {
+            ch @ ("email" | "text" | "any") if connected(c, ch)? => None,
+            "email" => Some("Connect email first."),
+            "text" => Some("Connect texts first."),
+            "any" => Some("Connect email or texts first."),
+            _ => Some("Pick email, text or either."),
+        },
+        Some("webhook") => webhook_problem(t),
+        Some("booking_made" | "booking_moved" | "booking_cancelled") => match &t["typeId"] {
+            Value::Null => None,
+            id => match id.as_i64() {
+                Some(id) if crate::calendar::booking_type(c, id)?.is_some() => None,
+                _ => Some("That booking type doesn't exist."),
+            },
+        },
+        _ => Some("Pick a trigger."),
+    })
+}
+
+/// What is wrong with a webhook trigger's own settings: which fields of a post to read.
+fn webhook_problem(t: &Value) -> Option<&'static str> {
+    const POINTER: &str = "A field of the post starts with /.";
+    let pointer = |v: &Value| {
+        v.as_str()
+            .is_some_and(|p| p.starts_with('/') && p.len() <= 200)
+    };
+    if t["email"].is_null() && t["phone"].is_null() {
+        return Some("Pick the field that holds the email or the phone.");
+    }
+    if ["email", "phone", "name"]
+        .iter()
+        .any(|k| !t[*k].is_null() && !pointer(&t[*k]))
+    {
+        return Some(POINTER);
+    }
+    if t["save"].is_null() {
+        return None;
+    }
+    let Some(kept) = t["save"].as_array() else {
+        return Some("This trigger can't be read.");
+    };
+    if kept.len() > webstep::MAX_SAVES {
+        Some("Save at most 10 values from the post.")
+    } else if !kept
+        .iter()
+        .all(|s| s["name"].as_str().is_some_and(webstep::name_ok))
+    {
+        Some(
+            "Name each saved value with small letters, numbers or _, and not like a contact field.",
+        )
+    } else {
+        (!kept.iter().all(|s| pointer(&s["path"]))).then_some(POINTER)
+    }
+}
+
+/// What a webhook trigger may not do beside the rest of its workflow.
+fn webhook_fits(def: &Value, joins: bool) -> Option<&'static str> {
+    let triggers = def["triggers"].as_array()?;
+    let hooks = triggers.iter().filter(|t| t["type"] == "webhook").count();
+    let t = crate::flowhook::trigger(def)?;
+    if hooks > 1 {
+        return Some("A workflow has one webhook.");
+    }
+    if !joins {
+        return Some("A webhook needs version 2.");
+    }
+    let every: Vec<&str> = webstep::every_save(def).collect();
+    if webstep::saves(t).any(|(name, _)| every.iter().filter(|n| **n == name).count() > 1) {
+        Some("Give each saved value a name of its own.")
+    } else {
+        (webstep::saves(t).next().is_some() && every.len() > webstep::MAX_WORKFLOW_SAVES)
+            .then_some("Keep a workflow to 20 saved values.")
+    }
+}
+
+/// Whether every way into this workflow is a booking still to come, which "wait until before the
+/// booking" needs.
+pub fn booking_ahead(def: &Value) -> bool {
+    def["triggers"].as_array().is_some_and(|ts| {
+        !ts.is_empty()
+            && ts
+                .iter()
+                .all(|t| matches!(t["type"].as_str(), Some("booking_made" | "booking_moved")))
+    })
+}
+
+/// What an "AI reply" with no message to answer needs doing. With a "Contact replied" start
+/// among others, it is the others that bring none.
+fn no_message(def: &Value) -> &'static str {
+    let kinds: Vec<&str> = def["triggers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["type"].as_str())
+        .collect();
+    if !kinds.contains(&"contact_replied") {
+        "Put this after Contact replied or They replied."
+    } else if kinds.contains(&"started_by_hand") {
+        "Remove the Started by hand trigger: AI reply needs a message to answer."
+    } else {
+        "Remove the triggers other than Contact replied: AI reply needs a message to answer."
+    }
+}
+
+/// The steps some way reaches with no message of the contact's to answer: neither from a
+/// "Contact replied" start nor past a "They replied" line.
+fn unasked<'a>(def: &Value, nodes: &'a Map<String, Value>, start: &'a str) -> HashSet<&'a str> {
+    let replies = def["triggers"]
+        .as_array()
+        .is_some_and(|ts| !ts.is_empty() && ts.iter().all(|t| t["type"] == "contact_replied"));
+    let mut seen = HashSet::new();
+    let mut todo = Vec::from_iter((!replies).then_some(start));
+    while let Some(id) = todo.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let n = &nodes[id];
+        for key in outputs(n) {
+            let replied = *key == "replied" && n["type"] == "wait" && !n["reply"].is_null();
+            if let Some(to) = n[*key].as_str().filter(|to| nodes.contains_key(*to))
+                && !replied
+            {
+                todo.push(to);
+            }
+        }
+    }
+    seen
+}
+
+/// What is wrong with the thing a wait waits for. Three of them are triggers too.
+fn awaited_problem(c: &Connection, e: &Value) -> rusqlite::Result<Option<&'static str>> {
+    Ok(match e["type"].as_str() {
+        Some("tag_added" | "deal_moved" | "form_submitted" | "booking_made") => {
+            trigger_problem(c, e)?
+        }
+        _ => Some("Pick what to wait for."),
+    })
+}
+
+/// A title for a task or a deal.
+fn title_problem(v: &Value) -> Option<&'static str> {
+    text(v, 200).is_none().then_some(if blank(v) {
+        "Add a title."
+    } else {
+        "Keep the title under 200 characters."
+    })
+}
+
+/// Checks a definition that belongs to no stored workflow yet, so it can name no sealed value.
+pub fn validate(c: &Connection, def: &Value) -> rusqlite::Result<Problems> {
+    validate_for(c, None, def)
+}
+
+/// Checks a definition. Errors are per node; "trigger" and "" name the
+/// triggers and the workflow as a whole. A draft saves with problems; publishing needs none.
+pub fn validate_for(
+    c: &Connection,
+    workflow: Option<i64>,
+    def: &Value,
+) -> rusqlite::Result<Problems> {
+    let mut out: Problems = Vec::new();
+    let Some(joins) = joins_allowed(def) else {
+        out.push((String::new(), "This workflow can't be read."));
+        return Ok(out);
+    };
+    match def["triggers"].as_array() {
+        Some(triggers) if !triggers.is_empty() && triggers.len() <= 5 => {
+            for t in triggers {
+                if let Some(p) = trigger_problem(c, t)? {
+                    out.push(("trigger".into(), p));
+                }
+            }
+        }
+        _ => out.push(("trigger".into(), "Pick a trigger.")),
+    }
+    if let Some(p) = webhook_fits(def, joins) {
+        out.push(("trigger".into(), p));
+    }
+    let (nodes, start) = match steps_of(def) {
+        Ok(steps) => steps,
+        Err(problem) => {
+            out.push((String::new(), problem));
+            return Ok(out);
+        }
+    };
+    let mut parents: HashMap<&str, usize> = HashMap::new();
+    let available = webstep::available(def, nodes, start);
+    let saved = webstep::all_names(def);
+    let nothing = HashSet::new();
+    let unasked = unasked(def, nodes, start);
+    for (id, n) in nodes {
+        line_problems(id, n, nodes, &mut parents, &mut out);
+        let here = available.get(id.as_str()).unwrap_or(&nothing);
+        // A saved value used where some way here doesn't set it.
+        let unset = |keys: &[&str]| {
+            keys.iter()
+                .any(|k| webstep::unset(n[*k].as_str().unwrap_or(""), &saved, here))
+        };
+        let problem = match n["type"].as_str().unwrap_or("") {
+            _ if !joins && needs_version_2(n) => Some("This step needs version 2."),
+            "send_email" | "send_text" | "add_note" | "add_task" | "create_deal"
+                if unset(&["subject", "body", "title"]) =>
+            {
+                Some(webstep::UNSET)
+            }
+            "web_request" => webstep::problem(c, workflow, def, id, here)?,
+            "ai_reply" => {
+                let goal = &n["goal"];
+                if !crate::cx::ready(c)? {
+                    Some("Turn on Cx Agent first.")
+                } else if unasked.contains(id.as_str()) {
+                    Some(no_message(def))
+                } else {
+                    let ok = goal.is_null()
+                        || goal.as_str().is_some_and(|g| g.chars().count() <= GOAL_MAX);
+                    (!ok).then_some("Keep the goal under 300 characters.")
+                }
+            }
+            "wait" if !n["event"].is_null() => {
+                let long =
+                    duration_ms(&n["limit"]).is_some_and(|ms| (MINUTE..=365 * DAY).contains(&ms));
+                if ["reply", "for", "until", "before"]
+                    .iter()
+                    .any(|k| !n[*k].is_null())
+                {
+                    Some("Pick one kind of wait.")
+                } else if let Some(p) = awaited_problem(c, &n["event"])? {
+                    Some(p)
+                } else {
+                    (!long).then_some("Wait between a minute and a year.")
+                }
+            }
+            "wait" if !n["before"].is_null() => {
+                let long =
+                    duration_ms(&n["before"]).is_some_and(|ms| (MINUTE..=365 * DAY).contains(&ms));
+                if ["reply", "for", "until"].iter().any(|k| !n[*k].is_null()) {
+                    Some("Pick one kind of wait.")
+                } else if !booking_ahead(def) {
+                    Some("This wait needs a booking trigger.")
+                } else {
+                    (!long).then_some("Wait between a minute and a year.")
+                }
+            }
+            "wait" => {
+                if !n["reply"].is_null() {
+                    let ok = duration_ms(&n["reply"])
+                        .is_some_and(|ms| (MINUTE..=365 * DAY).contains(&ms));
+                    if !connected(c, "any")? {
+                        Some("Connect email or texts first.")
+                    } else {
+                        (!ok).then_some("Wait between a minute and a year.")
+                    }
+                } else if !n["for"].is_null() {
+                    let ok =
+                        duration_ms(&n["for"]).is_some_and(|ms| (MINUTE..=365 * DAY).contains(&ms));
+                    (!ok).then_some("Wait between a minute and a year.")
+                } else if !n["until"].is_null() {
+                    time_of_day(&n["until"])
+                        .is_none()
+                        .then_some("Use a time like 09:00.")
+                } else {
+                    Some("Say how long to wait.")
+                }
+            }
+            "if" => {
+                let all = n["when"]["all"].as_array();
+                let conds = all.or(n["when"]["any"].as_array());
+                let mut ok = conds.is_some_and(|c| (1..=10).contains(&c.len()))
+                    && (n["when"]["all"].is_null() || n["when"]["any"].is_null());
+                let mut missing = false;
+                for cond in conds.into_iter().flatten() {
+                    ok = ok && condition_ok(c, cond, here)?;
+                    missing |= cond["name"]
+                        .as_str()
+                        .is_some_and(|n| saved.contains(&n) && !here.contains(n));
+                }
+                if missing {
+                    Some(webstep::UNSET)
+                } else {
+                    (!ok).then_some("Finish the condition.")
+                }
+            }
+            "stop" => None,
+            "add_tag" | "remove_tag" => tag_of(&n["tag"]).is_none().then_some("Name the tag."),
+            "add_task" => {
+                let due_ok = n["dueInDays"].is_null()
+                    || n["dueInDays"]
+                        .as_i64()
+                        .is_some_and(|d| (0..=365).contains(&d));
+                title_problem(&n["title"]).or((!due_ok).then_some("Due within a year."))
+            }
+            "add_note" => text(&n["body"], 10_000)
+                .is_none()
+                .then_some("Write the note."),
+            "move_deal" => (!stage_exists(c, &n["stageId"])?).then_some("Pick a stage."),
+            "assign_owner" => (!db::owner_known(c, Some(n["owner"].as_str().unwrap_or("")))?)
+                .then_some("Pick who owns them."),
+            "create_deal" => {
+                let value = &n["valueCents"];
+                let currency = &n["currency"];
+                if let Some(p) = title_problem(&n["title"]) {
+                    Some(p)
+                } else if !value.is_null()
+                    && !value
+                        .as_i64()
+                        .is_some_and(|v| (0..=MAX_DEAL_VALUE).contains(&v))
+                {
+                    Some("Type a smaller value, or leave it empty.")
+                } else if !currency.is_null() && currency != "USD" {
+                    Some("Deals are in US dollars. Save this step.")
+                } else {
+                    (!stage_exists(c, &n["stageId"])?).then_some("Pick a stage.")
+                }
+            }
+            "send_email" => {
+                let connected: bool = c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM connections WHERE channel = 'email' AND state != 'removed')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let (subject, body) = (text(&n["subject"], 200), text(&n["body"], 10_000));
+                if !connected {
+                    Some("Connect email first.")
+                } else if subject.is_none() && blank(&n["subject"]) {
+                    Some("Add a subject.")
+                } else if subject.is_none() {
+                    Some("Add a subject under 200 characters.")
+                } else if body.is_none() {
+                    Some("Write the message.")
+                } else {
+                    merge_problem(&[subject, body], here)
+                }
+            }
+            "send_text" => {
+                let body = text(&n["body"], 1600);
+                if !connected(c, "text")? {
+                    Some("Connect texts first.")
+                } else if body.is_none() && blank(&n["body"]) {
+                    Some("Write the text.")
+                } else if body.is_none() {
+                    Some("Write the text, under 1,600 characters.")
+                } else if body
+                    .is_some_and(|b| crate::texts::segments(b).1 > crate::texts::MAX_SEGMENTS)
+                {
+                    Some("Keep the text to 10 texts or fewer.")
+                } else {
+                    merge_problem(&[body], here)
+                }
+            }
+            _ => Some("This step isn't available yet."),
+        };
+        if let Some(p) = problem {
+            out.push((id.clone(), p));
+        }
+    }
+    shape_problems(nodes, start, &parents, joins, &mut out);
+    Ok(out)
+}
+
+/// Whether this version of definition lets lines join, when it is a version this build reads.
+fn joins_allowed(def: &Value) -> Option<bool> {
+    match def["v"].as_i64() {
+        Some(1) => Some(false),
+        Some(2) => Some(true),
+        _ => None,
+    }
+}
+
+/// The steps and the first one, when there are steps to look at at all.
+fn steps_of(def: &Value) -> Result<(&Map<String, Value>, &str), &'static str> {
+    let Some(nodes) = def["nodes"].as_object().filter(|n| !n.is_empty()) else {
+        return Err("Add a step.");
+    };
+    if nodes.len() > MAX_NODES {
+        return Err("Keep a workflow to 50 steps.");
+    }
+    match def["start"].as_str().filter(|s| nodes.contains_key(*s)) {
+        Some(start) => Ok((nodes, start)),
+        None => Err("Choose the first step."),
+    }
+}
+
+/// One step's name and lines: every line leads to a step there is. Counts who leads where.
+fn line_problems<'a>(
+    id: &str,
+    n: &'a Value,
+    nodes: &'a Map<String, Value>,
+    parents: &mut HashMap<&'a str, usize>,
+    out: &mut Problems,
+) {
+    let ok_id = !id.is_empty()
+        && id.len() <= 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !ok_id {
+        out.push((id.to_owned(), "This step's name can't be used."));
+    }
+    for key in outputs(n) {
+        match &n[*key] {
+            Value::Null => {}
+            Value::String(to) if nodes.contains_key(to) => {
+                *parents.entry(to.as_str()).or_default() += 1;
+            }
+            _ => out.push((
+                id.to_owned(),
+                if n["type"] == "if" && matches!(*key, "yes" | "no") {
+                    "Choose where this goes"
+                } else {
+                    "This step leads to a step that doesn't exist."
+                },
+            )),
+        }
+    }
+}
+
+/// Version 1 is a tree: one line into each step. Version 2 lets lines join and never loop.
+/// Either way nothing leads back to the first step and every step is reached from it.
+fn shape_problems(
+    nodes: &Map<String, Value>,
+    start: &str,
+    parents: &HashMap<&str, usize>,
+    joins: bool,
+    out: &mut Problems,
+) {
+    if parents.contains_key(start) {
+        out.push((start.into(), "The first step can't follow another step."));
+    }
+    if !joins {
+        for (id, n) in parents {
+            if *n > 1 {
+                out.push(((*id).into(), "Only one step can lead here."));
+            }
+        }
+    }
+    let mut seen = vec![start];
+    let mut todo = vec![start];
+    while let Some(id) = todo.pop() {
+        for key in outputs(&nodes[id]) {
+            if let Some(to) = nodes[id][*key]
+                .as_str()
+                .filter(|to| nodes.contains_key(*to) && !seen.contains(to))
+            {
+                seen.push(to);
+                todo.push(to);
+            }
+        }
+    }
+    for (id, n) in nodes {
+        if !seen.contains(&id.as_str()) {
+            out.push((id.clone(), "Nothing leads to this step."));
+        }
+        if joins {
+            let before = leading_to(nodes, id);
+            if outputs(n)
+                .iter()
+                .any(|key| n[*key].as_str().is_some_and(|to| before.contains(to)))
+            {
+                out.push((id.clone(), "This step is part of a loop."));
+            }
+        }
+    }
+}
+
+/// The first step, when the lines are ones the definition's version allows, whatever the
+/// steps say.
+pub fn lines_start(def: &Value) -> Option<&str> {
+    let joins = joins_allowed(def)?;
+    let (nodes, start) = steps_of(def).ok()?;
+    let (mut parents, mut out) = (HashMap::new(), Problems::new());
+    for (id, n) in nodes {
+        line_problems(id, n, nodes, &mut parents, &mut out);
+    }
+    shape_problems(nodes, start, &parents, joins, &mut out);
+    out.is_empty().then_some(start)
+}
+
+pub fn problems_json(p: &Problems) -> Value {
+    Value::Array(
+        p.iter()
+            .map(|(node, message)| json!({ "node": node, "message": message }))
+            .collect(),
+    )
+}
+
+/// Published workflows, on or off, with a trigger naming a form `which` matches: id and name.
+fn form_workflows(
+    c: &Connection,
+    which: &str,
+    args: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<(i64, String)>> {
+    c.prepare(&format!(
+        "SELECT w.id, w.name FROM workflows w JOIN workflow_versions v ON v.id = w.live_version_id
+         WHERE EXISTS (SELECT 1 FROM json_each(v.definition, '$.triggers') t
+           WHERE json_extract(t.value, '$.type') = 'form_submitted'
+             AND json_type(t.value, '$.formId') = 'integer' AND {which})
+         ORDER BY w.name, w.id"
+    ))?
+    .query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?
+    .collect()
+}
+
+pub fn workflows_using_form(c: &Connection, form: i64) -> rusqlite::Result<Vec<(i64, String)>> {
+    form_workflows(c, "json_extract(t.value, '$.formId') = ?1", [form])
+}
+
+/// Published workflows that start from a form that is no longer there.
+pub fn workflows_missing_a_form(c: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
+    form_workflows(
+        c,
+        "NOT EXISTS (SELECT 1 FROM forms f
+           WHERE f.id = json_extract(t.value, '$.formId') AND f.removed_at IS NULL)",
+        [],
+    )
+}
+
+// ---- Starting runs ---------------------------------------------------------------------
+
+fn matches(t: &Value, workflow_id: i64, kind: &str, data: &Value) -> bool {
+    match t["type"].as_str().unwrap_or("") {
+        "contact_added" => kind == "contact_added" && data["source"] != "inbound",
+        "tag_added" => {
+            kind == "tag_added" && tag_of(&t["tag"]).is_some_and(|tag| data["tag"] == tag)
+        }
+        "deal_moved" => {
+            kind == "deal_moved" && t["stageId"].is_i64() && data["toStage"] == t["stageId"]
+        }
+        "form_submitted" => {
+            kind == "form_submitted" && (t["formId"].is_null() || data["formId"] == t["formId"])
+        }
+        "started_by_hand" => kind == "started_by_hand" && data["workflowId"] == workflow_id,
+        "webhook" => kind == "webhook" && data["workflowId"] == workflow_id,
+        "contact_replied" => {
+            kind == "contact_replied"
+                && match t["channel"].as_str().unwrap_or("any") {
+                    "any" => true,
+                    ch => data["channel"] == ch,
+                }
+        }
+        booking @ ("booking_made" | "booking_moved" | "booking_cancelled") => {
+            kind == booking && (t["typeId"].is_null() || data["typeId"] == t["typeId"])
+        }
+        _ => false,
+    }
+}
+
+/// Which of a version's triggers an event of this kind started the run by: the first that matches.
+pub fn started_by(def: &Value, workflow_id: i64, kind: &str, data: &Value) -> Option<usize> {
+    def["triggers"]
+        .as_array()?
+        .iter()
+        .position(|t| matches(t, workflow_id, kind, data))
+}
+
+/// Starts every run an event triggers, inside the event's own transaction.
+/// The one writer means the checks cannot race; unique (workflow, event) makes a
+/// redelivered event start nothing.
+pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<()> {
+    let Some((kind, contact_id, data, actor, cause, depth)) = c
+        .query_row(
+            "SELECT type, contact_id, data, actor, cause, depth FROM events WHERE id = ?1",
+            [event_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let Some(contact_id) = contact_id else {
+        return Ok(());
+    };
+    let data: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+    let released = release_waits(c, contact_id, &kind, &data, &cause, now)?;
+    let live: Vec<(i64, i64, String, String)> = {
+        let mut st = c.prepare_cached(
+            "SELECT w.id, v.id, v.definition, w.settings FROM workflows w
+             JOIN workflow_versions v ON v.id = w.live_version_id
+             WHERE w.state = 'on' ORDER BY w.id",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (workflow_id, version_id, definition, settings) in live {
+        let def: Value = serde_json::from_str(&definition).unwrap_or(Value::Null);
+        let hit = def["triggers"]
+            .as_array()
+            .is_some_and(|ts| ts.iter().any(|t| matches(t, workflow_id, &kind, &data)));
+        // A workflow never starts itself, whatever its triggers say. A post to its address
+        // starts it once, by the post: not also by the contact it made.
+        if !hit
+            || actor == format!("workflow:{workflow_id}")
+            || (kind != "webhook" && actor == format!("hook:{workflow_id}"))
+        {
+            continue;
+        }
+        let Some(start) = def["start"].as_str() else {
+            continue;
+        };
+        let reentry = serde_json::from_str::<Value>(&settings).is_ok_and(|s| s["reentry"] == true);
+        // A run this very event moved on was still going when it happened, even if that ended it.
+        let active: bool = released.contains(&workflow_id)
+            || c.prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM runs WHERE workflow_id = ?1 AND contact_id = ?2
+                 AND state IN ('running', 'waiting'))",
+            )?
+            .query_row(params![workflow_id, contact_id], |r| r.get::<_, bool>(0))?;
+        if active && !reentry {
+            continue;
+        }
+        // Each workflow has its own hourly cap, so one noisy workflow cannot starve the others.
+        let last_hour: i64 = c
+            .prepare_cached(
+                "SELECT count(*) FROM runs WHERE workflow_id = ?1 AND started_at > ?2 AND state != 'refused'",
+            )?
+            .query_row(params![workflow_id, now - 60 * MINUTE], |r| r.get(0))?;
+        let running: i64 = c
+            .prepare_cached("SELECT count(*) FROM runs WHERE state IN ('running', 'waiting')")?
+            .query_row([], |r| r.get(0))?;
+        // A refused start is kept as a run that never ran, so run history and Today can show it.
+        let refused = if depth > MAX_DEPTH {
+            Some("too many workflows in a row")
+        } else if last_hour >= RUNS_PER_HOUR {
+            Some(REFUSED_HOURLY)
+        } else if running >= MAX_ACTIVE {
+            Some("too many runs active")
+        } else {
+            None
+        };
+        match refused {
+            None => c.prepare_cached(
+                "INSERT OR IGNORE INTO runs (workflow_id, version_id, contact_id, event_id, cause, state, node_id, due_at, started_at, booking_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?7, ?8)",
+            )?
+            .execute(params![workflow_id, version_id, contact_id, event_id, cause, start, now, data["bookingId"].as_i64()])?,
+            Some(why) => c.prepare_cached(
+                "INSERT OR IGNORE INTO runs (workflow_id, version_id, contact_id, event_id, cause, state, node_id, started_at, ended_at, end_reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'refused', ?6, ?7, ?7, ?8)",
+            )?
+            .execute(params![workflow_id, version_id, contact_id, event_id, cause, start, now, why])?,
+        };
+    }
+    Ok(())
+}
+
+/// A higher number is held more tightly by the sender.
+fn strictness(cause: &str) -> u8 {
+    match cause {
+        "person" => 0,
+        "agent" => 1,
+        "form" => 3,
+        _ => 2,
+    }
+}
+
+/// Moves on every wait of this contact's that the event answers, before it starts anything,
+/// and says which workflows those runs are of.
+/// The event's cause carries over when it is the stricter one, so a form or an agent can
+/// never release a person's run into sending unapproved. A wait past its limit has run out,
+/// whether or not the scheduler has got to it.
+fn release_waits(
+    c: &Connection,
+    contact_id: i64,
+    kind: &str,
+    data: &Value,
+    cause: &str,
+    now: i64,
+) -> rusqlite::Result<HashSet<i64>> {
+    let mut released = HashSet::new();
+    let waiting: Vec<(i64, i64, i64, String)> = {
+        let mut st = c.prepare_cached(
+            "SELECT id, workflow_id, version_id, node_id FROM runs
+             WHERE contact_id = ?1 AND state = 'waiting' AND waiting_for = 'time' AND due_at > ?2
+             ORDER BY id",
+        )?;
+        st.query_map(params![contact_id, now], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    // Released while paused after a restore: what follows is held like anything due before it,
+    // for the undone timeline may already have sent it.
+    let restored: Option<i64> = match paused(c)? {
+        true => db::setting(c, RESTORED_AT)?.and_then(|at| at.parse().ok()),
+        false => None,
+    };
+    // Many runs may stand on one version: it is read and parsed once.
+    let mut versions: HashMap<i64, Value> = HashMap::new();
+    for (id, workflow_id, version_id, node) in waiting {
+        let def = match versions.entry(version_id) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let text: String = c
+                    .prepare_cached("SELECT definition FROM workflow_versions WHERE id = ?1")?
+                    .query_row([version_id], |r| r.get(0))?;
+                e.insert(serde_json::from_str(&text).unwrap_or(Value::Null))
+            }
+        };
+        let n = &def["nodes"][&node];
+        if n["type"] != "wait" || !matches(&n["event"], workflow_id, kind, data) {
+            continue;
+        }
+        let Some(mut run) = load_run(c, id)? else {
+            continue;
+        };
+        c.execute(
+            "UPDATE run_steps SET state = 'done', ended_at = ?1, result = ?2, took = 'happened'
+             WHERE run_id = ?3 AND node_id = ?4 AND state = 'waiting'",
+            params![now, HAPPENED, id, node],
+        )?;
+        if strictness(cause) > strictness(&run.cause) {
+            run.cause = cause.to_owned();
+            c.execute(
+                "UPDATE runs SET cause = ?1 WHERE id = ?2",
+                params![cause, id],
+            )?;
+        }
+        // Whatever the run's own cause, an AI reply after this is never sent by itself.
+        if !matches!(cause, "person" | "inbound") {
+            c.execute("UPDATE runs SET drafts_only = 1 WHERE id = ?1", [id])?;
+        }
+        run.due_at = restored.map_or(run.due_at, |at| at.min(run.due_at));
+        advance(c, &run, &n["happened"], now)?;
+        released.insert(workflow_id);
+    }
+    Ok(released)
+}
+
+// ---- Running steps ---------------------------------------------------------------------
+
+struct Run {
+    id: i64,
+    workflow_id: i64,
+    contact_id: i64,
+    deal_id: Option<i64>,
+    cause: String,
+    depth: i64,
+    node_id: String,
+    due_at: i64,
+    definition: String,
+    workflow_on: bool,
+    /// Who caused the event that started the run.
+    started_by: String,
+}
+
+fn load_run(c: &Connection, id: i64) -> rusqlite::Result<Option<Run>> {
+    c.query_row(
+        "SELECT r.id, r.workflow_id, r.contact_id, e.deal_id, r.cause, e.depth, r.node_id, r.due_at,
+                v.definition, w.state = 'on', e.actor
+         FROM runs r JOIN events e ON e.id = r.event_id
+         JOIN workflow_versions v ON v.id = r.version_id
+         JOIN workflows w ON w.id = r.workflow_id
+         WHERE r.id = ?1 AND r.due_at IS NOT NULL",
+        [id],
+        |r| {
+            Ok(Run {
+                id: r.get(0)?,
+                workflow_id: r.get(1)?,
+                contact_id: r.get(2)?,
+                deal_id: r.get(3)?,
+                cause: r.get(4)?,
+                depth: r.get(5)?,
+                node_id: r.get(6)?,
+                due_at: r.get(7)?,
+                definition: r.get(8)?,
+                workflow_on: r.get(9)?,
+                started_by: r.get(10)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// The output a run follows from a step that ended this way: none while it waits, when it
+/// failed and at a Stop. Steps recorded before `run_steps.took` are read through this too.
+pub fn followed(kind: &str, state: &str, result: &str) -> Option<&'static str> {
+    if kind == "web_request" && state == "failed" {
+        return Some("failed");
+    }
+    if !matches!(state, "done" | "skipped") || kind == "stop" {
+        return None;
+    }
+    if kind == "ai_reply" {
+        return Some(if result.starts_with(HANDED) {
+            "handoff"
+        } else {
+            "next"
+        });
+    }
+    Some(match result {
+        "yes" => "yes",
+        "no" => "no",
+        REPLIED => "replied",
+        HAPPENED => "happened",
+        _ => "next",
+    })
+}
+
+fn record(
+    c: &Connection,
+    run: &Run,
+    n: &Value,
+    state: &str,
+    result: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let ended = (state != "waiting").then_some(now);
+    c.execute(
+        "INSERT INTO run_steps (run_id, node_id, state, started_at, ended_at, late_ms, result, took)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            run.id,
+            run.node_id,
+            state,
+            now,
+            ended,
+            (now - run.due_at).max(0),
+            result,
+            followed(n["type"].as_str().unwrap_or(""), state, result)
+        ],
+    )?;
+    Ok(())
+}
+
+fn end(c: &Connection, run_id: i64, state: &str, reason: &str, now: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE runs SET state = ?1, end_reason = ?2, ended_at = ?3, due_at = NULL, waiting_for = NULL
+         WHERE id = ?4",
+        params![state, reason, now, run_id],
+    )?;
+    Ok(())
+}
+
+/// Moving or cancelling a booking ends the runs it started, so no follow-up chases a booking
+/// that is no longer so.
+pub fn booking_changed(
+    c: &Connection,
+    booking: i64,
+    reason: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let runs: Vec<i64> = c
+        .prepare_cached(
+            "SELECT id FROM runs WHERE booking_id = ?1 AND state IN ('running', 'waiting')",
+        )?
+        .query_map([booking], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in runs {
+        crate::cx::hold_replies(c, id, 0)?;
+        end(c, id, "stopped", reason, now)?;
+    }
+    // A finished run's unsent message would chase it just the same.
+    c.execute(
+        "UPDATE messages INDEXED BY messages_deadline SET state = 'discarded'
+         WHERE run_id IS NOT NULL AND state IN ('waiting', 'queued')
+           AND (SELECT booking_id FROM runs WHERE id = messages.run_id) = ?1",
+        [booking],
+    )?;
+    Ok(())
+}
+
+/// When the booking a run is about starts, while it is still booked.
+fn booking_start(c: &Connection, run_id: i64) -> rusqlite::Result<Option<i64>> {
+    c.query_row(
+        "SELECT b.start_at FROM runs r JOIN bookings b ON b.id = r.booking_id
+         WHERE r.id = ?1 AND b.cancelled_at IS NULL",
+        [run_id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+const BOOKING_BEGUN: &str = "booking started";
+const BEGUN_STEP: &str = "The booking had started";
+
+/// Messages written for before a booking that has now begun: dropped, and a run waiting on one
+/// for a person moves on.
+fn drop_late_messages(c: &Connection, now: i64) -> rusqlite::Result<()> {
+    let late: Vec<(i64, i64, String, bool)> = c
+        .prepare_cached(
+            "SELECT id, run_id, node_id, state = 'waiting' FROM messages
+             WHERE run_id IS NOT NULL AND state IN ('waiting', 'queued') AND booking_at <= ?1
+             LIMIT ?2",
+        )?
+        .query_map(params![now, BATCH as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, run, node, waiting) in late {
+        c.execute(
+            "UPDATE messages SET state = 'discarded' WHERE id = ?1",
+            [id],
+        )?;
+        if waiting {
+            release(c, run, &node, "skipped", BEGUN_STEP, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Moves on after a node has just run. A version that loops back (only a hand-edited one
+/// can) ends the run, or it would never end.
+fn advance(c: &Connection, run: &Run, next: &Value, now: i64) -> rusqlite::Result<()> {
+    if let Some(to) = next.as_str()
+        && recorded(c, run.id, to)?
+    {
+        return end(c, run.id, "failed", "bad step", now);
+    }
+    move_to(c, run, next, now)
+}
+
+fn move_to(c: &Connection, run: &Run, next: &Value, now: i64) -> rusqlite::Result<()> {
+    match next.as_str() {
+        Some(next) => {
+            // The next step is due when this one was, not when the scheduler got to it, so a
+            // send after a wait that HighWest slept through still counts as late (6.3.8).
+            c.execute(
+                "UPDATE runs SET node_id = ?1, state = 'running', waiting_for = NULL, due_at = ?2, attempt = 0
+                 WHERE id = ?3",
+                params![next, run.due_at.min(now), run.id],
+            )?;
+        }
+        None => end(c, run.id, "done", "finished", now)?,
+    }
+    Ok(())
+}
+
+fn recorded(c: &Connection, run_id: i64, node: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached("SELECT EXISTS (SELECT 1 FROM run_steps WHERE run_id = ?1 AND node_id = ?2)")?
+        .query_row(params![run_id, node], |r| r.get(0))
+}
+
+/// The deal a step acts on: the trigger's deal, else the contact's latest open deal.
+fn deal_of(c: &Connection, run: &Run) -> rusqlite::Result<Option<db::Deal>> {
+    if let Some(id) = run.deal_id {
+        return db::deal(c, id);
+    }
+    let id: Option<i64> = c
+        .query_row(
+            "SELECT id FROM deals WHERE contact_id = ?1 AND closed_at IS NULL
+             ORDER BY updated_at DESC, id DESC LIMIT 1",
+            [run.contact_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    id.map_or(Ok(None), |id| db::deal(c, id))
+}
+
+fn holds(c: &Connection, run: &Run, contact: &db::Contact, cond: &Value) -> rusqlite::Result<bool> {
+    let op = cond["op"].as_str().unwrap_or("");
+    Ok(match cond["field"].as_str().unwrap_or("") {
+        "tag" => {
+            let tag = tag_of(&cond["value"]).unwrap_or_default();
+            let has: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM contact_tags WHERE contact_id = ?1 AND tag = ?2)",
+                params![contact.id, tag],
+                |r| r.get(0),
+            )?;
+            has == (op == "has")
+        }
+        "email" => contact.email.is_some() == (op == "set"),
+        "phone" => contact.phone.is_some() == (op == "set"),
+        "owner" => {
+            let owner = contact.owner_email.as_deref().unwrap_or("");
+            owner.eq_ignore_ascii_case(cond["value"].as_str().unwrap_or(""))
+        }
+        "deal_stage" => deal_of(c, run)?.is_some_and(|d| cond["value"] == d.stage_id),
+        "text_consent" => (contact.text_consent == "yes") == (op == "yes"),
+        "value" => webstep::holds(c, run.id, cond)?,
+        _ => false,
+    })
+}
+
+/// Executes a run's current node in one savepoint: its change, its `run_steps` row and the
+/// move to the next node are kept together or not at all.
+fn step(outer: &mut rusqlite::Transaction<'_>, run_id: i64, now: i64) -> rusqlite::Result<()> {
+    let tx = outer.savepoint()?;
+    let Some(run) = load_run(&tx, run_id)? else {
+        // Due but its version, workflow or event is gone: end it, or every pass takes it again.
+        end(&tx, run_id, "failed", "bad step", now)?;
+        return tx.commit();
+    };
+    if run.due_at > now {
+        return Ok(());
+    }
+    if !run.workflow_on {
+        end(&tx, run.id, "stopped", "turned off", now)?;
+        return tx.commit();
+    }
+    let def: Value = serde_json::from_str(&run.definition).unwrap_or(Value::Null);
+    let n = &def["nodes"][&run.node_id];
+    let prior: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT state, result FROM run_steps WHERE run_id = ?1 AND node_id = ?2",
+            params![run.id, run.node_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match prior {
+        // A node already recorded is never applied twice: only its outcome is followed again.
+        Some((state, result)) if state == "done" || state == "skipped" => {
+            let kind = n["type"].as_str().unwrap_or("");
+            match followed(kind, &state, result.as_deref().unwrap_or("")) {
+                Some(key) => move_to(&tx, &run, &n[key], now)?,
+                None => end(&tx, run.id, "done", "stopped by a step", now)?,
+            }
+        }
+        Some((state, _)) if state == "waiting" && n["type"] == "wait" => {
+            if !n["before"].is_null() {
+                // Woken late: still worth doing until the booking starts, never after.
+                let Some(start) = booking_start(&tx, run.id)?.filter(|start| *start > now) else {
+                    tx.execute(
+                        "UPDATE run_steps SET state = 'skipped', ended_at = ?1, result = ?2
+                         WHERE run_id = ?3 AND node_id = ?4",
+                        params![now, BEGUN_STEP, run.id, run.node_id],
+                    )?;
+                    end(&tx, run.id, "stopped", BOOKING_BEGUN, now)?;
+                    return tx.commit();
+                };
+                tx.execute(
+                    "UPDATE runs SET booking_by = ?1 WHERE id = ?2",
+                    params![start, run.id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE run_steps SET state = 'done', ended_at = ?1, late_ms = ?2, took = 'next'
+                 WHERE run_id = ?3 AND node_id = ?4",
+                params![now, (now - run.due_at).max(0), run.id, run.node_id],
+            )?;
+            advance(&tx, &run, &n["next"], now)?;
+        }
+        Some(_) => {
+            // Waiting for a person, or failed: not the scheduler's to move.
+            tx.execute("UPDATE runs SET due_at = NULL WHERE id = ?1", [run.id])?;
+        }
+        None => execute(&tx, &run, n, now)?,
+    }
+    tx.commit()
+}
+
+fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<()> {
+    let Some(contact) = db::contact(c, run.contact_id)? else {
+        return end(c, run.id, "stopped", "contact deleted", now);
+    };
+    let actor = format!("workflow:{}", run.workflow_id);
+    let by = Origin {
+        actor: &actor,
+        cause: &run.cause,
+        run_id: Some(run.id),
+        depth: run.depth + 1,
+    };
+    let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into());
+    let def: Value = serde_json::from_str(&run.definition).unwrap_or(Value::Null);
+    let filled = webstep::with_values(c, run.id, &def, n)?;
+    let n: &Value = &filled;
+    match n["type"].as_str().unwrap_or("") {
+        "wait" if !n["before"].is_null() => wait_before_booking(c, run, n, now),
+        "web_request" => {
+            record(c, run, n, "waiting", "", now)?;
+            webstep::queue(c, run.id, run.workflow_id, &run.node_id, n, run.due_at, now)?;
+            // The worker moves the run on (see `web_done`).
+            c.execute(
+                "UPDATE runs SET state = 'waiting', waiting_for = NULL, due_at = NULL, attempt = 0 WHERE id = ?1",
+                [run.id],
+            )?;
+            Ok(())
+        }
+        "ai_reply" => {
+            record(c, run, n, "waiting", "", now)?;
+            let goal = n["goal"].as_str().unwrap_or("");
+            crate::cx::ask_for(c, run.id, &run.node_id, run.contact_id, goal, run.due_at)?;
+            // Cx Agent moves the run on (see `answered`).
+            c.execute(
+                "UPDATE runs SET state = 'waiting', waiting_for = NULL, due_at = NULL, attempt = 0 WHERE id = ?1",
+                [run.id],
+            )?;
+            Ok(())
+        }
+        "wait" => {
+            let reply = duration_ms(&n["reply"]);
+            // A wait for something to happen gives up at its limit.
+            let length = duration_ms(&n["for"]).or_else(|| duration_ms(&n["limit"]));
+            let until = match (reply, length, time_of_day(&n["until"])) {
+                (Some(ms), _, _) | (None, Some(ms), _) => Some(now + ms),
+                (None, None, Some((h, m))) => time::next_time_of_day_ms(now, &zone, h, m),
+                _ => None,
+            };
+            let Some(until) = until else {
+                record(c, run, n, "failed", "This wait can't be read", now)?;
+                return end(c, run.id, "failed", "bad step", now);
+            };
+            record(c, run, n, "waiting", "", now)?;
+            // Until they reply or something happens: that moves the run on (see `replied` and
+            // `release_waits`); at `until` it gives up.
+            c.execute(
+                "UPDATE runs SET state = 'waiting', waiting_for = ?1, due_at = ?2, attempt = 0 WHERE id = ?3",
+                params![if reply.is_some() { "reply" } else { "time" }, until, run.id],
+            )?;
+            Ok(())
+        }
+        "if" => {
+            let (conds, all) = match n["when"]["all"].as_array() {
+                Some(conds) => (conds.as_slice(), true),
+                None => (
+                    n["when"]["any"].as_array().map_or(&[][..], Vec::as_slice),
+                    false,
+                ),
+            };
+            let mut yes = all;
+            for cond in conds {
+                let held = holds(c, run, &contact, cond)?;
+                yes = if all { yes && held } else { yes || held };
+            }
+            let branch = if yes { "yes" } else { "no" };
+            record(c, run, n, "done", branch, now)?;
+            advance(c, run, &n[branch], now)
+        }
+        "stop" => {
+            record(c, run, n, "done", "", now)?;
+            end(c, run.id, "done", "stopped by a step", now)
+        }
+        kind @ ("add_tag" | "remove_tag") => {
+            let tag = tag_of(&n["tag"]).unwrap_or_default();
+            db::tag_contact_in(c, contact.id, &tag, kind == "add_tag", &by, now)?;
+            record(c, run, n, "done", "", now)?;
+            advance(c, run, &n["next"], now)
+        }
+        "add_note" if blank(&n["body"]) => outcome(c, run, n, "The note came out empty", now),
+        "add_task" | "create_deal" if blank(&n["title"]) => {
+            outcome(c, run, n, "The title came out empty", now)
+        }
+        "add_note" => {
+            db::add_note_in(c, contact.id, n["body"].as_str().unwrap_or(""), &actor, now)?;
+            record(c, run, n, "done", "", now)?;
+            advance(c, run, &n["next"], now)
+        }
+        "add_task" => {
+            // With no due date the task is due today, so it shows on Today.
+            let days = n["dueInDays"].as_i64().unwrap_or(0);
+            let due = time::date_at_ms(now, &zone)
+                .ok()
+                .and_then(|d| d.checked_add(jiff::Span::new().days(days)).ok())
+                .map(time::date_string)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let task = db::NewTask {
+                title: n["title"].as_str().unwrap_or("").trim().to_owned(),
+                due_date: Some(due),
+                owner_email: contact.owner_email.clone(),
+            };
+            db::add_task_inner(c, contact.id, None, &task, &actor, now)?;
+            record(c, run, n, "done", "", now)?;
+            advance(c, run, &n["next"], now)
+        }
+        "move_deal" => {
+            let result = match deal_of(c, run)? {
+                None => "No open deal",
+                Some(deal) => {
+                    let stage = n["stageId"].as_i64().unwrap_or(0);
+                    if deal.stage_id == stage {
+                        "Already there"
+                    } else {
+                        match db::move_deal_in(c, deal.id, stage, None, None, &by, now)? {
+                            db::MoveResult::Yes => "",
+                            _ => "The stage is gone",
+                        }
+                    }
+                }
+            };
+            outcome(c, run, n, result, now)
+        }
+        "assign_owner" => {
+            let owner = n["owner"].as_str().unwrap_or("");
+            let result = if contact.owner_email.as_deref() == Some(owner) {
+                "Already theirs"
+            } else {
+                let same = db::NewContact {
+                    first_name: contact.first_name.clone(),
+                    last_name: contact.last_name.clone(),
+                    email: contact.email.clone(),
+                    phone: contact.phone.clone(),
+                    company: contact.company.clone(),
+                };
+                match db::update_contact(c, contact.id, &same, Some(owner), &actor, now)? {
+                    db::UpdateResult::Yes => "",
+                    db::UpdateResult::OwnerUnknown => "That person is gone",
+                    // Nothing else about the contact changes, so nothing else can refuse it.
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                }
+            };
+            outcome(c, run, n, result, now)
+        }
+        "create_deal" => {
+            let owner = contact.owner_email.clone();
+            let known = db::owner_known(c, owner.as_deref())?;
+            // A step published in another currency keeps making its deals as stored; only saving
+            // it again turns it to dollars.
+            let deal = db::NewDeal {
+                contact_id: contact.id,
+                title: n["title"].as_str().unwrap_or("").trim().to_owned(),
+                value_cents: n["valueCents"].as_i64().unwrap_or(0),
+                currency: n["currency"].as_str().unwrap_or("USD").to_owned(),
+                stage_id: n["stageId"].as_i64().unwrap_or(0),
+                owner_email: owner.filter(|_| known),
+            };
+            let result = match db::add_deal_in(c, &deal, &by, now)? {
+                db::DealWrite::Yes(_) => "",
+                db::DealWrite::StageMissing => "The stage is gone",
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            };
+            outcome(c, run, n, result, now)
+        }
+        kind @ ("send_email" | "send_text") => {
+            use crate::send::StepOutcome;
+            let wrote = crate::send::step_message(
+                c,
+                if kind == "send_text" { "text" } else { "email" },
+                run.id,
+                run.workflow_id,
+                &run.cause,
+                run.due_at,
+                &run.node_id,
+                n,
+                &contact,
+                now,
+            )?;
+            c.execute(
+                "UPDATE messages SET booking_at = (SELECT booking_by FROM runs WHERE id = ?1)
+                 WHERE run_id = ?1 AND node_id = ?2",
+                params![run.id, run.node_id],
+            )?;
+            match wrote {
+                StepOutcome::Skipped(why) => {
+                    record(c, run, n, "skipped", why, now)?;
+                    advance(c, run, &n["next"], now)
+                }
+                StepOutcome::Queued => {
+                    record(c, run, n, "done", "Queued", now)?;
+                    advance(c, run, &n["next"], now)
+                }
+                StepOutcome::Waiting => {
+                    // A person started this run and an agent's change released a wait in it:
+                    // the sender's "agent" would read as "this address is an agent's".
+                    if run.cause == "agent" && run.started_by.starts_with("person:") {
+                        c.execute(
+                            "UPDATE messages SET waiting_reason = NULL
+                             WHERE run_id = ?1 AND node_id = ?2 AND waiting_reason = 'agent'
+                               AND NOT (channel = 'email' AND (SELECT email_from_agent FROM contacts WHERE id = ?3))",
+                            params![run.id, run.node_id, contact.id],
+                        )?;
+                    }
+                    record(c, run, n, "waiting", "Waiting for a person on Today", now)?;
+                    c.execute(
+                        "UPDATE runs SET state = 'waiting', waiting_for = 'person', due_at = NULL WHERE id = ?1",
+                        [run.id],
+                    )?;
+                    Ok(())
+                }
+            }
+        }
+        _ => {
+            record(c, run, n, "failed", "This step isn't available", now)?;
+            end(c, run.id, "failed", "bad step", now)
+        }
+    }
+}
+
+/// "Wait until before the booking": ends the run when the booking is gone, has started, or was
+/// made inside the wait, so nothing meant for beforehand goes late.
+fn wait_before_booking(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<()> {
+    let Some(ms) = duration_ms(&n["before"]) else {
+        record(c, run, n, "failed", "This wait can't be read", now)?;
+        return end(c, run.id, "failed", "bad step", now);
+    };
+    // A start already past waits for a moment already past, and ends as a late wake does.
+    let (why, reason) = match booking_start(c, run.id)? {
+        None => ("There is no booking", "no booking"),
+        Some(start) if start - ms <= run.due_at => (
+            "Booked too close to the start",
+            "booked too close to the start",
+        ),
+        Some(start) => {
+            record(c, run, n, "waiting", "", now)?;
+            c.execute(
+                "UPDATE runs SET state = 'waiting', waiting_for = 'time', due_at = ?1, attempt = 0 WHERE id = ?2",
+                params![start - ms, run.id],
+            )?;
+            return Ok(());
+        }
+    };
+    record(c, run, n, "skipped", why, now)?;
+    end(c, run.id, "stopped", reason, now)
+}
+
+/// Records a step that did its work, or why it was skipped, and moves on.
+fn outcome(c: &Connection, run: &Run, n: &Value, why: &str, now: i64) -> rusqlite::Result<()> {
+    let state = if why.is_empty() { "done" } else { "skipped" };
+    record(c, run, n, state, why, now)?;
+    advance(c, run, &n["next"], now)
+}
+
+/// A step whose transaction failed changed nothing. Try again a minute later, then fail.
+fn retry_or_fail(c: &Connection, run_id: i64, now: i64) -> rusqlite::Result<()> {
+    let attempt: Option<i64> = c
+        .query_row(
+            "UPDATE runs SET attempt = attempt + 1, due_at = ?1
+             WHERE id = ?2 AND due_at IS NOT NULL RETURNING attempt",
+            params![now + MINUTE, run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if attempt.is_some_and(|a| a >= MAX_ATTEMPTS) {
+        // Best effort: the failing write may be this very row, and the run must end anyway.
+        let _ = c.execute(
+            "INSERT INTO run_steps (run_id, node_id, state, started_at, ended_at, result, error_code)
+             SELECT id, node_id, 'failed', ?2, ?2, 'This step could not run', 'step_error' FROM runs WHERE id = ?1
+             ON CONFLICT (run_id, node_id) DO UPDATE SET state = 'failed', ended_at = excluded.ended_at,
+               result = excluded.result, error_code = excluded.error_code, took = NULL",
+            params![run_id, now],
+        );
+        end(c, run_id, "failed", "step error", now)?;
+    }
+    Ok(())
+}
+
+/// The version a run waits on at `node`, while it still does.
+fn waiting_at(c: &Connection, run_id: i64, node: &str) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        "SELECT v.definition FROM runs r JOIN workflow_versions v ON v.id = r.version_id
+         WHERE r.id = ?1 AND r.state = 'waiting' AND r.node_id = ?2",
+        params![run_id, node],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Takes a run on from a step something outside the scheduler finished, along line `key`; where
+/// that leads nowhere it ends as `last` (state, reason). `since` is when the step was due; one
+/// from before a restore passes that on, so a send after it is held.
+#[allow(clippy::too_many_arguments)]
+fn carry_on(
+    c: &Connection,
+    run_id: i64,
+    definition: &str,
+    node: &str,
+    key: &str,
+    last: (&str, &str),
+    since: i64,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let restored: Option<i64> = db::setting(c, RESTORED_AT)?.and_then(|at| at.parse().ok());
+    let due = match restored {
+        Some(at) if since <= at => since,
+        _ => now,
+    };
+    let def: Value = serde_json::from_str(definition).unwrap_or(Value::Null);
+    match def["nodes"][node][key].as_str() {
+        Some(next) if recorded(c, run_id, next)? => end(c, run_id, "failed", "bad step", now),
+        Some(next) => {
+            c.execute(
+                "UPDATE runs SET node_id = ?1, state = 'running', waiting_for = NULL, due_at = ?2, attempt = 0
+                 WHERE id = ?3",
+                params![next, due, run_id],
+            )?;
+            Ok(())
+        }
+        None => end(c, run_id, last.0, last.1, now),
+    }
+}
+
+/// A web request came to an end: record the step with the values it saved and follow "worked"
+/// or "failed".
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn web_done(
+    c: &Connection,
+    run_id: i64,
+    node: &str,
+    ok: bool,
+    result: &str,
+    output: Option<&str>,
+    since: i64,
+    now: i64,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM step_jobs WHERE run_id = ?1 AND node_id = ?2",
+        params![run_id, node],
+    )?;
+    let Some(definition) = waiting_at(c, run_id, node)? else {
+        return Ok(());
+    };
+    let (state, key, last) = if ok {
+        ("done", "next", ("done", "finished"))
+    } else {
+        ("failed", "failed", ("failed", "web request failed"))
+    };
+    c.execute(
+        "UPDATE run_steps SET state = ?1, ended_at = ?2, result = ?3, output = ?4, took = ?5
+         WHERE run_id = ?6 AND node_id = ?7",
+        params![state, now, result, output, key, run_id, node],
+    )?;
+    carry_on(c, run_id, &definition, node, key, last, since, now)
+}
+
+/// Cx Agent is through with an "AI reply" step: record it and follow "replied", or "handed to
+/// you" where `result` begins with `HANDED`. `state` is done or skipped.
+pub(crate) fn answered(
+    c: &Connection,
+    run_id: i64,
+    node: &str,
+    state: &str,
+    result: &str,
+    since: i64,
+    now: i64,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM step_asks WHERE run_id = ?1 AND node_id = ?2",
+        params![run_id, node],
+    )?;
+    let Some(definition) = waiting_at(c, run_id, node)? else {
+        return Ok(());
+    };
+    let key = followed("ai_reply", state, result).unwrap_or("handoff");
+    c.execute(
+        "UPDATE run_steps SET state = ?1, ended_at = ?2, result = ?3, took = ?4
+         WHERE run_id = ?5 AND node_id = ?6",
+        params![state, now, result, key, run_id, node],
+    )?;
+    carry_on(
+        c,
+        run_id,
+        &definition,
+        node,
+        key,
+        ("done", "finished"),
+        since,
+        now,
+    )
+}
+
+/// A person settled the message a run waited on: record the step and move on.
+pub fn release(
+    c: &Connection,
+    run_id: i64,
+    node: &str,
+    state: &str,
+    result: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let row: Option<(String, String, String)> = c
+        .query_row(
+            "SELECT r.state, r.node_id, v.definition FROM runs r
+             JOIN workflow_versions v ON v.id = r.version_id WHERE r.id = ?1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((run_state, at, definition)) = row else {
+        return Ok(());
+    };
+    if run_state != "waiting" || at != node {
+        return Ok(());
+    }
+    // An approval after the booking began sent nothing (the deadline trigger dropped it).
+    let begun: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE run_id = ?1 AND node_id = ?2 AND booking_at <= ?3)",
+        params![run_id, node, now],
+        |r| r.get(0),
+    )?;
+    let (state, result) = if begun {
+        ("skipped", BEGUN_STEP)
+    } else {
+        (state, result)
+    };
+    c.execute(
+        "UPDATE run_steps SET state = ?1, ended_at = ?2, result = ?3, took = 'next'
+         WHERE run_id = ?4 AND node_id = ?5",
+        params![state, now, result, run_id, node],
+    )?;
+    let def: Value = serde_json::from_str(&definition).unwrap_or(Value::Null);
+    match def["nodes"][node]["next"].as_str() {
+        Some(next) => {
+            c.execute(
+                "UPDATE runs SET node_id = ?1, state = 'running', waiting_for = NULL, due_at = ?2, attempt = 0
+                 WHERE id = ?3",
+                params![next, now, run_id],
+            )?;
+        }
+        None => end(c, run_id, "done", "finished", now)?,
+    }
+    Ok(())
+}
+
+/// A confirmed reply from a contact: a run waiting until they reply takes its
+/// "replied" path now; any other active run of theirs ends when its workflow stops on reply
+/// (the default). Called before the reply's own event, so it never ends a run it starts.
+pub fn replied(c: &Connection, contact_id: i64, now: i64) -> rusqlite::Result<()> {
+    let runs: Vec<(i64, String, Option<String>, String, String)> = {
+        let mut st = c.prepare_cached(
+            "SELECT r.id, r.node_id, r.waiting_for, v.definition, w.settings FROM runs r
+             JOIN workflow_versions v ON v.id = r.version_id JOIN workflows w ON w.id = r.workflow_id
+             WHERE r.contact_id = ?1 AND r.state IN ('running', 'waiting')",
+        )?;
+        st.query_map([contact_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    for (id, node, waiting_for, definition, settings) in runs {
+        if waiting_for.as_deref() == Some("reply") {
+            let def: Value = serde_json::from_str(&definition).unwrap_or(Value::Null);
+            c.execute(
+                "UPDATE run_steps SET state = 'done', ended_at = ?1, result = ?4, took = 'replied'
+                 WHERE run_id = ?2 AND node_id = ?3",
+                params![now, id, node, REPLIED],
+            )?;
+            match def["nodes"][&node]["replied"].as_str() {
+                Some(next) => {
+                    c.execute(
+                        "UPDATE runs SET node_id = ?1, state = 'running', waiting_for = NULL, due_at = ?2, attempt = 0
+                         WHERE id = ?3",
+                        params![next, now, id],
+                    )?;
+                }
+                None => end(c, id, "done", "they replied", now)?,
+            }
+        } else if stops_on_reply(&settings) {
+            end(c, id, "stopped", "they replied", now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Stop on reply is on unless a person turned it off.
+pub fn stops_on_reply(settings: &str) -> bool {
+    serde_json::from_str::<Value>(settings).map_or(true, |s| s["stopOnReply"] != false)
+}
+
+pub fn paused(c: &Connection) -> rusqlite::Result<bool> {
+    Ok(db::setting(c, PAUSED)?.is_some())
+}
+
+/// One scheduler pass: up to `BATCH` due runs, oldest first, one node each, committed once
+/// (one disk sync a pass, not one a step), and no longer than about `PASS_BUDGET` so pages
+/// never queue long behind it. Returns how many steps it ran.
+pub fn tick(c: &mut Connection, now: i64) -> rusqlite::Result<usize> {
+    tick_within(c, now, PASS_BUDGET, std::time::Instant::now)
+}
+
+fn tick_within(
+    c: &mut Connection,
+    now: i64,
+    budget: Duration,
+    clock: impl Fn() -> std::time::Instant,
+) -> rusqlite::Result<usize> {
+    let mut tx = c.transaction()?;
+    if paused(&tx)? {
+        return Ok(0);
+    }
+    drop_late_messages(&tx, now)?;
+    let due: Vec<i64> = {
+        let mut st = tx.prepare_cached(
+            "SELECT id FROM runs WHERE due_at IS NOT NULL AND due_at <= ?1 ORDER BY due_at, id LIMIT ?2",
+        )?;
+        st.query_map(params![now, BATCH as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let started = clock();
+    let mut ran_steps = 0;
+    for &id in &due {
+        // Always at least one: a busy machine must not turn a pass with due runs into "nothing due".
+        // `>=`: with no budget it stops here even if the clock has not moved since the pass began.
+        if ran_steps > 0 && clock() - started >= budget {
+            break;
+        }
+        ran_steps += 1;
+        // A panicking step fails like an erroring one (its savepoint rolls back as it unwinds),
+        // instead of taking the pass and the scheduler task down with it.
+        let ran = catch_unwind(AssertUnwindSafe(|| step(&mut tx, id, now)));
+        if !matches!(ran, Ok(Ok(()))) {
+            retry_or_fail(&tx, id, now)?;
+        }
+    }
+    tx.commit()?;
+    Ok(ran_steps)
+}
+
+/// When the platform should wake HighWest: the earliest due run, message,
+/// webhook delivery, web request or "AI reply" step, never
+/// earlier than now, so a step that is due answers now. Nothing while paused after a
+/// restore or with no timed run. Runs waiting for a person need no alarm.
+pub fn next_wake(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
+    if paused(c)? {
+        return Ok(None);
+    }
+    let at: Option<i64> = c.query_row(
+        "SELECT min(due_at) FROM runs WHERE due_at IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut mail: Option<i64> = None;
+    for channel in crate::send::CHANNELS {
+        let mut due: Option<i64> = c.query_row(
+            "SELECT min(due_at) FROM messages WHERE state = 'queued' AND channel = ?1",
+            [channel],
+            |r| r.get(0),
+        )?;
+        if channel == "email" {
+            due = due
+                .into_iter()
+                .chain(crate::booking_mail::next_due(c)?)
+                .min();
+        }
+        // Before the start-up catch-up, queued mail cannot go anyway; asking for "now" would
+        // only keep HighWest awake.
+        if !crate::send::caught_up(c, channel)? {
+            due = due.map(|d| d.max(now + 5 * MINUTE));
+        }
+        mail = mail.into_iter().chain(due).min();
+    }
+    let hooks = crate::webhooks::next_due(c)?;
+    let calls = webstep::next_due(c, now)?;
+    // Cx Agent answers these at once; one still here is waiting for it.
+    let asks: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM step_asks)", [], |r| r.get(0))?;
+    Ok([at, mail, hooks, calls, asks.then_some(now + MINUTE)]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|at| at.max(now)))
+}
+
+/// On start: the platform leaves `/data/.restored-at` after restoring the disk (6.6).
+/// Runs keep their place, and no step runs until a person resumes.
+pub fn pause_if_restored(c: &Connection, marker: &Path, now: i64) -> rusqlite::Result<()> {
+    // A marker that cannot be checked counts as a restore: pause rather than run.
+    if marker.try_exists().unwrap_or(true) {
+        let tx = c.unchecked_transaction()?;
+        db::set_setting(&tx, PAUSED, &now.to_string())?;
+        // A send step due before this moment may have run in the timeline the restore undid.
+        db::set_setting(&tx, RESTORED_AT, &now.to_string())?;
+        // The copy may predate sends that happened since: anything queued or mid-send waits for
+        // a person. Messages already waiting keep their reason (who caused them); Today adds
+        // that they come from before the restore.
+        let told: i64 = tx.query_row(
+            "SELECT coalesce(max(id), 0) FROM webhook_deliveries",
+            [],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE messages SET state = 'waiting', waiting_reason = 'restore'
+             WHERE direction = 'out' AND state IN ('queued', 'sending')",
+            [],
+        )?;
+        // Parking them is the restore's doing, not news: no webhook hears of it (owner).
+        tx.execute("DELETE FROM webhook_deliveries WHERE id > ?1", [told])?;
+        crate::booking_mail::restored(&tx)?;
+        crate::api::revoke_for_restore(&tx, now)?;
+        db::activity(
+            &tx,
+            "system",
+            "paused workflows after a restore",
+            "workflows",
+            "",
+            now,
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+pub fn resume(c: &Connection, actor: &str, now: i64) -> rusqlite::Result<()> {
+    if c.execute("DELETE FROM settings WHERE key = ?1", [PAUSED])? == 1 {
+        crate::booking_mail::resumed(c, now)?;
+        db::activity(c, actor, "resumed workflows", "workflows", "", now)?;
+    }
+    Ok(())
+}
+
+/// How long ended runs, their steps, events and delivery records are kept.
+const HISTORY_KEPT: i64 = 90 * DAY;
+const HISTORY_PRUNE_EVERY: u64 = DAY as u64;
+/// Rows of each kind one pruning pass deletes at most, so pages never queue long behind it.
+const PRUNE_BATCH: usize = 500;
+/// Off until the owner decides: pruning removes run history a person can see on a workflow.
+pub const PRUNE_HISTORY: bool = false;
+
+/// Deletes one batch of history older than 90 days; true while more may be left. Messages,
+/// activity, opt-outs and consent records are never deleted here.
+///
+/// A run that owns any message stays, with its event: deleting it would detach the message
+/// (`ON DELETE SET NULL`), making queued workflow mail look like a person's and losing where
+/// any message came from. Each workflow's newest run stays too: the list shows when it ran.
+pub fn prune(c: &mut Connection, now: i64) -> rusqlite::Result<bool> {
+    let tx = c.transaction()?;
+    // After a restore nothing is deleted until a person has looked and resumed.
+    if paused(&tx)? {
+        return Ok(false);
+    }
+    let mut more = false;
+    for sql in [
+        // Its steps go with it.
+        "DELETE FROM runs WHERE id IN (SELECT r.id FROM runs r WHERE r.ended_at < ?1
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.run_id = r.id)
+           AND (r.state = 'refused' OR EXISTS (SELECT 1 FROM runs n WHERE n.workflow_id = r.workflow_id
+                  AND n.state != 'refused' AND n.started_at > r.started_at))
+           LIMIT ?2)",
+        // A run goes with its event, so an event a run names stays.
+        "DELETE FROM events WHERE id IN (SELECT e.id FROM events e WHERE e.created_at < ?1
+           AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.event_id = e.id) LIMIT ?2)",
+        // Spam, and ignored answers that reached no contact and ticked no consent box.
+        "DELETE FROM submissions WHERE id IN (SELECT id FROM submissions WHERE received_at < ?1
+           AND (outcome = 'spam' OR (outcome = 'ignored' AND contact_id IS NULL AND consent_id IS NULL))
+           LIMIT ?2)",
+    ] {
+        more |= tx.execute(sql, params![now - HISTORY_KEPT, PRUNE_BATCH as i64])? == PRUNE_BATCH;
+    }
+    tx.commit()?;
+    Ok(more)
+}
+
+/// The scheduler: one task in the process. It sleeps until the earliest due run, or until a
+/// write might have started one, and never polls faster than that. With `PRUNE_HISTORY` on it
+/// also prunes old history, at its start and then daily.
+/// `sender` hears only of a pass that ran something: it wakes the scheduler itself while it is
+/// still catching up, and the two must not keep each other going.
+pub fn spawn(db: db::Db, wake: Arc<Notify>, after: Vec<Arc<Notify>>, sender: Arc<Notify>) {
+    tokio::spawn(async move {
+        let mut pruned_at = 0;
+        loop {
+            let now = now_ms();
+            let ticked = db.call(move |c| tick(c, now)).await;
+            // A step, or whatever woke the scheduler, may have queued a webhook or a web request.
+            for waiting in &after {
+                waiting.notify_one();
+            }
+            match ticked {
+                // A backlog drains in short passes with a gap between, so pages keep their budget.
+                Ok(n) if n > 0 => {
+                    // A send step's message goes now, not when the sender next happens to look.
+                    sender.notify_one();
+                    tokio::time::sleep(PASS_GAP).await;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(DbError::Gone) => return,
+                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+            }
+            // A clock turned back counts too, so pruning is never put off for longer than a day.
+            if PRUNE_HISTORY && now.abs_diff(pruned_at) >= HISTORY_PRUNE_EVERY {
+                match db.call(move |c| prune(c, now)).await {
+                    Ok(true) => {
+                        tokio::time::sleep(PASS_GAP).await;
+                        continue;
+                    }
+                    Err(DbError::Gone) => return,
+                    // A failed pass is tried again tomorrow; nothing depends on it today.
+                    Ok(false) | Err(_) => pruned_at = now,
+                }
+            }
+            let next = db.call(move |c| next_wake(c, now_ms())).await;
+            let wait = match next {
+                Ok(Some(at)) => (at - now_ms()).clamp(0, 5 * MINUTE),
+                Ok(None) => 5 * MINUTE,
+                Err(DbError::Gone) => return,
+                Err(_) => MINUTE,
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(wait as u64)) => {}
+                _ = wake.notified() => {}
+            }
+        }
+    });
+}
+
+// ---- Definitions, versions and history --------------------------------------------------
+
+pub enum Saved {
+    Yes(Problems),
+    Missing,
+}
+
+/// A workflow with a webhook trigger has an address from the moment it is saved.
+fn address(c: &Connection, id: i64, def: &Value) -> rusqlite::Result<()> {
+    match crate::flowhook::trigger(def) {
+        Some(_) => crate::flowhook::ensure(c, id),
+        None => Ok(()),
+    }
+}
+
+pub fn create(
+    c: &Connection,
+    name: &str,
+    def: &Value,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<(i64, Problems)> {
+    let def = &*webstep::scrubbed(def);
+    let tx = db::unit(c)?;
+    tx.execute(
+        "INSERT INTO workflows (name, draft, draft_changed_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+        params![name, def.to_string(), actor, now],
+    )?;
+    let id = tx.last_insert_rowid();
+    address(&tx, id, def)?;
+    db::activity(
+        &tx,
+        actor,
+        "created workflow",
+        &format!("workflow:{id}"),
+        name,
+        now,
+    )?;
+    let problems = validate_for(&tx, Some(id), def)?;
+    tx.commit()?;
+    Ok((id, problems))
+}
+
+pub fn save_draft(
+    c: &Connection,
+    id: i64,
+    name: Option<&str>,
+    def: &Value,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<Saved> {
+    let def = &*webstep::scrubbed(def);
+    let n = c.execute(
+        "UPDATE workflows SET draft = ?1, name = coalesce(?2, name), draft_changed_by = ?3, updated_at = ?4
+         WHERE id = ?5",
+        params![def.to_string(), name, actor, now, id],
+    )?;
+    if n == 0 {
+        return Ok(Saved::Missing);
+    }
+    address(c, id, def)?;
+    webstep::drop_replaced(c, id)?;
+    Ok(Saved::Yes(validate_for(c, Some(id), def)?))
+}
+
+/// How many people a workflow is partway through right now.
+pub fn partway(c: &Connection, id: i64) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT count(DISTINCT contact_id) FROM runs
+         WHERE workflow_id = ?1 AND state IN ('running', 'waiting')",
+        [id],
+        |r| r.get(0),
+    )
+}
+
+/// Puts the draft back to the published version, byte for byte. Does nothing to a workflow
+/// that was never published. The live version and its runs are not touched.
+pub fn discard_draft(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE workflows SET draft = v.definition, draft_changed_by = ?1, updated_at = ?2
+         FROM workflow_versions v WHERE v.id = workflows.live_version_id AND workflows.id = ?3",
+        params![actor, now, id],
+    )?;
+    webstep::drop_replaced(c, id)?;
+    Ok(())
+}
+
+pub enum Published {
+    Yes(i64),
+    Missing,
+    Invalid(Problems),
+}
+
+/// A new immutable version from the draft. Running runs keep the version they started on.
+pub fn publish(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Result<Published> {
+    let tx = c.unchecked_transaction()?;
+    let Some(draft) = tx
+        .query_row("SELECT draft FROM workflows WHERE id = ?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    else {
+        return Ok(Published::Missing);
+    };
+    let def: Value = serde_json::from_str(&draft).unwrap_or(Value::Null);
+    let problems = validate_for(&tx, Some(id), &def)?;
+    if !problems.is_empty() {
+        return Ok(Published::Invalid(problems));
+    }
+    address(&tx, id, &def)?;
+    // Publishing an unchanged draft (a double click, a retry) keeps the live version.
+    let live = tx
+        .query_row(
+            "SELECT v.number, v.definition FROM workflows w
+             JOIN workflow_versions v ON v.id = w.live_version_id WHERE w.id = ?1",
+            [id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((number, definition)) = live
+        && serde_json::from_str::<Value>(&definition).ok().as_ref() == Some(&def)
+    {
+        return Ok(Published::Yes(number));
+    }
+    let number: i64 = tx.query_row(
+        "SELECT coalesce(max(number), 0) + 1 FROM workflow_versions WHERE workflow_id = ?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO workflow_versions (workflow_id, number, definition, published_by, published_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, number, def.to_string(), actor, now],
+    )?;
+    tx.execute(
+        "UPDATE workflows SET live_version_id = ?1, updated_at = ?2 WHERE id = ?3",
+        params![tx.last_insert_rowid(), now, id],
+    )?;
+    db::activity(
+        &tx,
+        actor,
+        "published workflow",
+        &format!("workflow:{id}"),
+        &format!("version {number}"),
+        now,
+    )?;
+    webstep::drop_replaced(&tx, id)?;
+    tx.commit()?;
+    Ok(Published::Yes(number))
+}
+
+pub enum Switched {
+    Yes,
+    Missing,
+    NotPublished,
+}
+
+/// Turning a workflow off stops new runs and ends its active ones now, history kept.
+pub fn switch(
+    c: &Connection,
+    id: i64,
+    on: bool,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<Switched> {
+    let tx = c.unchecked_transaction()?;
+    let Some(live) = tx
+        .query_row(
+            "SELECT live_version_id FROM workflows WHERE id = ?1",
+            [id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+    else {
+        return Ok(Switched::Missing);
+    };
+    if on && live.is_none() {
+        return Ok(Switched::NotPublished);
+    }
+    tx.execute(
+        "UPDATE workflows SET state = ?1, updated_at = ?2 WHERE id = ?3",
+        params![if on { "on" } else { "off" }, now, id],
+    )?;
+    if !on {
+        crate::cx::hold_replies(&tx, 0, id)?;
+        tx.execute(
+            "UPDATE runs SET state = 'stopped', end_reason = 'turned off', ended_at = ?1, due_at = NULL,
+               waiting_for = NULL
+             WHERE workflow_id = ?2 AND state IN ('running', 'waiting')",
+            params![now, id],
+        )?;
+    }
+    db::activity(
+        &tx,
+        actor,
+        if on {
+            "turned on workflow"
+        } else {
+            "turned off workflow"
+        },
+        &format!("workflow:{id}"),
+        "",
+        now,
+    )?;
+    tx.commit()?;
+    Ok(Switched::Yes)
+}
+
+pub enum SettingSaved {
+    Yes,
+    Missing,
+}
+
+/// Re-entry and stop on reply are workflow settings, not the immutable published definition.
+/// Only the named setting changes; every other key in the stored settings is kept.
+pub fn set_reentry(
+    c: &Connection,
+    id: i64,
+    reentry: bool,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<SettingSaved> {
+    set_switch(c, id, "reentry", reentry, actor, now)
+}
+
+pub fn set_switch(
+    c: &Connection,
+    id: i64,
+    key: &str,
+    on: bool,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<SettingSaved> {
+    let tx = db::unit(c)?;
+    let Some(settings) = tx
+        .query_row("SELECT settings FROM workflows WHERE id = ?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    else {
+        return Ok(SettingSaved::Missing);
+    };
+    let mut settings = serde_json::from_str::<Value>(&settings).unwrap_or(json!({}));
+    if !settings.is_object() {
+        settings = json!({});
+    }
+    let key = if key == "stopOnReply" {
+        "stopOnReply"
+    } else {
+        "reentry"
+    };
+    if settings[key] == on {
+        return Ok(SettingSaved::Yes);
+    }
+    settings[key] = on.into();
+    tx.execute(
+        "UPDATE workflows SET settings = ?1, updated_at = ?2 WHERE id = ?3",
+        params![settings.to_string(), now, id],
+    )?;
+    db::activity(
+        &tx,
+        actor,
+        match (key, on) {
+            ("reentry", true) => "let people re-enter workflow",
+            ("reentry", false) => "stopped people re-entering workflow",
+            (_, true) => "set workflow to stop when they reply",
+            (_, false) => "set workflow to keep going when they reply",
+        },
+        &format!("workflow:{id}"),
+        "",
+        now,
+    )?;
+    tx.commit()?;
+    Ok(SettingSaved::Yes)
+}
+
+pub enum RunStopped {
+    Yes,
+    Missing,
+    AlreadyEnded,
+}
+
+/// A person stops an active run. The step it waits on is never applied afterwards; its
+/// recorded steps stay as history.
+pub fn stop_run(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Result<RunStopped> {
+    let tx = db::unit(c)?;
+    let Some((state, workflow_id)) = tx
+        .query_row(
+            "SELECT state, workflow_id FROM runs WHERE id = ?1",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(RunStopped::Missing);
+    };
+    if state != "running" && state != "waiting" {
+        return Ok(RunStopped::AlreadyEnded);
+    }
+    crate::cx::hold_replies(&tx, id, 0)?;
+    tx.execute(
+        "UPDATE runs SET state = 'stopped', end_reason = ?1, ended_at = ?2, due_at = NULL, waiting_for = NULL
+         WHERE id = ?3",
+        params![format!("stopped by {actor}"), now, id],
+    )?;
+    db::activity(
+        &tx,
+        actor,
+        "stopped workflow run",
+        &format!("run:{id}"),
+        &format!("workflow:{workflow_id}"),
+        now,
+    )?;
+    tx.commit()?;
+    Ok(RunStopped::Yes)
+}
+
+pub enum HandStart {
+    Started {
+        run: i64,
+        state: String,
+    },
+    /// Kept as a refused run for run history, but the caller is told it did not start.
+    Refused {
+        run: i64,
+        reason: String,
+    },
+    MissingWorkflow,
+    MissingContact,
+    NotOn,
+    WrongTrigger,
+    AlreadyRunning,
+}
+
+/// Starts one contact by hand. The event and any run it starts commit together, so the
+/// history always shows why the run exists; its cause is the person who asked.
+pub fn start_by_hand(
+    c: &Connection,
+    workflow_id: i64,
+    contact_id: i64,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<HandStart> {
+    let tx = db::unit(c)?;
+    let Some((state, live, settings)) = tx
+        .query_row(
+            "SELECT w.state, v.definition, w.settings FROM workflows w
+             LEFT JOIN workflow_versions v ON v.id = w.live_version_id WHERE w.id = ?1",
+            [workflow_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(HandStart::MissingWorkflow);
+    };
+    if state != "on" || live.is_none() {
+        return Ok(HandStart::NotOn);
+    }
+    let contact_ok: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM contacts WHERE id = ?1 AND archived_at IS NULL)",
+        [contact_id],
+        |r| r.get(0),
+    )?;
+    if !contact_ok {
+        return Ok(HandStart::MissingContact);
+    }
+    let definition: Value =
+        serde_json::from_str(live.as_deref().unwrap_or("")).unwrap_or(Value::Null);
+    let takes_hand = definition["triggers"]
+        .as_array()
+        .is_some_and(|triggers| triggers.iter().any(|t| t["type"] == "started_by_hand"));
+    if !takes_hand {
+        return Ok(HandStart::WrongTrigger);
+    }
+    let reentry = serde_json::from_str::<Value>(&settings).is_ok_and(|s| s["reentry"] == true);
+    let active: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM runs WHERE workflow_id = ?1 AND contact_id = ?2
+         AND state IN ('running', 'waiting'))",
+        params![workflow_id, contact_id],
+        |r| r.get(0),
+    )?;
+    if active && !reentry {
+        return Ok(HandStart::AlreadyRunning);
+    }
+    let event = db::event(
+        &tx,
+        "started_by_hand",
+        contact_id,
+        None,
+        json!({ "workflowId": workflow_id }).to_string(),
+        &db::Origin::of(actor),
+        now,
+    )?;
+    let started = tx
+        .query_row(
+            "SELECT id, state, end_reason FROM runs WHERE workflow_id = ?1 AND event_id = ?2",
+            params![workflow_id, event],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((run, state, reason)) = started else {
+        return Err(rusqlite::Error::InvalidQuery);
+    };
+    tx.commit()?;
+    if state == "refused" {
+        return Ok(HandStart::Refused {
+            run,
+            reason: reason.unwrap_or_default(),
+        });
+    }
+    Ok(HandStart::Started { run, state })
+}
+
+pub fn list(c: &Connection) -> rusqlite::Result<Value> {
+    let mut st = c.prepare(
+        "SELECT w.id, w.name, w.state, v.number, w.draft_changed_by, w.updated_at,
+                (SELECT count(*) FROM runs WHERE workflow_id = w.id AND state IN ('running', 'waiting')),
+                (SELECT count(*) FROM runs WHERE workflow_id = w.id AND state = 'waiting'),
+                (SELECT started_at FROM runs WHERE workflow_id = w.id AND state != 'refused'
+                 ORDER BY started_at DESC LIMIT 1),
+                ((SELECT count(*) FROM runs WHERE workflow_id = w.id AND state = 'failed') +
+                 (SELECT count(*) FROM runs rr WHERE rr.workflow_id = w.id AND rr.state = 'refused'
+                  AND rr.started_at > coalesce((
+                    SELECT max(rs.started_at) FROM runs rs
+                    WHERE rs.workflow_id = w.id AND rs.state = 'done'
+                  ), 0)))
+         FROM workflows w
+         LEFT JOIN workflow_versions v ON v.id = w.live_version_id
+         ORDER BY w.name, w.id",
+    )?;
+    let rows = st
+        .query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "state": r.get::<_, String>(2)?,
+                "liveVersion": r.get::<_, Option<i64>>(3)?,
+                "draftChangedBy": r.get::<_, Option<String>>(4)?,
+                "updatedAt": r.get::<_, i64>(5)?,
+                "activeRuns": r.get::<_, i64>(6)?,
+                "waitingRuns": r.get::<_, i64>(7)?,
+                "lastRunAt": r.get::<_, Option<i64>>(8)?,
+                "troubleRuns": r.get::<_, i64>(9)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!({ "workflows": rows, "paused": paused(c)? }))
+}
+
+/// Workflows a key or an agent drafted that nobody has published yet: id, name and who.
+pub fn agent_drafts(c: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
+    let mut st = c.prepare_cached(
+        "SELECT w.id, w.name, w.draft_changed_by, w.draft, v.definition
+         FROM workflows w LEFT JOIN workflow_versions v ON v.id = w.live_version_id
+         WHERE w.draft_changed_by LIKE 'agent:%'
+         ORDER BY w.updated_at DESC",
+    )?;
+    let read = |s: &str| serde_json::from_str::<Value>(s).ok();
+    st.query_map([], |r| {
+        let live: Option<String> = r.get(4)?;
+        let draft: String = r.get(3)?;
+        let differs = live.is_none_or(|v| read(&v) != read(&draft));
+        Ok(differs.then_some((r.get(0)?, r.get(1)?, r.get(2)?)))
+    })?
+    .filter_map(Result::transpose)
+    .collect()
+}
+
+pub fn view(c: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
+    let row = c
+        .query_row(
+            "SELECT w.name, w.state, w.draft, w.draft_changed_by, w.settings, v.number, v.definition,
+                    v.published_by, v.published_at
+             FROM workflows w LEFT JOIN workflow_versions v ON v.id = w.live_version_id WHERE w.id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((name, state, draft, changed_by, settings, number, live, by, at)) = row else {
+        return Ok(None);
+    };
+    let draft: Value = serde_json::from_str(&draft).unwrap_or(Value::Null);
+    let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
+    Ok(Some(json!({
+        "id": id,
+        "name": name,
+        "state": state,
+        "settings": parse(&settings),
+        "draft": draft,
+        "draftChangedBy": changed_by,
+        "problems": problems_json(&validate_for(c, Some(id), &draft)?),
+        "live": number.map(|n| json!({
+            "version": n,
+            "definition": live.as_deref().map(parse),
+            "publishedBy": by,
+            "publishedAt": at,
+        })),
+    })))
+}
+
+pub const RUN_PAGE: i64 = 50;
+
+fn run_steps_json(c: &Connection, run_id: i64) -> rusqlite::Result<Vec<Value>> {
+    let mut st = c.prepare_cached(
+        "SELECT node_id, state, started_at, ended_at, late_ms, result, error_code FROM run_steps
+         WHERE run_id = ?1 ORDER BY started_at, node_id",
+    )?;
+    st.query_map([run_id], |s| {
+        Ok(json!({
+            "node": s.get::<_, String>(0)?,
+            "state": s.get::<_, String>(1)?,
+            "startedAt": s.get::<_, i64>(2)?,
+            "endedAt": s.get::<_, Option<i64>>(3)?,
+            "lateMs": s.get::<_, Option<i64>>(4)?,
+            "result": s.get::<_, Option<String>>(5)?,
+            "errorCode": s.get::<_, Option<String>>(6)?,
+        }))
+    })?
+    .collect()
+}
+
+/// A run's steps for its screen: also the output each followed, and what became of its message.
+/// A run records a step once, so a published version bounds the rows.
+pub(crate) const SCREEN_STEPS: &str =
+    "SELECT s.node_id, s.state, s.started_at, s.ended_at, s.late_ms, s.result, s.took,
+            m.channel, m.state, m.error_code, m.sent_at, s.output, j.due_at
+     FROM run_steps s LEFT JOIN messages m ON m.run_id = s.run_id AND m.node_id = s.node_id
+     LEFT JOIN step_jobs j ON j.run_id = s.run_id AND j.node_id = s.node_id
+       AND j.state = 'queued' AND j.attempts > 0
+     WHERE s.run_id = ?1 ORDER BY s.started_at, s.node_id LIMIT ?2";
+
+fn screen_steps(c: &Connection, run_id: i64) -> rusqlite::Result<Vec<Value>> {
+    let mut st = c.prepare_cached(SCREEN_STEPS)?;
+    st.query_map(params![run_id, MAX_NODES as i64], |s| {
+        let message = s.get::<_, Option<String>>(7)?;
+        Ok(json!({
+            "node": s.get::<_, String>(0)?,
+            "state": s.get::<_, String>(1)?,
+            "startedAt": s.get::<_, i64>(2)?,
+            "endedAt": s.get::<_, Option<i64>>(3)?,
+            "lateMs": s.get::<_, Option<i64>>(4)?,
+            "result": s.get::<_, Option<String>>(5)?,
+            "took": s.get::<_, Option<String>>(6)?,
+            // The values a web request saved: another service's text.
+            "values": s.get::<_, Option<String>>(11)?
+                .and_then(|o| serde_json::from_str::<Value>(&o).ok()),
+            "nextTry": s.get::<_, Option<i64>>(12)?,
+            "message": match message {
+                Some(channel) => json!({
+                    "channel": channel,
+                    "state": s.get::<_, String>(8)?,
+                    "error": s.get::<_, Option<String>>(9)?,
+                    "sentAt": s.get::<_, Option<i64>>(10)?,
+                }),
+                None => Value::Null,
+            },
+        }))
+    })?
+    .collect()
+}
+
+fn run_json(c: &Connection, r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let id: i64 = r.get(0)?;
+    let steps = run_steps_json(c, id)?;
+    let mut o = Map::new();
+    o.insert("id".into(), id.into());
+    o.insert("workflowId".into(), r.get::<_, i64>(1)?.into());
+    o.insert("version".into(), r.get::<_, i64>(2)?.into());
+    o.insert("contactId".into(), r.get::<_, i64>(3)?.into());
+    o.insert("cause".into(), r.get::<_, String>(4)?.into());
+    o.insert("state".into(), r.get::<_, String>(5)?.into());
+    o.insert("node".into(), r.get::<_, String>(6)?.into());
+    o.insert("dueAt".into(), r.get::<_, Option<i64>>(7)?.into());
+    o.insert("waitingFor".into(), r.get::<_, Option<String>>(8)?.into());
+    o.insert("startedAt".into(), r.get::<_, i64>(9)?.into());
+    o.insert("endedAt".into(), r.get::<_, Option<i64>>(10)?.into());
+    o.insert("endReason".into(), r.get::<_, Option<String>>(11)?.into());
+    o.insert("steps".into(), Value::Array(steps));
+    Ok(Value::Object(o))
+}
+
+const RUN_COLUMNS: &str =
+    "r.id, r.workflow_id, v.number, r.contact_id, r.cause, r.state, r.node_id, r.due_at,
+    r.waiting_for, r.started_at, r.ended_at, r.end_reason
+    FROM runs r JOIN workflow_versions v ON v.id = r.version_id";
+
+/// Run history for one workflow, newest first, 50 a page; `before` is the last id seen.
+pub fn runs_page(
+    c: &Connection,
+    workflow_id: i64,
+    state: Option<&str>,
+    before: Option<i64>,
+) -> rusqlite::Result<Option<Value>> {
+    let exists: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM workflows WHERE id = ?1)",
+        [workflow_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    let mut st = c.prepare(&format!(
+        "SELECT {RUN_COLUMNS} WHERE r.workflow_id = ?1 AND r.id < ?2 AND (?3 IS NULL OR r.state = ?3)
+         ORDER BY r.id DESC LIMIT ?4"
+    ))?;
+    let mut rows = st.query(params![
+        workflow_id,
+        before.unwrap_or(i64::MAX),
+        state,
+        RUN_PAGE + 1
+    ])?;
+    let mut runs = Vec::new();
+    while let Some(r) = rows.next()? {
+        runs.push(run_json(c, r)?);
+    }
+    let next = (runs.len() as i64 > RUN_PAGE).then(|| {
+        runs.pop();
+        runs.last().map(|r| r["id"].clone())
+    });
+    Ok(Some(json!({ "runs": runs, "next": next.flatten() })))
+}
+
+pub fn run(c: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
+    let mut st = c.prepare(&format!("SELECT {RUN_COLUMNS} WHERE r.id = ?1"))?;
+    let mut rows = st.query([id])?;
+    match rows.next()? {
+        Some(r) => Ok(Some(run_json(c, r)?)),
+        None => Ok(None),
+    }
+}
+
+/// Run rows for the screen: one bounded page with the contact display fields.
+pub fn runs_screen(
+    c: &Connection,
+    workflow_id: i64,
+    state: Option<&str>,
+    before: Option<i64>,
+) -> rusqlite::Result<Option<Value>> {
+    let exists: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM workflows WHERE id = ?1)",
+        [workflow_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    let filter = match state {
+        Some("waiting") => "AND r.state = 'waiting'",
+        Some("done") => "AND r.state = 'done'",
+        Some("stopped") => "AND r.state = 'stopped'",
+        Some("refused") => "AND r.state = 'refused'",
+        Some("trouble") => "AND r.state IN ('failed', 'refused')",
+        _ => "",
+    };
+    let sql = format!(
+        "SELECT r.id, r.workflow_id, v.number, r.contact_id, r.cause, r.state, r.node_id,
+                r.due_at, r.waiting_for, r.started_at, r.ended_at, r.end_reason,
+                c.first_name, c.last_name, c.email, c.phone, e.type, e.actor, e.cause
+         FROM runs r JOIN workflow_versions v ON v.id = r.version_id
+         JOIN contacts c ON c.id = r.contact_id
+         JOIN events e ON e.id = r.event_id
+         WHERE r.workflow_id = ?1 AND r.id < ?2 {filter}
+         ORDER BY r.id DESC LIMIT ?3"
+    );
+    let mut st = c.prepare(&sql)?;
+    let mut rows = st.query(params![
+        workflow_id,
+        before.unwrap_or(i64::MAX),
+        RUN_PAGE + 1
+    ])?;
+    let mut runs = Vec::new();
+    while let Some(r) = rows.next()? {
+        runs.push(json!({
+            "id": r.get::<_, i64>(0)?,
+            "workflowId": r.get::<_, i64>(1)?,
+            "version": r.get::<_, i64>(2)?,
+            "contactId": r.get::<_, i64>(3)?,
+            "cause": r.get::<_, String>(4)?,
+            "state": r.get::<_, String>(5)?,
+            "node": r.get::<_, String>(6)?,
+            "dueAt": r.get::<_, Option<i64>>(7)?,
+            "waitingFor": r.get::<_, Option<String>>(8)?,
+            "startedAt": r.get::<_, i64>(9)?,
+            "endedAt": r.get::<_, Option<i64>>(10)?,
+            "endReason": r.get::<_, Option<String>>(11)?,
+            "contactFirstName": r.get::<_, String>(12)?,
+            "contactLastName": r.get::<_, String>(13)?,
+            "contactEmail": r.get::<_, Option<String>>(14)?,
+            "contactPhone": r.get::<_, Option<String>>(15)?,
+            "eventType": r.get::<_, String>(16)?,
+            "eventActor": r.get::<_, String>(17)?,
+            "eventCause": r.get::<_, String>(18)?,
+        }));
+    }
+    let next = (runs.len() as i64 > RUN_PAGE).then(|| {
+        runs.pop();
+        runs.last().map(|r| r["id"].as_i64().unwrap_or(0))
+    });
+    Ok(Some(json!({ "runs": runs, "next": next.flatten() })))
+}
+
+/// One run for its screen: its step history plus the contact, workflow, starting event and the
+/// definition of the version it ran on.
+pub fn run_screen(c: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
+    let row = c
+        .query_row(
+            "SELECT r.id, r.workflow_id, v.number, r.contact_id, r.cause, r.state, r.node_id,
+                    r.due_at, r.waiting_for, r.started_at, r.ended_at, r.end_reason,
+                    c.first_name, c.last_name, c.email, c.phone, w.name, v.definition,
+                    e.type, e.actor, e.data, e.cause
+             FROM runs r JOIN workflow_versions v ON v.id = r.version_id
+             JOIN contacts c ON c.id = r.contact_id
+             JOIN workflows w ON w.id = r.workflow_id
+             JOIN events e ON e.id = r.event_id
+             WHERE r.id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, Option<i64>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, String>(13)?,
+                    r.get::<_, Option<String>>(14)?,
+                    r.get::<_, Option<String>>(15)?,
+                    r.get::<_, String>(16)?,
+                    r.get::<_, String>(17)?,
+                    r.get::<_, String>(18)?,
+                    r.get::<_, String>(19)?,
+                    r.get::<_, String>(20)?,
+                    r.get::<_, String>(21)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        id,
+        workflow_id,
+        version,
+        contact_id,
+        cause,
+        state,
+        node,
+        due_at,
+        waiting_for,
+        started_at,
+        ended_at,
+        end_reason,
+        first,
+        last,
+        email,
+        phone,
+        workflow,
+        definition,
+        event_type,
+        event_actor,
+        event_data,
+        event_cause,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    Ok(Some(json!({
+        "id": id,
+        "workflowId": workflow_id,
+        "version": version,
+        "contactId": contact_id,
+        "cause": cause,
+        "state": state,
+        "node": node,
+        "dueAt": due_at,
+        "waitingFor": waiting_for,
+        "startedAt": started_at,
+        "endedAt": ended_at,
+        "endReason": end_reason,
+        "contactFirstName": first,
+        "contactLastName": last,
+        "contactEmail": email,
+        "contactPhone": phone,
+        "workflowName": workflow,
+        "definition": definition,
+        "eventType": event_type,
+        "eventActor": event_actor,
+        "eventData": event_data,
+        "eventCause": event_cause,
+        "steps": screen_steps(c, id)?,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_with_no_time_left_still_runs_one_due_step() {
+        let mut c = Connection::open_in_memory().unwrap();
+        db::migrate(&mut c, Path::new(":memory:"), db::MIGRATIONS).unwrap();
+        let def = json!({ "v": 1, "triggers": [{ "type": "contact_added" }], "start": "a",
+            "nodes": { "a": { "type": "add_tag", "tag": "x", "next": null } } });
+        let (id, _) = create(&c, "Test", &def, "person:a@example.com", 1).unwrap();
+        publish(&c, id, "person:a@example.com", 1).unwrap();
+        switch(&c, id, true, "person:a@example.com", 1).unwrap();
+        for n in 0..2 {
+            let new = db::NewContact {
+                first_name: "Ada".into(),
+                last_name: String::new(),
+                email: Some(format!("a{n}@example.com")),
+                phone: None,
+                company: String::new(),
+            };
+            db::add_contact(&c, &new, "", "person:a@example.com", 1).unwrap();
+        }
+        // A stopped clock: no time passes during the step, and the pass still stops after one.
+        let stopped = std::time::Instant::now();
+        assert_eq!(
+            tick_within(&mut c, 1, Duration::ZERO, || stopped).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_run_page_reads_its_steps_and_messages_only_through_keys() {
+        let mut c = Connection::open_in_memory().unwrap();
+        db::migrate(&mut c, Path::new(":memory:"), db::MIGRATIONS).unwrap();
+        let plan: Vec<String> = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {SCREEN_STEPS}"))
+            .unwrap()
+            .query_map(params![1, 50], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .all(|line| !line.starts_with("SCAN") && !line.contains("AUTOMATIC")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().any(|line| line.starts_with("SEARCH m ")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn durations_and_times_of_day_are_strict() {
+        assert_eq!(duration_ms(&json!({ "days": 3 })), Some(3 * DAY));
+        assert_eq!(
+            duration_ms(&json!({ "hours": 1, "minutes": 30 })),
+            Some(90 * MINUTE)
+        );
+        assert_eq!(duration_ms(&json!({ "weeks": 1 })), None);
+        assert_eq!(duration_ms(&json!({ "days": -1 })), None);
+        assert_eq!(time_of_day(&json!("09:00")), Some((9, 0)));
+        for bad in ["9:00", "24:00", "09:60", "0900", "+9:00", " 9:00"] {
+            assert_eq!(time_of_day(&json!(bad)), None, "{bad}");
+        }
+    }
+}

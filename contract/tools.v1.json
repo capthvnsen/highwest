@@ -1,0 +1,250 @@
+{
+  "version": 3,
+  "call": "POST /_bw/tools/<name> with an agent statement (statements.md), header x-bw-contract: 3, body one JSON object (the input). With one of HighWest's own keys: POST /api/v1/<name> or tools/call at /mcp. See tools.md",
+  "errors": ["not_allowed", "not_found", "bad_input", "no_connection", "opted_out", "no_consent", "asked_stop", "bad_address", "limit_reached", "duplicate", "already_running", "already_ended", "not_started", "changed", "unknown_tool", "contract_mismatch", "signed_out", "try_again"],
+  "keyErrors": ["bad_key", "rate_limited", "idempotency_mismatch", "wrong_method", "not_json", "too_large"],
+  "tools": [
+    {
+      "name": "list_contacts",
+      "input": { "query": "string, optional", "tag": "string, optional", "owner": "staff email, optional", "updatedSince": "RFC 3339 time, optional", "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
+      "effect": "read; every row counts toward the daily contact cap",
+      "answer": ["url", "contacts[] {id, url, updatedAt, untrusted {firstName, lastName, email, phone, company, tags}}", "next"]
+    },
+    {
+      "name": "view_contact",
+      "input": { "contactId": "integer" },
+      "effect": "read; counts one row toward the daily contact cap",
+      "answer": ["url", "contact {id, owner, source, textConsent, archived, createdAt, updatedAt, untrusted {firstName, lastName, email, phone, company, tags}}", "deals[]", "tasks[]", "timeline[] (latest 20)"]
+    },
+    {
+      "name": "add_contact",
+      "input": { "firstName": "string, optional", "lastName": "string, optional", "email": "string, optional", "phone": "E.164, optional", "company": "string, optional", "tags": "up to 20 strings, optional" },
+      "never": ["consent", "owner"],
+      "effect": "write; returns the existing contact on an exact email or phone match; source agent, owner the person; any message it causes waits on Today",
+      "answer": ["url", "contact {id, created}"]
+    },
+    {
+      "name": "update_contact",
+      "input": {
+        "contactId": "integer",
+        "patch": {
+          "firstName": "string, optional",
+          "lastName": "string, optional",
+          "email": "string, optional",
+          "phone": "string, optional",
+          "company": "string, optional",
+          "owner": "staff email, optional"
+        },
+        "never": ["consent"]
+      },
+      "effect": "write; a phone change clears consent; an email an agent writes waits for a person before any workflow emails it; each field's old and new value is kept on the contact's timeline",
+      "refused": ["emptying a field that has something in it"],
+      "answer": ["url", "contact {id, untrusted {only the fields the patch named, as stored}}"]
+    },
+    {
+      "name": "tag_contact",
+      "input": { "contactId": "integer", "add": "up to 20 strings, optional", "remove": "up to 20 strings, optional" },
+      "effect": "write; an added tag is caused by an agent, so any message it causes waits on Today",
+      "answer": ["url", "contact {id, untrusted {tags}}"]
+    },
+    {
+      "name": "add_note",
+      "input": { "contactId": "integer, or dealId", "dealId": "integer, or contactId", "body": "up to 10,000 characters", "requestId": "relayed agents only, optional: 1 to 200 characters; a different one makes a second copy on purpose" },
+      "effect": "write; shown to people as written by <agent> for <person>; the same call again within 5 minutes without a repeat value writes nothing and answers as the first did, marked repeated",
+      "answer": ["url", "note {created}"]
+    },
+    {
+      "name": "add_task",
+      "input": { "contactId": "integer, or dealId", "dealId": "integer, or contactId", "title": "string", "dueDate": "YYYY-MM-DD, optional", "owner": "staff email, optional", "requestId": "relayed agents only, optional: 1 to 200 characters; a different one makes a second copy on purpose" },
+      "effect": "write; the same call again within 5 minutes without a repeat value writes nothing and answers as the first did, marked repeated",
+      "answer": ["url", "task {id}"]
+    },
+    {
+      "name": "complete_task",
+      "input": { "taskId": "integer" },
+      "effect": "write",
+      "answer": ["url", "task {id, done}"]
+    },
+    {
+      "name": "list_deals",
+      "input": { "stageId": "integer, optional", "owner": "staff email, optional", "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
+      "effect": "read",
+      "answer": ["url", "deals[] {id, url, contactId, stageId, stageKind, value (minor units), currency, owner, updatedAt, untrusted {title, stage, contactName}}", "next"]
+    },
+    {
+      "name": "add_deal",
+      "input": { "contactId": "integer", "title": "string", "value": "number, optional", "currency": "ISO 4217, default USD", "stageId": "integer", "owner": "staff email, optional", "requestId": "relayed agents only, optional: 1 to 200 characters; a different one makes a second copy on purpose" },
+      "effect": "write; the same call again within 5 minutes without a repeat value writes nothing and answers as the first did, marked repeated",
+      "answer": ["url", "deal {id}"]
+    },
+    {
+      "name": "move_deal",
+      "input": { "dealId": "integer", "stageId": "integer" },
+      "effect": "write; the move is caused by an agent, so any message it causes waits on Today; a deal already in that stage is left as it is",
+      "refused": ["reopening a won or lost deal"],
+      "answer": ["url", "deal {id, stageId}"]
+    },
+    {
+      "name": "list_workflows",
+      "input": { "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
+      "effect": "read",
+      "answer": ["url", "paused", "workflows[] {id, url, state, liveVersion, draftChangedBy, activeRuns, waitingRuns, troubleRuns, untrusted {name}}", "next"]
+    },
+    {
+      "name": "view_workflow",
+      "input": { "workflowId": "integer" },
+      "effect": "read",
+      "answer": ["url", "workflow {id, state, settings, draftChangedBy, live {version, publishedBy, publishedAt}, untrusted {name, draft, live, problems}}"]
+    },
+    {
+      "name": "save_workflow_draft",
+      "input": { "workflowId": "integer, or name to make a new one", "name": "string, optional", "definition": "workflow definition version 1" },
+      "keyOnly": { "reentry": "boolean, optional", "stopOnReply": "boolean, optional" },
+      "effect": "write; draft only, never publishes; marked as changed by the agent",
+      "refused": ["renaming a published workflow", "writing over unpublished changes that are not the caller's own", "reentry or stopOnReply once published, or after anyone else changed the workflow"],
+      "answer": ["url", "workflow {id, untrusted {problems}}"]
+    },
+    {
+      "name": "start_workflow",
+      "input": { "workflowId": "integer", "contactId": "integer" },
+      "needs": "from the relay, the statement's approved claim naming exactly this call; from a key, the key's Can start workflows tick",
+      "effect": "write; one contact in a live workflow that starts by hand; the run's cause is agent, so every message it sends waits on Today",
+      "answer": ["url", "run {id, state, cause}"]
+    },
+    {
+      "name": "list_workflow_runs",
+      "input": { "workflowId": "integer", "state": "running, waiting, done, stopped, failed or refused, optional", "before": "integer, optional" },
+      "effect": "read",
+      "answer": ["url", "runs[] {id, url, contactId, version, cause, state, waitingFor, dueAt, startedAt, endedAt, endReason, untrusted {node, steps}}", "next"]
+    },
+    {
+      "name": "stop_workflow_run",
+      "input": { "runId": "integer" },
+      "effect": "none: every agent is refused, because a stopped run's waiting messages are thrown away",
+      "refused": ["every call"],
+      "answer": []
+    },
+    {
+      "name": "draft_message",
+      "input": { "contactId": "integer", "channel": "email or text", "subject": "email only, up to 200 characters", "body": "email up to 10,000 characters; text up to 1,600 and 10 texts", "requestId": "relayed agents only, optional: 1 to 200 characters; a different one makes a second copy on purpose" },
+      "effect": "write; never sends: waits on Today for a person to read whole and send; counts toward the daily drafts cap; the same call again within 5 minutes without a repeat value writes nothing and answers as the first did, marked repeated",
+      "answer": ["url", "draft {id, channel, state, untrusted {to, subject, body}}"]
+    },
+    {
+      "name": "list_messages",
+      "input": { "contactId": "integer", "limit": "1 to 100, default 50", "before": "integer, optional" },
+      "effect": "read; counts one row toward the daily contact cap",
+      "answer": ["url", "messages[] {id, channel, direction, state, waitingReason, errorCode, at, by, untrusted {address, subject, body}}", "next"]
+    },
+    {
+      "name": "list_forms",
+      "input": { "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
+      "effect": "read",
+      "answer": ["url", "forms[] {id, url, enabled, lastAnswerAt, untrusted {name}}", "next"]
+    },
+    {
+      "name": "view_form",
+      "input": { "formId": "integer" },
+      "effect": "read",
+      "answer": ["url", "form {id, enabled, fields, untrusted {name, consentText, snippet}}"]
+    },
+    {
+      "name": "list_stages",
+      "input": { "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
+      "effect": "read",
+      "answer": ["url", "stages[] {id, kind, untrusted {name}}", "next"]
+    },
+    {
+      "name": "list_staff",
+      "input": { "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
+      "effect": "read",
+      "answer": ["url", "staff[] {email, untrusted {name}}", "next"]
+    },
+    {
+      "name": "list_tags",
+      "input": { "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
+      "effect": "read",
+      "answer": ["url", "untrusted {tags[]}", "next"]
+    },
+    {
+      "name": "view_connections",
+      "input": {},
+      "effect": "read",
+      "answer": ["url", "connected {email, text}"]
+    },
+    {
+      "name": "list_tasks",
+      "input": { "contactId": "integer, optional", "dealId": "integer, optional", "owner": "staff email, optional", "done": "boolean, default false", "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
+      "effect": "read; newest first",
+      "answer": ["url", "tasks[] {id, url, contactId, dealId, dueDate, done, doneAt, owner, createdAt, untrusted {title}}", "next"]
+    },
+    {
+      "name": "list_conversations",
+      "input": { "needsReply": "boolean, default false", "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
+      "effect": "read; one row for each contact with messages; every row counts toward the daily contact cap; marks nothing read",
+      "answer": ["url", "conversations[] {contactId, url, messageId, at, channel, direction, state, needsReply, senderChecked, untrusted {name, subject, preview}}", "next"]
+    },
+    {
+      "name": "update_deal",
+      "input": {
+        "dealId": "integer",
+        "patch": { "title": "string, optional", "value": "number in whole units of the deal's currency, optional", "owner": "staff email, optional" }
+      },
+      "effect": "write; each field's old and new value is kept on the contact's timeline; a patch that changes nothing writes nothing",
+      "refused": ["removing the owner", "setting a value that is not zero to zero"],
+      "answer": ["url", "deal {id, value (minor units), owner, untrusted {title}} (only the fields the patch named)"]
+    },
+    {
+      "name": "add_opt_out",
+      "input": { "contactId": "integer", "channel": "email or text" },
+      "effect": "write; opts the contact's address or number out, which refuses messages waiting or queued for it; no tool removes it; a key, or a relayed agent for one person, has 200 hard-to-undo changes a day (tools.md)",
+      "answer": ["url", "contact {id}", "optOut {channel, added (false when it was already opted out)}"]
+    },
+    {
+      "name": "test_workflow",
+      "input": { "workflowId": "integer", "contactId": "integer", "published": "boolean, default false", "trigger": "integer from 0, default 0", "replied": "up to 50 step ids, optional" },
+      "effect": "read; writes and sends nothing; needs member (a read-only key and a viewer's agent are refused); counts one row toward the daily contact cap; 60 a minute for each caller",
+      "answer": ["url", "test {version (null is the draft), trigger, end, note, untrusted {contactName, problemStep, steps[] {node, type, would, says, at, message {channel, to, subject, body}}}}"]
+    },
+    {
+      "name": "list_booking_types",
+      "input": { "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
+      "effect": "read",
+      "answer": ["url", "bookingTypes[] {id, enabled, takingBookings, minutes, gapMinutes, noticeMinutes, daysAhead, people[] (staff emails), untrusted {name, details, place}}", "next"]
+    },
+    {
+      "name": "list_free_times",
+      "input": { "typeId": "integer", "from": "YYYY-MM-DD in the business time zone, default today", "person": "staff email, optional", "limit": "1 to 100, default 50", "cursor": "next from the last page with the same from, optional" },
+      "effect": "read; looks through 7 days from from",
+      "refused": ["a booking type that is off", "a person who isn't on the type or doesn't take bookings"],
+      "answer": ["url", "typeId", "timeZone", "times[] (RFC 3339 with the business offset)", "next", "until (the first day not looked at)"]
+    },
+    {
+      "name": "list_bookings",
+      "input": { "from": "YYYY-MM-DD in the business time zone, default today", "person": "staff email, optional", "contactId": "integer, optional", "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
+      "effect": "read; live bookings (not blocked time) ending after the start of from, in the order they end; every row counts toward the daily contact cap",
+      "answer": ["url", "timeZone", "bookings[] {id, url, typeId, contactId, person, start, end, revision, cancelled, untrusted {type, contactName}}", "next"]
+    },
+    {
+      "name": "add_booking",
+      "input": { "typeId": "integer", "contactId": "integer", "start": "RFC 3339, one of list_free_times", "person": "staff email, default whoever is free" },
+      "effect": "write; kept to working hours, notice, days ahead and the people on the type; never over another booking or blocked time; sends nothing by itself: the customer's booking email waits on Today for a person; a contact who already has this type at this start (with this person, if named) gets that booking back with created false",
+      "refused": ["a time that isn't offered or free", "a type that is off", "an archived contact", "after a restore, until an admin presses Resume"],
+      "answer": ["url", "booking {id, url, typeId, contactId, person, start, end, revision, cancelled, created}"]
+    },
+    {
+      "name": "move_booking",
+      "input": { "bookingId": "integer", "revision": "integer, as last read", "start": "RFC 3339, an offered time", "person": "staff email, default the same person if free, else whoever is" },
+      "effect": "write; the same checks as add_booking; the time it was at is kept on the contact's timeline; sends nothing by itself: the customer's booking email waits on Today for a person; a key, or a relayed agent for one person, has 200 hard-to-undo changes a day (tools.md)",
+      "refused": ["a booking that has started", "an old revision (changed), unless the booking is already as asked", "after a restore, until an admin presses Resume"],
+      "answer": ["url", "booking {id, url, typeId, contactId, person, start, end, revision, cancelled}"]
+    },
+    {
+      "name": "cancel_booking",
+      "input": { "bookingId": "integer", "revision": "integer, as last read" },
+      "effect": "write; the booking is kept, marked cancelled, with a line on the contact's timeline; cancelling a cancelled one changes nothing; sends nothing by itself: the customer's booking email waits on Today for a person; a key, or a relayed agent for one person, has 200 hard-to-undo changes a day (tools.md)",
+      "refused": ["a booking that has started", "an old revision (changed)", "after a restore, until an admin presses Resume"],
+      "answer": ["url", "booking {id, url, typeId, contactId, person, start, end, revision, cancelled}"]
+    }
+  ]
+}

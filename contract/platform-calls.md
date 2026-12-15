@@ -1,0 +1,163 @@
+# Calls from the platform and from strangers
+
+The hosting platform calls `GET /_bw/wake-at` and, where keys are turned on, the two key calls below. Strangers and providers reach the public paths, which HighWest answers itself.
+
+## `GET /_bw/wake-at`
+
+Takes a `platform` statement (statements.md) with `use: "wake-at"`.
+
+Asked before the platform puts HighWest to sleep. Answer within 2 s, at most 1 KB:
+
+- `{"at": null}`: nothing scheduled.
+- `{"at": "<RFC 3339 time>"}`: wake HighWest then. The platform clamps it to 24 hours ahead.
+
+HighWest answers the earliest time a workflow run or a workflow's web request is due, or an email (booking emails included), text or webhook delivery is queued, and never a time already past: a run that is due, or overdue after a sleep, answers now. Runs waiting for a person need no alarm. It answers `{"at": null}` when nothing is due, and while workflows are paused after a restore (`/data/.restored-at`) until an admin resumes them.
+
+## `POST /_bw/keys`
+
+Takes a `platform` statement (statements.md) with `use: "make-key"`. Answered only when `HW_PUBLIC_API=1`; without that switch the answer is `404` `{"error":"not_found"}`, as `/mcp` gives. No request body is read.
+
+The person named in the statement must have `role: "admin"`; a viewer or member gets `403` `{"error":"not_admin"}`. A good call makes one key for the workspace, named `<act.name> (BlueWest agent)` after the name is trimmed and capped as statements.md says. `access: "read"` makes a read-only key and `access: "change"` a read-and-change key; neither can start workflows. The key is recorded as made by the statement's email and as belonging to `act.id`, and appears in Settings, Connect other apps like any other key.
+
+`200` answers exactly
+
+```json
+{"id":"<key id>","key":"<key>","mcpUrl":"<HW_PUBLIC_URL>/mcp"}
+```
+
+with `Cache-Control: no-store`. This is the only time the key is answered. HighWest stores only its SHA-256 and never writes it to a log. Other answers:
+
+- `401` `{"error":"signed_out"}`: the statement fails any check in statements.md, including a replay.
+- `409` `{"error":"full"}`: ten live keys already.
+- `409` `{"error":"paused"}`: keys are paused after a restore.
+- `503` `{"error":"try_again"}`: nothing was written; try again.
+
+## `POST /_bw/keys/revoke`
+
+Takes a `platform` statement with `use: "revoke-key"`, the same admin rule, `act.id`, and optional `keep`. It revokes every live key belonging to that agent except the key id in `keep`; keys belonging to other agents and keys made by hand are untouched. No request body is read.
+
+`200` answers `{"revoked": <count>}` with `Cache-Control: no-store`, where `<count>` is how many live keys this call revoked (possibly `0`). The same switch, `401`, `403` and `503` answers as `POST /_bw/keys` apply. There is no `full` or `paused` answer: revocation still works while keys are paused after a restore.
+
+## Public paths
+
+| Path | What it is | Method |
+|---|---|---|
+| `/f/<key>` | a website form posting to HighWest | `POST`, `application/x-www-form-urlencoded` |
+| `/u/<token>` | the unsubscribe link in an email, and the one-click address in its headers | `GET` or `HEAD` shows one button; `POST` unsubscribes |
+| `/h/<key>` | an email or text provider's webhook, or a post from any service to a workflow's own address (the Webhook received trigger) | `POST`; a workflow's address takes `application/json` or `application/x-www-form-urlencoded` |
+| `/b/<key>` | the booking page of one booking type | `GET` or `HEAD` shows times; `POST`, `application/x-www-form-urlencoded`, books |
+| `/b/m/<token>` | the link a visitor keeps to see, move or cancel one booking | `GET` or `HEAD` shows it and its calendar file; `POST` moves or cancels |
+
+HighWest answers them live, to anyone, with or without a host in front. `<key>` and `<token>` are 1 to 64 characters of `A-Z a-z 0-9 - _`. The path is matched as sent, on whole segments: nothing is decoded, merged or resolved, so `%` escapes, `//`, `;`, `\`, dot segments, a trailing slash and other capitals are not these paths and get the ordinary signed-out answer. A host must forward the path unchanged, or refuse the request.
+
+A request on these paths never carries a person's rights. Cookies are ignored, and so is every identity header except a visitor statement (below). On `/f/`, `/u/` and `/h/` only `content-type`, `authorization`, `x-twilio-signature`, `telnyx-signature-ed25519` and `telnyx-timestamp` are read, and the raw body. The secret in the path is in no log line (it reads `/f/{key}`, `/u/{token}`, `/h/{key}`, `/b/{key}`, `/b/m/{token}`) and no page the path serves. A host that logs paths must redact it too.
+
+On `/b/` the query string and the raw body are read, and on a `POST` also `origin` and `sec-fetch-site`: `origin` must be the origin of `HW_PUBLIC_URL`, and `sec-fetch-site`, if sent, `same-origin`. A host must forward both unchanged. Booking pages send `referrer-policy: strict-origin`, so another site is told at most HighWest's origin, never the path; a host must not loosen that, and must not use `no-referrer`, under which a browser sends no usable `origin`. A booking key is a type's public address, shown to staff to share; a manage token is a secret.
+
+### Limits
+
+| Path | Per visitor, a minute | Per form or connection, a minute | Body | In flight |
+|---|---|---|---|---|
+| `/f/` | 30 | 600 | 16 KB | 50 form posts |
+| `/u/` | 300; see guesses below | none | 1 KB | none |
+| `/h/`, a provider's | see guesses below (providers share addresses) | 600 posts without a good signature; signed posts, none, but one already taken this minute and sent again counts as unsigned | 64 KB | 50 webhooks |
+| `/h/`, a workflow's | see guesses below | 30 posts to one address and 120 to all of them | 16 KB | 8 posts, apart from the providers' |
+| `/b/` | 60 views; 10 posts in any hour; see guesses below | see bookings below | 4 KB | 50 booking requests |
+
+All are enforced inside HighWest before anything is written. An unknown form or connection key is answered before the body is read, and uses up no limit or place that belongs to a real one. A body has 10 seconds to arrive. A `POST` with a token HighWest issued always unsubscribes, whatever request limit its sender is over, and repeating it writes nothing. Counts are held in memory for one minute (booking posts, one hour) and start again with HighWest.
+
+- Guesses: of the requests from one visitor that name a webhook key, unsubscribe token or booking link HighWest does not know, `/h/` and `/u/` posts and `/b/` requests together, at most 20 a minute are looked up. Past that they get `429` without a lookup until the minute passes. HighWest holds the keys, tokens and links it issued in memory, from before it takes its first request, and never refuses one of them for this.
+- Bookings made online, apart from the request limits: at most 3 upcoming for one email and 3 for one phone number, 30 in an hour in all, and 15 on one day for one person. Past any of them the answer is `429`, "Online booking is busy right now.", and for the caps on all bookings and on one person's day Today tells the business. Bookings staff make are not counted against a visitor and are not limited.
+- Waiting work: at most 256 database jobs for the public paths wait at once. Past that the answer is `503`. An unsubscribe with a token HighWest issued is outside the count and is always taken.
+- Open connections: at most 64 from one address (IPv4, or an IPv6 /64), and in all three quarters of the process's limit on open files (768 where it cannot be read). A connection past either is closed at once, unanswered. A proxy listed in `HW_TRUSTED_PROXY` is held only to the total; a host that forwards from an unlisted address must keep within 64 open connections.
+
+A host that forwards these paths may apply its own limits first; an unsubscribe must never be starved by other traffic.
+
+### Who a visitor is
+
+- With no host, the address that opened the connection: an IPv4 address, or the /64 of an IPv6 address.
+- Behind a host, the `bucket` of a visitor statement (statements.md) in `x-tent-identity`, if it passes the checks.
+- On a connection from a proxy listed in `HW_TRUSTED_PROXY` (addresses or ranges, comma separated), the right-most address in `x-forwarded-for` that is not itself listed. If that entry is not an address, or there is none, the proxy's own.
+- Nothing else. On any other connection `x-forwarded-for` is never read, and no other header a stranger can write ever is. Behind a proxy that is not listed and sends no visitor statement, all visitors count as the proxy's one address and share its per-visitor limits and its 64 connections.
+
+A host that forwards a public path must drop every `x-tent-*` header and all cookies the visitor sent, and add only the visitor statement, with a `bucket` that is the same for one visitor network and tells HighWest nothing else about it.
+
+### Answers
+
+| Status | When |
+|---|---|
+| `200` | form: applied, held, or dropped as spam (a bot learns nothing). unsubscribe: done, or the button page. provider webhook: applied or already seen, with body `<Response/>` as `text/xml`. workflow address: see below. booking: the page, the calendar file, a type that isn't taking bookings, or a filled hidden field (nothing is booked) |
+| `303` | booking: booked, moved or cancelled; on to the manage link |
+| `403` | webhook: the signature does not check out. booking: a post from another site |
+| `404` | unknown or removed form, token, connection, booking page or manage link |
+| `409` | booking: the time was just taken, the booking changed since the page was opened, or it has started |
+| `405` | a method the path does not take |
+| `408`, `413` | the body took too long, or is over its cap |
+| `415` | form: not `application/x-www-form-urlencoded` |
+| `422` | booking: a detail is missing or wrong |
+| `429` | over a limit, or the form already holds as much as it will; `Retry-After: 60` on request limits |
+| `503` | nothing was applied; try again. Also too many posts in flight or jobs waiting, a webhook whose connection key cannot be opened until an admin reconnects, and every booking page after a restore until an admin resumes |
+
+HighWest redirects only a booking post that worked. A person gets a short page of its own that loads nothing from anywhere; a provider reads the status.
+
+### What each path does
+
+- Forms: a filled hidden field, or neither an email nor a phone typed, is dropped as spam, and so is a form that is off. Only the fields the form shows are read, first value each, cut to their length limits; any other field (owner, tags, stage, cause, a `_next` address) is ignored. A form applies at most 60 submissions an hour; past that each is kept whole but held, changing nothing until a person looks, up to 500 held per form; past that new ones are dropped and HighWest tells the business. Held answers are removed 30 days after they arrived. At most 1,000 rows of spam and 1,000 of drops are kept per form over those 30 days.
+- Unsubscribe: only `POST` unsubscribes (a `GET` is a mail scanner opening the link). The token is one HighWest issued; an unknown one changes nothing and the page says the link does not work.
+- Booking pages: a `GET` writes nothing. A time is booked only if HighWest itself offers it at that moment, and the same form sent twice books once. A visitor never changes an existing contact's details; consent to texts is recorded only on a contact the booking creates, when the box is ticked. An unknown manage token gets one page, whatever it is. No email or text is sent.
+- Workflow addresses: the address is all a post needs; no signature is read. The body is a JSON object or form fields, at most 100 fields and 5 levels. `200` with no body: taken (while the workflow is off or unpublished it is kept only as an example). `400`: unreadable, or too many fields or levels. `404`: no workflow has the address. `413`: over 16 KB. `415`: another content type. `429`: over a limit; besides the table, one workflow takes 200 posts an hour and 1,000 a day, and all of them together 1,000 an hour and 3,000 a day. `503`: busy. The same bytes to the same address within 10 minutes are one post. Every email or text a post leads to waits for a person.
+- Provider webhooks: the provider's own signature is checked over the raw body, for the address `<HW_PUBLIC_URL>/h/<key>` and nothing the request says about itself. A provider's signed one-time value (Mailgun's token) is kept 30 days so a replay is dropped. Applying a request and keeping its one-time value happen in one transaction, so a failure leaves nothing and the provider's retry is applied.
+
+The time of everything is the moment HighWest received it.
+
+### While HighWest is not running
+
+Nothing holds a request for HighWest. What arrives while it is down, or asleep with no host to wake it, is only seen if the sender sends it again.
+
+- A form post or a booking is lost unless the visitor sends it again. Nothing else covers it.
+- An unsubscribe click, or a mail program's one-click unsubscribe, is lost unless it is repeated. The link is HighWest's own, so the email provider does not know of it. Nothing is sent while HighWest is down, but after it starts that address can be emailed again.
+- A post to a workflow's address depends on its sender trying again. A host that puts HighWest to sleep should wake it for `/h/` as for the other public paths.
+- A provider webhook depends on the provider trying again. At each start, and before sending on that channel, HighWest also reads: from Mailgun, permanent failures, complaints and unsubscribes; from Twilio, texts sent to the business (a STOP among them); from Telnyx, its opt-out list. Not read: Mailgun's deliveries and replies, Twilio's delivery reports, Telnyx's incoming texts and delivery reports, and anything from Postmark (which keeps its own list of addresses it will not send to). The providers' own block lists still stop them sending to those addresses or numbers.
+
+### A provider post refused while HighWest runs
+
+A post carrying its provider's good signature is not held to the connection's limit. It can still be refused: `503` with 50 webhooks in flight, 256 public jobs waiting, a database error or a connection key that cannot be opened; `408` or `413` for a slow or oversized body; closed unanswered past the connection caps; `429` only for a signed post already taken this minute and sent again, past the connection's limit. Then only the provider's own retries bring it back, as their documentation gave them on 4 December 2026:
+
+| Provider | After a refusal | Lost for good |
+|---|---|---|
+| [Twilio](https://www.twilio.com/docs/usage/webhooks/webhooks-connection-overrides) | by default retries once, and only when connecting or the TLS handshake fails | any post answered with an error, delivery reports among them. A text in is read again at the next start |
+| [Telnyx](https://developers.telnyx.com/docs/messaging/messages/receiving-webhooks) | up to 3 attempts, intervals not published | a post refused all three times. Its opt-out list is read at the next start |
+| [Mailgun](https://documentation.mailgun.com/docs/mailgun/user-manual/webhooks/webhook-retries) | retries for 8 hours; `406` stops it | a delivery notification, never retried; anything else refused for 8 hours |
+| [Postmark](https://postmarkapp.com/developer/webhooks/webhooks-overview) | retries `408`, `429` and `5xx` six times over about an hour; [inbound mail](https://postmarkapp.com/support/article/understanding-inbound-webhook-retries-in-postmark) ten times over about 10 hours | an event refused every time, or with any other `4xx` |
+
+## The signed-out page
+
+A request that needs a person and has no good statement gets a short HighWest page (`401`) that asks for its style sheets, `/a/<hash>/bw.css` and `/a/<hash>/hw.css`, and its logo, `/a/<hash>/logo-tile.svg` (`<hash>` is 12 hex characters and changes when the files do). A host may let a signed-out `GET` or `HEAD` of these files, and nothing else under `/a/`, through without signing in. They hold no customer data and no keys, though they show that a site runs HighWest. HighWest itself still answers them only with a person statement, so the page stays unstyled until a HighWest release opens them.
+
+## Calls to the platform (optional)
+
+Only for Google Calendar, and only on a host that offers its own Google client. With `HW_PLATFORM_URL` (`scheme://host[:port]`), `HW_PLATFORM_KEY` (64 hex characters) and `HW_SECRET` set, HighWest may make these two calls to that address. A server may instead use its operator's own Google client (`HW_GOOGLE_CLIENT_ID` and `HW_GOOGLE_CLIENT_SECRET`, return address `<HW_PUBLIC_URL>/calendar/google/return`), which wins if both are set and never calls a platform. With neither, Google Calendar appears nowhere.
+
+Every call carries `x-tent-platform-time` (seconds since 1970), `x-tent-platform-nonce` (16 to 64 of `A-Z a-z 0-9 - _`, new each time) and `x-tent-platform-signature`: lowercase hex HMAC-SHA256, keyed with the 32 bytes `HW_PLATFORM_KEY` spells, of
+
+```
+bw-platform:v1
+<METHOD>
+<path, without a query>
+<time>
+<nonce>
+<lowercase hex SHA-256 of the body>
+```
+
+with a line feed between lines and none at the end. For key bytes 0 to 31, time `1796457600` and a nonce of 22 `A`s, `GET /_tent/platform/google` with no body signs to `b0c39844360b9ddbf8a83e46229529355d6855e48fa0735ea5267185a3e3c032`, and `POST /_tent/platform/google/token` with the body `grant_type=refresh_token&refresh_token=abc` to `d6d609e23110c782523f8a8906b7f4d2686ae87e5c2d8802898a8aa0e1d25e7c`.
+
+| Call | Answer |
+|---|---|
+| `GET /_tent/platform/google` | `200` `{"clientId", "redirectUri"}`, or `404`: no Google here, and connecting is hidden |
+| `POST /_tent/platform/google/token`, `application/x-www-form-urlencoded`, exactly `grant_type=authorization_code&code&code_verifier` or `grant_type=refresh_token&refresh_token` | The platform adds its client's id, secret and return address and passes Google's `200` or `400` back unchanged. Any other status: HighWest tries again later |
+
+The `state` HighWest sends to Google is `<HW_INSTALL_ID>.<22 to 128 of A-Z a-z 0-9 - _>`. The platform brings the person back to `/calendar/google/return` on the install that `state` names, found in its own records, with Google's query unchanged. HighWest accepts it only for the signed-in person who started it, in the same browser (the `hw_google` cookie, which a host must forward on `/calendar/google/`), once, within 10 minutes, and a `GET` changes nothing. No log may hold that query; a host that logs paths must redact it. Free and busy questions and revocations go from HighWest straight to Google.
+
+## Sending after a start
+
+HighWest records its start time before it takes requests, and sends no email or text on a channel until that channel's catch-up read has finished. It waits for nothing from a host.

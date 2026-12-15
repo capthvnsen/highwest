@@ -1,0 +1,667 @@
+{
+  "list_contacts": {
+    "description": "Lists contacts, newest change first. Every row returned counts toward the daily limit on reading contacts.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "query": { "type": "string", "maxLength": 200, "description": "Words to search for." },
+        "tag": { "type": "string", "maxLength": 100 },
+        "owner": { "type": "string", "maxLength": 200, "description": "A staff email." },
+        "updatedSince": { "type": "string", "format": "date-time", "description": "Only contacts changed since this time, like 2026-12-01T09:00:00Z." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "cursor": { "type": "string", "description": "next from the last page." }
+      }
+    }
+  },
+  "view_contact": {
+    "description": "One contact with its deals, tasks and latest 20 timeline entries.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "contactId": { "type": "integer", "minimum": 1 } },
+      "required": ["contactId"]
+    }
+  },
+  "add_contact": {
+    "description": "Adds a contact, or returns the one that already has this email or phone number. Any message this causes waits for a person on Today.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "firstName": { "type": "string" },
+        "lastName": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string", "description": "With the country code, like +13125550100." },
+        "company": { "type": "string" },
+        "tags": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 100 } }
+      }
+    }
+  },
+  "update_contact": {
+    "description": "Changes a contact's fields. A key can't empty a field. Changing the phone number clears consent to texts.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contactId": { "type": "integer", "minimum": 1 },
+        "patch": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "description": "Only the fields to change.",
+          "properties": {
+            "firstName": { "type": "string" },
+            "lastName": { "type": "string" },
+            "email": { "type": "string" },
+            "phone": { "type": "string" },
+            "company": { "type": "string" },
+            "owner": { "type": "string", "description": "A staff email." }
+          }
+        }
+      },
+      "required": ["contactId", "patch"]
+    }
+  },
+  "tag_contact": {
+    "description": "Adds or removes tags on a contact. Any message an added tag causes waits for a person on Today.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contactId": { "type": "integer", "minimum": 1 },
+        "add": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 100 } },
+        "remove": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 100 } }
+      },
+      "required": ["contactId"]
+    }
+  },
+  "add_note": {
+    "description": "Writes a note on a contact or a deal. Send exactly one of contactId and dealId. Sent again unchanged within 5 minutes without a request id, it counts as a retry: nothing new is made and the answer is the first one's.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contactId": { "type": "integer", "minimum": 1 },
+        "dealId": { "type": "integer", "minimum": 1 },
+        "body": { "type": "string", "maxLength": 10000 }
+      },
+      "required": ["body"]
+    }
+  },
+  "add_task": {
+    "description": "Adds a task to a contact or a deal. Send exactly one of contactId and dealId. Sent again unchanged within 5 minutes without a request id, it counts as a retry: nothing new is made and the answer is the first one's.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contactId": { "type": "integer", "minimum": 1 },
+        "dealId": { "type": "integer", "minimum": 1 },
+        "title": { "type": "string", "maxLength": 200 },
+        "dueDate": { "type": "string", "format": "date", "description": "YYYY-MM-DD." },
+        "owner": { "type": "string", "description": "A staff email." }
+      },
+      "required": ["title"]
+    }
+  },
+  "complete_task": {
+    "description": "Marks a task done.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "taskId": { "type": "integer", "minimum": 1 } },
+      "required": ["taskId"]
+    }
+  },
+  "list_deals": {
+    "description": "Lists deals with their stage, value and contact.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stageId": { "type": "integer", "minimum": 1 },
+        "owner": { "type": "string", "maxLength": 200, "description": "A staff email." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "cursor": { "type": "integer", "minimum": 1, "description": "next from the last page." }
+      }
+    }
+  },
+  "add_deal": {
+    "description": "Adds a deal for a contact. Sent again unchanged within 5 minutes without a request id, it counts as a retry: nothing new is made and the answer is the first one's.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contactId": { "type": "integer", "minimum": 1 },
+        "title": { "type": "string" },
+        "value": { "type": "number", "description": "In whole units of the currency, like 450 or 450.50." },
+        "currency": { "type": "string", "description": "Deals are in US dollars: leave out, or send USD." },
+        "stageId": { "type": "integer", "minimum": 1 },
+        "owner": { "type": "string", "description": "A staff email." }
+      },
+      "required": ["contactId", "title", "stageId"]
+    }
+  },
+  "move_deal": {
+    "description": "Moves a deal to another stage. A key can't reopen a won or lost deal. Any message the move causes waits for a person on Today.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dealId": { "type": "integer", "minimum": 1 },
+        "stageId": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["dealId", "stageId"]
+    }
+  },
+  "list_workflows": {
+    "description": "Lists workflows and whether each is on.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "cursor": { "type": "integer", "minimum": 1, "description": "next from the last page." }
+      }
+    }
+  },
+  "view_workflow": {
+    "description": "One workflow: its draft, its published version, its settings and what is wrong with the draft.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "workflowId": { "type": "integer", "minimum": 1 } },
+      "required": ["workflowId"]
+    }
+  },
+  "save_workflow_draft": {
+    "description": "Creates or changes a workflow draft. It never publishes: a person reads the draft and publishes it. To make a new workflow send name and definition. To change one send workflowId and the whole definition, which replaces the draft. A key can rename a workflow, or set reentry and stopOnReply, only while it has never been published. The answer's problems list what must be fixed before a person can publish. A key can't write over someone else's unpublished changes.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workflowId": { "type": "integer", "minimum": 1, "description": "Left out to make a new workflow." },
+        "name": { "type": "string", "maxLength": 100 },
+        "reentry": { "type": "boolean", "description": "Whether a contact already partway through may start it again. false on a new workflow. Only while never published." },
+        "stopOnReply": { "type": "boolean", "description": "Whether a reply from the contact ends their run, except where a step waits for one. true on a new workflow. Only while never published." },
+        "definition": {
+          "type": "object",
+          "description": "Workflow definition. start names the first step, each step names the ones after it, no line leads back to an earlier step and every step is reached. Version 1 steps are a tree: no step is led to twice. Version 2 also lets lines join at one step, and has the webhook trigger, assign_owner, create_deal, web_request, ai_reply, a wait with an event and conditions on a saved value; send 2 only when you use one of these.",
+          "properties": {
+            "v": { "enum": [1, 2] },
+            "triggers": {
+              "type": "array",
+              "maxItems": 5,
+              "description": "What starts the workflow.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": { "enum": ["contact_added", "started_by_hand", "tag_added", "deal_moved", "form_submitted", "contact_replied", "booking_made", "booking_moved", "booking_cancelled", "webhook"], "description": "Messages after a booking a visitor made, moved or cancelled wait for a person. Moving or cancelling a booking stops the runs that booking started." },
+                  "tag": { "type": "string", "description": "For tag_added." },
+                  "stageId": { "type": "integer", "description": "For deal_moved." },
+                  "formId": { "type": "integer", "description": "For form_submitted. Left out for any form." },
+                  "channel": { "enum": ["email", "text", "any"], "description": "For contact_replied." },
+                  "typeId": { "type": "integer", "description": "For booking_made, booking_moved and booking_cancelled: a booking type. Left out for any." },
+                  "email": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the email in the post, like /email. Name email, phone or both." },
+                  "phone": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the phone number in the post." },
+                  "name": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the person's name in the post." },
+                  "save": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "description": "For webhook: values kept from the post, for later steps to use as {name}. The workflow's address is made by HighWest and only an admin can see it, in HighWest.",
+                    "items": {
+                      "type": "object",
+                      "properties": { "name": { "type": "string", "pattern": "^[a-z0-9_]{1,30}$" }, "path": { "type": "string", "maxLength": 200, "description": "A JSON pointer, like /order/id." } },
+                      "required": ["name", "path"]
+                    }
+                  }
+                },
+                "required": ["type"]
+              }
+            },
+            "start": { "type": "string", "description": "The id of the first step." },
+            "nodes": {
+              "type": "object",
+              "maxProperties": 50,
+              "description": "The steps, each under an id of up to 32 letters, digits, - or _.",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "type": { "enum": ["send_email", "send_text", "add_tag", "remove_tag", "add_task", "add_note", "assign_owner", "create_deal", "move_deal", "wait", "if", "stop", "web_request", "ai_reply"] },
+                  "next": { "type": ["string", "null"], "description": "The step after this one, or null to end. Not for if or stop." },
+                  "subject": { "type": "string", "maxLength": 200, "description": "For send_email. May use {first_name}, {last_name}, {company}, {owner_name} and {business_name}." },
+                  "body": { "type": "string", "description": "The words of send_email (up to 10,000 characters), send_text (up to 1,600) or add_note." },
+                  "tag": { "type": "string", "maxLength": 100, "description": "For add_tag and remove_tag." },
+                  "title": { "type": "string", "maxLength": 200, "description": "For add_task and create_deal." },
+                  "owner": { "type": "string", "description": "For assign_owner (version 2): a staff email." },
+                  "valueCents": { "type": "integer", "minimum": 0, "maximum": 999999999999, "description": "For create_deal (version 2): the value in cents. Left out for none." },
+                  "currency": { "type": "string", "description": "For create_deal (version 2): deals are in US dollars; leave out, or send USD." },
+                  "dueInDays": { "type": "integer", "minimum": 0, "maximum": 365, "description": "For add_task." },
+                  "stageId": { "type": "integer", "description": "For move_deal and create_deal." },
+                  "for": {
+                    "type": "object",
+                    "description": "For wait: how long.",
+                    "properties": { "days": { "type": "integer" }, "hours": { "type": "integer" }, "minutes": { "type": "integer" } }
+                  },
+                  "until": { "type": "string", "description": "For wait, instead of for: the next time of day, like 09:00." },
+                  "before": {
+                    "type": "object",
+                    "description": "For wait (version 2), instead of for, until, reply or event: until this long before the booking starts. Only when every trigger is booking_made or booking_moved. A run whose booking was made later than that ends here, and nothing after it is sent once the booking has started.",
+                    "properties": { "days": { "type": "integer" }, "hours": { "type": "integer" }, "minutes": { "type": "integer" } }
+                  },
+                  "reply": {
+                    "type": "object",
+                    "description": "For wait, instead of for: until they reply, at most this long.",
+                    "properties": { "days": { "type": "integer" }, "hours": { "type": "integer" }, "minutes": { "type": "integer" } }
+                  },
+                  "replied": { "type": ["string", "null"], "description": "For a wait with reply: the step when they do reply." },
+                  "event": {
+                    "type": "object",
+                    "description": "For wait (version 2), instead of for, until or reply: until this happens to the contact. Only what happens after the run reaches the step counts. If a form or an agent causes it, later messages wait for a person.",
+                    "properties": {
+                      "type": { "enum": ["tag_added", "deal_moved", "form_submitted", "booking_made"] },
+                      "tag": { "type": "string", "description": "For tag_added." },
+                      "stageId": { "type": "integer", "description": "For deal_moved." },
+                      "formId": { "type": "integer", "description": "For form_submitted. Left out for any form." },
+                      "typeId": { "type": "integer", "description": "For booking_made: a booking type. Left out for any." }
+                    },
+                    "required": ["type"]
+                  },
+                  "limit": {
+                    "type": "object",
+                    "description": "For a wait with event: give up after this long, from a minute to a year.",
+                    "properties": { "days": { "type": "integer" }, "hours": { "type": "integer" }, "minutes": { "type": "integer" } }
+                  },
+                  "happened": { "type": ["string", "null"], "description": "For a wait with event: the step when it happens. next is the step when time runs out." },
+                  "when": {
+                    "type": "object",
+                    "description": "For if: send all or any, not both. In each condition tag takes has or lacks and a tag; email and phone take set or unset; owner takes is and a staff email; deal_stage takes is and a stage id; text_consent takes yes or no; value (version 2) takes the name of a saved value and is, contains or set.",
+                    "properties": {
+                      "all": { "type": "array", "minItems": 1, "maxItems": 10, "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": { "enum": ["tag", "email", "phone", "owner", "deal_stage", "text_consent", "value"] },
+                          "op": { "enum": ["has", "lacks", "set", "unset", "is", "yes", "no", "contains"] },
+                          "name": { "type": "string" },
+                          "value": { "type": ["string", "integer"] }
+                        },
+                        "required": ["field", "op"]
+                      } },
+                      "any": { "type": "array", "minItems": 1, "maxItems": 10, "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": { "enum": ["tag", "email", "phone", "owner", "deal_stage", "text_consent", "value"] },
+                          "op": { "enum": ["has", "lacks", "set", "unset", "is", "yes", "no", "contains"] },
+                          "name": { "type": "string" },
+                          "value": { "type": ["string", "integer"] }
+                        },
+                        "required": ["field", "op"]
+                      } }
+                    }
+                  },
+                  "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"], "description": "For web_request (version 2)." },
+                  "url": { "type": "string", "maxLength": 2000, "description": "For web_request: an https address with a host name. Values such as {email} or a saved value may go only after the ?." },
+                  "headers": {
+                    "type": "array",
+                    "maxItems": 5,
+                    "description": "For web_request. A header's value is typed by an admin and never read or set here: secret is the number a step of this workflow already has, and it works only for the host it was typed for. Anything else sent in a header row is dropped.",
+                    "items": {
+                      "type": "object",
+                      "properties": { "name": { "type": "string", "maxLength": 64 }, "secret": { "type": "integer" } },
+                      "required": ["name"]
+                    }
+                  },
+                  "send": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "description": "For web_request: fields sent as a flat JSON object. None on GET.",
+                    "items": {
+                      "type": "object",
+                      "properties": { "name": { "type": "string", "maxLength": 64 }, "value": { "type": "string", "maxLength": 500, "description": "May use {first_name}, {last_name}, {company}, {owner_name}, {business_name}, {email}, {phone} and saved values." } },
+                      "required": ["name", "value"]
+                    }
+                  },
+                  "save": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "description": "For web_request: values kept from the JSON answer. A later step may use {name} only if every way to it passes this step's next line.",
+                    "items": {
+                      "type": "object",
+                      "properties": { "name": { "type": "string", "pattern": "^[a-z0-9_]{1,30}$" }, "path": { "type": "string", "maxLength": 200, "description": "A JSON pointer, like /id." } },
+                      "required": ["name", "path"]
+                    }
+                  },
+                  "failed": { "type": ["string", "null"], "description": "For web_request: the step when it fails. next is the step when it works." },
+                  "goal": { "type": "string", "maxLength": 300, "description": "For ai_reply (version 2), optional: what the reply should aim at. Cx Agent answers the contact's newest message under its own rules, and this loosens none. Only where every way here starts with contact_replied or passes a wait's replied line, and only while Cx Agent is on. The reply waits as a draft unless the owner's auto-reply rules allow it." },
+                  "handoff": { "type": ["string", "null"], "description": "For ai_reply: the step when it hands over or can't answer. next is the step when a reply was made." },
+                  "yes": { "type": ["string", "null"], "description": "For if." },
+                  "no": { "type": ["string", "null"], "description": "For if." }
+                },
+                "required": ["type"]
+              }
+            }
+          },
+          "required": ["v"],
+          "examples": [
+            {
+              "v": 1,
+              "triggers": [{ "type": "tag_added", "tag": "lead" }],
+              "start": "a",
+              "nodes": {
+                "a": { "type": "wait", "for": { "days": 2 }, "next": "b" },
+                "b": { "type": "if", "when": { "all": [{ "field": "tag", "op": "has", "value": "paid" }] }, "yes": "c", "no": "d" },
+                "c": { "type": "add_note", "body": "Paid.", "next": null },
+                "d": { "type": "add_task", "title": "Call them", "dueInDays": 1, "next": null }
+              }
+            },
+            {
+              "v": 2,
+              "triggers": [{ "type": "form_submitted" }],
+              "start": "a",
+              "nodes": {
+                "a": { "type": "create_deal", "title": "Website enquiry", "stageId": 1, "next": "b" },
+                "b": { "type": "wait", "event": { "type": "booking_made" }, "limit": { "days": 3 }, "happened": "c", "next": "d" },
+                "c": { "type": "add_tag", "tag": "booked", "next": "e" },
+                "d": { "type": "add_task", "title": "Call them", "next": "e" },
+                "e": { "type": "add_note", "body": "Followed up.", "next": null }
+              }
+            },
+            {
+              "v": 2,
+              "triggers": [{ "type": "booking_made" }, { "type": "booking_moved" }],
+              "start": "a",
+              "nodes": {
+                "a": { "type": "wait", "before": { "days": 1 }, "next": "b" },
+                "b": { "type": "add_task", "title": "Confirm the booking", "next": null }
+              }
+            },
+            {
+              "v": 2,
+              "triggers": [{ "type": "contact_added" }],
+              "start": "a",
+              "nodes": {
+                "a": { "type": "web_request", "method": "POST", "url": "https://api.example.com/leads?from=crm", "send": [{ "name": "email", "value": "{email}" }], "save": [{ "name": "reference", "path": "/id" }], "next": "b", "failed": null },
+                "b": { "type": "add_note", "body": "Reference {reference}", "next": null }
+              }
+            }
+          ]
+        }
+      },
+      "required": ["definition"]
+    }
+  },
+  "start_workflow": {
+    "description": "Starts one contact in a workflow that is on and starts by hand. Every message the run would send waits for a person on Today.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workflowId": { "type": "integer", "minimum": 1 },
+        "contactId": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["workflowId", "contactId"]
+    }
+  },
+  "list_workflow_runs": {
+    "description": "A workflow's runs and the steps each took.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workflowId": { "type": "integer", "minimum": 1 },
+        "state": { "enum": ["running", "waiting", "done", "stopped", "failed", "refused"] },
+        "before": { "type": "integer", "minimum": 1, "description": "next from the last page." }
+      },
+      "required": ["workflowId"]
+    }
+  },
+  "stop_workflow_run": {
+    "description": "Stops a run. Every agent is refused: a person stops a run.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "runId": { "type": "integer", "minimum": 1 } },
+      "required": ["runId"]
+    }
+  },
+  "draft_message": {
+    "description": "Writes an email or text for a person to read on Today and send. It never sends by itself. Sent again unchanged within 5 minutes without a request id, it counts as a retry: nothing new is made and the answer is the first one's.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contactId": { "type": "integer", "minimum": 1 },
+        "channel": { "enum": ["email", "text"] },
+        "subject": { "type": "string", "maxLength": 200, "description": "For email only, where it is needed." },
+        "body": { "type": "string", "maxLength": 10000, "description": "A text is at most 1,600 characters." }
+      },
+      "required": ["contactId", "channel", "body"]
+    }
+  },
+  "list_messages": {
+    "description": "A contact's emails and texts, newest first.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contactId": { "type": "integer", "minimum": 1 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "before": { "type": "integer", "minimum": 1, "description": "next from the last page." }
+      },
+      "required": ["contactId"]
+    }
+  },
+  "list_forms": {
+    "description": "Lists the website forms.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "cursor": { "type": "integer", "minimum": 1, "description": "next from the last page." }
+      }
+    }
+  },
+  "view_form": {
+    "description": "One website form, its fields and the snippet that puts it on a site.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "formId": { "type": "integer", "minimum": 1 } },
+      "required": ["formId"]
+    }
+  },
+  "list_stages": {
+    "description": "Lists the pipeline's stages in order, with their ids and whether each is open, won or lost.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "cursor": { "type": "integer", "minimum": 1, "description": "next from the last page." }
+      }
+    }
+  },
+  "list_staff": {
+    "description": "Lists the staff, by email and name. The email is what owner fields and conditions take.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "cursor": { "type": "integer", "minimum": 1, "description": "next from the last page." }
+      }
+    }
+  },
+  "list_tags": {
+    "description": "Lists the tags that contacts have now.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "cursor": { "type": "integer", "minimum": 1, "description": "next from the last page." }
+      }
+    }
+  },
+  "view_connections": {
+    "description": "Whether email and texts are connected, which sending steps and reply triggers need.",
+    "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+  },
+  "list_tasks": {
+    "description": "Lists tasks, newest first: the open ones, or with done the finished ones.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contactId": { "type": "integer", "minimum": 1 },
+        "dealId": { "type": "integer", "minimum": 1 },
+        "owner": { "type": "string", "maxLength": 200, "description": "A staff email." },
+        "done": { "type": "boolean", "description": "false when left out." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "cursor": { "type": "integer", "minimum": 1, "description": "next from the last page." }
+      }
+    }
+  },
+  "list_conversations": {
+    "description": "Lists one conversation for each contact with messages, newest first. list_messages reads one whole. Every row returned counts toward the daily limit on reading contacts.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "needsReply": { "type": "boolean", "description": "Only those waiting for an answer." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "cursor": { "type": "string", "description": "next from the last page." }
+      }
+    }
+  },
+  "update_deal": {
+    "description": "Changes a deal's title, value or owner. The currency stays and move_deal changes the stage. A key can't remove the owner or set the value to zero. What was there before is kept on the contact's timeline.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dealId": { "type": "integer", "minimum": 1 },
+        "patch": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "description": "Only the fields to change.",
+          "properties": {
+            "title": { "type": "string" },
+            "value": { "type": "number", "description": "In whole units of the deal's currency, like 450 or 450.50." },
+            "owner": { "type": "string", "description": "A staff email." }
+          }
+        }
+      },
+      "required": ["dealId", "patch"]
+    }
+  },
+  "add_opt_out": {
+    "description": "Records that a contact asked not to be emailed or texted, for their address or number now. It stops messages still waiting for it. No tool removes an opt-out: only an admin can, on the contact's page.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contactId": { "type": "integer", "minimum": 1 },
+        "channel": { "type": "string", "enum": ["email", "text"] }
+      },
+      "required": ["contactId", "channel"]
+    }
+  },
+  "test_workflow": {
+    "description": "Tries a workflow with one contact and says what each step would do. It writes and sends nothing. It counts toward the daily limit on reading contacts.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workflowId": { "type": "integer", "minimum": 1 },
+        "contactId": { "type": "integer", "minimum": 1 },
+        "published": { "type": "boolean", "description": "Tries the published version. The draft when left out." },
+        "trigger": { "type": "integer", "minimum": 0, "description": "Which of the triggers to try it as, counted from 0." },
+        "replied": { "type": "array", "maxItems": 50, "items": { "type": "string" }, "description": "Ids of waits for a reply, or for something to happen, to try as answered; the others run out of time. Ids of web requests to try as failing; the others work. A test never makes a request." }
+      },
+      "required": ["workflowId", "contactId"]
+    }
+  },
+  "list_booking_types": {
+    "description": "The kinds of booking this business offers, with their length and the people on each.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "cursor": { "type": "integer", "minimum": 1, "description": "next from the last page." }
+      }
+    }
+  },
+  "list_free_times": {
+    "description": "Free start times for a booking type over 7 days from a day. When next is null, ask again with from set to until for the days after.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "typeId": { "type": "integer", "minimum": 1 },
+        "from": { "type": "string", "format": "date", "description": "A day in the business time zone, like 2026-12-07. Today when left out." },
+        "person": { "type": "string", "maxLength": 200, "description": "A staff email, for only their times." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "cursor": { "type": "integer", "minimum": 1, "description": "next from the last page, with the same from." }
+      },
+      "required": ["typeId"]
+    }
+  },
+  "list_bookings": {
+    "description": "Bookings that end after the start of a day, soonest first. Every row returned counts toward the daily limit on reading contacts.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "from": { "type": "string", "format": "date", "description": "A day in the business time zone, like 2026-12-07. Today when left out." },
+        "person": { "type": "string", "maxLength": 200, "description": "A staff email." },
+        "contactId": { "type": "integer", "minimum": 1 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "cursor": { "type": "string", "description": "next from the last page." }
+      }
+    }
+  },
+  "add_booking": {
+    "description": "Books a contact into one of the free times. Nothing is emailed or texted. Asked again for a booking the contact already has, it returns that one with created false.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "typeId": { "type": "integer", "minimum": 1 },
+        "contactId": { "type": "integer", "minimum": 1 },
+        "start": { "type": "string", "format": "date-time", "description": "A time from list_free_times, like 2026-12-07T09:00:00-06:00." },
+        "person": { "type": "string", "maxLength": 200, "description": "A staff email. Whoever is free when left out." }
+      },
+      "required": ["typeId", "contactId", "start"]
+    }
+  },
+  "move_booking": {
+    "description": "Moves a booking that has not started to another free time, keeping its person when free. Nothing is emailed or texted.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bookingId": { "type": "integer", "minimum": 1 },
+        "revision": { "type": "integer", "minimum": 1, "description": "The booking's revision as last read." },
+        "start": { "type": "string", "format": "date-time", "description": "A time from list_free_times, like 2026-12-07T09:00:00-06:00." },
+        "person": { "type": "string", "maxLength": 200, "description": "A staff email. Left out, the same person if free, else whoever is." }
+      },
+      "required": ["bookingId", "revision", "start"]
+    }
+  },
+  "cancel_booking": {
+    "description": "Cancels a booking that has not started. It stays on record, and nothing is emailed or texted.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bookingId": { "type": "integer", "minimum": 1 },
+        "revision": { "type": "integer", "minimum": 1, "description": "The booking's revision as last read." }
+      },
+      "required": ["bookingId", "revision"]
+    }
+  }
+}
