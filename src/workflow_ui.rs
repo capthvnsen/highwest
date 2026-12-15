@@ -496,6 +496,7 @@ fn start_text(run: &Value, staff: &[StaffRow]) -> String {
         "booking_made" => format!("Started when {person} made a booking"),
         "booking_moved" => format!("Started when {person} rescheduled a booking"),
         "booking_cancelled" => format!("Started when {person} cancelled a booking"),
+        "booking_ended" => "Started when a booking ended".into(),
         _ => "Started by a person".into(),
     }
 }
@@ -1022,7 +1023,7 @@ fn trigger_line(t: &Value, parts: &Parts) -> String {
         .into(),
         "webhook" => webhook_line(t),
         "daily" => daily_line(t),
-        "booking_made" | "booking_moved" | "booking_cancelled" => {
+        "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended" => {
             match edit::shown_id(&t["typeId"]) {
                 id if id.is_empty() => "Any booking type".into(),
                 id => parts

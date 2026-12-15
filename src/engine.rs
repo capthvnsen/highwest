@@ -61,7 +61,7 @@ fn merge_problem(texts: &[Option<&str>], here: &HashSet<&str>) -> Option<&'stati
         .flatten()
         .any(|t| crate::send::unknown_fields(&webstep::filled(t, here.iter().copied())))
         .then_some(
-            "Use only {first_name}, {last_name}, {company}, {owner_name} or {business_name}.",
+            "Use only {first_name}, {last_name}, {company}, {owner_name}, {business_name} or {review_link}.",
         )
 }
 
@@ -238,13 +238,15 @@ pub fn trigger_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'s
         },
         Some("webhook") => webhook_problem(t),
         Some("daily") => daily_problem(c, t)?,
-        Some("booking_made" | "booking_moved" | "booking_cancelled") => match &t["typeId"] {
-            Value::Null => None,
-            id => match id.as_i64() {
-                Some(id) if crate::calendar::booking_type(c, id)?.is_some() => None,
-                _ => Some("That booking type doesn't exist."),
-            },
-        },
+        Some("booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended") => {
+            match &t["typeId"] {
+                Value::Null => None,
+                id => match id.as_i64() {
+                    Some(id) if crate::calendar::booking_type(c, id)?.is_some() => None,
+                    _ => Some("That booking type doesn't exist."),
+                },
+            }
+        }
         _ => Some("Pick a trigger."),
     })
 }
@@ -770,7 +772,7 @@ fn matches(t: &Value, workflow_id: i64, kind: &str, data: &Value) -> bool {
                     ch => data["channel"] == ch,
                 }
         }
-        booking @ ("booking_made" | "booking_moved" | "booking_cancelled") => {
+        booking @ ("booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended") => {
             kind == booking && (t["typeId"].is_null() || data["typeId"] == t["typeId"])
         }
         _ => false,
@@ -1888,6 +1890,56 @@ fn fire_daily(c: &Connection, now: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// When the oldest live "Booking ended" workflow went live, if any is on.
+fn booking_ended_since(c: &Connection) -> rusqlite::Result<Option<i64>> {
+    c.query_row(
+        "SELECT min(v.published_at) FROM workflows w
+         JOIN workflow_versions v ON v.id = w.live_version_id
+         WHERE w.state = 'on' AND v.definition LIKE '%\"booking_ended\"%'",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Writes one "booking_ended" event for each booking whose end has passed and not been told of
+/// at that end. The (booking, end) row is written with the event, so a restart or another pass
+/// finds it; a booking moved to a new end gets a new row, a cancelled one none. Only ends from
+/// the last day or since a workflow went live count, so old bookings are never asked about.
+fn fire_booking_ends(c: &Connection, now: i64) -> rusqlite::Result<()> {
+    let Some(since) = booking_ended_since(c)? else {
+        return Ok(());
+    };
+    let ended: Vec<(i64, i64, i64, i64)> = {
+        let mut st = c.prepare_cached(
+            "SELECT id, contact_id, type_id, end_at FROM bookings b
+             WHERE kind = 'booking' AND cancelled_at IS NULL AND end_at <= ?1 AND end_at > ?2
+               AND NOT EXISTS (SELECT 1 FROM booking_ends e WHERE e.booking_id = b.id AND e.end_at = b.end_at)
+             ORDER BY end_at LIMIT ?3",
+        )?;
+        st.query_map(params![now, since.max(now - DAY), BATCH as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    for (id, contact, kind, end_at) in ended {
+        c.execute(
+            "INSERT INTO booking_ends (booking_id, end_at, fired_at) VALUES (?1, ?2, ?3)",
+            params![id, end_at, now],
+        )?;
+        let data = json!({ "typeId": kind, "bookingId": id }).to_string();
+        db::event(
+            c,
+            "booking_ended",
+            contact,
+            None,
+            data,
+            &Origin::of("schedule"),
+            now,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn paused(c: &Connection) -> rusqlite::Result<bool> {
     Ok(db::setting(c, PAUSED)?.is_some())
 }
@@ -1911,6 +1963,7 @@ fn tick_within(
     }
     drop_late_messages(&tx, now)?;
     fire_daily(&tx, now)?;
+    fire_booking_ends(&tx, now)?;
     let due: Vec<i64> = {
         let mut st = tx.prepare_cached(
             "SELECT id FROM runs WHERE due_at IS NOT NULL AND due_at <= ?1 ORDER BY due_at, id LIMIT ?2",
@@ -1979,17 +2032,31 @@ pub fn next_wake(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
             time::next_time_of_day_ms(now, &zone, h, m)
         })
         .min();
+    let ending: Option<i64> = match booking_ended_since(c)? {
+        Some(_) => c.query_row(
+            "SELECT min(end_at) FROM bookings WHERE kind = 'booking' AND cancelled_at IS NULL AND end_at > ?1",
+            [now],
+            |r| r.get(0),
+        )?,
+        None => None,
+    };
     let hooks = crate::webhooks::next_due(c)?;
     let calls = webstep::next_due(c, now)?;
     // Cx Agent answers these at once; one still here is waiting for it.
     let asks: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM step_asks)", [], |r| r.get(0))?;
-    Ok(
-        [at, mail, hooks, calls, daily, asks.then_some(now + MINUTE)]
-            .into_iter()
-            .flatten()
-            .min()
-            .map(|at| at.max(now)),
-    )
+    Ok([
+        at,
+        mail,
+        hooks,
+        calls,
+        daily,
+        ending,
+        asks.then_some(now + MINUTE),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .map(|at| at.max(now)))
 }
 
 /// On start: the platform leaves `/data/.restored-at` after restoring the disk (6.6).

@@ -319,7 +319,7 @@ fn scratch(taken: Taken, ask: &Ask, seal: &SealKey) -> rusqlite::Result<(Connect
         "form_submitted" => "form:0",
         "contact_replied" => "provider",
         "webhook" => "hook:0",
-        "daily" => "schedule",
+        "daily" | "booking_ended" => "schedule",
         // A booking a stranger made is the stricter way: what would wait is shown waiting.
         "booking_made" | "booking_moved" | "booking_cancelled" => "booking:0",
         _ => ask.actor,
