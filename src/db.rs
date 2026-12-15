@@ -1741,6 +1741,51 @@ pub fn set_consent(
     Ok(ConsentSet::Yes)
 }
 
+pub struct ContactDuplicate {
+    pub id: i64,
+    pub archived: bool,
+    pub field: &'static str,
+}
+
+/// The first contact, archived or not, with this email or phone. Email wins when the two meet
+/// different contacts; the values are already in the form contacts are stored in.
+pub fn contact_with(
+    c: &Connection,
+    email: Option<&str>,
+    phone: Option<&str>,
+    except: i64,
+) -> rusqlite::Result<Option<ContactDuplicate>> {
+    let found = c
+        .query_row(
+            "SELECT id, archived_at IS NOT NULL, email, phone FROM contacts
+             WHERE id != ?3
+               AND ((?1 IS NOT NULL AND email = ?1) OR (?2 IS NOT NULL AND phone = ?2))
+             ORDER BY CASE WHEN ?1 IS NOT NULL AND email = ?1 THEN 0 ELSE 1 END, id
+             LIMIT 1",
+            params![email, phone, except],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(
+        found.map(|(id, archived, found_email, _)| ContactDuplicate {
+            id,
+            archived,
+            field: if found_email.as_deref() == email && email.is_some() {
+                "email"
+            } else {
+                "phone"
+            },
+        }),
+    )
+}
+
 pub type ArchivedDuplicate = (i64, Option<String>, Option<String>);
 
 pub fn archived_contact_with(

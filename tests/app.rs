@@ -709,6 +709,8 @@ async fn bad_input_is_refused_with_one_sentence() {
         .await;
     assert_eq!(s, StatusCode::CONFLICT);
     assert!(body.contains("Another contact has this email."));
+    assert!(body.contains("href=\"/contacts/1\""), "{body}");
+    assert!(body.contains("Open contact"), "{body}");
     assert!(
         body.contains("value=\"Bo\""),
         "the form keeps what was typed"
@@ -718,6 +720,8 @@ async fn bad_input_is_refused_with_one_sentence() {
         .await;
     assert_eq!(s, StatusCode::CONFLICT);
     assert!(body.contains("Another contact has this phone number."));
+    assert!(body.contains("href=\"/contacts/1\""), "{body}");
+    assert!(body.contains("Open contact"), "{body}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1353,25 +1353,19 @@ fn contact_input(ctx: &Ctx, i: &Input, home: &str) -> Result<ContactForm, Fail> 
     })
 }
 
-/// Creates a contact, or returns the one that already has this email or number. A new contact's
-/// source is `agent` and its owner the person; the "Contact added" and "Tag added" events it
-/// writes are caused by an agent, so any message a workflow sends for them waits on Today.
+/// Creates a contact, or returns the one that already has this email or number, as the contract
+/// says. A new contact's source is `agent` and its owner the person; the "Contact added" and
+/// "Tag added" events it writes are caused by an agent, so any message a workflow sends for them
+/// waits on Today.
 fn add_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/contacts";
     let tags = tags_of(ctx, i, "tags", home)?;
     let (n, _) =
         web::validate(&contact_input(ctx, i, home)?).map_err(|(_, m, _)| bad(ctx, m, home))?;
-    let existing: Option<i64> = c
-        .query_row(
-            "SELECT id FROM contacts WHERE email = ?1 OR phone = ?2 ORDER BY email = ?1 DESC, id LIMIT 1",
-            params![n.email, n.phone],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(id) = existing {
+    if let Some(existing) = db::contact_with(c, n.email.as_deref(), n.phone.as_deref(), -1)? {
         return Ok(answer(json!({
-            "url": ctx.url(&format!("/contacts/{id}")),
-            "contact": { "id": id, "created": false },
+            "url": ctx.url(&format!("/contacts/{}", existing.id)),
+            "contact": { "id": existing.id, "created": false },
         })));
     }
     let id = match db::add_contact(c, &n, &ctx.email, &ctx.actor, ctx.now)? {
