@@ -132,18 +132,19 @@ fn preview_markup(id: &str, filename: &str, not_imported: &[String], plan: &Impo
                     p { "Not imported: " (not_imported.join(", ")) }
                 }
                 (skipped_table(&plan.skipped))
+                @if plan.matched > 0 {
+                    // Outside the button row, joined to the import form by its id.
+                    fieldset.field {
+                        legend.field-label { "Rows that match a contact" }
+                        label.choice { input.radio type="radio" form="import-go" name="matches" value="skip" required; span { "Skip them" } }
+                        label.choice { input.radio type="radio" form="import-go" name="matches" value="update-empty" required; span { "Fill empty fields on those contacts" } }
+                    }
+                }
                 div.state-actions {
                     // The browser's own send: reloading after a lost answer repeats it exactly,
                     // where reloading this preview would send the file again as a new import.
-                    form method="post" action="/settings/import-export/import" data-native {
+                    form #import-go method="post" action="/settings/import-export/import" data-native {
                         input type="hidden" name="import" value=(id);
-                        @if plan.matched > 0 {
-                            fieldset.field {
-                                legend.field-label { "Rows that match a contact" }
-                                label.choice { input.radio type="radio" name="matches" value="skip" required; span { "Skip them" } }
-                                label.choice { input.radio type="radio" name="matches" value="update-empty" required; span { "Fill empty fields on those contacts" } }
-                            }
-                        }
                         button.btn.btn-primary type="submit" disabled[plan.added == 0 && plan.matched == 0] { "Import contacts" }
                     }
                     form method="post" action="/settings/import-export/cancel" {

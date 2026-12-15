@@ -438,8 +438,7 @@ async fn row_add_and_edit_contacts_notes_tasks_and_deals() {
             json!({ "email": " ADA@example.com ", "firstName": "Someone" }),
         )
         .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{out}");
-    assert_eq!(out["error"], "duplicate");
+    assert_eq!(status, StatusCode::OK, "{out}");
     assert_eq!(out["contact"], json!({ "id": w.ada, "created": false }));
     assert_eq!(out["url"], format!("{ISS}/contacts/{}", w.ada));
     assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, before);

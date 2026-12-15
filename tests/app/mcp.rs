@@ -153,7 +153,7 @@ async fn mcp_2026_07_28_discovers_lists_and_calls() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_add_contact_answers_duplicate_with_the_existing_contact() {
+async fn mcp_add_contact_returns_the_existing_contact_on_a_match() {
     let t = setup().await;
     let (key, _) = t.key("Assistant", true, false).await;
     let ada = t.named("ada@example.com", "Ada", highwest::now_ms()).await;
@@ -167,9 +167,8 @@ async fn mcp_add_contact_answers_duplicate_with_the_existing_contact() {
     ] {
         let before = t.sql_i64("SELECT count(*) FROM contacts").await;
         let result = t.tool_call(&key, "add_contact", input).await;
-        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["isError"], false, "{result}");
         let out = &result["structuredContent"];
-        assert_eq!(out["error"], "duplicate", "{out}");
         assert_eq!(out["contact"], json!({ "id": ada, "created": false }));
         assert_eq!(out["url"], format!("{ISS}/contacts/{ada}"));
         assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, before);

@@ -247,7 +247,7 @@ impl T {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn api_add_contact_answers_duplicate_with_the_existing_contact() {
+async fn api_add_contact_returns_the_existing_contact_on_a_match() {
     let t = setup().await;
     let (key, _) = t.key("Writer", true, false).await;
     let ada = t.named("ada@example.com", "Ada", highwest::now_ms()).await;
@@ -261,8 +261,7 @@ async fn api_add_contact_answers_duplicate_with_the_existing_contact() {
     ] {
         let before = t.sql_i64("SELECT count(*) FROM contacts").await;
         let (status, out) = t.v1(&key, "add_contact", input).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{out}");
-        assert_eq!(out["error"], "duplicate");
+        assert_eq!(status, StatusCode::OK, "{out}");
         assert_eq!(out["contact"], json!({ "id": ada, "created": false }));
         assert_eq!(out["url"], format!("{ISS}/contacts/{ada}"));
         assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, before);
