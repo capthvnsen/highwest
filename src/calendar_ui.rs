@@ -209,6 +209,7 @@ fn parse_start(date: &str, clock: &str, tz: &TimeZone) -> Result<i64, Refusal> {
     let refusal = |field, message: &str| Refusal {
         field,
         message: message.to_owned(),
+        customer_limit: false,
     };
     let date = parse_date(date).ok_or_else(|| refusal("date", "Pick a date."))?;
     let (h, m) = parse_clock(clock).ok_or_else(|| refusal("time", "Pick a time."))?;
@@ -765,6 +766,7 @@ fn customer(f: &NewBooking) -> Result<calendar::Customer, Refusal> {
     let refusal = |field, message: &str| Refusal {
         field,
         message: message.to_owned(),
+        customer_limit: false,
     };
     let name = clean(&f.name);
     let email = clean(&f.email).to_lowercase();
@@ -810,6 +812,7 @@ pub async fn add_booking(
             let type_id = f.type_id.parse().map_err(|_| Refusal {
                 field: "type",
                 message: "Pick a booking type.".to_owned(),
+                customer_limit: false,
             })?;
             Ok(calendar::Request {
                 type_id,
@@ -1292,6 +1295,7 @@ pub async fn add_block(
                     .ok_or(Refusal {
                         field,
                         message: "Pick a date and time for From and To.".to_owned(),
+                        customer_limit: false,
                     })
             };
             let made = match (edge(&f.from, "from", false), edge(&f.until, "until", true)) {
@@ -1713,6 +1717,7 @@ fn typed_hours(b: &Boxes) -> Result<calendar::Hours, Refusal> {
                 return Err(Refusal {
                     field: "hours",
                     message: format!("Add a From and a To for {word}."),
+                    customer_limit: false,
                 });
             };
             let minute = |(h, m): (i8, i8)| h as u16 * 60 + m as u16;

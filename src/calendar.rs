@@ -18,6 +18,8 @@ const BLOCK_MAX: i64 = 366 * 86_400_000;
 pub struct Refusal {
     pub field: &'static str,
     pub message: String,
+    /// True when the visitor's own email or phone is at its public booking limit.
+    pub customer_limit: bool,
 }
 
 pub type Checked<T> = rusqlite::Result<Result<T, Refusal>>;
@@ -26,6 +28,7 @@ fn refuse<T>(field: &'static str, message: impl Into<String>) -> Checked<T> {
     Ok(Err(Refusal {
         field,
         message: message.into(),
+        customer_limit: false,
     }))
 }
 
@@ -1086,7 +1089,11 @@ pub fn book(c: &Connection, r: &Request, actor: &str, now: i64, google: &Seen) -
         if everyone {
             limited(tx, now)?;
         }
-        return refuse("cap", BUSY);
+        return Ok(Err(Refusal {
+            field: "cap",
+            message: BUSY.into(),
+            customer_limit: !everyone,
+        }));
     }
     let person = match assign(&tx, &want, r.person.as_deref(), &tz, google)? {
         Ok(p) => p,

@@ -1744,10 +1744,10 @@ fn pick_fields(title: &str, rows: &[(String, String)], saved: &HashSet<&str>) ->
             summary { (title) }
             p.t-meta { "Tick a field to use it in later steps." }
             div.web-pick.t-meta aria-hidden="true" { span { "Field" } span { "Save as" } }
-            @for (i, (path, sample)) in rows.iter().enumerate() {
+            @for (i, (path, _)) in rows.iter().enumerate() {
                 @if !saved.contains(path.as_str()) {
                     div.web-pick {
-                        label.choice { input.check type="checkbox" name=(format!("pick.{i}")) value=(path) data-reload=""; span { (readable(path)) ": " (sample) } }
+                        label.choice { input.check type="checkbox" name=(format!("pick.{i}")) value=(path) data-reload=""; span { (readable(path)) } }
                         input.input type="text" name=(format!("pickname.{i}")) value=(edit::suggested_name(path)) maxlength="30" aria-label=(format!("Save {} as", readable(path))) autocomplete="off" spellcheck="false";
                     }
                 }
@@ -1793,9 +1793,9 @@ fn webhook_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
                     @if !chosen.is_empty() && !rows.iter().any(|(path, _)| *path == chosen) {
                         option value=(chosen) selected { (readable(&chosen)) }
                     }
-                    @for (path, sample) in rows {
-                        // A post's values help only someone choosing; a viewer sees field names alone.
-                        option value=(path) selected[*path == chosen] { (readable(path)) @if can_write { ": " (sample) } }
+                    @for (path, _) in rows {
+                        // A post's values may be private, so everyone sees field names alone.
+                        option value=(path) selected[*path == chosen] { (readable(path)) }
                     }
                 }
             }
