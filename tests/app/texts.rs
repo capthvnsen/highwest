@@ -873,6 +873,13 @@ async fn existing_numbers_are_listed_and_one_can_be_picked_or_typed(provider: &s
     assert!(!page.contains("(415) 555-0151") && !page.contains("(415) 555-0152"));
     assert!(!page.contains(TW_TOKEN) && !page.contains(TX_KEY));
     let token = pending_token(&page).to_owned();
+    // Connecting with nothing chosen asks again from the same choice, for the same provider.
+    let missed = [("pending", token.as_str()), ("number", "")];
+    let (status, _, page) = t.email_post("/settings/texts", "admin", &missed).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{page}");
+    assert!(page.contains("Choose your number") && page.contains("(415) 555-0150"));
+    assert!(page.contains(&format!("name=\"provider\" value=\"{provider}\"")));
+    assert_eq!(pending_token(&page), token);
     let picked = [("pending", token.as_str()), ("number", OURS)];
     let (status, _, _) = t.email_post("/settings/texts", "admin", &picked).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
@@ -896,7 +903,10 @@ async fn existing_numbers_are_listed_and_one_can_be_picked_or_typed(provider: &s
     let (_, settings, _, _) = t.connection().await.unwrap();
     assert!(settings.contains(OURS), "{settings}");
 
-    // The settings page explains the move without ever showing a key.
+    // Once connected the move is not explained; before connecting it is, without a key.
+    let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
+    assert!(!page.contains("Keep your current number"), "{page}");
+    t.email_post("/settings/texts/remove", "admin", &[]).await;
     let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
     assert!(
         page.contains("Keep your current number")

@@ -19,6 +19,8 @@ pub struct PendingTextConnection {
     pub provider: String,
     pub settings: Value,
     pub secret_sealed: Vec<u8>,
+    /// What the picker offered, to show it again after a missed pick.
+    pub numbers: Vec<String>,
     pub actor: String,
     pub at: i64,
 }

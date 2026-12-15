@@ -227,13 +227,12 @@ async fn render(
     let body = match &conn {
         Some(conn) => connected_markup(conn, &s.origin, &typed),
         None if s.seal.is_none() => html! { div.state { h2.t-section { (NOT_HERE) } } },
-        None => connect_form(kind, &typed),
+        None => html! { (connect_form(kind, &typed)) (keep_number_card()) },
     };
     let body = html! {
         @if saved.is_some() && conn.is_some() { p.notice role="status" { "Saved." } }
         @if saved == Some("removed") && conn.is_none() { p.notice role="status" { "Texts removed." } }
         (body)
-        (keep_number_card())
     };
     (status, page(me, h, body)).into_response()
 }
@@ -363,8 +362,9 @@ fn pending_aad(token: &str) -> String {
     format!("text-connect:{token}")
 }
 
-fn number_picker(kind: &str, token: &str, numbers: &[String]) -> Markup {
+fn number_picker(kind: &str, token: &str, numbers: &[String], typed: &Typed) -> Markup {
     html! {
+        (problem_notice(typed))
         section.card.section {
             div.section-head {
                 h2.t-section { "Choose your number" }
@@ -372,6 +372,7 @@ fn number_picker(kind: &str, token: &str, numbers: &[String]) -> Markup {
             }
             form.stack-sm method="post" action="/settings/texts" {
                 input type="hidden" name="pending" value=(token);
+                input type="hidden" name="provider" value=(kind);
                 @if numbers.is_empty() {
                     p { "No texting numbers came back from this account. Type the number instead." }
                 } @else {
@@ -458,6 +459,7 @@ pub async fn numbers(
         provider: kind.to_owned(),
         settings,
         secret_sealed: seal.seal_as(&pending_aad(&token), secret.to_string().as_bytes()),
+        numbers: listed.clone(),
         actor: format!("person:{}", me.email),
         at: now_ms(),
     };
@@ -471,9 +473,22 @@ pub async fn numbers(
     }
     (
         StatusCode::OK,
-        page(&me, &h, number_picker(kind, &token, &listed)),
+        page(
+            &me,
+            &h,
+            number_picker(kind, &token, &listed, &Typed::default()),
+        ),
     )
         .into_response()
+}
+
+/// The provider and numbers of a choice still held for this person, without taking it.
+fn held_choice(s: &AppState, token: &str, actor: &str) -> Option<(&'static str, Vec<String>)> {
+    let map = s.pending_texts.lock().ok()?;
+    let p = map
+        .get(token)
+        .filter(|p| p.actor == actor && now_ms().saturating_sub(p.at) <= PENDING_KEEP_MS)?;
+    Some((picked(Some(p.provider.as_str())), p.numbers.clone()))
 }
 
 fn take_pending(s: &AppState, token: &str, actor: &str) -> Option<texts::PendingTextConnection> {
@@ -510,6 +525,21 @@ pub async fn connect(
     };
     let actor = format!("person:{}", me.email);
     let token = f.get("pending").map_or(String::new(), |v| clean(v));
+    // Before the held keys are taken, so a missed pick shows the same choice again.
+    let number = match number_of(&f) {
+        Ok(n) => n,
+        Err(p) => {
+            if let Some((kind, numbers)) = held_choice(&s, &token, &actor) {
+                let typed = Typed {
+                    problem: Some(p),
+                    fields: None,
+                };
+                let picker = number_picker(kind, &token, &numbers, &typed);
+                return (StatusCode::UNPROCESSABLE_ENTITY, page(&me, &h, picker)).into_response();
+            }
+            return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await;
+        }
+    };
     let (kind, mut settings, secret) = if token.is_empty() {
         let settings = match settings_of(kind, &f, None) {
             Ok(v) => v,
@@ -544,10 +574,7 @@ pub async fn connect(
         };
         (kind, pending.settings, secret)
     };
-    settings["number"] = match number_of(&f) {
-        Ok(n) => n.into(),
-        Err(p) => return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await,
-    };
+    settings["number"] = number.into();
     if let Err(p) = check(&s, kind, &settings, &secret).await {
         return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await;
     }
