@@ -426,12 +426,7 @@ async fn show(s: &AppState, me: &Person, h: &HeaderMap, q: &HashMap<String, Stri
             p.t-meta { "What each key and agent did, newest first. A message an agent wrote still waits for a person on Today." }
             @if let Some(said) = said { p.notice role="status" { (said) } }
             @if v.agents.len() > 1 {
-                form.seg method="get" action=(HERE) aria-label="Who" {
-                    button type="submit" name="by" value="" aria-pressed=(if by.is_empty() { "true" } else { "false" }) { "Everyone" }
-                    @for (id, name) in &v.agents {
-                        button type="submit" name="by" value=(id) aria-pressed=(if *id == by { "true" } else { "false" }) { (name) }
-                    }
-                }
+                div.toolbar { (who_filter(&v.agents, &by)) }
             }
             @if v.lines.is_empty() {
                 div.state { h3.t-section { "Nothing yet" } p.t-meta { "Nothing has been done by a key or an agent." } }
@@ -506,4 +501,25 @@ pub async fn undo(
         Err(_) => return oops(),
     };
     Redirect::to(&format!("{HERE}?said={said}")).into_response()
+}
+
+/// The house picker; two keys may share a name, so the id tells them apart.
+fn who_filter(agents: &[(String, String)], by: &str) -> Markup {
+    let words: Vec<String> = agents
+        .iter()
+        .map(
+            |(id, name)| match agents.iter().filter(|(_, n)| n == name).count() {
+                1 => name.clone(),
+                _ => format!("{name} ({id})"),
+            },
+        )
+        .collect();
+    let mut options = vec![(HERE.to_owned(), "Everyone", by.is_empty())];
+    for ((id, _), words) in agents.iter().zip(&words) {
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("by", id)
+            .finish();
+        options.push((format!("{HERE}?{query}"), words, id == by));
+    }
+    crate::web::pick("Who", &options)
 }
