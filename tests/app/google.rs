@@ -249,6 +249,7 @@ pub(super) fn install(t: &mut T, google: Google, log: bool, agent: highwest::cx:
         endpoints: s.endpoints.clone(),
         outbox: Arc::default(),
         pending_imports: Default::default(),
+        pending_texts: Default::default(),
         hooks: offline_hooks(),
         cx: agent,
         tests: Default::default(),

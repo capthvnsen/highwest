@@ -87,9 +87,30 @@ fn connect_form(kind: &str, typed: &Typed) -> Markup {
             (key_inputs(kind, typed))
             div.field {
                 label for="number" { "Phone number" }
-                input.input.mono id="number" name="number" type="tel" required autocomplete="off" maxlength="40" value=(typed.get("number")) aria-invalid=[typed.bad("number")];
+                input.input.mono id="number" name="number" type="tel" required autocomplete="off" maxlength="40" value=(typed.get("number")) aria-invalid=[typed.bad("number")] aria-describedby="number_help";
+                div.t-meta id="number_help" { "Type it, or find the numbers already in the account and pick one." }
             }
-            div.form-actions { button.btn.btn-primary type="submit" { "Connect texts" } }
+            div.form-actions {
+                button.btn.btn-primary type="submit" { "Connect texts" }
+                button.btn type="submit" formaction="/settings/texts/numbers" formnovalidate { "Find numbers" }
+            }
+        }
+    }
+}
+
+/// How to keep a number the business already uses, in the one place those providers are named.
+fn keep_number_card() -> Markup {
+    html! {
+        section.card.section id="keep-number" {
+            div.section-head { h2.t-section { "Keep your current number" } }
+            p { "If it is already in your own Twilio or Telnyx account, connect that account and pick it; no move is needed." }
+            p { "If it is in GoHighLevel or LeadConnector Phone, ask the current provider for the account number and any port-out PIN, the exact account name and service address, a recent bill or Customer Service Record, and its port-out instructions. For a move from LeadConnector Phone to Twilio, GoHighLevel says its support coordinates the move. Otherwise open a port request with Twilio or Telnyx and sign its Letter of Authorization." }
+            p { "Keep the old service active until the move completes; texting and calling stay with the old provider until then. Twilio says standard US ports usually take 5–15 days once the needed information is in, longer after a rejection. Telnyx estimates 7 business days for a simple US port, and 15 business days or more for a non-simple one." }
+            div {
+                a href="https://www.twilio.com/docs/numbers-and-senders/port-host" target="_blank" rel="noopener noreferrer" { "Twilio porting guide" }
+                " · "
+                a href="https://support.telnyx.com/en/articles/1130630-porting-policy-procedure" target="_blank" rel="noopener noreferrer" { "Telnyx porting guide" }
+            }
         }
     }
 }
@@ -206,7 +227,7 @@ async fn render(
     let body = match &conn {
         Some(conn) => connected_markup(conn, &s.origin, &typed),
         None if s.seal.is_none() => html! { div.state { h2.t-section { (NOT_HERE) } } },
-        None => connect_form(kind, &typed),
+        None => html! { (connect_form(kind, &typed)) (keep_number_card()) },
     };
     let body = html! {
         @if saved.is_some() && conn.is_some() { p.notice role="status" { "Saved." } }
@@ -243,6 +264,20 @@ fn secret_of(
     Ok(json!({ field: v }))
 }
 
+/// The sending number from the picker, or typed instead.
+fn number_of(f: &HashMap<String, String>) -> Result<String, (&'static str, &'static str)> {
+    let picked = f.get("number").map_or(String::new(), |v| clean(v));
+    let typed = f.get("typed_number").map_or(String::new(), |v| clean(v));
+    let raw = if typed.is_empty() { picked } else { typed };
+    match typed_phone(&raw) {
+        Ok(Some(n)) if texts::textable(&n) => Ok(n),
+        _ => Err((
+            "number",
+            "Use your US or Canadian texting number, like +1 415 555 0123.",
+        )),
+    }
+}
+
 /// Twilio account ids are AC and 32 hex characters; Telnyx public keys are 32 bytes, base64.
 fn settings_of(
     kind: &str,
@@ -253,18 +288,6 @@ fn settings_of(
     let mut settings = old
         .cloned()
         .unwrap_or_else(|| json!({ "hookManual": false }));
-    if old.is_none() {
-        let number = match typed_phone(&get("number")) {
-            Ok(Some(n)) if texts::textable(&n) => n,
-            _ => {
-                return Err((
-                    "number",
-                    "Use your US or Canadian texting number, like +1 415 555 0123.",
-                ));
-            }
-        };
-        settings["number"] = number.into();
-    }
     if kind == "twilio" {
         let account = get("account");
         let ok = account.len() == 34
@@ -332,6 +355,150 @@ async fn set_up(s: &Arc<AppState>, id: i64, kind: &str, settings: Value, secret:
             .await;
 }
 
+/// Ten minutes is long enough to choose; a restart or a later post simply asks again.
+const PENDING_KEEP_MS: i64 = 10 * 60_000;
+
+fn pending_aad(token: &str) -> String {
+    format!("text-connect:{token}")
+}
+
+fn number_picker(kind: &str, token: &str, numbers: &[String], typed: &Typed) -> Markup {
+    html! {
+        (problem_notice(typed))
+        section.card.section {
+            div.section-head {
+                h2.t-section { "Choose your number" }
+                span.t-meta { (provider_name(kind)) }
+            }
+            form.stack-sm method="post" action="/settings/texts" {
+                input type="hidden" name="pending" value=(token);
+                input type="hidden" name="provider" value=(kind);
+                @if numbers.is_empty() {
+                    p { "No texting numbers came back from this account. Type the number instead." }
+                } @else {
+                    div.field {
+                        label for="number" { "Phone number" }
+                        select.input.mono id="number" name="number" {
+                            option value="" { "Choose a number" }
+                            @for n in numbers {
+                                option value=(n) { (shown_phone(n)) }
+                            }
+                        }
+                    }
+                }
+                div.field {
+                    label for="typed_number" { @if numbers.is_empty() { "Phone number" } @else { "Or type it" } }
+                    input.input.mono id="typed_number" name="typed_number" type="tel" autocomplete="off" maxlength="40";
+                }
+                div.form-actions {
+                    button.btn.btn-primary type="submit" { "Connect texts" }
+                    a.btn href="/settings/texts" { "Cancel" }
+                }
+            }
+        }
+    }
+}
+
+/// Lists the account's numbers after its keys are entered. The keys are sealed in memory under
+/// the one-time token in the answer; they are never written into the page or the database.
+pub async fn numbers(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Form(f): Form<HashMap<String, String>>,
+) -> Response {
+    if me.role != Role::Admin {
+        return admin_only();
+    }
+    let kind = picked(f.get("provider").map(String::as_str));
+    let refuse = |problem, status| {
+        let s = s.clone();
+        let (me, h, f) = (&me, &h, &f);
+        async move {
+            let typed = Typed {
+                problem: Some(problem),
+                fields: Some(f),
+            };
+            render(&s, me, h, kind, typed, status, None).await
+        }
+    };
+    let Some(seal) = s.seal.clone() else {
+        return refuse(("", NOT_HERE), StatusCode::CONFLICT).await;
+    };
+    match load(&s).await {
+        Ok(Some(_)) => return Redirect::to("/settings/texts").into_response(),
+        Ok(None) => {}
+        Err(_) => return oops(),
+    }
+    let settings = match settings_of(kind, &f, None) {
+        Ok(v) => v,
+        Err(p) => return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await,
+    };
+    let secret = match secret_of(kind, &f) {
+        Ok(v) => v,
+        Err(p) => return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await,
+    };
+    let Some(p) = texts::provider(kind, &settings, &secret, &s.endpoints) else {
+        return refuse(("", "Pick a provider."), StatusCode::UNPROCESSABLE_ENTITY).await;
+    };
+    let listed = match tokio::task::spawn_blocking(move || p.numbers()).await {
+        Ok(Ok(numbers)) => numbers,
+        Ok(Err(e)) => {
+            return refuse(check_problem(e), StatusCode::UNPROCESSABLE_ENTITY).await;
+        }
+        Err(_) => {
+            return refuse(
+                ("", "Your provider couldn't be reached. Try again."),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            )
+            .await;
+        }
+    };
+    let token = crate::inbox::random_key();
+    let pending = texts::PendingTextConnection {
+        provider: kind.to_owned(),
+        settings,
+        secret_sealed: seal.seal_as(&pending_aad(&token), secret.to_string().as_bytes()),
+        numbers: listed.clone(),
+        actor: format!("person:{}", me.email),
+        at: now_ms(),
+    };
+    {
+        let Ok(mut map) = s.pending_texts.lock() else {
+            return oops();
+        };
+        let now = now_ms();
+        map.retain(|_, p| now.saturating_sub(p.at) <= PENDING_KEEP_MS);
+        map.insert(token.clone(), pending);
+    }
+    (
+        StatusCode::OK,
+        page(
+            &me,
+            &h,
+            number_picker(kind, &token, &listed, &Typed::default()),
+        ),
+    )
+        .into_response()
+}
+
+/// The provider and numbers of a choice still held for this person, without taking it.
+fn held_choice(s: &AppState, token: &str, actor: &str) -> Option<(&'static str, Vec<String>)> {
+    let map = s.pending_texts.lock().ok()?;
+    let p = map
+        .get(token)
+        .filter(|p| p.actor == actor && now_ms().saturating_sub(p.at) <= PENDING_KEEP_MS)?;
+    Some((picked(Some(p.provider.as_str())), p.numbers.clone()))
+}
+
+fn take_pending(s: &AppState, token: &str, actor: &str) -> Option<texts::PendingTextConnection> {
+    let mut map = s.pending_texts.lock().ok()?;
+    let now = now_ms();
+    map.retain(|_, p| now.saturating_sub(p.at) <= PENDING_KEEP_MS);
+    let pending = map.remove(token)?;
+    (pending.actor == actor).then_some(pending)
+}
+
 pub async fn connect(
     State(s): S,
     Extension(me): Extension<Person>,
@@ -356,18 +523,61 @@ pub async fn connect(
     let Some(seal) = s.seal.clone() else {
         return refuse(("", NOT_HERE), StatusCode::CONFLICT).await;
     };
-    let settings = match settings_of(kind, &f, None) {
-        Ok(v) => v,
-        Err(p) => return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await,
+    let actor = format!("person:{}", me.email);
+    let token = f.get("pending").map_or(String::new(), |v| clean(v));
+    // Before the held keys are taken, so a missed pick shows the same choice again.
+    let number = match number_of(&f) {
+        Ok(n) => n,
+        Err(p) => {
+            if let Some((kind, numbers)) = held_choice(&s, &token, &actor) {
+                let typed = Typed {
+                    problem: Some(p),
+                    fields: None,
+                };
+                let picker = number_picker(kind, &token, &numbers, &typed);
+                return (StatusCode::UNPROCESSABLE_ENTITY, page(&me, &h, picker)).into_response();
+            }
+            return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await;
+        }
     };
-    let secret = match secret_of(kind, &f) {
-        Ok(v) => v,
-        Err(p) => return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await,
+    let (kind, mut settings, secret) = if token.is_empty() {
+        let settings = match settings_of(kind, &f, None) {
+            Ok(v) => v,
+            Err(p) => return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await,
+        };
+        let secret = match secret_of(kind, &f) {
+            Ok(v) => v,
+            Err(p) => return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await,
+        };
+        (kind, settings, secret)
+    } else {
+        let Some(pending) = take_pending(&s, &token, &actor) else {
+            return refuse(
+                ("", "Find the numbers again; this choice is no longer held."),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            )
+            .await;
+        };
+        let kind = match pending.provider.as_str() {
+            "telnyx" => "telnyx",
+            _ => "twilio",
+        };
+        let secret = seal
+            .unseal_as(&pending_aad(&token), &pending.secret_sealed)
+            .and_then(|plain| serde_json::from_slice::<Value>(&plain).ok());
+        let Some(secret) = secret else {
+            return refuse(
+                ("", "Find the numbers again; this choice is no longer held."),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            )
+            .await;
+        };
+        (kind, pending.settings, secret)
     };
+    settings["number"] = number.into();
     if let Err(p) = check(&s, kind, &settings, &secret).await {
         return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await;
     }
-    let actor = format!("person:{}", me.email);
     let (st, se) = (settings.clone(), secret.clone());
     let saved =
         s.db.call(move |c| {

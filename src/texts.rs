@@ -11,6 +11,21 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// Keys sealed in memory only while an admin picks one of the numbers the provider returned.
+pub struct PendingTextConnection {
+    pub provider: String,
+    pub settings: Value,
+    pub secret_sealed: Vec<u8>,
+    /// What the picker offered, to show it again after a missed pick.
+    pub numbers: Vec<String>,
+    pub actor: String,
+    pub at: i64,
+}
+
+pub type PendingTextConnections = Mutex<HashMap<String, PendingTextConnection>>;
 
 pub struct OutText<'a> {
     pub from: &'a str,
@@ -23,6 +38,8 @@ pub struct OutText<'a> {
 pub trait TextProvider: Send + Sync {
     /// The key works and the business's number is in this account.
     fn check(&self) -> Result<(), ProviderError>;
+    /// The account's numbers HighWest may send texts from.
+    fn numbers(&self) -> Result<Vec<String>, ProviderError>;
     /// Points the number's incoming texts at HighWest's hook address where the key allows it.
     fn set_up(&self, hook_url: &str) -> Result<SetUp, ProviderError>;
     /// Sends one text; the provider's id for it.
@@ -248,25 +265,41 @@ impl Twilio {
         )
     }
 
-    /// One page of messages, and the next page's address, which is only ever Twilio's own path
-    /// for this account. A page or next address it cannot read is an error, never the end.
-    fn page(&self, rest: &str) -> Result<(Vec<Value>, Option<String>), ProviderError> {
+    /// One page of a Twilio list, and the next page's address, which is only ever Twilio's own
+    /// path for this account. A page or next address it cannot read is an error, never the end.
+    fn paged(
+        &self,
+        rest: &str,
+        list: &str,
+        rows: &str,
+    ) -> Result<(Vec<Value>, Option<String>), ProviderError> {
         let prefix = format!(
-            "/2010-04-01/Accounts/{}/Messages.json?",
-            crate::web::url_encode(&self.account)
+            "/2010-04-01/Accounts/{}/{}?",
+            crate::web::url_encode(&self.account),
+            list
         );
         let v = json_of(answer(self.get(rest).call(), false).map_err(|(e, _)| e)?);
-        let Some(messages) = v["messages"].as_array() else {
+        let Some(items) = v[rows].as_array() else {
             return Err(ProviderError::Temporary("unreadable"));
         };
         let next = match &v["next_page_uri"] {
             Value::Null => None,
             u => match u.as_str().and_then(|u| u.strip_prefix(&prefix)) {
-                Some(q) => Some(format!("/Messages.json?{q}")),
+                Some(q) => Some(format!("/{list}?{q}")),
                 None => return Err(ProviderError::Temporary("bad_next_page")),
             },
         };
-        Ok((messages.clone(), next))
+        Ok((items.clone(), next))
+    }
+
+    /// One page of the account's incoming phone numbers.
+    fn numbers_page(&self, rest: &str) -> Result<(Vec<Value>, Option<String>), ProviderError> {
+        self.paged(rest, "IncomingPhoneNumbers.json", "incoming_phone_numbers")
+    }
+
+    /// One page of messages.
+    fn page(&self, rest: &str) -> Result<(Vec<Value>, Option<String>), ProviderError> {
+        self.paged(rest, "Messages.json", "messages")
     }
 
     fn list(&self, q: &str) -> Result<Vec<Value>, ProviderError> {
@@ -308,6 +341,29 @@ fn date(ms: i64) -> String {
 impl TextProvider for Twilio {
     fn check(&self) -> Result<(), ProviderError> {
         self.number_id().map(|_| ())
+    }
+
+    fn numbers(&self) -> Result<Vec<String>, ProviderError> {
+        let mut out = Vec::new();
+        let mut rest = "/IncomingPhoneNumbers.json?PageSize=100".to_owned();
+        for _ in 0..10 {
+            let (page, next) = self.numbers_page(&rest)?;
+            out.extend(
+                page.iter()
+                    .filter(|n| n["capabilities"]["sms"].as_bool() == Some(true))
+                    .filter_map(|n| n["phone_number"].as_str())
+                    .filter(|n| textable(n))
+                    .map(str::to_owned),
+            );
+            let Some(next) = next else {
+                out.sort();
+                out.dedup();
+                return Ok(out);
+            };
+            rest = next;
+        }
+        // A list cut short is not a complete one.
+        Err(ProviderError::Temporary("too_many"))
     }
 
     fn set_up(&self, hook_url: &str) -> Result<SetUp, ProviderError> {
@@ -598,6 +654,40 @@ fn telnyx_code(code: &str) -> &'static str {
 impl TextProvider for Telnyx {
     fn check(&self) -> Result<(), ProviderError> {
         self.number_row().map(|_| ())
+    }
+
+    fn numbers(&self) -> Result<Vec<String>, ProviderError> {
+        let mut out = Vec::new();
+        for page in 1u32..=10 {
+            let q = format!("/v2/phone_numbers?page%5Bsize%5D=250&page%5Bnumber%5D={page}");
+            let v = json_of(answer(self.req("GET", &q).call(), false).map_err(|(e, _)| e)?);
+            // A page it cannot read is an error, never the end of the list.
+            let unreadable = ProviderError::Temporary("unreadable");
+            let (Some(list), Some(pages)) =
+                (v["data"].as_array(), v["meta"]["total_pages"].as_u64())
+            else {
+                return Err(unreadable);
+            };
+            out.extend(
+                list.iter()
+                    .filter(|n| {
+                        n["status"].as_str().is_none_or(|s| s == "active")
+                            && n["messaging_profile_id"]
+                                .as_str()
+                                .is_some_and(|p| !p.is_empty())
+                    })
+                    .filter_map(|n| n["phone_number"].as_str())
+                    .filter(|n| textable(n))
+                    .map(str::to_owned),
+            );
+            if u64::from(page) >= pages {
+                out.sort();
+                out.dedup();
+                return Ok(out);
+            }
+        }
+        // A list cut short is not a complete one.
+        Err(ProviderError::Temporary("too_many"))
     }
 
     fn set_up(&self, hook_url: &str) -> Result<SetUp, ProviderError> {
