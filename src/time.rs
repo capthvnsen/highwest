@@ -91,18 +91,25 @@ pub fn today_bounds_ms(now: i64, zone: &str) -> Result<(i64, i64), TimeError> {
 pub fn next_time_of_day_ms(now: i64, zone: &str, h: i8, m: i8) -> Option<i64> {
     let mut date = date_at_ms(now, zone).ok()?;
     for _ in 0..3 {
-        let at = date
-            .at(h, m, 0, 0)
-            .in_tz(zone)
-            .ok()?
-            .timestamp()
-            .as_millisecond();
+        let at = time_on_ms(date, zone, h, m)?;
         if at > now {
             return Some(at);
         }
         date = date.tomorrow().ok()?;
     }
     None
+}
+
+/// `h:m` on a civil date of the business clock. A time skipped by a spring-forward resolves to
+/// the instant just after the gap; one that happens twice in a fall-back, to its first.
+pub fn time_on_ms(date: Date, zone: &str, h: i8, m: i8) -> Option<i64> {
+    Some(
+        date.at(h, m, 0, 0)
+            .in_tz(zone)
+            .ok()?
+            .timestamp()
+            .as_millisecond(),
+    )
 }
 
 pub fn date_at_ms(at: i64, zone: &str) -> Result<Date, TimeError> {

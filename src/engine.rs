@@ -175,8 +175,45 @@ fn condition_ok(c: &Connection, cond: &Value, here: &HashSet<&str>) -> rusqlite:
         "owner" => op == "is" && cond["value"].is_string(),
         "deal_stage" => op == "is" && stage_exists(c, &cond["value"])?,
         "text_consent" => matches!(op, "yes" | "no"),
+        "reply" => {
+            matches!(op, "none" | "some")
+                && cond["value"]
+                    .as_i64()
+                    .is_some_and(|d| (1..=365).contains(&d))
+        }
         _ => false,
     })
+}
+
+pub const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+/// A daily trigger's contacts are picked by what the contact itself says, not by a run's deal or saved values.
+fn daily_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'static str>> {
+    if time_of_day(&t["at"]).is_none() {
+        return Ok(Some("Use a time like 09:00."));
+    }
+    let days = &t["days"];
+    let picked = days
+        .as_array()
+        .map(|d| d.iter().filter_map(Value::as_str).collect::<HashSet<_>>());
+    if !days.is_null()
+        && !picked.is_some_and(|p| {
+            (1..=7).contains(&p.len())
+                && p.iter().all(|d| DAYS.contains(d))
+                && p.len() == days.as_array().map_or(0, Vec::len)
+        })
+    {
+        return Ok(Some("Pick the days."));
+    }
+    let conds = t["when"]["all"].as_array().or(t["when"]["any"].as_array());
+    let mut ok = conds.is_some_and(|c| (1..=10).contains(&c.len()))
+        && (t["when"]["all"].is_null() || t["when"]["any"].is_null());
+    for cond in conds.into_iter().flatten() {
+        ok = ok
+            && !matches!(cond["field"].as_str(), Some("deal_stage" | "value"))
+            && condition_ok(c, cond, &HashSet::new())?;
+    }
+    Ok((!ok).then_some("Say who it starts for."))
 }
 
 /// What is wrong with one trigger, if anything.
@@ -200,6 +237,7 @@ pub fn trigger_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'s
             _ => Some("Pick email, text or either."),
         },
         Some("webhook") => webhook_problem(t),
+        Some("daily") => daily_problem(c, t)?,
         Some("booking_made" | "booking_moved" | "booking_cancelled") => match &t["typeId"] {
             Value::Null => None,
             id => match id.as_i64() {
@@ -723,6 +761,7 @@ fn matches(t: &Value, workflow_id: i64, kind: &str, data: &Value) -> bool {
             kind == "form_submitted" && (t["formId"].is_null() || data["formId"] == t["formId"])
         }
         "started_by_hand" => kind == "started_by_hand" && data["workflowId"] == workflow_id,
+        "daily" => kind == "daily" && data["workflowId"] == workflow_id,
         "webhook" => kind == "webhook" && data["workflowId"] == workflow_id,
         "contact_replied" => {
             kind == "contact_replied"
@@ -1148,7 +1187,34 @@ fn deal_of(c: &Connection, run: &Run) -> rusqlite::Result<Option<db::Deal>> {
     id.map_or(Ok(None), |id| db::deal(c, id))
 }
 
-fn holds(c: &Connection, run: &Run, contact: &db::Contact, cond: &Value) -> rusqlite::Result<bool> {
+/// Whether the conditions of an "If" step or a daily trigger hold for a contact. Without a run,
+/// the deal's stage and saved values are not there to ask about.
+fn when_holds(
+    c: &Connection,
+    run: Option<&Run>,
+    contact: &db::Contact,
+    when: &Value,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let (conds, all) = match when["all"].as_array() {
+        Some(conds) => (conds.as_slice(), true),
+        None => (when["any"].as_array().map_or(&[][..], Vec::as_slice), false),
+    };
+    let mut yes = all;
+    for cond in conds {
+        let held = holds(c, run, contact, cond, now)?;
+        yes = if all { yes && held } else { yes || held };
+    }
+    Ok(yes)
+}
+
+fn holds(
+    c: &Connection,
+    run: Option<&Run>,
+    contact: &db::Contact,
+    cond: &Value,
+    now: i64,
+) -> rusqlite::Result<bool> {
     let op = cond["op"].as_str().unwrap_or("");
     Ok(match cond["field"].as_str().unwrap_or("") {
         "tag" => {
@@ -1166,9 +1232,26 @@ fn holds(c: &Connection, run: &Run, contact: &db::Contact, cond: &Value) -> rusq
             let owner = contact.owner_email.as_deref().unwrap_or("");
             owner.eq_ignore_ascii_case(cond["value"].as_str().unwrap_or(""))
         }
-        "deal_stage" => deal_of(c, run)?.is_some_and(|d| cond["value"] == d.stage_id),
+        "deal_stage" => match run {
+            Some(run) => deal_of(c, run)?.is_some_and(|d| cond["value"] == d.stage_id),
+            None => false,
+        },
         "text_consent" => (contact.text_consent == "yes") == (op == "yes"),
-        "value" => webstep::holds(c, run.id, cond)?,
+        "value" => match run {
+            Some(run) => webstep::holds(c, run.id, cond)?,
+            None => false,
+        },
+        // An automatic reply is not one: the same test that keeps it from ending a run.
+        "reply" => {
+            let since = now - cond["value"].as_i64().unwrap_or(0) * DAY;
+            let wrote: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE contact_id = ?1 AND direction = 'in'
+                 AND state = 'received' AND sender_checked = 1 AND auto_reply IS NULL AND created_at > ?2)",
+                params![contact.id, since],
+                |r| r.get(0),
+            )?;
+            wrote == (op == "some")
+        }
         _ => false,
     })
 }
@@ -1301,18 +1384,7 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
             Ok(())
         }
         "if" => {
-            let (conds, all) = match n["when"]["all"].as_array() {
-                Some(conds) => (conds.as_slice(), true),
-                None => (
-                    n["when"]["any"].as_array().map_or(&[][..], Vec::as_slice),
-                    false,
-                ),
-            };
-            let mut yes = all;
-            for cond in conds {
-                let held = holds(c, run, &contact, cond)?;
-                yes = if all { yes && held } else { yes || held };
-            }
+            let yes = when_holds(c, Some(run), &contact, &n["when"], now)?;
             let branch = if yes { "yes" } else { "no" };
             record(c, run, n, "done", branch, now)?;
             advance(c, run, &n[branch], now)
@@ -1736,6 +1808,86 @@ pub fn stops_on_reply(settings: &str) -> bool {
     serde_json::from_str::<Value>(settings).map_or(true, |s| s["stopOnReply"] != false)
 }
 
+/// The daily triggers of live workflows: (workflow, when its version went live, index, trigger).
+fn live_dailies(c: &Connection) -> rusqlite::Result<Vec<(i64, i64, usize, Value)>> {
+    let mut st = c.prepare_cached(
+        "SELECT w.id, v.published_at, v.definition FROM workflows w
+         JOIN workflow_versions v ON v.id = w.live_version_id
+         WHERE w.state = 'on' AND v.definition LIKE '%\"daily\"%' ORDER BY w.id",
+    )?;
+    let rows = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<(i64, i64, String)>>>()?;
+    let mut out = Vec::new();
+    for (id, live_at, definition) in rows {
+        let def: Value = serde_json::from_str(&definition).unwrap_or(Value::Null);
+        for (i, t) in def["triggers"].as_array().into_iter().flatten().enumerate() {
+            if t["type"] == "daily" {
+                out.push((id, live_at, i, t.clone()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Starts, for each daily trigger whose time today has come, one run per contact it picks. The
+/// (workflow, trigger, local date) row is written in the same transaction as the runs, so a
+/// restart or another pass finds it and starts nothing twice. A start missed while HighWest was
+/// off is made up the same day; a workflow that went live after today's time waits for tomorrow.
+fn fire_daily(c: &Connection, now: i64) -> rusqlite::Result<()> {
+    let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| time::UNCHOSEN_ZONE.into());
+    let Ok(date) = time::date_at_ms(now, &zone) else {
+        return Ok(());
+    };
+    let day = time::date_string(date);
+    let weekday = DAYS[date.weekday().to_monday_zero_offset() as usize];
+    for (workflow_id, live_at, index, t) in live_dailies(c)? {
+        let Some((h, m)) = time_of_day(&t["at"]) else {
+            continue;
+        };
+        let Some(at) = time::time_on_ms(date, &zone, h, m) else {
+            continue;
+        };
+        let on_day = t["days"]
+            .as_array()
+            .is_none_or(|days| days.iter().any(|d| d == weekday));
+        if now < at || live_at > at || !on_day {
+            continue;
+        }
+        let fresh = c.execute(
+            "INSERT OR IGNORE INTO daily_fires (workflow_id, trigger, day, fired_at) VALUES (?1, ?2, ?3, ?4)",
+            params![workflow_id, index as i64, day, now],
+        )?;
+        if fresh == 0 {
+            continue;
+        }
+        let ids: Vec<i64> = {
+            let mut st =
+                c.prepare_cached("SELECT id FROM contacts WHERE archived_at IS NULL ORDER BY id")?;
+            st.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let data = json!({ "workflowId": workflow_id, "day": day }).to_string();
+        for id in ids {
+            let Some(contact) = db::contact(c, id)? else {
+                continue;
+            };
+            if when_holds(c, None, &contact, &t["when"], now)? {
+                db::event(
+                    c,
+                    "daily",
+                    id,
+                    None,
+                    data.clone(),
+                    &Origin::of("schedule"),
+                    now,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn paused(c: &Connection) -> rusqlite::Result<bool> {
     Ok(db::setting(c, PAUSED)?.is_some())
 }
@@ -1758,6 +1910,7 @@ fn tick_within(
         return Ok(0);
     }
     drop_late_messages(&tx, now)?;
+    fire_daily(&tx, now)?;
     let due: Vec<i64> = {
         let mut st = tx.prepare_cached(
             "SELECT id FROM runs WHERE due_at IS NOT NULL AND due_at <= ?1 ORDER BY due_at, id LIMIT ?2",
@@ -1818,15 +1971,25 @@ pub fn next_wake(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
         }
         mail = mail.into_iter().chain(due).min();
     }
+    let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| time::UNCHOSEN_ZONE.into());
+    let daily = live_dailies(c)?
+        .iter()
+        .filter_map(|(_, _, _, t)| {
+            let (h, m) = time_of_day(&t["at"])?;
+            time::next_time_of_day_ms(now, &zone, h, m)
+        })
+        .min();
     let hooks = crate::webhooks::next_due(c)?;
     let calls = webstep::next_due(c, now)?;
     // Cx Agent answers these at once; one still here is waiting for it.
     let asks: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM step_asks)", [], |r| r.get(0))?;
-    Ok([at, mail, hooks, calls, asks.then_some(now + MINUTE)]
-        .into_iter()
-        .flatten()
-        .min()
-        .map(|at| at.max(now)))
+    Ok(
+        [at, mail, hooks, calls, daily, asks.then_some(now + MINUTE)]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|at| at.max(now)),
+    )
 }
 
 /// On start: the platform leaves `/data/.restored-at` after restoring the disk (6.6).

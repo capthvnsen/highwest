@@ -196,12 +196,15 @@
               "items": {
                 "type": "object",
                 "properties": {
-                  "type": { "enum": ["contact_added", "started_by_hand", "tag_added", "deal_moved", "form_submitted", "contact_replied", "booking_made", "booking_moved", "booking_cancelled", "webhook"], "description": "Messages after a booking a visitor made, moved or cancelled wait for a person. Moving or cancelling a booking stops the runs that booking started." },
+                  "type": { "enum": ["contact_added", "started_by_hand", "tag_added", "deal_moved", "form_submitted", "contact_replied", "booking_made", "booking_moved", "booking_cancelled", "webhook", "daily"], "description": "daily starts one run a day for each contact its when picks, at its time on the business clock (definition version 1 or 2). Messages after a booking a visitor made, moved or cancelled wait for a person. Moving or cancelling a booking stops the runs that booking started." },
                   "tag": { "type": "string", "description": "For tag_added." },
                   "stageId": { "type": "integer", "description": "For deal_moved." },
                   "formId": { "type": "integer", "description": "For form_submitted. Left out for any form." },
                   "channel": { "enum": ["email", "text", "any"], "description": "For contact_replied." },
                   "typeId": { "type": "integer", "description": "For booking_made, booking_moved and booking_cancelled: a booking type. Left out for any." },
+                  "at": { "type": "string", "pattern": "^[0-2][0-9]:[0-5][0-9]$", "description": "For daily: the time of day, like 09:00, in the business's time zone." },
+                  "days": { "type": "array", "minItems": 1, "maxItems": 7, "items": { "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] }, "description": "For daily: which days. Left out for every day." },
+                  "when": { "type": "object", "description": "For daily: which contacts, as all or any (not both) of 1 to 10 conditions like an if step's, using tag, email, phone, owner, text_consent or reply (not deal_stage or value). A daily trigger needs it.", "properties": { "all": { "type": "array" }, "any": { "type": "array" } } },
                   "email": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the email in the post, like /email. Name email, phone or both." },
                   "phone": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the phone number in the post." },
                   "name": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the person's name in the post." },
@@ -275,13 +278,13 @@
                   "happened": { "type": ["string", "null"], "description": "For a wait with event: the step when it happens. next is the step when time runs out." },
                   "when": {
                     "type": "object",
-                    "description": "For if: send all or any, not both. In each condition tag takes has or lacks and a tag; email and phone take set or unset; owner takes is and a staff email; deal_stage takes is and a stage id; text_consent takes yes or no; value (version 2) takes the name of a saved value and is, contains or set.",
+                    "description": "For if: send all or any, not both. In each condition tag takes has or lacks and a tag; email and phone take set or unset; owner takes is and a staff email; deal_stage takes is and a stage id; text_consent takes yes or no; reply takes none or some and a number of days from 1 to 365 as its value (none: no reply from the contact in that many days; an automatic reply is not a reply); value (version 2) takes the name of a saved value and is, contains or set.",
                     "properties": {
                       "all": { "type": "array", "minItems": 1, "maxItems": 10, "items": {
                         "type": "object",
                         "properties": {
-                          "field": { "enum": ["tag", "email", "phone", "owner", "deal_stage", "text_consent", "value"] },
-                          "op": { "enum": ["has", "lacks", "set", "unset", "is", "yes", "no", "contains"] },
+                          "field": { "enum": ["tag", "email", "phone", "owner", "deal_stage", "text_consent", "reply", "value"] },
+                          "op": { "enum": ["has", "lacks", "set", "unset", "is", "yes", "no", "contains", "none", "some"] },
                           "name": { "type": "string" },
                           "value": { "type": ["string", "integer"] }
                         },
@@ -290,8 +293,8 @@
                       "any": { "type": "array", "minItems": 1, "maxItems": 10, "items": {
                         "type": "object",
                         "properties": {
-                          "field": { "enum": ["tag", "email", "phone", "owner", "deal_stage", "text_consent", "value"] },
-                          "op": { "enum": ["has", "lacks", "set", "unset", "is", "yes", "no", "contains"] },
+                          "field": { "enum": ["tag", "email", "phone", "owner", "deal_stage", "text_consent", "reply", "value"] },
+                          "op": { "enum": ["has", "lacks", "set", "unset", "is", "yes", "no", "contains", "none", "some"] },
                           "name": { "type": "string" },
                           "value": { "type": ["string", "integer"] }
                         },

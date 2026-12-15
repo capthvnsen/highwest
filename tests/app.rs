@@ -13121,6 +13121,8 @@ mod calendar;
 
 #[path = "app/canvas.rs"]
 mod canvas;
+#[path = "app/daily.rs"]
+mod daily;
 #[path = "app/joins.rs"]
 mod joins;
 #[path = "app/past_run.rs"]
