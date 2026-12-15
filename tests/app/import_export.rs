@@ -896,6 +896,8 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         assert_eq!(row.pop().as_deref(), Some("Null"));
         assert_eq!(row.pop().as_deref(), Some("Null"));
     }
+    // 0051 adds an empty table of daily starts.
+    assert!(after.remove("daily_fires").unwrap().is_empty());
     assert_eq!(before, after, "migration changed a row");
     let version: i64 = c
         .query_row("PRAGMA user_version", [], |r| r.get(0))

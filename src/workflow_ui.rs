@@ -167,6 +167,10 @@ fn plural(value: i64, unit: &str) -> String {
     }
 }
 
+fn shown_days(v: &Value) -> i64 {
+    v.as_i64().unwrap_or(0)
+}
+
 fn condition_words(cond: &Value, stages: &[Stage]) -> String {
     let value = &cond["value"];
     match (
@@ -186,6 +190,8 @@ fn condition_words(cond: &Value, stages: &[Stage]) -> String {
         ),
         ("text_consent", "yes") => "text consent is yes".into(),
         ("text_consent", "no") => "text consent is no".into(),
+        ("reply", "none") => format!("no reply in {} days", shown_days(value)),
+        ("reply", "some") => format!("replied in {} days", shown_days(value)),
         ("value", "set") => format!("{} is set", txt(cond, "name")),
         ("value", op @ ("is" | "contains")) => {
             format!(
@@ -486,6 +492,7 @@ fn start_text(run: &Value, staff: &[StaffRow]) -> String {
         "tag_added" => format!("Started when {person} added a tag"),
         "contact_added" => format!("Started when {person} added a contact"),
         "form_submitted" => format!("Started when {person} sent a form"),
+        "daily" => "Started by the daily schedule".into(),
         "booking_made" => format!("Started when {person} made a booking"),
         "booking_moved" => format!("Started when {person} rescheduled a booking"),
         "booking_cancelled" => format!("Started when {person} cancelled a booking"),
@@ -639,6 +646,7 @@ struct Parts {
     hook: flowhook::Panel,
     hook_key: Option<String>,
     origin: String,
+    zone: String,
 }
 
 impl Parts {
@@ -679,6 +687,7 @@ fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Part
         hook,
         hook_key,
         origin: String::new(),
+        zone: db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into()),
         stages: db::stage_list(c)?,
         staff: db::names_list(c)?,
         forms: crate::inbox::forms(c)?
@@ -971,6 +980,20 @@ fn trigger_label(t: &Value) -> &'static str {
         .map_or("Unknown trigger", |(_, label)| label)
 }
 
+fn daily_line(t: &Value) -> String {
+    let at = txt(t, "at");
+    match t["days"].as_array() {
+        None => format!("At {at}"),
+        Some(days) => format!(
+            "At {at} on {}",
+            days.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 fn trigger_line(t: &Value, parts: &Parts) -> String {
     let (stages, forms) = (&parts.stages, &parts.forms);
     match t["type"].as_str().unwrap_or("") {
@@ -998,6 +1021,7 @@ fn trigger_line(t: &Value, parts: &Parts) -> String {
         }
         .into(),
         "webhook" => webhook_line(t),
+        "daily" => daily_line(t),
         "booking_made" | "booking_moved" | "booking_cancelled" => {
             match edit::shown_id(&t["typeId"]) {
                 id if id.is_empty() => "Any booking type".into(),
@@ -1453,6 +1477,7 @@ fn condition_row(
     cond: Option<&Value>,
     parts: &Parts,
     values: &[&str],
+    deal: bool,
     can_write: bool,
 ) -> Markup {
     let shown = edit::shown_condition(cond);
@@ -1461,13 +1486,21 @@ fn condition_row(
     let fields: Vec<(&str, &str)> = edit::CONDITION_FIELDS
         .into_iter()
         .filter(|(field, _)| *field != "value" || saved)
+        .filter(|(field, _)| *field != "deal_stage" || deal)
         .collect();
     let names: Vec<(String, String)> = values
         .iter()
         .map(|v| ((*v).to_owned(), (*v).to_owned()))
         .collect();
+    let ops = json!(
+        edit::CONDITION_FIELDS
+            .iter()
+            .map(|(field, _)| (*field, edit::operations(field)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    )
+    .to_string();
     html! {
-        div.condition-row data-condition-field=(shown.field) {
+        div.condition-row data-condition-field=(shown.field) data-ops=(ops) {
             // Redrawn when saved values are offered: the script knows only the other fields.
             select.select name=(name("field")) disabled[!can_write] aria-label="Condition field" data-condition-field-select="" data-reload=[saved.then_some("")] {
                 (options(&fields, &shown.field))
@@ -1480,7 +1513,7 @@ fn condition_row(
             select.select name=(name("op")) disabled[!can_write] aria-label="Condition" data-condition-op="" {
                 (options(edit::operations(&shown.field), &shown.op))
             }
-            span.condition-value data-condition-text hidden[!matches!(shown.field.as_str(), "tag" | "owner" | "value")] {
+            span.condition-value data-condition-text hidden[!matches!(shown.field.as_str(), "tag" | "owner" | "value" | "reply")] {
                 input.input type="text" name=(name("valueText")) value=(shown.text) maxlength="200" placeholder="Value" disabled[!can_write] aria-label="Condition value";
             }
             span.condition-value data-condition-stage hidden[shown.field != "deal_stage"] {
@@ -1595,7 +1628,7 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
             }
             div.condition-list {
                 @for c in 0..rows.len().max(1) {
-                    (condition_row(c, rows.get(c), parts, &values, can_write))
+                    (condition_row(c, rows.get(c), parts, &values, true, can_write))
                 }
             }
             @if can_write && rows.len() < 10 {
@@ -1764,6 +1797,40 @@ fn live_only_hook(view: &Value) -> bool {
 }
 
 /// The webhook's address, shown to admins alone: whoever has it can start the workflow.
+/// When a daily trigger starts, and for which contacts.
+fn daily_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
+    let (mode, rows) = edit::conditions(t);
+    let days = t["days"].as_array();
+    let on = |d: &str| days.is_none_or(|days| days.iter().any(|x| x == d));
+    html! {
+        label.field { span.field-label { "Time" }
+            input.input type="time" name="at" value=(edit::shown_text(&t["at"])) disabled[!can_write] required;
+        }
+        p.t-meta { (time::zone_words(&parts.zone)) ". Starts once a day for each contact below." }
+        fieldset.field {
+            legend.field-label { "On" }
+            input type="hidden" name="daysShown" value="1";
+            @for (d, label) in engine::DAYS.into_iter().zip(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]) {
+                label.choice { input.check type="checkbox" name=(format!("day.{d}")) value="true" checked[on(d)] disabled[!can_write]; span { (label) } }
+            }
+        }
+        span.field-label { "Contacts" }
+        @if rows.len() >= 2 {
+            select.select.when-mode name="whenMode" disabled[!can_write] aria-label="When" {
+                (options(&[("all", "all of these are true"), ("any", "any of these is true")], mode))
+            }
+        }
+        div.condition-list {
+            @for c in 0..rows.len().max(1) {
+                (condition_row(c, rows.get(c), parts, &[], false, can_write))
+            }
+        }
+        @if can_write && rows.len() < 10 {
+            button.btn.condition-add type="submit" name="cond" value="add" { "Add condition" }
+        }
+    }
+}
+
 fn address_fields(id: i64, index: usize, parts: &Parts, at: At, is_admin: bool) -> Markup {
     html! {
         div.web-test {
@@ -2072,6 +2139,7 @@ fn side_panel(
                             }
                         }
                     }
+                    @if kind == "daily" { (daily_fields(t, parts, can_write)) }
                     @if hook {
                         (address_fields(id, *index, parts, at, is_admin))
                         (webhook_fields(t, parts, can_write))

@@ -321,15 +321,8 @@ if (who && hwStore.get("hw-who") !== who) {
 })();
 
 (() => {
-  const operations = {
-    tag: [["has", "has"], ["lacks", "does not have"]],
-    email: [["set", "is set"], ["unset", "is not set"]],
-    phone: [["set", "is set"], ["unset", "is not set"]],
-    owner: [["is", "is"]],
-    deal_stage: [["is", "is"]],
-    text_consent: [["yes", "is yes"], ["no", "is no"]],
-  };
   const apply = (row) => {
+    const operations = JSON.parse(row.dataset.ops);
     const field = row.querySelector("[data-condition-field-select]");
     const op = row.querySelector("[data-condition-op]");
     if (!field || !op || !operations[field.value]) return;
@@ -343,7 +336,7 @@ if (who && hwStore.get("hw-who") !== who) {
     op.value = operations[field.value].some(([value]) => value === old) ? old : operations[field.value][0][0];
     const text = row.querySelector("[data-condition-text]");
     const stage = row.querySelector("[data-condition-stage]");
-    if (text) text.hidden = !(field.value === "tag" || field.value === "owner");
+    if (text) text.hidden = !["tag", "owner", "reply"].includes(field.value);
     if (stage) stage.hidden = field.value !== "deal_stage";
   };
   document.addEventListener("change", (event) => {

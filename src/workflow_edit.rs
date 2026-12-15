@@ -31,7 +31,7 @@ const LINES: [&str; 7] = [
     "next", "yes", "no", "replied", "happened", "failed", "handoff",
 ];
 
-pub const TRIGGERS: [(&str, &str); 10] = [
+pub const TRIGGERS: [(&str, &str); 11] = [
     ("contact_added", "Contact added"),
     ("started_by_hand", "Started by hand"),
     ("tag_added", "Tag added"),
@@ -39,6 +39,7 @@ pub const TRIGGERS: [(&str, &str); 10] = [
     ("form_submitted", "Form submitted"),
     ("contact_replied", "Contact replied"),
     ("webhook", "Webhook received"),
+    ("daily", "Every day"),
     ("booking_made", "Booking made"),
     ("booking_moved", "Booking rescheduled"),
     ("booking_cancelled", "Booking cancelled"),
@@ -190,13 +191,14 @@ pub fn shown_wait(n: &Value) -> Wait {
     }
 }
 
-pub const CONDITION_FIELDS: [(&str, &str); 7] = [
+pub const CONDITION_FIELDS: [(&str, &str); 8] = [
     ("tag", "Tag"),
     ("email", "Email"),
     ("phone", "Phone"),
     ("owner", "Owner"),
     ("deal_stage", "Deal stage"),
     ("text_consent", "Text consent"),
+    ("reply", "Reply"),
     // Offered only where a step before saves one.
     ("value", "A saved value"),
 ];
@@ -207,6 +209,7 @@ pub fn operations(field: &str) -> &'static [(&'static str, &'static str)] {
         "email" | "phone" => &[("set", "is set"), ("unset", "is not set")],
         "owner" | "deal_stage" => &[("is", "is")],
         "text_consent" => &[("yes", "is yes"), ("no", "is no")],
+        "reply" => &[("none", "no reply in days:"), ("some", "replied in days:")],
         "value" => &[("is", "is"), ("contains", "contains"), ("set", "is set")],
         _ => &[],
     }
@@ -229,7 +232,10 @@ pub fn shown_condition(cond: Option<&Value>) -> Condition {
     let value = cond.map_or(String::new(), |c| shown_id(&c["value"]));
     let when = |yes: bool| if yes { value.clone() } else { String::new() };
     Condition {
-        text: when(matches!(field.as_str(), "tag" | "owner" | "value")),
+        text: when(matches!(
+            field.as_str(),
+            "tag" | "owner" | "value" | "reply"
+        )),
         stage: when(field == "deal_stage"),
         name: line(get("name").unwrap_or("")),
         field,
@@ -413,6 +419,7 @@ fn condition(sent: &Condition) -> Result<Value, Refused> {
     let mut out = json!({ "field": sent.field, "op": op });
     match sent.field.as_str() {
         "tag" | "owner" => out["value"] = cut(&sent.text, 200)?.into(),
+        "reply" => out["value"] = number(&sent.text)?.into(),
         "value" => {
             out["name"] = cut(&sent.name, 30)?.into();
             if op != "set" {
@@ -771,6 +778,24 @@ pub fn apply_trigger(was: &Value, form: &Fields, picks: &Picks) -> Result<Value,
                 t["channel"] = sent.as_str().into();
             }
         }
+        "daily" => {
+            edit_line(&mut t, "at", form, 5)?;
+            if form.contains_key("daysShown") {
+                let days: Vec<&str> = crate::engine::DAYS
+                    .into_iter()
+                    .filter(|d| form.contains_key(&format!("day.{d}")))
+                    .collect();
+                if days.len() == 7 {
+                    remove(&mut t, "days");
+                } else {
+                    t["days"] = json!(days);
+                }
+            }
+            edit_conditions(&mut t, form)?;
+            if let Some(action) = form.get("cond") {
+                change_conditions(&mut t, action)?;
+            }
+        }
         "webhook" => {
             for field in ["email", "phone", "name"] {
                 if let Some(sent) = form.get(&format!("map.{field}"))
@@ -805,6 +830,10 @@ fn default_trigger(kind: &str) -> Value {
     }
     if kind == "contact_replied" {
         t["channel"] = "any".into();
+    }
+    if kind == "daily" {
+        t["at"] = "09:00".into();
+        t["when"] = json!({ "all": [{ "field": "tag", "op": "has", "value": "" }] });
     }
     t
 }
