@@ -1264,9 +1264,15 @@ async fn while_off_or_unpublished_a_post_only_updates_the_example() {
     }
     let panel = page(&t, "member", &format!("/workflows/{id}?trigger=0")).await;
     assert!(
-        panel.contains("/order") && panel.contains("while-off"),
+        panel.contains("/order") && !panel.contains("while-off"),
         "{panel}"
     );
+    let example = t
+        .sql_text(&format!(
+            "SELECT example FROM workflow_hooks WHERE workflow_id = {id}"
+        ))
+        .await;
+    assert!(example.contains("while-off"), "{example}");
     // Kept a week.
     let (_, other) = running(&t, noting()).await;
     arrive(&t, &other, json!({}), T0 + 7 * DAY).await;
@@ -1483,11 +1489,13 @@ async fn a_test_never_shows_what_a_real_post_held() {
             assert!(!page.contains("ROSA-PRIVATE"), "{role} {page}");
         }
     }
-    // Picking fields needs the post's values; a viewer, who cannot pick, sees only their names.
+    // The field picker shows everyone field names alone, never what a real post held.
     let panel = format!("/workflows/{id}?trigger=0");
-    let viewer = page(&t, "viewer", &panel).await;
-    assert!(!viewer.contains("ROSA-PRIVATE"), "{viewer}");
-    assert!(page(&t, "member", &panel).await.contains("ROSA-PRIVATE"));
+    for role in ["viewer", "member", "admin"] {
+        let page = page(&t, role, &panel).await;
+        assert!(page.contains("/order"), "{role} {page}");
+        assert!(!page.contains("ROSA-PRIVATE"), "{role} {page}");
+    }
 }
 
 // ---- The draft tools ----------------------------------------------------------------------------

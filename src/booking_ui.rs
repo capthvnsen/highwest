@@ -56,6 +56,22 @@ fn busy() -> Response {
     said(StatusCode::TOO_MANY_REQUESTS, calendar::BUSY)
 }
 
+fn customer_busy(c: &Connection, kind: &BookingType) -> rusqlite::Result<Response> {
+    let business = db::setting(c, "business_name")?.unwrap_or_default();
+    let business = if business.is_empty() {
+        "This business".into()
+    } else {
+        business
+    };
+    let body = html! {
+        h1 { "You already have bookings coming up" }
+        p { (business) " takes at most three bookings at a time online." }
+        p { "To change one, use the link in your booking email or the page you saved." }
+        p { a href=(format!("/b/{}", kind.key)) { "Back to booking" } }
+    };
+    screen(c, StatusCode::TOO_MANY_REQUESTS, kind, false, body)
+}
+
 /// The first value of each field, from a query or a posted form.
 type Fields = HashMap<String, String>;
 
@@ -570,6 +586,7 @@ fn send_booking(
         Err(why) => {
             let res = match why.field {
                 "time" | "date" => retake(c, &p, &zone, at, f, now)?,
+                "cap" if why.customer_limit => customer_busy(c, &kind)?,
                 "cap" => busy(),
                 "type" | "takers" => off(),
                 "google" => closed(),

@@ -527,9 +527,17 @@ async fn one_email_or_phone_holds_three_upcoming_bookings_and_hears_only_busy() 
     let by_phone = send(&t, &path, &form(at(d, 14, 0), "", "+1 415 555 0100")).await;
     for a in [&by_email, &by_phone] {
         assert_eq!(a.0, StatusCode::TOO_MANY_REQUESTS);
-        assert!(a.2.contains(BUSY), "{}", a.2);
+        for said in [
+            "You already have bookings coming up",
+            "Lane &amp; Co takes at most three bookings at a time online.",
+            "use the link in your booking email or the page you saved.",
+            "Back to booking",
+        ] {
+            assert!(a.2.contains(said), "{said}: {}", a.2);
+        }
+        assert!(!a.2.contains(BUSY), "{}", a.2);
     }
-    // The same page whichever cap it was, so it says nothing about who has booked.
+    // The same page whether the email or the phone matched, so it says which neither was.
     assert_eq!(by_email.2, by_phone.2);
     assert_eq!(t.sql_i64(BOOKINGS).await, 6);
     // One address reaching its own limit is nothing for staff to act on.
@@ -540,6 +548,43 @@ async fn one_email_or_phone_holds_three_upcoming_bookings_and_hears_only_busy() 
     let (_, _, confirm) = visit(&t, &format!("{manage}?do=cancel")).await;
     location(&send(&t, &manage, &filled(&confirm, &[])).await);
     location(&send(&t, &path, &form(at(d, 13, 0), "one@example.com", "")).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bookings_coming_up_page_reads_plainly_without_a_business_name() {
+    let t = setup().await;
+    let (id, key) = shop(&t, &[SAM], open_kind(&[SAM])).await;
+    let now = highwest::now_ms();
+    t.run(move |c| {
+        db::set_setting(c, "business_name", "").unwrap();
+        for h in [9, 10, 11] {
+            let r = visitor_booking(id, at(day(4), h, 0), "one@example.com", "+14155550100");
+            assert!(matches!(
+                calendar::book(
+                    c,
+                    &r,
+                    &calendar::visitor_actor(id),
+                    now,
+                    &Default::default()
+                ),
+                Ok(Ok(_))
+            ));
+        }
+    })
+    .await;
+    let a = send(
+        &t,
+        &format!("/b/{key}"),
+        &form(at(day(4), 13, 0), "one@example.com", ""),
+    )
+    .await;
+    assert_eq!(a.0, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        a.2.contains("This business takes at most three bookings at a time online."),
+        "{}",
+        a.2
+    );
+    assert!(!a.2.contains("Lane &amp; Co"), "{}", a.2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
