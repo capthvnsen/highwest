@@ -3110,3 +3110,242 @@ async fn screens_a1() {
         _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
     }
 }
+
+// ---- Agent activity ------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_activity_lists_a_keys_writes_and_drafts_with_their_state_and_filters_by_key() {
+    let (t, _fake) = mail_setup().await;
+    let w = world(&t).await;
+    let (key, id) = t.key("Zapier <b>", true, false).await;
+    let (other, other_id) = t.key("Sheets", true, false).await;
+    let hostile = "<script>alert(1)</script>";
+    let (status, out) = t
+        .v1(
+            &key,
+            "update_contact",
+            json!({ "contactId": w.ada, "patch": { "company": hostile } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let mut drafts = vec![];
+    for n in 1..=3 {
+        let (status, out) = t
+            .v1(
+                &key,
+                "draft_message",
+                json!({ "contactId": w.ada, "channel": "email", "subject": format!("S{n}"), "body": "Hi" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{out}");
+        drafts.push(out["draft"]["id"].as_i64().unwrap());
+    }
+    let (status, out) = t
+        .v1(
+            &other,
+            "update_deal",
+            json!({ "dealId": w.deal, "patch": { "title": "Tiered" } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let seen = t.seen(drafts[0]).await;
+    let (status, _) = t
+        .page_post(
+            &format!("/messages/{}/discard", drafts[0]),
+            "admin",
+            &format!("seen={seen}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    t.sql(&format!(
+        "UPDATE messages SET state = 'sent', approved_by = '{ADMIN}', sent_at = {} WHERE id = {}",
+        highwest::now_ms(),
+        drafts[1]
+    ))
+    .await;
+    let page = t.page_of_admin("/settings/agents").await;
+    for words in [
+        "Zapier &lt;b&gt; drafted an email",
+        "Waiting for a person on Today",
+        "Discarded by",
+        "Sent on",
+        ", approved by",
+        "key made by",
+        "edited deal",
+        "Undo",
+    ] {
+        assert!(page.contains(words), "{words}: {page}");
+    }
+    assert!(!page.contains(hostile) && page.contains("&lt;script&gt;alert(1)"));
+    // The newest line is first.
+    assert!(page.find("edited deal").unwrap() < page.find("edited contact").unwrap());
+    let mine = t.page_of_admin(&format!("/settings/agents?by={id}")).await;
+    assert!(mine.contains("drafted an email") && !mine.contains("edited deal"));
+    let theirs = t
+        .page_of_admin(&format!("/settings/agents?by={other_id}"))
+        .await;
+    assert!(theirs.contains("edited deal") && !theirs.contains("drafted an email"));
+    // Fifty to a page, the rest behind "Older".
+    t.sql(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
+         INSERT INTO activity (at, actor, action, object, detail) SELECT i, 'agent:{id}:', 'added note', 'contact:{}', '' FROM n",
+        w.ada
+    ))
+    .await;
+    let first = t.page_of_admin(&format!("/settings/agents?by={id}")).await;
+    assert_eq!(first.matches("class=\"row inbox-row\"").count(), 50);
+    let next = first
+        .split("class=\"pager\"><a class=\"btn\" href=\"")
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .unwrap()
+        .replace("&amp;", "&");
+    let second = t.page_of_admin(&next).await;
+    assert!(second.contains("added note") && !second.contains("class=\"pager\""));
+    // Only an admin, from this site, reads it.
+    for role in ["viewer", "member"] {
+        let (status, _, _) = t.get("/settings/agents", Some(&t.person(role))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_puts_back_an_agents_field_only_while_it_holds_the_agents_value() {
+    let t = setup().await;
+    let w = world(&t).await;
+    let (key, _) = t.key("Zapier", true, false).await;
+    let edit = |patch: Value| json!({ "contactId": w.ada, "patch": patch });
+    t.v1(
+        &key,
+        "update_contact",
+        edit(json!({ "company": "Cafe", "lastName": "Ng" })),
+    )
+    .await;
+    t.v1(
+        &key,
+        "update_deal",
+        json!({ "dealId": w.deal, "patch": { "title": "Tiered", "value": 150.5 } }),
+    )
+    .await;
+    let line = |action: &'static str, field: &'static str| {
+        format!(
+            "SELECT id FROM activity WHERE action = '{action}' AND detail LIKE '{field}:%' ORDER BY id DESC LIMIT 1"
+        )
+    };
+    let ada = w.ada;
+    let field = |col: &'static str| format!("SELECT {col} FROM contacts WHERE id = {ada}");
+    let undo = |id: i64| format!("id={id}");
+    // A field changed since stays as it is.
+    let company = t.sql_i64(&line("edited contact", "company")).await;
+    t.sql(&format!(
+        "UPDATE contacts SET company = 'Bistro' WHERE id = {ada}"
+    ))
+    .await;
+    let (status, to) = t
+        .page_post("/settings/agents/undo", "admin", &undo(company))
+        .await;
+    assert_eq!(
+        (status, to.as_str()),
+        (StatusCode::SEE_OTHER, "/settings/agents?said=changed")
+    );
+    assert_eq!(t.sql_text(&field("company")).await, "Bistro");
+    let page = t.page_of_admin("/settings/agents").await;
+    assert!(page.contains("Changed since"), "{page}");
+    // One that still holds the agent's value is put back, as the person who pressed it.
+    let last = t.sql_i64(&line("edited contact", "last name")).await;
+    let (_, to) = t
+        .page_post("/settings/agents/undo", "admin", &undo(last))
+        .await;
+    assert_eq!(to, "/settings/agents?said=undone");
+    assert_eq!(t.sql_text(&field("last_name")).await, "");
+    assert_eq!(
+        t.sql_text("SELECT actor || ' ' || detail FROM activity WHERE action = 'edited contact' ORDER BY id DESC LIMIT 1")
+            .await,
+        format!("{ADMIN} last name")
+    );
+    // Pressed again, it is changed since.
+    let (_, to) = t
+        .page_post("/settings/agents/undo", "admin", &undo(last))
+        .await;
+    assert_eq!(to, "/settings/agents?said=changed");
+    // A deal's title and value.
+    for what in ["title", "value"] {
+        let id = t.sql_i64(&line("edited deal", what)).await;
+        let (_, to) = t
+            .page_post("/settings/agents/undo", "admin", &undo(id))
+            .await;
+        assert_eq!(to, "/settings/agents?said=undone", "{what}");
+    }
+    assert_eq!(
+        t.sql_text(&format!(
+            "SELECT title || ' ' || value_cents || ' ' || currency FROM deals WHERE id = {}",
+            w.deal
+        ))
+        .await,
+        "Cake order 12000 USD"
+    );
+    // Not an edit, not an agent's, not there.
+    t.sql("INSERT INTO activity (at, actor, action, object, detail) VALUES (1, 'person:admin@example.com', 'edited contact', 'contact:1', 'company: A → B')")
+        .await;
+    let person = t.sql_i64("SELECT max(id) FROM activity").await;
+    let note = t
+        .sql_i64(
+            "SELECT id FROM activity WHERE actor LIKE 'agent:%' AND action = 'edited deal' LIMIT 1",
+        )
+        .await;
+    t.sql(&format!(
+        "UPDATE activity SET action = 'added note' WHERE id = {note}"
+    ))
+    .await;
+    for id in [person, note, 99_999] {
+        let (_, to) = t
+            .page_post("/settings/agents/undo", "admin", &undo(id))
+            .await;
+        assert_eq!(to, "/settings/agents?said=cannot", "{id}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_is_for_an_admin_from_this_site_and_leaves_an_unseen_address_unseen() {
+    let t = setup().await;
+    let w = world(&t).await;
+    let (key, _) = t.key("Zapier", true, false).await;
+    t.v1(
+        &key,
+        "update_contact",
+        json!({ "contactId": w.ada, "patch": { "email": "new@example.com", "company": "Cafe" } }),
+    )
+    .await;
+    let company = t
+        .sql_i64("SELECT id FROM activity WHERE detail LIKE 'company:%'")
+        .await;
+    let form = format!("id={company}");
+    for role in ["viewer", "member"] {
+        let (status, _) = t.page_post("/settings/agents/undo", role, &form).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role}");
+    }
+    let admin = t.person("admin");
+    for (origin, site) in [
+        (Some("https://other.example"), None),
+        (Some(ISS), Some("same-site")),
+        (None, None),
+    ] {
+        let (status, _, _) = t
+            .post_form("/settings/agents/undo", &admin, origin, site, &form)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{origin:?}");
+    }
+    let held = format!("SELECT company FROM contacts WHERE id = {}", w.ada);
+    assert_eq!(t.sql_text(&held).await, "Cafe");
+    t.page_post("/settings/agents/undo", "admin", &form).await;
+    assert_eq!(t.sql_text(&held).await, "");
+    // Putting a company back is not a look at the address the key wrote.
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT email_from_agent FROM contacts WHERE id = {}",
+            w.ada
+        ))
+        .await,
+        1
+    );
+}

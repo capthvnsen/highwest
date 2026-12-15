@@ -13,6 +13,7 @@ pub mod db;
 pub mod email;
 mod email_ui;
 pub use email_ui::{recheck_replies, spawn_reply_checks};
+mod agents_ui;
 pub mod engine;
 pub mod flowhook;
 mod forms_ui;
@@ -302,6 +303,8 @@ pub fn app(state: Arc<AppState>) -> Router {
             "/settings/apps/{id}/delete",
             get(webhooks_ui::delete_page).post(webhooks_ui::delete),
         )
+        .route("/settings/agents", get(agents_ui::page))
+        .route("/settings/agents/undo", post(agents_ui::undo))
         .route("/settings/keys", post(keys_ui::add))
         .route("/settings/keys/new", get(keys_ui::new_page))
         .route(

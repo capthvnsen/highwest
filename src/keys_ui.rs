@@ -77,6 +77,7 @@ pub(crate) fn section(me: &Person, origin: &str, paused: bool, k: &Keys) -> Mark
             }
             p.t-meta { "Another app uses a key to read and change HighWest." }
             p.t-meta { "A key keeps working when the person who made it leaves. Any admin can revoke it." }
+            p.t-meta { a href="/settings/agents" { "See what keys and agents did" } }
             @if !k.keys.is_empty() { (addresses(origin)) }
             @if paused { div.notice role="status" { div.notice-body { span.notice-title { (PAUSED) } } } }
             @if k.keys.is_empty() {
