@@ -2085,6 +2085,7 @@ pub fn pause_if_restored(c: &Connection, marker: &Path, now: i64) -> rusqlite::R
         tx.execute("DELETE FROM webhook_deliveries WHERE id > ?1", [told])?;
         crate::booking_mail::restored(&tx)?;
         crate::api::revoke_for_restore(&tx, now)?;
+        crate::sign_in::forget_after_restore(&tx)?;
         db::activity(
             &tx,
             "system",

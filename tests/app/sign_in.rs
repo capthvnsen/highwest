@@ -658,3 +658,32 @@ async fn sign_in_link(t: &T, person: i64) -> String {
     .unwrap();
     format!("{ISS}/sign-in/{token}")
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_ends_every_session_and_the_admin_gets_a_setup_link() {
+    let (t, _) = setup_built_in(false).await;
+    let link = setup_link(&t, "boss@example.com").await;
+    let session = t.follow(&link).await;
+    assert_eq!(t.open("/settings/people", &session).await.0, StatusCode::OK);
+    assert!(matches!(
+        start(&t, "boss@example.com").await,
+        Start::Nothing
+    ));
+
+    let marker = t.path.with_file_name(".restored-at");
+    std::fs::write(&marker, "2026-12-01T10:00:00Z").unwrap();
+    t.db.call(move |c| highwest::engine::pause_if_restored(c, &marker, highwest::now_ms()))
+        .await
+        .unwrap();
+    // The cookie from before the restore no longer signs anyone in.
+    assert_ne!(t.open("/settings/people", &session).await.0, StatusCode::OK);
+    assert_eq!(t.tally("SELECT count(*) FROM sessions").await, 0);
+    // Without email, the next start's setup link is the way back in, once.
+    let again = setup_link(&t, "boss@example.com").await;
+    let session = t.follow(&again).await;
+    assert_eq!(t.open("/settings/people", &session).await.0, StatusCode::OK);
+    assert!(matches!(
+        start(&t, "boss@example.com").await,
+        Start::Nothing
+    ));
+}

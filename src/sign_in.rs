@@ -107,6 +107,23 @@ pub enum Start {
     NeedAdmin,
 }
 
+/// A restored copy may bring back sessions and links ended since it was taken, so all of them
+/// end. With people kept, the next start prints a setup link for the first admin, so a business
+/// without email connected is not locked out.
+pub fn forget_after_restore(c: &Connection) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM sessions", [])?;
+    c.execute("DELETE FROM sign_in_links WHERE used_at IS NULL", [])?;
+    let anyone: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM people WHERE role = 'admin' AND removed_at IS NULL)",
+        [],
+        |r| r.get(0),
+    )?;
+    if anyone {
+        db::set_setting(c, SETUP_PENDING, "1")?;
+    }
+    Ok(())
+}
+
 /// At start: the first admin, made from `HW_ADMIN_EMAIL` while there is nobody, and a fresh
 /// setup link until they use one. Each start voids the link before.
 pub fn first_admin(c: &Connection, admin: &str, origin: &str, now: i64) -> rusqlite::Result<Start> {
