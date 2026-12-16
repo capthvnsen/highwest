@@ -662,7 +662,12 @@ fn assign(
         Some((.., p)) => Ok(Ok(p)),
         None if full => refuse("cap", BUSY),
         None if unchecked && !checked => refuse("google", google::UNAVAILABLE),
-        None => refuse("time", "Nobody on this booking type is free then."),
+        None if w.strict => refuse("time", "Nobody on this booking type is free then."),
+        // Staff may go outside hours, so only other bookings, blocks and Google stand in the way.
+        None => refuse(
+            "time",
+            "Everyone on this booking type is already booked, blocked or busy then.",
+        ),
     }
 }
 

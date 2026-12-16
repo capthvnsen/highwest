@@ -504,11 +504,15 @@ impl Gate {
         let wanted = key.clone();
         let found = self
             .job(class, false, move |c| {
-                Ok(inbox::form_by_key(c, &wanted)?.map(|f| f.id))
+                let Some(form) = inbox::form_by_key(c, &wanted)? else {
+                    return Ok(None);
+                };
+                let business = crate::db::setting(c, "business_name")?.unwrap_or_default();
+                Ok(Some((form, business)))
             })
             .await;
-        let id = match found {
-            Ok(Some(id)) => id,
+        let (form, business) = match found {
+            Ok(Some(found)) => found,
             Ok(None) => {
                 return refuse(
                     class,
@@ -518,7 +522,7 @@ impl Gate {
             }
             Err(res) => return res,
         };
-        if !self.targets.take(format!("f {id}"), FORM_EACH) {
+        if !self.targets.take(format!("f {}", form.id), FORM_EACH) {
             return refuse(class, StatusCode::TOO_MANY_REQUESTS, BUSY_FORM);
         }
         let Ok(_place) = self.forms.try_acquire() else {
@@ -528,6 +532,8 @@ impl Gate {
             Ok(item) => item,
             Err(res) => return res,
         };
+        let typed = inbox::first_values(&item.body);
+        let again = |problem: &str| refill(&form, &business, &typed, problem);
         match self.apply(item, false).await {
             Ok("unknown_form") => refuse(
                 class,
@@ -537,8 +543,21 @@ impl Gate {
             Ok("not_a_form") => refuse(class, StatusCode::UNSUPPORTED_MEDIA_TYPE, UNREAD),
             // Dropped past the form's ceiling: say so rather than thank them.
             Ok("limited") => refuse(class, StatusCode::TOO_MANY_REQUESTS, BUSY_FORM),
+            Ok("off") => refuse(
+                class,
+                StatusCode::FORBIDDEN,
+                "This form isn't taking answers right now.",
+            ),
+            Ok("empty") => again("Type your email or phone, so they can reply."),
+            Ok("bad_email") => again("Check your email address."),
             // Spam is thanked too, so a bot learns nothing.
-            Ok(_) => said(StatusCode::OK, "Thanks. Your answer was sent."),
+            Ok(_) => page(
+                StatusCode::OK,
+                html! {
+                    @if !business.is_empty() { p { (business) } }
+                    h1 { "Thanks. Your answer was sent." }
+                },
+            ),
             Err(res) => res,
         }
     }
@@ -1291,6 +1310,35 @@ fn page(status: StatusCode, body: Markup) -> Response {
 
 pub(crate) fn said(status: StatusCode, sentence: &str) -> Response {
     page(status, html! { h1 { (sentence) } })
+}
+
+/// A form answer refused for something the visitor can fix: the form again, holding what they
+/// typed. It posts back to the address it came from, so the page never holds the form's key.
+fn refill(
+    form: &inbox::Form,
+    business: &str,
+    typed: &BTreeMap<String, String>,
+    problem: &str,
+) -> Response {
+    let title = if business.is_empty() {
+        &form.name
+    } else {
+        business
+    };
+    let body = html! {
+        @if !business.is_empty() { p.mut { (business) } }
+        h1 { "Check your answer" }
+        p.notice role="alert" { (problem) }
+        form method="post" accept-charset="utf-8" { (crate::forms_ui::form_fields(form, Some(typed))) }
+    };
+    document(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        title,
+        crate::booking_ui::STYLE,
+        None,
+        crate::booking_ui::PLAIN.clone(),
+        body,
+    )
 }
 
 /// A person gets a sentence; a provider only reads the status.
