@@ -892,6 +892,10 @@ impl EmailProvider for Mailgun {
             ("o:tracking-clicks", "no"),
             ("o:tracking-opens", "no"),
         ];
+        // A sign-in email has nothing to unsubscribe from.
+        if m.unsubscribe_url.is_empty() {
+            form.retain(|(k, _)| !k.starts_with("h:List-Unsubscribe"));
+        }
         if let Some(r) = m.reply_to {
             form.push(("h:Reply-To", r));
         }
@@ -1252,6 +1256,15 @@ impl EmailProvider for Postmark {
             "TrackLinks": "None",
             "MessageStream": "outbound",
         });
+        if m.unsubscribe_url.is_empty()
+            && let Some(headers) = msg["Headers"].as_array_mut()
+        {
+            headers.retain(|h| {
+                !h["Name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("List-Unsubscribe"))
+            });
+        }
         if let Some(r) = m.reply_to {
             msg["ReplyTo"] = r.into();
         }

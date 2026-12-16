@@ -6,7 +6,7 @@ A small, fast CRM. Sister app to BlueWest.
 
 Each release publishes the image `ghcr.io/capthvnsen/highwest:<version>`, such as `:v0.1.0`, for amd64 and arm64.
 
-**You need your own sign-in service first.** HighWest has no passwords and no accounts. Today it trusts a separate service that sits in front of it, signs people in, and adds a freshly signed statement of who is asking (email, name, and role: viewer, member or admin) to each request it forwards. It also publishes the public keys that HighWest checks those statements with. [contract/statements.md](contract/statements.md) says exactly what to sign. The public paths must get through without sign-in ([contract/platform-calls.md](contract/platform-calls.md)), as must `/api/v1` and `/mcp` if you turn on [keys](#keys-and-the-api). A built-in sign-in, for running HighWest entirely alone, is planned and is not in this release.
+**Choose how people sign in.** HighWest has no passwords. Either it signs people in itself with emailed links ([Run it on your own](#run-it-on-your-own)), or it trusts a separate service that sits in front of it, signs people in, and adds a freshly signed statement of who is asking (email, name, and role: viewer, member or admin) to each request it forwards. It also publishes the public keys that HighWest checks those statements with. [contract/statements.md](contract/statements.md) says exactly what to sign. The public paths must get through without sign-in ([contract/platform-calls.md](contract/platform-calls.md)), as must `/api/v1` and `/mcp` if you turn on [keys](#keys-and-the-api). The command below is for a sign-in service.
 
 ```sh
 docker run -d --name highwest --restart unless-stopped \
@@ -20,7 +20,7 @@ docker run -d --name highwest --restart unless-stopped \
   ghcr.io/capthvnsen/highwest:v0.1.0
 ```
 
-HighWest does not start without these four. It stops with, for example, `HW_ISSUER is not set` (see `docker logs highwest`).
+With a sign-in service, HighWest does not start without these four. It stops with, for example, `HW_ISSUER is not set` (see `docker logs highwest`).
 
 | Setting | What it is |
 |---|---|
@@ -81,6 +81,28 @@ Push a tag such as `v0.1.0`. `.github/workflows/release.yml` then runs `scripts/
 `HW_TRUSTED_PROXY` names the proxies in front of HighWest: addresses or ranges, comma separated, such as `127.0.0.1` or `10.0.0.0/8,2001:db8::/32`. Only on a connection from one of them does HighWest read `x-forwarded-for`, and it takes the right-most address there that is not itself listed. List only proxies of your own, and have them add the address they saw to that header: one that passes a visitor's header on unchanged lets visitors choose their address. A value that is not such a list stops HighWest at start. If a proxy is missing from it and online booking turns people away because they all share one limit, Today tells an admin.
 
 Left unset behind a proxy, everyone is the proxy's one address. One stranger can then use up the per-address limits for everybody (30 form posts, 60 booking page views, 300 openings of unsubscribe links and 20 wrong links or keys a minute, and 10 bookings or changes an hour), and the whole install shares 64 open connections, past which new ones are closed.
+
+## Run it on your own
+
+Without a sign-in service, HighWest keeps its own list of people and signs them in with a link it emails. Set `HW_SIGN_IN=built-in` and `HW_ADMIN_EMAIL` in place of `HW_ISSUER`, `HW_INSTALL_ID` and `HW_IDENTITY_URL`:
+
+```sh
+docker run -d --name highwest --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -v highwest-data:/data \
+  -e HW_PUBLIC_URL=https://crm.example.com \
+  -e HW_SIGN_IN=built-in \
+  -e HW_ADMIN_EMAIL=you@example.com \
+  -e HW_SECRET \
+  ghcr.io/capthvnsen/highwest:v0.1.0
+```
+
+1. Start it and run `docker logs highwest`. The first time, with nobody in its list yet, HighWest makes `HW_ADMIN_EMAIL` an admin and prints one line starting `SETUP LINK`. Open that link and press Sign in. It works once, for 24 hours; restart HighWest for a new one if it runs out. Once it has been used, HighWest never prints another, and `HW_ADMIN_EMAIL` is not read again.
+2. Connect email in Settings, Email (this needs `HW_SECRET`). Until you do, nobody else can sign in: the sign-in page says email isn't set up yet.
+3. Add people in Settings, People, each with an email and a role: viewer, member or admin. Change a role or remove someone there too; a change applies on their next click, and removing someone signs them out at once. There is always at least one admin.
+4. People sign in at `<HW_PUBLIC_URL>/sign-in`: they type their email and get a link that works once, for 15 minutes. The page says the same whatever address is typed, so it never tells a stranger who works with you. Links are limited to 5 an hour for one address and 30 an hour in all.
+
+A session lasts 30 days from its last use. Sign out is in the profile menu, and Settings, People shows each person's sessions with Sign out everywhere. Serve HighWest over HTTPS: the session cookie is then `__Host-hw_session` and is only ever sent over HTTPS. Keys, `/api/v1` and `/mcp` work as below; nothing from the platform (`/_bw/`) is answered. [contract/statements.md](contract/statements.md) has the details.
 
 ## What strangers can do
 

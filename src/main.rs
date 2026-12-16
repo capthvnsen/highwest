@@ -17,11 +17,20 @@ async fn main() {
         eprintln!("HW_PUBLIC_URL must be exactly scheme://host[:port]");
         std::process::exit(2);
     });
-    let statements = auth::Statements::new(
-        need("HW_ISSUER"),
-        need("HW_INSTALL_ID"),
-        need("HW_IDENTITY_URL"),
-    );
+    let built_in = highwest::sign_in::mode(&std::env::var("HW_SIGN_IN").unwrap_or_default())
+        .unwrap_or_else(|| {
+            eprintln!("HW_SIGN_IN must be built-in, or unset to use a sign-in service");
+            std::process::exit(2);
+        });
+    let statements = if built_in {
+        auth::Statements::without_signer()
+    } else {
+        auth::Statements::new(
+            need("HW_ISSUER"),
+            need("HW_INSTALL_ID"),
+            need("HW_IDENTITY_URL"),
+        )
+    };
     // The platform's per-app secret. Without it HighWest runs, and email stays off.
     let seal = std::env::var("HW_SECRET")
         .ok()
@@ -70,6 +79,24 @@ async fn main() {
     if let Err(e) = db::set_setting(&conn, highwest::booking_mail::ORIGIN, &origin) {
         eprintln!("cannot keep the address: {e}");
         std::process::exit(1);
+    }
+    if built_in {
+        let admin = std::env::var("HW_ADMIN_EMAIL").unwrap_or_default();
+        match highwest::sign_in::first_admin(&conn, &admin, &origin, highwest::now_ms()) {
+            // The one secret ever written to the log: there is no other way in yet.
+            Ok(highwest::sign_in::Start::Link(link)) => eprintln!(
+                "SETUP LINK for the first admin (works once, for 24 hours; a restart replaces it): {link}"
+            ),
+            Ok(highwest::sign_in::Start::Nothing) => {}
+            Ok(highwest::sign_in::Start::NeedAdmin) => {
+                eprintln!("HW_ADMIN_EMAIL must be the first admin's email address");
+                std::process::exit(2);
+            }
+            Err(e) => {
+                eprintln!("cannot set up sign-in: {e}");
+                std::process::exit(1);
+            }
+        }
     }
     let key_hashes = highwest::api::Hashes::read(&conn).unwrap_or_else(|e| {
         eprintln!("cannot read the keys: {e}");

@@ -51,6 +51,8 @@ Takes a `platform` statement with `use: "revoke-key"`, the same admin rule, `act
 | `/.well-known/oauth-authorization-server` | HighWest's OAuth authorization-server metadata | `GET` |
 | `/oauth/register` | OAuth dynamic client registration | `POST`, `application/json` |
 | `/oauth/token` | the OAuth authorization-code and PKCE exchange | `POST`, `application/x-www-form-urlencoded` |
+| `/sign-in` | built-in sign-in only: asks for an email and emails a sign-in link | `GET` shows the form; `POST`, `application/x-www-form-urlencoded`, asks |
+| `/sign-in/<token>` | built-in sign-in only: the link that was emailed, or printed to the log for the first admin | `GET` or `HEAD` shows one button; `POST` signs in |
 
 HighWest answers them live, to anyone, with or without a host in front. `<key>` and `<token>` are 1 to 64 characters of `A-Z a-z 0-9 - _`. The path is matched as sent, on whole segments: nothing is decoded, merged or resolved, so `%` escapes, `//`, `;`, `\`, dot segments, a trailing slash and other capitals are not these paths and get the ordinary signed-out answer. The OAuth paths are fixed exact paths. A host must forward the path unchanged, or refuse the request.
 
@@ -73,6 +75,7 @@ On `/b/` the query string and the raw body are read, and on a `POST` also `origi
 | `/b/` | 60 views; 10 posts in any hour; see guesses below | see bookings below | 4 KB | 50 booking requests |
 | `/.well-known/oauth-*` | 60 | none | none | none of their own |
 | `/oauth/register`, `/oauth/token` | 30 across the two | none | 64 KB | 8 posts across the two |
+| `/sign-in`, `/sign-in/<token>` | 30 across the two | 5 links an hour for one email, 30 an hour in all | 64 KB | none of their own |
 
 All are enforced inside HighWest before anything is written. An unknown form or connection key is answered before the body is read, and uses up no limit or place that belongs to a real one. A body has 10 seconds to arrive. A `POST` with a token HighWest issued always unsubscribes, whatever request limit its sender is over, and repeating it writes nothing. Counts are held in memory for one minute (booking posts, one hour) and start again with HighWest.
 
@@ -172,3 +175,10 @@ The `state` HighWest sends to Google is `<HW_INSTALL_ID>.<22 to 128 of A-Z a-z 0
 ## Sending after a start
 
 HighWest records its start time before it takes requests, and sends no email or text on a channel until that channel's catch-up read has finished. It waits for nothing from a host.
+
+### Built-in sign-in
+
+The two `/sign-in` paths exist only with `HW_SIGN_IN=built-in` (statements.md); otherwise they are like any other unknown path. A `POST` to either must carry `origin` equal to the origin of `HW_PUBLIC_URL`, and `sec-fetch-site`, if sent, `same-origin`; a host must forward both unchanged. Their pages send the strict policy of the other public pages, with `frame-ancestors 'none'`.
+
+`POST /sign-in` always answers the same sentence, "If that address can sign in, a link is on its way.", whether or not the address is a person, is over a limit or was sent a link; only while email is not connected does it say so instead. A link is made only for a current person within the limits above, works once, for 15 minutes, and is emailed through the connected provider without waiting for approval. A link is a `<token>` of 43 characters, kept only as SHA-256; opening it uses nothing, so a mail scanner that fetches it cannot spend it, and only the `POST` from its button signs in. Neither a link nor a session id is ever written to a log, with one exception: on a start with nobody in the list, HighWest adds `HW_ADMIN_EMAIL` as the first admin and prints one setup link, valid for 24 hours. Each start until that link is used prints a new one and voids the one before; once it is used, no link is ever printed again.
+

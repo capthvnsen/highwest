@@ -1,4 +1,4 @@
-use crate::auth::{Need, Person, need_for};
+use crate::auth::{Checked, Need, Person, need_for};
 use crate::db::{
     self, Added, Contact, ContactFilter, DealUpdate, DealWrite, MoveResult, NewContact, TaskWrite,
     UpdateResult,
@@ -99,16 +99,43 @@ pub async fn guard(State(s): S, mut req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
     let now = now_ms() / 1000;
-    let token = req
-        .headers()
-        .get("x-tent-identity")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let checked = match token {
-        Some(t) => s.statements.check(&t, need, now).await,
-        None => None,
+    let built_in = s.statements.built_in() && need == Need::Person;
+    if built_in && crate::sign_in::public(req.uri().path()) {
+        return next.run(req).await;
+    }
+    let mut again = None;
+    let checked = if built_in {
+        match crate::sign_in::person(&s, req.headers()).await {
+            Ok(found) => found.map(|(person, cookie)| {
+                again = cookie;
+                Checked {
+                    person: Some(person),
+                    platform: None,
+                    once: None,
+                    bucket: None,
+                }
+            }),
+            Err(_) => return oops(),
+        }
+    } else {
+        let token = req
+            .headers()
+            .get("x-tent-identity")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        match token {
+            Some(t) => s.statements.check(&t, need, now).await,
+            None => None,
+        }
     };
     let Some(checked) = checked else {
+        if built_in {
+            return bare_at(
+                StatusCode::UNAUTHORIZED,
+                "You're signed out.",
+                ("Sign in", "/sign-in"),
+            );
+        }
         return signed_out(need);
     };
     if let Some((jti, exp)) = checked.once {
@@ -151,7 +178,10 @@ pub async fn guard(State(s): S, mut req: Request, next: Next) -> Response {
         req.extensions_mut().insert(p);
     }
     let write = req.method() == Method::POST;
-    let res = next.run(req).await;
+    let mut res = next.run(req).await;
+    if let Some(cookie) = again {
+        res.headers_mut().append(header::SET_COOKIE, cookie);
+    }
     if write {
         s.wake.notify_one();
         s.outbox.notify_one();
@@ -227,6 +257,10 @@ pub(crate) fn bare(status: StatusCode, msg: &str) -> Response {
 }
 
 fn bare_with(status: StatusCode, msg: &str, way: &str) -> Response {
+    bare_at(status, msg, (way, "/today"))
+}
+
+fn bare_at(status: StatusCode, msg: &str, (way, href): (&str, &str)) -> Response {
     let page = html! {
         (DOCTYPE)
         html lang="en" {
@@ -241,7 +275,7 @@ fn bare_with(status: StatusCode, msg: &str, way: &str) -> Response {
             body {
                 main.state {
                     h1.t-section { (msg) }
-                    div.state-actions { a.btn.btn-primary href="/today" { (way) } }
+                    div.state-actions { a.btn.btn-primary href=(href) { (way) } }
                 }
             }
         }
@@ -329,9 +363,18 @@ fn profile(me: &Person, theme: Theme, back: &str) -> Markup {
                     }
                 }
                 div.menu-sep {}
-                a.menu-item href="/back-to-bluewest" { "Back to BlueWest" }
-                // The platform's own address on this host: it ends the sign-in.
-                a.menu-item href="/_tent/signout" { "Sign out" }
+                @if me.own_session {
+                    @if me.role == crate::auth::Role::Admin {
+                        a.menu-item href="/settings/people" { "People" }
+                    }
+                    form method="post" action="/sign-out" {
+                        button.menu-item type="submit" { "Sign out" }
+                    }
+                } @else {
+                    a.menu-item href="/back-to-bluewest" { "Back to BlueWest" }
+                    // The platform's own address on this host: it ends the sign-in.
+                    a.menu-item href="/_tent/signout" { "Sign out" }
+                }
             }
         }
     }
@@ -3415,6 +3458,7 @@ fn settings_markup(
         main.page.page-form {
             div.page-head {
                 h1.t-page { "Settings" }
+                @if me.own_session { a.btn href="/settings/people" { "People" } }
                 a.btn href="/setup" { "Setup check" }
             }
             (crate::forms_ui::settings_tabs("business"))
@@ -5306,6 +5350,7 @@ mod tests {
                 name: "Max".into(),
                 role: crate::auth::Role::Member,
                 agent,
+                own_session: false,
             };
             let view = db::contact_view(&c, 1, None, None).unwrap().unwrap();
             let contact = contact_page_markup(
