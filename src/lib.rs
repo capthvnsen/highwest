@@ -28,6 +28,7 @@ mod once;
 pub mod openrouter;
 mod outbox_ui;
 pub mod public;
+pub mod report;
 pub mod send;
 pub mod texts;
 mod texts_ui;
@@ -237,6 +238,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/", get(|| async { Redirect::to("/today") }))
         .route("/today", get(web::today))
+        .route("/report", get(report::page))
         .route("/settings", get(web::settings).post(web::update_settings))
         .route("/settings/time-zone", post(web::first_time_zone))
         .route(

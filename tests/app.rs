@@ -13171,6 +13171,9 @@ mod removals;
 #[path = "app/polish.rs"]
 mod polish;
 
+#[path = "app/report.rs"]
+mod report;
+
 #[path = "app/walk3a.rs"]
 mod walk3a;
 #[path = "app/walk3b.rs"]

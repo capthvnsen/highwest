@@ -39,6 +39,7 @@
 .form-actions { display: flex; gap: var(--s2); }
 .state-actions { align-items: center; }
 .table th + th, .table td + td { padding-left: var(--s4); }
+.table tbody th { font: inherit; color: inherit; padding: var(--s3) 0; }
 .pager { display: flex; justify-content: flex-end; }
 .toolbar .search { max-width: none; }
 .toolbar-select { width: 150px; flex: none; }
