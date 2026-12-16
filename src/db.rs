@@ -50,6 +50,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0051_daily_fires.sql"),
     include_str!("../migrations/0052_review_requests.sql"),
     include_str!("../migrations/0053_agent_activity.sql"),
+    include_str!("../migrations/0054_missed_calls.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;
@@ -191,6 +192,19 @@ fn copy_path(db: &Path, version: usize) -> PathBuf {
     p.into()
 }
 
+fn migration_one(c: &mut Connection, sql: &str, version: i64) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    tx.execute_batch(sql)?;
+    if let Some((_, hook)) = MIGRATION_HOOKS
+        .iter()
+        .find(|(migration, _)| migration == &sql)
+    {
+        hook(&tx)?;
+    }
+    tx.pragma_update(None, "user_version", version)?;
+    tx.commit()
+}
+
 /// Runs pending migrations in order, one transaction each, version in `user_version`.
 /// A database newer than this binary is left alone: migrations stay additive for one version.
 pub fn migrate(c: &mut Connection, db: &Path, migrations: &[&str]) -> rusqlite::Result<()> {
@@ -215,16 +229,17 @@ pub fn migrate(c: &mut Connection, db: &Path, migrations: &[&str]) -> rusqlite::
         }
     }
     for (i, sql) in migrations.iter().enumerate().skip(have) {
-        let tx = c.transaction()?;
-        tx.execute_batch(sql)?;
-        if let Some((_, hook)) = MIGRATION_HOOKS
-            .iter()
-            .find(|(migration, _)| migration == sql)
-        {
-            hook(&tx)?;
+        // A table rebuild cannot toggle foreign keys inside its own transaction. The pragma in
+        // its text is the marker; it is applied outside, and always put back before the result.
+        let keys_off = sql.contains("PRAGMA foreign_keys=OFF");
+        if keys_off {
+            c.pragma_update(None, "foreign_keys", false)?;
         }
-        tx.pragma_update(None, "user_version", i as i64 + 1)?;
-        tx.commit()?;
+        let result = migration_one(c, sql, i as i64 + 1);
+        if keys_off {
+            c.pragma_update(None, "foreign_keys", true)?;
+        }
+        result?;
     }
     Ok(())
 }

@@ -220,6 +220,7 @@ fn daily_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'static 
 pub fn trigger_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'static str>> {
     Ok(match t["type"].as_str() {
         Some("contact_added" | "started_by_hand") => None,
+        Some("call_missed") => (!connected(c, "text")?).then_some("Connect texts first."),
         Some("tag_added") => tag_of(&t["tag"]).is_none().then_some("Name the tag."),
         Some("deal_moved") => (!stage_exists(c, &t["stageId"])?).then_some("Pick a stage."),
         Some("form_submitted") => match &t["formId"] {
@@ -752,7 +753,10 @@ pub fn workflows_missing_a_form(c: &Connection) -> rusqlite::Result<Vec<(i64, St
 
 fn matches(t: &Value, workflow_id: i64, kind: &str, data: &Value) -> bool {
     match t["type"].as_str().unwrap_or("") {
-        "contact_added" => kind == "contact_added" && data["source"] != "inbound",
+        "contact_added" => {
+            kind == "contact_added" && !matches!(data["source"].as_str(), Some("inbound" | "call"))
+        }
+        "call_missed" => kind == "call_missed",
         "tag_added" => {
             kind == "tag_added" && tag_of(&t["tag"]).is_some_and(|tag| data["tag"] == tag)
         }
@@ -982,14 +986,15 @@ struct Run {
     due_at: i64,
     definition: String,
     workflow_on: bool,
-    /// Who caused the event that started the run.
+    /// Who caused the event that started the run, and its kind.
     started_by: String,
+    event_type: String,
 }
 
 fn load_run(c: &Connection, id: i64) -> rusqlite::Result<Option<Run>> {
     c.query_row(
         "SELECT r.id, r.workflow_id, r.contact_id, e.deal_id, r.cause, e.depth, r.node_id, r.due_at,
-                v.definition, w.state = 'on', e.actor
+                v.definition, w.state = 'on', e.actor, e.type
          FROM runs r JOIN events e ON e.id = r.event_id
          JOIN workflow_versions v ON v.id = r.version_id
          JOIN workflows w ON w.id = r.workflow_id
@@ -1008,6 +1013,7 @@ fn load_run(c: &Connection, id: i64) -> rusqlite::Result<Option<Run>> {
                 definition: r.get(8)?,
                 workflow_on: r.get(9)?,
                 started_by: r.get(10)?,
+                event_type: r.get(11)?,
             })
         },
     )
@@ -1498,6 +1504,7 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
                 n,
                 &contact,
                 now,
+                run.event_type == "call_missed",
             )?;
             c.execute(
                 "UPDATE messages SET booking_at = (SELECT booking_by FROM runs WHERE id = ?1)

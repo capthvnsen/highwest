@@ -467,6 +467,9 @@ fn start_text(run: &Value, staff: &[StaffRow]) -> String {
     if actor.starts_with("hook:") {
         return "Started by a webhook".into();
     }
+    if txt(run, "eventType") == "call_missed" {
+        return "Started when a call was missed".into();
+    }
     // Who started it is the start's own cause: a later event can make the run's stricter.
     let cause = txt(run, "eventCause");
     if cause == "agent" && actor.starts_with("agent:") {
@@ -1015,6 +1018,7 @@ fn trigger_line(t: &Value, parts: &Parts) -> String {
                 .find(|(f, _)| *f == id)
                 .map_or("A form that is gone".into(), |(_, name)| name.clone()),
         },
+        "call_missed" => "A call is missed".into(),
         "contact_replied" => match edit::shown_channel(&t["channel"]).as_str() {
             "email" => "By email",
             "text" => "By text",

@@ -750,8 +750,9 @@ pub enum StepOutcome {
 }
 
 /// The workflow's "Send email" and "Send text" steps. A run a person caused queues it;
-/// anything else (an agent, a form, a reply) waits for a person on Today, and so does a step
-/// more than a day late. A text with no consent for the number is skipped at once.
+/// anything else (an agent, a form, a reply) waits for a person on Today, apart from the one
+/// missed-call text-back, and so does a step more than a day late. A text with no consent for
+/// the number is skipped at once.
 #[allow(clippy::too_many_arguments)]
 pub fn step_message(
     c: &Connection,
@@ -764,6 +765,9 @@ pub fn step_message(
     n: &Value,
     contact: &db::Contact,
     now: i64,
+    // A missed-call text-back is the one automatic reply a published workflow may send; every
+    // other non-person cause still waits for one. Consent and every other check still applies.
+    unattended: bool,
 ) -> rusqlite::Result<StepOutcome> {
     let text = channel == "text";
     // The booking a run is about: the address typed on it, its time, and the zone it was picked in.
@@ -836,7 +840,8 @@ pub fn step_message(
         // Any other cause still waits, under a plain "Waiting for you".
         _ => None,
     };
-    let waits = late || restored || cause != "person" || agent_address || typed_only;
+    let cause_waits = cause != "person" && !(unattended && text);
+    let waits = late || restored || cause_waits || agent_address || typed_only;
     // Every cause but a person or an agent counts toward the burst bound.
     if waits && !matches!(cause, "person" | "agent") {
         // A burst of form posts cannot pile up messages for a person to wade through.

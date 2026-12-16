@@ -1,6 +1,6 @@
 //! dev-signer: a test-only stand-in for BlueWest's edge, for running HighWest on this machine.
 //! It serves a throwaway key set, lets you pick one of three made-up people, and proxies to
-//! HighWest with a signed person statement. On the public paths (`/f/`, `/u/`, `/h/`, `/b/`) it needs
+//! HighWest with a signed person statement. On the public paths (`/f/`, `/u/`, `/h/`, `/c/`, `/b/`) it needs
 //! nobody signed in and signs a visitor statement instead, as a host does. `/api/v1` it forwards
 //! without sign-in, as the edge will once the platform opens that path. It is never in the
 //! release image.
@@ -102,7 +102,7 @@ impl Edge {
 
 /// The paths a host lets through signed out. HighWest itself matches them exactly.
 fn open_path(path: &str) -> bool {
-    ["/f/", "/u/", "/h/", "/b/"]
+    ["/f/", "/u/", "/h/", "/c/", "/b/"]
         .iter()
         .any(|p| path.starts_with(p))
 }
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn only_the_public_paths_go_through_signed_out() {
-        for path in ["/f/abc", "/u/abc", "/h/abc", "/b/abc", "/b/m/abc"] {
+        for path in ["/f/abc", "/u/abc", "/h/abc", "/c/abc", "/b/abc", "/b/m/abc"] {
             assert!(open_path(path), "{path}");
         }
         for path in [
@@ -326,6 +326,8 @@ mod tests {
             "//f/abc",
             "/_bw/wake-at",
             "/fx/abc",
+            "/c",
+            "/cx/abc",
             "/b",
             "/bx/abc",
         ] {

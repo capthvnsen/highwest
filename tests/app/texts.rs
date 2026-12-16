@@ -43,6 +43,7 @@ fn telnyx_public() -> String {
 struct TextState {
     calls: Vec<String>,
     sends: Vec<Value>,
+    rejections: Vec<Value>,
     send_status: u16,
     send_body: Value,
     setup_status: u16,
@@ -75,6 +76,7 @@ impl TextFake {
             state: Arc::new(Mutex::new(TextState {
                 calls: Vec::new(),
                 sends: Vec::new(),
+                rejections: Vec::new(),
                 send_status: 200,
                 send_body: Value::Null,
                 setup_status: 200,
@@ -110,6 +112,10 @@ impl TextFake {
 
     pub(super) fn sends(&self) -> Vec<Value> {
         self.state.lock().unwrap().sends.clone()
+    }
+
+    pub(super) fn rejections(&self) -> Vec<Value> {
+        self.state.lock().unwrap().rejections.clone()
     }
 
     fn calls(&self) -> Vec<String> {
@@ -247,11 +253,22 @@ impl TextFake {
                 return json(401, json!({ "errors": [{ "code": "10009" }] }));
             }
             let p = path.split('?').next().unwrap();
+            if method == "POST" && p.starts_with("/v2/calls/") && p.ends_with("/actions/reject") {
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                st.rejections.push(json!({ "path": p, "msg": v }));
+                return json(200, json!({ "data": {} }));
+            }
             return match (method.as_str(), p) {
                 ("GET", "/v2/phone_numbers") => {
                     // As documented: anything but digits finds nothing, and digits may match
                     // part of a number.
-                    let row = |number: &str, profile: &str, status: &str| json!({ "phone_number": number, "messaging_profile_id": profile, "status": status });
+                    let row = |number: &str, profile: &str, status: &str| {
+                        let mut row = json!({ "phone_number": number, "messaging_profile_id": profile, "status": status });
+                        if number == OURS {
+                            row["connection_id"] = "cca-1".into();
+                        }
+                        row
+                    };
                     let mut data = Vec::new();
                     if let Some(asked) = path
                         .split("filter%5Bphone_number%5D=")
@@ -297,6 +314,13 @@ impl TextFake {
                         200,
                         json!({ "data": data, "meta": { "page_number": at, "page_size": 250, "total_pages": pages, "total_results": st.listed.len() } }),
                     )
+                }
+                ("GET", "/v2/call_control_applications/cca-1") => json(
+                    200,
+                    json!({ "data": { "id": "cca-1", "application_name": "HighWest test" } }),
+                ),
+                ("PATCH", "/v2/call_control_applications/cca-1") => {
+                    json(st.setup_status, json!({}))
                 }
                 ("PATCH", "/v2/messaging_profiles/mp-1") => json(st.setup_status, json!({})),
                 ("POST", "/v2/messages") => {
@@ -396,19 +420,22 @@ pub(super) fn twilio_in(from: &str, body: &str, sid: &str) -> Vec<(&'static str,
     ]
 }
 
-/// Holds a Twilio post at the hook address, signed the way Twilio signs (or with `signature`).
-pub(super) fn hold_twilio(
+/// Holds a Twilio post at one of the provider addresses, signed the way Twilio signs (or with
+/// `signature`).
+fn hold_twilio_kind(
     w: &mut Strangers,
+    class: &str,
+    path: &str,
     key: &str,
     at: i64,
     params: &[(&'static str, String)],
     signature: Option<&str>,
 ) -> String {
     let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let url = format!("{ISS}/h/{key}");
+    let url = format!("{ISS}/{path}/{key}");
     let sig = signature.map_or_else(|| sign_twilio(&url, &pairs), str::to_owned);
     let id = w.hold(
-        "hook",
+        class,
         key,
         at,
         "POST",
@@ -421,6 +448,40 @@ pub(super) fn hold_twilio(
         }
     }
     id
+}
+
+/// Holds a Twilio post at the hook address.
+pub(super) fn hold_twilio(
+    w: &mut Strangers,
+    key: &str,
+    at: i64,
+    params: &[(&'static str, String)],
+    signature: Option<&str>,
+) -> String {
+    hold_twilio_kind(w, "hook", "h", key, at, params, signature)
+}
+
+/// Twilio's start of an inbound call to the business's number.
+pub(super) fn twilio_call(from: &str, sid: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("AccountSid", TW_SID.into()),
+        ("CallSid", sid.into()),
+        ("CallStatus", "ringing".into()),
+        ("Direction", "inbound".into()),
+        ("From", from.into()),
+        ("To", OURS.into()),
+    ]
+}
+
+/// Holds a Twilio incoming-call post at the call address.
+pub(super) fn hold_twilio_call(
+    w: &mut Strangers,
+    key: &str,
+    at: i64,
+    params: &[(&'static str, String)],
+    signature: Option<&str>,
+) -> String {
+    hold_twilio_kind(w, "call", "c", key, at, params, signature)
 }
 
 pub(super) fn telnyx_event(kind: &str, occurred_ms: i64, payload: Value, id: &str) -> Vec<u8> {
@@ -436,9 +497,10 @@ pub(super) fn telnyx_in(from: &str, text: &str, msg: &str) -> Value {
     json!({ "id": msg, "from": { "phone_number": from }, "to": [{ "phone_number": OURS }], "text": text })
 }
 
-/// Holds a Telnyx post at the hook address, signed with the test key at `ts_s` (seconds).
-pub(super) fn hold_telnyx(
+/// Holds a Telnyx post, signed with the test key at `ts_s` (seconds).
+fn hold_telnyx_kind(
     w: &mut Strangers,
+    class: &str,
     key: &str,
     at: i64,
     body: &[u8],
@@ -452,7 +514,7 @@ pub(super) fn hold_telnyx(
         ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
     };
     let sig = signer.sign(&[ts.as_bytes(), b"|", body].concat());
-    let id = json_hook(w, key, at, body);
+    let id = w.hold(class, key, at, "POST", "application/json", body);
     for item in &mut w.held {
         if item["id"] == id.as_str() {
             item["headers"]["telnyx-timestamp"] = ts.clone().into();
@@ -462,6 +524,72 @@ pub(super) fn hold_telnyx(
         }
     }
     id
+}
+
+/// Holds a Telnyx post at the hook address.
+pub(super) fn hold_telnyx(
+    w: &mut Strangers,
+    key: &str,
+    at: i64,
+    body: &[u8],
+    ts_s: i64,
+    good: bool,
+) -> String {
+    hold_telnyx_kind(w, "hook", key, at, body, ts_s, good)
+}
+
+/// Telnyx's start of an incoming call to the business's number.
+pub(super) fn telnyx_call(from: &str, control: &str) -> Value {
+    json!({
+        "id": control,
+        "call_control_id": control,
+        "call_session_id": format!("cs-{control}"),
+        "from": from,
+        "to": OURS,
+        "direction": "incoming",
+    })
+}
+
+/// Holds a Telnyx incoming-call post at the call address.
+pub(super) fn hold_telnyx_call(
+    w: &mut Strangers,
+    key: &str,
+    at: i64,
+    body: &[u8],
+    ts_s: i64,
+    good: bool,
+) -> String {
+    hold_telnyx_kind(w, "call", key, at, body, ts_s, good)
+}
+
+/// Holds an incoming call, posted and signed the way `provider` does, happening as it arrives.
+fn hold_call(
+    w: &mut Strangers,
+    provider: &str,
+    key: &str,
+    at: i64,
+    from: &str,
+    id: &str,
+    good: bool,
+) -> String {
+    if provider == "telnyx" {
+        let body = telnyx_event(
+            "call.initiated",
+            at,
+            telnyx_call(from, &format!("cc-{id}")),
+            &format!("ev-{id}"),
+        );
+        hold_telnyx_call(w, key, at, &body, at / 1000, good)
+    } else {
+        let signature = (!good).then_some("bm90IHRoZSBzaWduYXR1cmU=");
+        hold_twilio_call(
+            w,
+            key,
+            at,
+            &twilio_call(from, &format!("CA{id}")),
+            signature,
+        )
+    }
 }
 
 /// Holds a text in, posted and signed the way `provider` does, happening as it arrives.
@@ -579,6 +707,9 @@ both!(
     yes_is_a_reply_and_reopens_only_a_number_that_was_opted_out_with_consent,
     a_plain_language_stop_shows_once_and_consent_shows_by_the_number,
     a_stop_after_the_backup_is_read_again_after_restore_before_any_text,
+    a_badly_signed_call_is_refused_and_a_good_one_accepted,
+    a_signed_missed_call_is_recorded_once_and_starts_its_workflow_once,
+    a_missed_call_text_respects_consent_and_sends_without_waiting_when_consented,
 );
 
 impl T {
@@ -704,6 +835,8 @@ async fn twilio_connects_once_its_key_and_number_work_and_the_key_is_sealed() {
     let settings: Value = serde_json::from_str(&settings).unwrap();
     assert_eq!(settings["number"], OURS, "one normalised form");
     assert_eq!(settings["account"], TW_SID);
+    assert_eq!(settings["hookManual"], false);
+    assert_eq!(settings["callHookManual"], false);
     assert!(!has_bytes(&sealed.unwrap(), TW_TOKEN.as_bytes()));
     assert!(!settings.to_string().contains(TW_TOKEN));
     // The number's incoming texts were pointed at HighWest's own hook address.
@@ -722,8 +855,9 @@ async fn twilio_connects_once_its_key_and_number_work_and_the_key_is_sealed() {
     // Not on show after set-up, and one click away: a Messaging Service ignores the number's own.
     assert!(
         page.contains(
-            "<details class=\"card note-box\"><summary>Address for your provider</summary>"
-        ) && page.contains(&format!("{ISS}/h/{key}")),
+            "<details class=\"card note-box\"><summary>Addresses for your provider</summary>"
+        ) && page.contains(&format!("{ISS}/h/{key}"))
+            && page.contains(&format!("{ISS}/c/{key}")),
         "{page}"
     );
     assert!(!page.contains("webhook") && !page.contains("Region"));
@@ -736,6 +870,13 @@ async fn telnyx_connects_and_a_key_that_no_longer_opens_needs_attention() {
         fake.calls()
             .iter()
             .any(|c| c == "PATCH /tx/v2/messaging_profiles/mp-1")
+    );
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|c| c == "PATCH /tx/v2/call_control_applications/cca-1"),
+        "{:?}",
+        fake.calls()
     );
     let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
     assert!(page.contains("Telnyx") && page.contains("API key") && page.contains("Public key"));
@@ -761,7 +902,9 @@ async fn telnyx_connects_and_a_key_that_no_longer_opens_needs_attention() {
     fake.set(|s| s.setup_status = 403);
     t.connect_texts("telnyx").await;
     let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
-    assert!(page.contains("Paste this address where your provider sends incoming texts."));
+    assert!(
+        page.contains("Paste these addresses where your provider sends incoming texts and calls.")
+    );
     // A new platform secret: the key no longer opens, once, and texts wait on Today.
     let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
     assert_eq!(t.text_from_page(ada, "Hi").await.0, StatusCode::SEE_OTHER);
@@ -934,6 +1077,198 @@ fn text_provider_keys_only_ever_go_to_the_fixed_hosts() {
         assert!(highwest::texts::provider("telnyx", &settings, &json!({}), &e).is_some());
     }
     assert!(highwest::texts::provider("mailgun", &json!({}), &json!({}), &e).is_none());
+}
+
+// ---- Missed calls -----------------------------------------------------------------------------
+
+async fn a_badly_signed_call_is_refused_and_a_good_one_accepted(provider: &str) {
+    let (t, _fake) = text_setup(provider).await;
+    let key = t.text_key().await;
+    let at = highwest::now_ms() - 1_000;
+    let caller = "+14155550155";
+    let mut w = Strangers::new();
+    hold_call(&mut w, provider, &key, at, caller, "bad", false);
+    w.arrive(&t).await;
+    assert_eq!(w.all_outcomes(), ["bad_signature"]);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 0);
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM events WHERE type = 'call_missed'")
+            .await,
+        0
+    );
+    // Nothing is taken from a refused post, so the provider's properly signed retry applies.
+    hold_call(&mut w, provider, &key, at, caller, "bad", true);
+    w.arrive(&t).await;
+    assert_eq!(w.all_outcomes(), ["bad_signature", "applied"]);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 1);
+}
+
+async fn a_signed_missed_call_is_recorded_once_and_starts_its_workflow_once(provider: &str) {
+    let (t, _fake) = text_setup(provider).await;
+    let workflow = t
+        .live_workflow(
+            json!({ "v": 1, "triggers": [{ "type": "call_missed" }], "start": "a", "nodes": {
+            "a": { "type": "add_tag", "tag": "missed-back", "next": null } } }),
+        )
+        .await;
+    let key = t.text_key().await;
+    let at = highwest::now_ms() - 1_000;
+    let caller = "+14155550155";
+    let mut w = Strangers::new();
+    hold_call(&mut w, provider, &key, at, caller, "one", true);
+    hold_call(&mut w, provider, &key, at, caller, "one", true);
+    w.arrive(&t).await;
+    assert_eq!(w.all_outcomes(), ["applied", "repeat"]);
+
+    let contact = t
+        .sql_i64(&format!("SELECT id FROM contacts WHERE phone = '{caller}'"))
+        .await;
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM contacts WHERE phone = '{caller}'"
+        ))
+        .await,
+        1
+    );
+    assert_eq!(
+        t.sql_text(&format!(
+            "SELECT source || ' ' || text_consent FROM contacts WHERE id = {contact}"
+        ))
+        .await,
+        "call none",
+        "an unknown caller is a contact, with no consent to texts"
+    );
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM activity WHERE object = 'contact:{contact}' AND action = 'called' AND detail = 'missed'"
+        ))
+        .await,
+        1
+    );
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM events WHERE type = 'call_missed' AND contact_id = {contact}"
+        ))
+        .await,
+        1
+    );
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM runs WHERE workflow_id = {workflow} AND contact_id = {contact}"
+        ))
+        .await,
+        1,
+        "the retried webhook started nothing twice"
+    );
+    t.drain(highwest::now_ms() + 1_000).await;
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM contact_tags WHERE contact_id = {contact} AND tag = 'missed-back'"
+        ))
+        .await,
+        1
+    );
+    let (_, _, page) = t
+        .get(&format!("/contacts/{contact}"), Some(&t.person("member")))
+        .await;
+    assert!(page.contains("Missed call"), "{page}");
+}
+
+async fn a_missed_call_text_respects_consent_and_sends_without_waiting_when_consented(
+    provider: &str,
+) {
+    let (t, fake) = text_setup(provider).await;
+    t.sql("INSERT OR REPLACE INTO settings (key, value) VALUES ('business_name', 'Lane Bakery')")
+        .await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, false).await;
+    t.live_workflow(json!({ "v": 1, "triggers": [{ "type": "call_missed" }], "start": "a", "nodes": {
+        "a": { "type": "send_text", "body": "Sorry we missed your call — this is {business_name}. How can we help?", "next": null } } }))
+        .await;
+    let key = t.text_key().await;
+    let at = highwest::now_ms() - 1_000;
+    let mut w = Strangers::new();
+    hold_call(&mut w, provider, &key, at, ADA_PHONE, "no-consent", true);
+    w.arrive(&t).await;
+    assert_eq!(w.all_outcomes(), ["applied"]);
+    t.drain(highwest::now_ms() + 1_000).await;
+    assert_eq!(
+        t.sql_text("SELECT result FROM run_steps WHERE node_id = 'a' ORDER BY run_id DESC LIMIT 1")
+            .await,
+        "No consent to texts"
+    );
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM messages WHERE contact_id = {ada}"
+        ))
+        .await,
+        0
+    );
+    assert!(fake.sends().is_empty());
+
+    let (status, _) = t
+        .page_post(
+            &format!("/contacts/{ada}/consent"),
+            "member",
+            "consent=yes&note=Said+yes+at+the+counter",
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    hold_call(&mut w, provider, &key, at, ADA_PHONE, "with-consent", true);
+    w.arrive(&t).await;
+    t.drain(highwest::now_ms() + 1_000).await;
+    assert_eq!(
+        t.sql_text(&format!(
+            "SELECT state || ' ' || coalesce(waiting_reason, '-') FROM messages WHERE contact_id = {ada}"
+        ))
+        .await,
+        "queued -",
+        "the missed-call text goes without waiting for a person once consent allows it"
+    );
+    assert_eq!(t.pass(highwest::now_ms() + 1_000).await, 1);
+    assert_eq!(fake.sends().len(), 1);
+    let [to, from, words, _] = fake.sent(0);
+    assert_eq!(
+        (to.as_str(), from.as_str(), words.as_str()),
+        (
+            ADA_PHONE,
+            OURS,
+            "Sorry we missed your call — this is Lane Bakery. How can we help?"
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_missed_call_starter_is_a_draft_and_off() {
+    let t = setup().await;
+    assert_eq!(
+        t.sql_text(
+            "SELECT state || ' ' || coalesce(live_version_id, 0) FROM workflows
+             WHERE name = 'Text back missed calls'"
+        )
+        .await,
+        "off 0"
+    );
+    let draft: Value = serde_json::from_str(
+        &t.sql_text("SELECT draft FROM workflows WHERE name = 'Text back missed calls'")
+            .await,
+    )
+    .unwrap();
+    assert_eq!(draft["triggers"][0]["type"], "call_missed");
+    assert_eq!(draft["nodes"]["a"]["type"], "send_text");
+    assert!(
+        draft["nodes"]["a"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Sorry we missed your call")
+    );
+    assert_eq!(
+        t.sql_i64(
+            "SELECT count(*) FROM runs r JOIN workflows w ON w.id = r.workflow_id
+             WHERE w.name = 'Text back missed calls'"
+        )
+        .await,
+        0
+    );
 }
 
 // ---- Consent -----------------------------------------------------------------------------------

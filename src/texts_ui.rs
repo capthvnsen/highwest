@@ -46,6 +46,10 @@ fn key_help(kind: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn call_hook_url(origin: &str, key: &str) -> String {
+    format!("{origin}/c/{key}")
+}
+
 fn key_inputs(kind: &str, typed: &Typed) -> Markup {
     let (name, label, _) = key_field(kind);
     let (help, help_text) = key_help(kind);
@@ -135,17 +139,26 @@ fn connected_markup(conn: &Conn, origin: &str, typed: &Typed) -> Markup {
             }
         }
         // Closed once set up, never gone: a provider can accept it and still deliver elsewhere.
-        @let manual = conn.settings["hookManual"] != false;
+        @let manual = conn.settings["hookManual"] != false || conn.settings["callHookManual"] != false;
         details.card.note-box open[manual] {
-            summary { "Address for your provider" }
+            summary { "Addresses for your provider" }
             @if manual {
-                div { "Paste this address where your provider sends incoming texts." }
+                div { "Paste these addresses where your provider sends incoming texts and calls." }
             } @else {
-                div.t-meta { "HighWest gave your provider this address. If incoming texts don't arrive, paste it there yourself." }
+                div.t-meta { "HighWest gave your provider these addresses. If incoming texts or calls don't arrive, paste them there yourself." }
             }
-            input.input.mono id="hook" type="text" readonly value=(hook_url(origin, &conn.key)) aria-label="Address for your provider";
-            div { button.btn.btn-sm type="button" data-copy="hook" hidden { "Copy" } }
+            div.field {
+                label for="hook" { "Incoming texts" }
+                input.input.mono id="hook" type="text" readonly value=(hook_url(origin, &conn.key));
+                div { button.btn.btn-sm type="button" data-copy="hook" hidden { "Copy" } }
+            }
+            div.field {
+                label for="call-hook" { "Incoming calls" }
+                input.input.mono id="call-hook" type="text" readonly value=(call_hook_url(origin, &conn.key));
+                div { button.btn.btn-sm type="button" data-copy="call-hook" hidden { "Copy" } }
+            }
         }
+        p.t-meta { "HighWest doesn't answer voice calls. A caller hears a busy tone, and the missed call is put on their contact." }
         @if conn.provider == "telnyx" {
             p.t-meta { "If Telnyx can't get a text through to HighWest, only a number it blocked after STOP can be read back. An ordinary reply, START or \u{201c}please stop\u{201d} is lost, so look in Telnyx if a reply seems to be missing." }
         }
@@ -287,7 +300,7 @@ fn settings_of(
     let get = |k: &str| f.get(k).map_or(String::new(), |v| clean(v));
     let mut settings = old
         .cloned()
-        .unwrap_or_else(|| json!({ "hookManual": false }));
+        .unwrap_or_else(|| json!({ "hookManual": false, "callHookManual": false }));
     if kind == "twilio" {
         let account = get("account");
         let ok = account.len() == 34
@@ -312,6 +325,7 @@ fn settings_of(
         settings["publicKey"] = key.into();
     }
     settings["hookManual"] = true.into();
+    settings["callHookManual"] = true.into();
     Ok(settings)
 }
 
@@ -347,12 +361,19 @@ async fn set_up(s: &Arc<AppState>, id: i64, kind: &str, settings: Value, secret:
         return;
     };
     let url = hook_url(&s.origin, key);
-    let automatic = tokio::task::spawn_blocking(move || p.set_up(&url))
+    let call_url = call_hook_url(&s.origin, key);
+    let done = tokio::task::spawn_blocking(move || p.set_up(&url, &call_url))
         .await
-        .is_ok_and(|r| r.is_ok_and(|done| done.automatic));
+        .ok()
+        .and_then(Result::ok);
+    let texts_manual = done.as_ref().is_none_or(|done| !done.texts_automatic);
+    let calls_manual = done.as_ref().is_none_or(|done| !done.calls_automatic);
     let _ =
-        s.db.call(move |c| email::set_setting(c, id, "hookManual", (!automatic).into()))
-            .await;
+        s.db.call(move |c| {
+            email::set_setting(c, id, "hookManual", texts_manual.into())?;
+            email::set_setting(c, id, "callHookManual", calls_manual.into())
+        })
+        .await;
 }
 
 /// Ten minutes is long enough to choose; a restart or a later post simply asks again.
@@ -592,6 +613,7 @@ pub async fn connect(
         Ok(Some((id, Some(key)))) => {
             // Known from the start, so a stranger's guesses can't turn its first post away.
             s.known.set(crate::inbox::Class::Hook, &key, true);
+            s.known.set(crate::inbox::Class::Call, &key, true);
             set_up(&s, id, kind, settings, secret, &key).await;
             Redirect::to("/settings/texts?saved=1").into_response()
         }

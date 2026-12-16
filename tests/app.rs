@@ -4230,7 +4230,8 @@ async fn workflow_roles_come_from_the_statement_on_every_request() {
             "Deal won",
             "New form lead",
             "Quiet deal",
-            "Review request"
+            "Review request",
+            "Text back missed calls"
         ]
     );
 
@@ -4429,7 +4430,7 @@ async fn the_validator_marks_each_step_and_publishing_needs_none() {
         ]
     );
 
-    // The starters ship as drafts; the three that send cannot be published until email is connected.
+    // The starters ship as drafts; those that send cannot be published until their channel is connected.
     let admin = t.person("admin");
     let (_, list) = t.api_get("/api/workflows", &admin).await;
     for w in list["workflows"].as_array().unwrap() {
@@ -4443,15 +4444,17 @@ async fn the_validator_marks_each_step_and_publishing_needs_none() {
             assert_eq!(view["problems"], json!([]), "{view}");
             assert_eq!(status, StatusCode::OK);
         } else {
-            // The reminder waits first and sends second.
-            let (sends, first) = match w["name"].as_str() {
+            // The reminder waits first and sends second; a missed call cannot even trigger
+            // before texts are connected.
+            let (node, first) = match w["name"].as_str() {
                 Some("Booking reminder") => ("b", "Connect email first."),
                 Some("Review request") => ("c", "Connect texts first."),
+                Some("Text back missed calls") => ("trigger", "Connect texts first."),
                 _ => ("a", "Connect email first."),
             };
             assert_eq!(
                 view["problems"][0],
-                json!({ "node": sends, "message": first }),
+                json!({ "node": node, "message": first }),
                 "{view}"
             );
             assert_eq!(
@@ -5361,7 +5364,7 @@ fn an_h4_database_upgrades_to_workflows_with_its_data() {
     );
     assert_eq!(
         one("SELECT group_concat(name, ', ') FROM (SELECT name FROM workflows ORDER BY id)"),
-        "New form lead, Deal won, Quiet deal, Booking reminder, Review request"
+        "New form lead, Deal won, Quiet deal, Booking reminder, Review request, Text back missed calls"
     );
     // The Quiet deal starter points at the Talking stage the H3 migration made.
     assert_eq!(
@@ -7559,6 +7562,7 @@ impl Strangers {
                 class: match v["class"].as_str().unwrap() {
                     "form" => inbox::Class::Form,
                     "unsubscribe" => inbox::Class::Unsubscribe,
+                    "call" => inbox::Class::Call,
                     _ => inbox::Class::Hook,
                 },
                 key: v["key"].as_str().unwrap().to_owned(),
@@ -7575,10 +7579,17 @@ impl Strangers {
                 endpoints: s.endpoints.clone(),
                 origin: s.origin.clone(),
             };
-            let outcome =
+            let outcome = if item.class == inbox::Class::Call {
+                t.db.call(move |c| {
+                    inbox::apply_call(c, &item, highwest::now_ms(), &hooks).map(|done| done.outcome)
+                })
+                .await
+                .unwrap()
+            } else {
                 t.db.call(move |c| inbox::apply(c, &item, highwest::now_ms(), &hooks))
                     .await
-                    .unwrap();
+                    .unwrap()
+            };
             self.outcomes.insert(id, outcome);
         }
     }

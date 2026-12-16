@@ -40,6 +40,8 @@ pub enum Class {
     Unsubscribe,
     /// `/h/<key>`
     Hook,
+    /// `/c/<key>`, a text provider's incoming-call webhook.
+    Call,
     /// `/h/<key>` too, when the key is a workflow's own address.
     Flow,
     /// `/b/<key>`, a booking type's public page.
@@ -54,7 +56,7 @@ impl Class {
         match self {
             Class::Form => 16 * 1024,
             Class::Unsubscribe => 1024,
-            Class::Hook => 64 * 1024,
+            Class::Hook | Class::Call => 64 * 1024,
             Class::Flow => crate::flowhook::BODY_CAP,
             Class::Booking | Class::Manage => 4 * 1024,
         }
@@ -128,7 +130,7 @@ pub fn apply(
         Class::Unsubscribe => unsubscribe_item(&tx, item, now)?,
         Class::Hook => hook_item(&tx, item, now, hooks)?,
         // Booking pages answer in `booking_ui`; they leave nothing here.
-        Class::Booking | Class::Manage | Class::Flow => "not_inbox",
+        Class::Booking | Class::Manage | Class::Flow | Class::Call => "not_inbox",
     };
     tx.commit()?;
     Ok(outcome)
@@ -161,10 +163,39 @@ fn read_hook(
     }
 }
 
+/// The provider's own reading of an incoming-call webhook, signed for `/c/<key>`.
+fn read_call(
+    conn: &crate::email::Conn,
+    secret: &Value,
+    item: &Item,
+    hooks: &Hooks,
+) -> Option<Result<crate::texts::CallHook, crate::email::ProviderError>> {
+    if conn.channel != "text" {
+        return None;
+    }
+    let url = format!("{}/c/{}", hooks.origin, conn.key);
+    let held = crate::email::HeldRequest {
+        url: &url,
+        method: &item.method,
+        headers: &item.headers,
+        body: &item.body,
+        received_at: item.received_at,
+    };
+    crate::texts::provider(&conn.provider, &conn.settings, secret, &hooks.endpoints)
+        .map(|p| p.read_call(&held))
+}
+
 /// Whether a webhook carries its provider's good signature. Changes nothing.
 pub(crate) fn signed(conn: &crate::email::Conn, item: &Item, hooks: &Hooks) -> bool {
     crate::email::opened(conn, hooks.seal.as_ref())
         .and_then(|secret| read_hook(conn, &secret, item, hooks))
+        .is_some_and(|read| read.is_ok())
+}
+
+/// The same for an incoming-call webhook.
+pub(crate) fn signed_call(conn: &crate::email::Conn, item: &Item, hooks: &Hooks) -> bool {
+    crate::email::opened(conn, hooks.seal.as_ref())
+        .and_then(|secret| read_call(conn, &secret, item, hooks))
         .is_some_and(|read| read.is_ok())
 }
 
@@ -209,6 +240,93 @@ fn hook_item(
     Ok("applied")
 }
 
+/// What applying an incoming-call webhook leaves for its answer: the outcome, the synchronous
+/// answer where the provider takes one, and the rejection command where it takes one afterwards.
+pub struct CallDone {
+    pub outcome: &'static str,
+    pub answer: Option<crate::texts::CallAnswer>,
+    pub reject: Option<(
+        Box<dyn crate::texts::TextProvider>,
+        crate::texts::CallReject,
+    )>,
+}
+
+fn call_done(outcome: &'static str) -> CallDone {
+    CallDone {
+        outcome,
+        answer: None,
+        reject: None,
+    }
+}
+
+fn hook_call_item(
+    c: &Connection,
+    item: &Item,
+    now: i64,
+    hooks: &Hooks,
+) -> rusqlite::Result<CallDone> {
+    let Some(mut conn) = crate::email::by_key(c, &item.key)? else {
+        return Ok(call_done("no_connection"));
+    };
+    if conn.channel != "text" {
+        return Ok(call_done("no_connection"));
+    }
+    let Some(secret) = crate::email::unsealed(c, &mut conn, hooks.seal.as_ref(), now)? else {
+        return Ok(call_done("cannot_check"));
+    };
+    let Some(read) = read_call(&conn, &secret, item, hooks) else {
+        return Ok(call_done("cannot_check"));
+    };
+    let Ok(hook) = read else {
+        return Ok(call_done("bad_signature"));
+    };
+    let provider =
+        crate::texts::provider(&conn.provider, &conn.settings, &secret, &hooks.endpoints);
+    let mut outcome = "applied";
+    if let Some(once) = hook
+        .once
+        .as_deref()
+        .filter(|o| !o.is_empty() && o.len() <= 200)
+    {
+        let fresh = c.execute(
+            "INSERT OR IGNORE INTO seen_hook_tokens (connection_id, token, at) VALUES (?1, ?2, ?3)",
+            params![conn.id, once, now],
+        )? == 1;
+        if !fresh {
+            outcome = "repeat";
+        } else {
+            c.execute(
+                "DELETE FROM seen_hook_tokens WHERE at < ?1",
+                [now - 30 * 24 * HOUR],
+            )?;
+        }
+    }
+    if outcome == "applied" {
+        apply_incoming(c, &conn, &hook.items, now)?;
+    }
+    Ok(CallDone {
+        outcome,
+        answer: Some(hook.answer),
+        reject: match (provider, hook.reject) {
+            (Some(provider), Some(reject)) => Some((provider, reject)),
+            _ => None,
+        },
+    })
+}
+
+/// A provider's incoming-call webhook, in the same one-transaction discipline as its others.
+pub fn apply_call(
+    c: &mut Connection,
+    item: &Item,
+    now: i64,
+    hooks: &Hooks,
+) -> rusqlite::Result<CallDone> {
+    let tx = c.transaction()?;
+    let done = hook_call_item(&tx, item, now, hooks)?;
+    tx.commit()?;
+    Ok(done)
+}
+
 /// What a provider reported, from a checked webhook or the start-up backstop: status, opt-outs
 /// and messages in. Each is safe to apply twice.
 pub fn apply_incoming(
@@ -246,6 +364,54 @@ pub fn apply_incoming(
                 if let Some(a) = address(channel, a) {
                     opt_out(c, channel, &a, "provider", *at, now)?;
                 }
+            }
+            crate::email::Incoming::MissedCall { from, to, at, .. } => {
+                // A call counts only when it was made to the business's own number. An unknown
+                // caller becomes a contact here because the signed call itself is the lead; no
+                // consent to texts is recorded.
+                let ours = conn.channel == "text"
+                    && address("text", to).is_some_and(|t| conn.settings["number"] == t.as_str());
+                if !ours {
+                    continue;
+                }
+                let Some(phone) = address("text", from) else {
+                    continue;
+                };
+                let by = Origin::of("provider");
+                let id = match contact_with(c, "phone", Some(&phone))? {
+                    Some(id) => id,
+                    None => {
+                        let n = NewContact {
+                            first_name: String::new(),
+                            last_name: String::new(),
+                            email: None,
+                            phone: Some(phone.clone()),
+                            company: String::new(),
+                        };
+                        match db::insert_contact(c, &n, None, "call", &by, now)? {
+                            Added::Yes(id) => id,
+                            Added::PhoneTaken => match contact_with(c, "phone", Some(&phone))? {
+                                Some(id) => id,
+                                None => continue,
+                            },
+                            Added::EmailTaken => continue,
+                        }
+                    }
+                };
+                db::activity(
+                    c,
+                    "provider",
+                    "called",
+                    &format!("contact:{id}"),
+                    "missed",
+                    *at,
+                )?;
+                c.execute(
+                    "UPDATE contacts SET updated_at = ?1 WHERE id = ?2",
+                    params![now, id],
+                )?;
+                let data = json!({ "phone": phone }).to_string();
+                db::event(c, "call_missed", id, None, data, &by, now)?;
             }
             crate::email::Incoming::Reply {
                 from,

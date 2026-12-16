@@ -45,12 +45,13 @@ Takes a `platform` statement with `use: "revoke-key"`, the same admin rule, `act
 | `/f/<key>` | a website form posting to HighWest | `POST`, `application/x-www-form-urlencoded` |
 | `/u/<token>` | the unsubscribe link in an email, and the one-click address in its headers | `GET` or `HEAD` shows one button; `POST` unsubscribes |
 | `/h/<key>` | an email or text provider's webhook, or a post from any service to a workflow's own address (the Webhook received trigger) | `POST`; a workflow's address takes `application/json` or `application/x-www-form-urlencoded` |
+| `/c/<key>` | a text provider's incoming-call webhook | `POST` |
 | `/b/<key>` | the booking page of one booking type | `GET` or `HEAD` shows times; `POST`, `application/x-www-form-urlencoded`, books |
 | `/b/m/<token>` | the link a visitor keeps to see, move or cancel one booking | `GET` or `HEAD` shows it and its calendar file; `POST` moves or cancels |
 
 HighWest answers them live, to anyone, with or without a host in front. `<key>` and `<token>` are 1 to 64 characters of `A-Z a-z 0-9 - _`. The path is matched as sent, on whole segments: nothing is decoded, merged or resolved, so `%` escapes, `//`, `;`, `\`, dot segments, a trailing slash and other capitals are not these paths and get the ordinary signed-out answer. A host must forward the path unchanged, or refuse the request.
 
-A request on these paths never carries a person's rights. Cookies are ignored, and so is every identity header except a visitor statement (below). On `/f/`, `/u/` and `/h/` only `content-type`, `authorization`, `x-twilio-signature`, `telnyx-signature-ed25519` and `telnyx-timestamp` are read, and the raw body. The secret in the path is in no log line (it reads `/f/{key}`, `/u/{token}`, `/h/{key}`, `/b/{key}`, `/b/m/{token}`) and no page the path serves. A host that logs paths must redact it too.
+A request on these paths never carries a person's rights. Cookies are ignored, and so is every identity header except a visitor statement (below). On `/f/`, `/u/`, `/h/` and `/c/` only `content-type`, `authorization`, `x-twilio-signature`, `telnyx-signature-ed25519` and `telnyx-timestamp` are read, and the raw body. The secret in the path is in no log line (it reads `/f/{key}`, `/u/{token}`, `/h/{key}`, `/c/{key}`, `/b/{key}`, `/b/m/{token}`) and no page the path serves. A host that logs paths must redact it too.
 
 On `/b/` the query string and the raw body are read, and on a `POST` also `origin` and `sec-fetch-site`: `origin` must be the origin of `HW_PUBLIC_URL`, and `sec-fetch-site`, if sent, `same-origin`. A host must forward both unchanged. Booking pages send `referrer-policy: strict-origin`, so another site is told at most HighWest's origin, never the path; a host must not loosen that, and must not use `no-referrer`, under which a browser sends no usable `origin`. A booking key is a type's public address, shown to staff to share; a manage token is a secret.
 
@@ -61,12 +62,13 @@ On `/b/` the query string and the raw body are read, and on a `POST` also `origi
 | `/f/` | 30 | 600 | 16 KB | 50 form posts |
 | `/u/` | 300; see guesses below | none | 1 KB | none |
 | `/h/`, a provider's | see guesses below (providers share addresses) | 600 posts without a good signature; signed posts, none, but one already taken this minute and sent again counts as unsigned | 64 KB | 50 webhooks |
+| `/c/` | see guesses below (providers share addresses) | the same as a provider's `/h/` | 64 KB | the same 50 webhooks |
 | `/h/`, a workflow's | see guesses below | 30 posts to one address and 120 to all of them | 16 KB | 8 posts, apart from the providers' |
 | `/b/` | 60 views; 10 posts in any hour; see guesses below | see bookings below | 4 KB | 50 booking requests |
 
 All are enforced inside HighWest before anything is written. An unknown form or connection key is answered before the body is read, and uses up no limit or place that belongs to a real one. A body has 10 seconds to arrive. A `POST` with a token HighWest issued always unsubscribes, whatever request limit its sender is over, and repeating it writes nothing. Counts are held in memory for one minute (booking posts, one hour) and start again with HighWest.
 
-- Guesses: of the requests from one visitor that name a webhook key, unsubscribe token or booking link HighWest does not know, `/h/` and `/u/` posts and `/b/` requests together, at most 20 a minute are looked up. Past that they get `429` without a lookup until the minute passes. HighWest holds the keys, tokens and links it issued in memory, from before it takes its first request, and never refuses one of them for this.
+- Guesses: of the requests from one visitor that name a webhook key, unsubscribe token or booking link HighWest does not know, `/h/`, `/c/` and `/u/` posts and `/b/` requests together, at most 20 a minute are looked up. Past that they get `429` without a lookup until the minute passes. HighWest holds the keys, tokens and links it issued in memory, from before it takes its first request, and never refuses one of them for this.
 - Bookings made online, apart from the request limits: at most 3 upcoming for one email and 3 for one phone number, 30 in an hour in all, and 15 on one day for one person. Past any of them the answer is `429`, "Online booking is busy right now.", and for the caps on all bookings and on one person's day Today tells the business. Bookings staff make are not counted against a visitor and are not limited.
 - Waiting work: at most 256 database jobs for the public paths wait at once. Past that the answer is `503`. An unsubscribe with a token HighWest issued is outside the count and is always taken.
 - Open connections: at most 64 from one address (IPv4, or an IPv6 /64), and in all three quarters of the process's limit on open files (768 where it cannot be read). A connection past either is closed at once, unanswered. A proxy listed in `HW_TRUSTED_PROXY` is held only to the total; a host that forwards from an unlisted address must keep within 64 open connections.
@@ -86,7 +88,7 @@ A host that forwards a public path must drop every `x-tent-*` header and all coo
 
 | Status | When |
 |---|---|
-| `200` | form: applied, held, or dropped as spam (a bot learns nothing). unsubscribe: done, or the button page. provider webhook: applied or already seen, with body `<Response/>` as `text/xml`. workflow address: see below. booking: the page, the calendar file, a type that isn't taking bookings, or a filled hidden field (nothing is booked) |
+| `200` | form: applied, held, or dropped as spam (a bot learns nothing). unsubscribe: done, or the button page. provider webhook: applied or already seen, with body `<Response/>` as `text/xml`. incoming call: applied or already seen; Twilio gets `<Response><Reject reason="busy"/></Response>` as `text/xml`, Telnyx an empty `200` before its reject command. workflow address: see below. booking: the page, the calendar file, a type that isn't taking bookings, or a filled hidden field (nothing is booked) |
 | `303` | booking: booked, moved or cancelled; on to the manage link |
 | `403` | webhook: the signature does not check out. booking: a post from another site |
 | `404` | unknown or removed form, token, connection, booking page or manage link |
@@ -107,6 +109,7 @@ HighWest redirects only a booking post that worked. A person gets a short page o
 - Booking pages: a `GET` writes nothing. A time is booked only if HighWest itself offers it at that moment, and the same form sent twice books once. A visitor never changes an existing contact's details; consent to texts is recorded only on a contact the booking creates, when the box is ticked. An unknown manage token gets one page, whatever it is. No email or text is sent.
 - Workflow addresses: the address is all a post needs; no signature is read. The body is a JSON object or form fields, at most 100 fields and 5 levels. `200` with no body: taken (while the workflow is off or unpublished it is kept only as an example). `400`: unreadable, or too many fields or levels. `404`: no workflow has the address. `413`: over 16 KB. `415`: another content type. `429`: over a limit; besides the table, one workflow takes 200 posts an hour and 1,000 a day, and all of them together 1,000 an hour and 3,000 a day. `503`: busy. The same bytes to the same address within 10 minutes are one post. Every email or text a post leads to waits for a person.
 - Provider webhooks: the provider's own signature is checked over the raw body, for the address `<HW_PUBLIC_URL>/h/<key>` and nothing the request says about itself. A provider's signed one-time value (Mailgun's token) is kept 30 days so a replay is dropped. Applying a request and keeping its one-time value happen in one transaction, so a failure leaves nothing and the provider's retry is applied.
+- Incoming calls: the same signature check is made for `<HW_PUBLIC_URL>/c/<key>`. HighWest never answers the call. Twilio's response is TwiML `<Reject reason="busy"/>` (its first verb, so the call is not picked up); Telnyx gets a `200` and HighWest sends its call-control reject command with cause `USER_BUSY` and the call's own id as the command id, so a webhook retry cannot reject twice. A signed incoming call to the connected number is recorded once as missed on the caller's contact, creating the contact with source `call` when the number is unknown, and starts `call_missed` workflows. It records no consent to texts.
 
 The time of everything is the moment HighWest received it.
 
@@ -116,7 +119,7 @@ Nothing holds a request for HighWest. What arrives while it is down, or asleep w
 
 - A form post or a booking is lost unless the visitor sends it again. Nothing else covers it.
 - An unsubscribe click, or a mail program's one-click unsubscribe, is lost unless it is repeated. The link is HighWest's own, so the email provider does not know of it. Nothing is sent while HighWest is down, but after it starts that address can be emailed again.
-- A post to a workflow's address depends on its sender trying again. A host that puts HighWest to sleep should wake it for `/h/` as for the other public paths.
+- A post to a workflow's address depends on its sender trying again. A host that puts HighWest to sleep should wake it for `/h/` as for the other public paths. The same applies to an incoming-call post on `/c/`; no start-up backstop can list calls that rang while HighWest was down.
 - A provider webhook depends on the provider trying again. At each start, and before sending on that channel, HighWest also reads: from Mailgun, permanent failures, complaints and unsubscribes; from Twilio, texts sent to the business (a STOP among them); from Telnyx, its opt-out list. Not read: Mailgun's deliveries and replies, Twilio's delivery reports, Telnyx's incoming texts and delivery reports, and anything from Postmark (which keeps its own list of addresses it will not send to). The providers' own block lists still stop them sending to those addresses or numbers.
 
 ### A provider post refused while HighWest runs

@@ -2,8 +2,8 @@
 //! nothing in front.
 
 use super::texts::{
-    ADA_PHONE, hold_telnyx, hold_twilio, sign_twilio, telnyx_event, telnyx_in, text_setup,
-    twilio_in,
+    ADA_PHONE, hold_telnyx, hold_telnyx_call, hold_twilio, hold_twilio_call, sign_twilio,
+    telnyx_call, telnyx_event, telnyx_in, text_setup, twilio_call, twilio_in,
 };
 use super::*;
 use axum::extract::ConnectInfo;
@@ -45,7 +45,8 @@ fn open(peer: &str, path: &str) -> Request<Body> {
 
 /// A lined-up provider request, sent to the live path instead.
 pub(super) fn live(v: &Value) -> Request<Body> {
-    let path = format!("/h/{}", v["key"].as_str().unwrap());
+    let class = if v["class"] == "call" { "c" } else { "h" };
+    let path = format!("/{class}/{}", v["key"].as_str().unwrap());
     let body = base64::engine::general_purpose::STANDARD
         .decode(v["body"].as_str().unwrap())
         .unwrap();
@@ -280,6 +281,57 @@ async fn a_signed_webhook_is_applied_live_once_and_only_for_highwests_own_addres
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_incoming_call_is_recorded_and_rejected_in_each_providers_way() {
+    let (t, _fake) = text_setup("twilio").await;
+    let key = t.text_key().await;
+    let at = highwest::now_ms();
+    let mut w = Strangers::new();
+    hold_twilio_call(&mut w, &key, at, &twilio_call(ADA_PHONE, "CAlive"), None);
+    let (code, h, body) = t.send(live(&w.held[0])).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(h[header::CONTENT_TYPE], "text/xml; charset=utf-8");
+    assert_eq!(
+        body,
+        r#"<?xml version="1.0" encoding="UTF-8"?><Response><Reject reason="busy"/></Response>"#
+    );
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM activity WHERE action = 'called' AND detail = 'missed'")
+            .await,
+        1
+    );
+    assert_eq!(
+        status(&t, open("203.0.113.1", &format!("/c/{key}"))).await,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    let (t, fake) = text_setup("telnyx").await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    let body = telnyx_event(
+        "call.initiated",
+        at,
+        telnyx_call(ADA_PHONE, "cc-live"),
+        "ev-live",
+    );
+    hold_telnyx_call(&mut w, &key, at, &body, at / 1000, true);
+    let (code, _, body) = t.send(live(&w.held[0])).await;
+    assert_eq!((code, body.as_str()), (StatusCode::OK, ""));
+    eventually("Telnyx was asked to reject the call", async || {
+        !fake.rejections().is_empty()
+    })
+    .await;
+    let rejection = &fake.rejections()[0];
+    assert_eq!(rejection["path"], "/v2/calls/cc-live/actions/reject");
+    assert_eq!(
+        (
+            rejection["msg"]["cause"].as_str(),
+            rejection["msg"]["command_id"].as_str()
+        ),
+        (Some("USER_BUSY"), Some("cc-live"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_signature_headers_of_telnyx_and_postmark_reach_their_checks() {
     let (t, _fake) = text_setup("telnyx").await;
     t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
@@ -364,6 +416,7 @@ async fn bodies_over_their_cap_are_refused_before_anything_is_written() {
         (format!("/f/{form}"), 16 * 1024),
         (format!("/u/{TOKEN}"), 1024),
         (format!("/h/{hook}"), 64 * 1024),
+        (format!("/c/{hook}"), 64 * 1024),
     ] {
         let big = "a".repeat(cap + 1);
         let req = post("203.0.113.1", &path, &big);
