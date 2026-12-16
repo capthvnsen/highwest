@@ -69,6 +69,15 @@ async fn settings_and_today_link_to_setup_check_for_admins_while_something_is_un
     assert!(today.contains("href=\"/setup\""), "{today}");
     let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
     assert!(!today.contains("href=\"/setup\""), "{today}");
+    // With no email connected, the three records say so once, not three times.
+    let page = t.setup_page().await;
+    assert_eq!(
+        page.matches("Email isn&#39;t connected yet.").count()
+            + page.matches("Email isn't connected yet.").count(),
+        1,
+        "{page}"
+    );
+    assert!(page.contains("SPF, DKIM and DMARC"), "{page}");
 
     // Everything that can be checked is done: the reminder goes, the link in Settings stays.
     // Postmark's records are the person's to check, so they never keep the reminder on.

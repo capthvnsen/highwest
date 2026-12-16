@@ -340,9 +340,14 @@ fn view(c: &Check, said: &Said, typed: &str) -> Markup {
             p.t-meta { "Each step tells you what to fix. Nothing here changes by itself: every button below is one click." }
             section.card.section aria-label="Email records" {
                 h2.t-section { "Email records" }
-                (item("SPF", &c.spf, false))
-                (item("DKIM", &c.dkim, false))
-                (item("DMARC", &c.dmarc, false))
+                // Not connected or a broken key says the same of all three: say it once.
+                @if c.spf.said == c.dmarc.said {
+                    (item("SPF, DKIM and DMARC", &c.spf, false))
+                } @else {
+                    (item("SPF", &c.spf, false))
+                    (item("DKIM", &c.dkim, false))
+                    (item("DMARC", &c.dmarc, false))
+                }
                 @if let Some((name, value)) = &c.dmarc_record {
                     div.t-meta { "Type TXT, name " span.mono { (name) } ", value:" }
                     (crate::email_ui::copied("dmarc-value", "DMARC record", value))
