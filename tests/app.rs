@@ -9653,6 +9653,9 @@ struct FakeState {
     /// again.
     mx_valid: bool,
     mx_none: bool,
+    /// What Mailgun says of the domain's SPF and DKIM records.
+    spf_valid: bool,
+    dkim_valid: bool,
     verify_status: u16,
     /// How long every call takes to be answered.
     slow: Duration,
@@ -9695,6 +9698,8 @@ impl Fake {
                 routes_write: 200,
                 mx_valid: false,
                 mx_none: false,
+                spf_valid: false,
+                dkim_valid: false,
                 verify_status: 200,
                 slow: Duration::ZERO,
             })),
@@ -9874,9 +9879,16 @@ impl Fake {
             if st.mx_none {
                 return json(200, json!({ "receiving_dns_records": [] }));
             }
+            let ok = |yes: bool| if yes { "valid" } else { "unknown" };
+            let sending = json!([
+                { "record_type": "TXT", "name": MG_DOMAIN, "value": "v=spf1 include:mailgun.org ~all", "valid": ok(st.spf_valid) },
+                { "record_type": "TXT", "name": format!("k1._domainkey.{MG_DOMAIN}"), "value": "k=rsa; p=MIGfMA0", "valid": ok(st.dkim_valid) },
+                { "record_type": "CNAME", "name": format!("email.{MG_DOMAIN}"), "value": "mailgun.org", "valid": "valid" }
+            ]);
             return json(
                 200,
                 json!({ "domain": { "name": MG_DOMAIN },
+                    "sending_dns_records": sending,
                     "receiving_dns_records": [mx("mxa.mailgun.org"), mx("mxb.mailgun.org")] }),
             );
         }
@@ -13173,6 +13185,9 @@ mod polish;
 
 #[path = "app/report.rs"]
 mod report;
+
+#[path = "app/setup_check.rs"]
+mod setup_check;
 
 #[path = "app/walk3a.rs"]
 mod walk3a;

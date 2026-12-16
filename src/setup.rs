@@ -1,0 +1,709 @@
+//! Setup check: one admin-only page that says whether a new business is ready to work. Email
+//! records, a test text, one booking page and one follow-up workflow, each done, not done or
+//! failed, with a plain fix. Nothing here is automatic: every outside call and every new thing
+//! is made by a click.
+
+use crate::auth::{Person, Role};
+use crate::email;
+use crate::web::{actor_of, bare, clean, icon, oops, shell, shown_phone, theme_of, typed_phone};
+use crate::{AppState, calendar, db, engine, now_ms, send, texts};
+use axum::extract::{Extension, Form, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use maud::{Markup, html};
+use rusqlite::Connection;
+use serde::Deserialize;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+
+type S = State<Arc<AppState>>;
+
+const HOUR: i64 = 3_600_000;
+/// Test texts an admin may send in an hour, whoever they send to.
+pub const TEXTS_AN_HOUR: i64 = 3;
+/// The longest the page waits for the email provider.
+const ASK_MOST: Duration = Duration::from_secs(15);
+const SENT_TEST: &str = "sent a test text";
+const BOOKING_NAME: &str = "30-minute meeting";
+const FOLLOW_UP_NAME: &str = "Follow up with new leads";
+const TEST_BODY: &str = "This is a test text from {business}. Texting works.";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mark {
+    Done,
+    NotDone,
+    Failed,
+    /// Nothing here can look; the person checks it where the record lives.
+    Yourself,
+}
+
+pub struct Row {
+    pub state: Mark,
+    /// One plain sentence: what is true, or what to fix.
+    pub said: String,
+    /// Where it is fixed.
+    pub fix: Option<(&'static str, String)>,
+}
+
+fn row(state: Mark, said: impl Into<String>) -> Row {
+    Row {
+        state,
+        said: said.into(),
+        fix: None,
+    }
+}
+
+impl Row {
+    fn fix(mut self, label: &'static str, href: impl Into<String>) -> Row {
+        self.fix = Some((label, href.into()));
+        self
+    }
+
+    fn open(&self) -> bool {
+        matches!(self.state, Mark::NotDone | Mark::Failed)
+    }
+}
+
+pub struct Check {
+    pub spf: Row,
+    pub dkim: Row,
+    pub dmarc: Row,
+    /// The DMARC record to add: its name and its value.
+    pub dmarc_record: Option<(String, String)>,
+    /// Mailgun can be asked about the domain's records.
+    pub can_check_records: bool,
+    pub text: Row,
+    pub can_send_text: bool,
+    pub booking: Row,
+    pub make_booking: bool,
+    pub workflow: Row,
+    pub make_workflow: bool,
+}
+
+impl Check {
+    /// Something a person can still do. A record nothing can check never counts: it would keep
+    /// the reminder on Today forever.
+    pub fn undone(&self) -> bool {
+        [
+            &self.spf,
+            &self.dkim,
+            &self.text,
+            &self.booking,
+            &self.workflow,
+        ]
+        .iter()
+        .any(|r| r.open())
+    }
+}
+
+fn yourself(provider: &str) -> String {
+    let at = if provider == "postmark" {
+        "under Sender Signatures in your Postmark account"
+    } else {
+        "where you manage this domain's DNS"
+    };
+    format!("HighWest can't see this one. Check it {at}.")
+}
+
+/// SPF, DKIM, DMARC, the DMARC record to add, and whether the provider can be asked.
+type Mail = (Row, Row, Row, Option<(String, String)>, bool);
+
+fn email_rows(c: &Connection) -> rusqlite::Result<Mail> {
+    let Some(conn) = email::active(c, "email")? else {
+        let none = || {
+            row(Mark::NotDone, "Email isn't connected yet.").fix("Connect email", "/settings/email")
+        };
+        return Ok((none(), none(), none(), None, false));
+    };
+    if conn.state != "connected" {
+        let broke = || {
+            row(
+                Mark::Failed,
+                "The email key stopped working. Paste a new one.",
+            )
+            .fix("Open email settings", "/settings/email")
+        };
+        return Ok((broke(), broke(), broke(), None, false));
+    }
+    let s = &conn.settings;
+    let text = |k: &str| s[k].as_str().unwrap_or("");
+    let from = text("fromAddress");
+    let dmarc = Some((
+        format!("_dmarc.{}", email::domain_of(from)),
+        format!("v=DMARC1; p=none; rua=mailto:{from}"),
+    ));
+    let dmarc_row = row(
+        Mark::Yourself,
+        "HighWest can't look up DNS records itself. Add this record where you manage the domain's DNS if it isn't there yet.",
+    );
+    if conn.provider != "mailgun" {
+        let by_hand = || row(Mark::Yourself, yourself(&conn.provider));
+        return Ok((by_hand(), by_hand(), dmarc_row, dmarc, false));
+    }
+    let domain = text("domain");
+    let part = |name: &str, key: &str| {
+        if s["sendCheckedAt"].is_null() {
+            return row(Mark::NotDone, "Not checked yet. Press Check email records.");
+        }
+        match s[key].as_bool() {
+            Some(true) => row(Mark::Done, format!("Mailgun sees the {name} record for {domain}.")),
+            Some(false) => row(
+                Mark::Failed,
+                format!("Mailgun doesn't see the {name} record for {domain}. Add the one it lists for this domain where you manage its DNS, then check again."),
+            )
+            .fix("Open email settings", "/settings/email"),
+            None => row(Mark::Yourself, yourself("mailgun")),
+        }
+    };
+    Ok((
+        part("SPF", "sendSpf"),
+        part("DKIM", "sendDkim"),
+        dmarc_row,
+        dmarc,
+        true,
+    ))
+}
+
+/// The newest test text: its state, its error code and the number it went to.
+fn last_test(c: &Connection) -> rusqlite::Result<Option<(String, Option<String>, String)>> {
+    use rusqlite::OptionalExtension;
+    c.query_row(
+        "SELECT m.state, m.error_code, m.to_addr FROM activity a
+         JOIN messages m ON m.id = CAST(substr(a.object, 9) AS INTEGER)
+         WHERE a.action = ?1 ORDER BY a.id DESC LIMIT 1",
+        [SENT_TEST],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+}
+
+fn text_row(c: &Connection) -> rusqlite::Result<(Row, bool)> {
+    let Some(conn) = email::active(c, "text")? else {
+        return Ok((
+            row(Mark::NotDone, "Texts aren't connected yet.")
+                .fix("Connect texts", "/settings/texts"),
+            false,
+        ));
+    };
+    if conn.state != "connected" {
+        return Ok((
+            row(
+                Mark::Failed,
+                "The texting key stopped working. Paste a new one.",
+            )
+            .fix("Open text settings", "/settings/texts"),
+            false,
+        ));
+    }
+    let r = match last_test(c)? {
+        None => row(
+            Mark::NotDone,
+            "No test text sent yet. Type a number you can read and press Send test text.",
+        ),
+        Some((state, code, to)) => {
+            let to = shown_phone(&to).into_owned();
+            match state.as_str() {
+                "sent" | "delivered" => row(Mark::Done, format!("A test text went to {to}.")),
+                "failed" => row(
+                    Mark::Failed,
+                    format!(
+                        "The test text to {to} didn't go: {}.",
+                        send::reason("text", code.as_deref().unwrap_or(""))
+                    ),
+                )
+                .fix("Open text settings", "/settings/texts"),
+                "unconfirmed" => row(
+                    Mark::NotDone,
+                    format!(
+                        "The test text to {to} may not have gone. Look at the phone, then send another."
+                    ),
+                ),
+                "discarded" => row(
+                    Mark::NotDone,
+                    format!("The test text to {to} was cancelled. Send another."),
+                ),
+                _ => row(
+                    Mark::NotDone,
+                    format!("The test text to {to} is on its way. Reload in a moment."),
+                ),
+            }
+        }
+    };
+    Ok((r, true))
+}
+
+fn booking_row(c: &Connection) -> rusqlite::Result<(Row, bool)> {
+    let types = calendar::booking_types(c)?;
+    Ok(match types.first() {
+        Some(t) => (
+            row(
+                Mark::Done,
+                format!("{} is ready for customers to book.", t.fields.name),
+            )
+            .fix("Open booking types", "/calendar/types"),
+            false,
+        ),
+        None => (row(Mark::NotDone, "No booking page yet."), true),
+    })
+}
+
+fn workflow_row(c: &Connection) -> rusqlite::Result<(Row, bool)> {
+    use rusqlite::OptionalExtension;
+    let on: Option<String> = c
+        .query_row(
+            "SELECT name FROM workflows WHERE state = 'on' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(name) = on {
+        return Ok((
+            row(Mark::Done, format!("{name} is on.")).fix("Open workflows", "/workflows"),
+            false,
+        ));
+    }
+    let draft: Option<i64> = c
+        .query_row(
+            "SELECT id FROM workflows WHERE name = ?1 ORDER BY id LIMIT 1",
+            [FOLLOW_UP_NAME],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match draft {
+        Some(id) => (
+            row(Mark::NotDone, "The follow-up draft is ready. Open it, check the words, then publish it and turn it on.")
+                .fix("Open the draft", format!("/workflows/{id}")),
+            false,
+        ),
+        None => (row(Mark::NotDone, "No workflow is on yet."), true),
+    })
+}
+
+pub fn check(c: &Connection) -> rusqlite::Result<Check> {
+    let (spf, dkim, dmarc, dmarc_record, can_check_records) = email_rows(c)?;
+    let (text, can_send_text) = text_row(c)?;
+    let (booking, make_booking) = booking_row(c)?;
+    let (workflow, make_workflow) = workflow_row(c)?;
+    Ok(Check {
+        spf,
+        dkim,
+        dmarc,
+        dmarc_record,
+        can_check_records,
+        text,
+        can_send_text,
+        booking,
+        make_booking,
+        workflow,
+        make_workflow,
+    })
+}
+
+fn chip(state: Mark) -> Markup {
+    let (class, word) = match state {
+        Mark::Done => ("state-chip state-running", "Done"),
+        Mark::NotDone => ("state-chip", "Not done"),
+        Mark::Failed => ("state-chip state-failed", "Failed"),
+        Mark::Yourself => ("state-chip", "Check this yourself"),
+    };
+    html! { span class=(class) { (word) } }
+}
+
+fn item(title: &str, r: &Row, top: bool) -> Markup {
+    html! {
+        div.section-head {
+            @if top { h2.t-section { (title) } } @else { h3.t-section { (title) } }
+            (chip(r.state))
+        }
+        p { (r.said) }
+        @if let Some((label, href)) = &r.fix { div { a.btn href=(href) { (label) } } }
+    }
+}
+
+/// A message shown above the list: what happened, or why nothing did.
+pub enum Said<'a> {
+    Nothing,
+    Good(&'a str),
+    Bad(&'a str),
+}
+
+fn view(c: &Check, said: &Said, typed: &str) -> Markup {
+    html! {
+        main.page.page-form {
+            div.page-head { h1.t-page { "Setup check" } }
+            @match said {
+                Said::Good(m) => { p.notice role="status" { (m) } }
+                Said::Bad(m) => { div.notice.notice-danger role="alert" { (icon(crate::web::ALERT)) div.notice-body { span.notice-title { (m) } } } }
+                Said::Nothing => {}
+            }
+            p.t-meta { "Each step tells you what to fix. Nothing here changes by itself: every button below is one click." }
+            section.card.section aria-label="Email records" {
+                h2.t-section { "Email records" }
+                // Not connected or a broken key says the same of all three: say it once.
+                @if c.spf.said == c.dmarc.said {
+                    (item("SPF, DKIM and DMARC", &c.spf, false))
+                } @else {
+                    (item("SPF", &c.spf, false))
+                    (item("DKIM", &c.dkim, false))
+                    (item("DMARC", &c.dmarc, false))
+                }
+                @if let Some((name, value)) = &c.dmarc_record {
+                    div.t-meta { "Type TXT, name " span.mono { (name) } ", value:" }
+                    (crate::email_ui::copied("dmarc-value", "DMARC record", value))
+                }
+                @if c.can_check_records {
+                    form method="post" action="/setup/email" {
+                        button.btn type="submit" { "Check email records" }
+                    }
+                }
+            }
+            section.card.section aria-label="Test text" {
+                (item("Test text", &c.text, true))
+                @if c.can_send_text {
+                    form.stack method="post" action="/setup/text" {
+                        div.field {
+                            label for="phone" { "Send it to this number" }
+                            input.input id="phone" name="phone" type="tel" autocomplete="tel" required maxlength="40" value=(typed);
+                            span.t-meta { "Your own phone is best. A number that isn't in Contacts is added there as Setup test. Up to " (TEXTS_AN_HOUR) " test texts an hour." }
+                        }
+                        div.form-actions { button.btn type="submit" { "Send test text" } }
+                    }
+                }
+            }
+            section.card.section aria-label="Booking page" {
+                (item("Booking page", &c.booking, true))
+                @if c.make_booking {
+                    form method="post" action="/setup/booking" {
+                        button.btn.btn-primary type="submit" { "Create a 30-minute booking page" }
+                    }
+                    p.t-meta { "Made with you as the person who takes the bookings, weekdays 9 to 5, 30 days ahead. Change any of it afterwards." }
+                }
+            }
+            section.card.section aria-label="Follow-up workflow" {
+                (item("Follow-up workflow", &c.workflow, true))
+                @if c.make_workflow {
+                    form method="post" action="/setup/workflow" {
+                        button.btn.btn-primary type="submit" { "Create a follow-up draft" }
+                    }
+                    p.t-meta { "A draft only: it does nothing until you publish it and turn it on." }
+                }
+            }
+        }
+    }
+}
+
+fn admin_only() -> Response {
+    bare(StatusCode::FORBIDDEN, "Only an admin can open Setup check.")
+}
+
+async fn show(
+    s: &AppState,
+    me: &Person,
+    h: &HeaderMap,
+    status: StatusCode,
+    said: Said<'_>,
+    typed: &str,
+) -> Response {
+    let Ok(c) = s.db.call(|c| check(c)).await else {
+        return oops();
+    };
+    (
+        status,
+        shell(
+            me,
+            theme_of(h),
+            "/setup",
+            "Setup check",
+            &[("Today", "/today"), ("Setup check", "/setup")],
+            view(&c, &said, typed),
+        ),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct Flash {
+    done: Option<String>,
+}
+
+pub async fn page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Query(q): Query<Flash>,
+) -> Response {
+    if me.role != Role::Admin {
+        return admin_only();
+    }
+    let said = match q.done.as_deref() {
+        Some("records") => Said::Good("Checked just now."),
+        Some("text") => Said::Good("Test text queued. It goes out in a moment."),
+        Some("booking") => Said::Good("Booking page created."),
+        Some("workflow") => Said::Good("Draft created. It is not on."),
+        _ => Said::Nothing,
+    };
+    show(&s, &me, &h, StatusCode::OK, said, "").await
+}
+
+/// "Check email records": asks the provider about the sending domain, and keeps what it said.
+pub async fn check_records(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+) -> Response {
+    if me.role != Role::Admin {
+        return admin_only();
+    }
+    let seal = s.seal.clone();
+    let loaded =
+        s.db.call(move |c| {
+            let Some(mut conn) = email::active(c, "email")? else {
+                return Ok(None);
+            };
+            let secret = email::unsealed(c, &mut conn, seal.as_ref(), now_ms())?;
+            Ok(secret.map(|secret| (conn, secret)))
+        })
+        .await;
+    let (conn, secret) = match loaded {
+        Ok(Some(found)) => found,
+        Ok(None) => return Redirect::to("/setup").into_response(),
+        Err(_) => return oops(),
+    };
+    let Some(p) = email::provider(&conn.provider, &conn.settings, &secret, &s.endpoints) else {
+        return Redirect::to("/setup").into_response();
+    };
+    let asked =
+        tokio::time::timeout(ASK_MOST, tokio::task::spawn_blocking(move || p.sending())).await;
+    let Ok(Ok(Some(found))) = asked else {
+        let said = Said::Bad("HighWest couldn't ask the email provider. Try again in a minute.");
+        return show(&s, &me, &h, StatusCode::BAD_GATEWAY, said, "").await;
+    };
+    let id = conn.id;
+    let kept =
+        s.db.call(move |c| {
+            for (key, v) in [("sendSpf", found.spf), ("sendDkim", found.dkim)] {
+                email::set_setting(c, id, key, v.map_or(Value::Null, Value::Bool))?;
+            }
+            email::set_setting(c, id, "sendCheckedAt", now_ms().into())
+        })
+        .await;
+    match kept {
+        Ok(()) => Redirect::to("/setup?done=records").into_response(),
+        Err(_) => oops(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TextForm {
+    phone: String,
+}
+
+enum Tried {
+    Queued,
+    TooMany,
+    BadNumber,
+    Refused(send::Refusal),
+}
+
+/// Queues one test text through the same path a person's own text takes, so opt-outs, consent,
+/// the day's limits, the outbox and the records all apply.
+fn queue_test(c: &Connection, who: &Person, phone: &str, now: i64) -> rusqlite::Result<Tried> {
+    let recent: i64 = c.query_row(
+        "SELECT count(*) FROM activity WHERE action = ?1 AND at > ?2",
+        rusqlite::params![SENT_TEST, now - HOUR],
+        |r| r.get(0),
+    )?;
+    if recent >= TEXTS_AN_HOUR {
+        return Ok(Tried::TooMany);
+    }
+    let Some(number) = typed_phone(phone)
+        .ok()
+        .flatten()
+        .filter(|n| texts::textable(n))
+    else {
+        return Ok(Tried::BadNumber);
+    };
+    if email::active(c, "text")?.is_none() {
+        return Ok(Tried::Refused(send::Refusal::NoConnection));
+    }
+    let actor = actor_of(who);
+    // A number already in Contacts keeps whatever consent it has: only a person's own test
+    // number, which this makes, is consented here.
+    let contact = match db::contact_with(c, None, Some(&number), 0)? {
+        Some(known) => known.id,
+        None => {
+            let new = db::NewContact {
+                first_name: "Setup".into(),
+                last_name: "test".into(),
+                email: None,
+                phone: Some(number.clone()),
+                company: String::new(),
+            };
+            let db::Added::Yes(id) = db::add_contact(c, &new, &who.email, &actor, now)? else {
+                return Ok(Tried::BadNumber);
+            };
+            db::set_consent(
+                c,
+                id,
+                true,
+                "The number an admin typed on Setup check to test texting",
+                &actor,
+                now,
+            )?;
+            id
+        }
+    };
+    let business = db::setting(c, "business_name")?
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "HighWest".into());
+    let body = TEST_BODY.replace("{business}", &business);
+    match send::queue_person(
+        c,
+        "text",
+        contact,
+        None,
+        &body,
+        &actor,
+        &send::Shown::default(),
+        now,
+    )? {
+        Ok(id) => {
+            db::activity(c, &actor, SENT_TEST, &format!("message:{id}"), &number, now)?;
+            Ok(Tried::Queued)
+        }
+        Err(refusal) => Ok(Tried::Refused(refusal)),
+    }
+}
+
+pub async fn send_text(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Form(f): Form<TextForm>,
+) -> Response {
+    if me.role != Role::Admin || me.agent.is_some() {
+        return admin_only();
+    }
+    let phone = clean(&f.phone);
+    let (who, typed) = (me.clone(), phone.clone());
+    let tried =
+        s.db.call(move |c| queue_test(c, &who, &typed, now_ms()))
+            .await;
+    let said = match tried {
+        Ok(Tried::Queued) => {
+            s.outbox.notify_one();
+            return Redirect::to("/setup?done=text").into_response();
+        }
+        Ok(Tried::TooMany) => {
+            format!("That's {TEXTS_AN_HOUR} test texts in the last hour. Try again later.")
+        }
+        Ok(Tried::BadNumber) => "Check the number. It must be a US or Canadian number.".to_owned(),
+        Ok(Tried::Refused(r)) => {
+            let hint = if r == send::Refusal::NoConsent {
+                " Record consent on its contact, or test with your own number."
+            } else {
+                ""
+            };
+            format!("Not sent. {}.{hint}", send::reason("text", r.code()))
+        }
+        Err(_) => return oops(),
+    };
+    show(
+        &s,
+        &me,
+        &h,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Said::Bad(&said),
+        &phone,
+    )
+    .await
+}
+
+/// One simple booking type, unless any exists. A second click finds the first and makes nothing.
+pub async fn make_booking(State(s): S, Extension(me): Extension<Person>) -> Response {
+    if me.role != Role::Admin {
+        return admin_only();
+    }
+    let (actor, email) = (actor_of(&me), me.email.clone());
+    let made =
+        s.db.call(move |c| {
+            let now = now_ms();
+            if !calendar::booking_types(c)?.is_empty() {
+                return Ok(None);
+            }
+            let fields = calendar::TypeFields {
+                name: BOOKING_NAME.into(),
+                minutes: 30,
+                gap_minutes: 0,
+                notice_minutes: 60,
+                days_ahead: 30,
+                details: String::new(),
+                place: String::new(),
+                enabled: true,
+                people: vec![email.clone()],
+            };
+            let Ok(id) = calendar::save_type(c, None, &fields, &actor, now)? else {
+                return Ok(None);
+            };
+            if calendar::person_hours(c, &email)?.is_none() {
+                calendar::save_hours(
+                    c,
+                    &email,
+                    true,
+                    &crate::calendar_ui::usual_hours(),
+                    &actor,
+                    now,
+                )?
+                .ok();
+            }
+            Ok(calendar::booking_type(c, id)?.map(|t| t.key))
+        })
+        .await;
+    match made {
+        Ok(key) => {
+            if let Some(key) = key {
+                s.known.set(crate::inbox::Class::Booking, &key, true);
+            }
+            Redirect::to("/setup?done=booking").into_response()
+        }
+        Err(_) => oops(),
+    }
+}
+
+/// The draft a new business starts from: a short wait, one friendly email, then a task to
+/// follow up in person.
+fn follow_up() -> Value {
+    serde_json::json!({
+        "v": 1,
+        "triggers": [{ "type": "contact_added" }],
+        "start": "a",
+        "nodes": {
+            "a": { "type": "wait", "for": { "hours": 1 }, "next": "b" },
+            "b": { "type": "send_email", "subject": "Thanks for getting in touch", "body": "Hi {first_name},\n\nThanks for getting in touch with {business_name}. Reply to this email with any question.\n\n{business_name}", "next": "c" },
+            "c": { "type": "add_task", "title": "Follow up with this new lead", "dueInDays": 3, "next": null }
+        }
+    })
+}
+
+/// One draft, never published or turned on from here. A workflow already on, or this draft
+/// already made, means there is nothing to make.
+pub async fn make_workflow(State(s): S, Extension(me): Extension<Person>) -> Response {
+    if me.role != Role::Admin {
+        return admin_only();
+    }
+    let actor = actor_of(&me);
+    let made =
+        s.db.call(move |c| {
+            if !workflow_row(c)?.1 {
+                return Ok(());
+            }
+            engine::create(c, FOLLOW_UP_NAME, &follow_up(), &actor, now_ms())?;
+            Ok(())
+        })
+        .await;
+    match made {
+        Ok(()) => Redirect::to("/setup?done=workflow").into_response(),
+        Err(_) => oops(),
+    }
+}

@@ -3174,6 +3174,7 @@ fn today_markup(
     replies_lost: bool,
     any_contact: bool,
     unnamed: bool,
+    setup_open: bool,
 ) -> Markup {
     let now = now_ms();
     let can_write = me.role.can_write();
@@ -3197,6 +3198,13 @@ fn today_markup(
                     (icon(ALERT))
                     div.notice-body { span.notice-title { "Customers don\u{2019}t see your business name yet." } }
                     a.btn href="/settings" { "Add business name" }
+                }
+            }
+            @if setup_open {
+                div.notice.notice-accent role="status" {
+                    (icon(ALERT))
+                    div.notice-body { span.notice-title { "Some of setup is still to do." } }
+                    a.btn href="/setup" { "Open Setup check" }
                 }
             }
             @if paused {
@@ -3321,9 +3329,10 @@ pub async fn today(
             let lost = admin
                 && crate::email::active(c, "email")?
                     .is_some_and(|conn| conn.settings["repliesLost"] == true);
+            let setup_open = admin && crate::setup::check(c)?.undone();
             Ok((
                 view, zone, staff, paused, inbox, mail, calendar, hooks, formless, keys_off, lost,
-                any, unnamed,
+                any, unnamed, setup_open,
             ))
         })
         .await;
@@ -3342,9 +3351,10 @@ pub async fn today(
             lost,
             any,
             unnamed,
+            setup_open,
         )) => today_markup(
             &me, &h, &view, &zone, &staff, paused, &inbox, &mail, &calendar, &hooks, &formless,
-            keys_off, lost, any, unnamed,
+            keys_off, lost, any, unnamed, setup_open,
         )
         .into_response(),
         Err(_) => oops(),
@@ -3391,7 +3401,10 @@ fn settings_markup(
     let zones = time::zone_names();
     let body = html! {
         main.page.page-form {
-            div.page-head { h1.t-page { "Settings" } }
+            div.page-head {
+                h1.t-page { "Settings" }
+                a.btn href="/setup" { "Setup check" }
+            }
             (crate::forms_ui::settings_tabs("business"))
             @if saved { p.notice role="status" { "Saved." } }
             @if let Some((_, msg)) = problem {
