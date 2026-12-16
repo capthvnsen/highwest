@@ -46,6 +46,10 @@ fn key_help(kind: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn call_hook_url(origin: &str, key: &str) -> String {
+    format!("{origin}/c/{key}")
+}
+
 fn key_inputs(kind: &str, typed: &Typed) -> Markup {
     let (name, label, _) = key_field(kind);
     let (help, help_text) = key_help(kind);
@@ -135,18 +139,43 @@ fn connected_markup(conn: &Conn, origin: &str, typed: &Typed) -> Markup {
             }
         }
         // Closed once set up, never gone: a provider can accept it and still deliver elsewhere.
-        @let manual = conn.settings["hookManual"] != false;
+        // Connections from before call-status setup have no marker; their call setup is manual.
+        @let before_call_status_setup = conn.settings["callStatusElsewhere"].is_null();
+        @let manual = conn.settings["hookManual"] != false
+            || conn.settings["callHookManual"] != false
+            || before_call_status_setup;
         details.card.note-box open[manual] {
-            summary { "Address for your provider" }
+            summary { "Addresses for your provider" }
             @if manual {
-                div { "Paste this address where your provider sends incoming texts." }
+                div { "HighWest set up only what it could without changing call handling. Paste the remaining addresses as the notes below explain." }
             } @else {
-                div.t-meta { "HighWest gave your provider this address. If incoming texts don't arrive, paste it there yourself." }
+                div.t-meta { "HighWest gave your provider these addresses. If incoming texts or call reports don't arrive, check them there yourself." }
             }
-            input.input.mono id="hook" type="text" readonly value=(hook_url(origin, &conn.key)) aria-label="Address for your provider";
-            div { button.btn.btn-sm type="button" data-copy="hook" hidden { "Copy" } }
+            div.field {
+                label for="hook" { "Incoming texts" }
+                input.input.mono id="hook" type="text" readonly value=(hook_url(origin, &conn.key));
+                div { button.btn.btn-sm type="button" data-copy="hook" hidden { "Copy" } }
+            }
+            div.field {
+                label for="call-hook" { "Calls" }
+                input.input.mono id="call-hook" type="text" readonly value=(call_hook_url(origin, &conn.key));
+                div { button.btn.btn-sm type="button" data-copy="call-hook" hidden { "Copy" } }
+            }
         }
-        @if conn.provider == "telnyx" {
+        @if conn.provider == "twilio" {
+            p.t-meta { "HighWest never changes how this number's voice calls are routed. It uses Twilio's final call-status reports for missed calls, and sets the report address only when it is empty or already HighWest's; only a final busy or no-answer status is a missed call." }
+            @if conn.settings["callStatusElsewhere"] == true {
+                p.t-meta { "The number already has another Status Callback URL. HighWest left it unchanged. If the other service no longer needs it, paste the call-status address there yourself as the number's Status Callback URL." }
+            } @else if conn.settings["callHookManual"] != false || before_call_status_setup {
+                p.t-meta { "If missed calls are not reported, paste the call-status address as the number's Status Callback URL." }
+            }
+            p.t-meta { "If this number is only for texts, you may instead paste the call-status address as its voice address; HighWest will turn calls away as busy and text back." }
+        } @else {
+            p.t-meta { "HighWest never changes how this number's calls are handled. It writes no Telnyx call webhook itself: Telnyx documents no automatic setup that only reports calls without changing call handling or writing the voice address." }
+            @if conn.settings["callHookManual"] != false || before_call_status_setup {
+                p.t-meta { "A number that takes calls has no non-destructive missed-call setup with Telnyx." }
+            }
+            p.t-meta { "If this number is only for texts, point its Call Control application's webhook (webhook API version 2) at the call-status address; HighWest will turn calls away as busy and text back. If the number takes calls, leave its voice setup as it is." }
             p.t-meta { "If Telnyx can't get a text through to HighWest, only a number it blocked after STOP can be read back. An ordinary reply, START or \u{201c}please stop\u{201d} is lost, so look in Telnyx if a reply seems to be missing." }
         }
         section.card.section {
@@ -287,7 +316,7 @@ fn settings_of(
     let get = |k: &str| f.get(k).map_or(String::new(), |v| clean(v));
     let mut settings = old
         .cloned()
-        .unwrap_or_else(|| json!({ "hookManual": false }));
+        .unwrap_or_else(|| json!({ "hookManual": false, "callHookManual": false }));
     if kind == "twilio" {
         let account = get("account");
         let ok = account.len() == 34
@@ -312,6 +341,8 @@ fn settings_of(
         settings["publicKey"] = key.into();
     }
     settings["hookManual"] = true.into();
+    settings["callHookManual"] = true.into();
+    settings["callStatusElsewhere"] = false.into();
     Ok(settings)
 }
 
@@ -347,12 +378,21 @@ async fn set_up(s: &Arc<AppState>, id: i64, kind: &str, settings: Value, secret:
         return;
     };
     let url = hook_url(&s.origin, key);
-    let automatic = tokio::task::spawn_blocking(move || p.set_up(&url))
+    let call_url = call_hook_url(&s.origin, key);
+    let done = tokio::task::spawn_blocking(move || p.set_up(&url, &call_url))
         .await
-        .is_ok_and(|r| r.is_ok_and(|done| done.automatic));
+        .ok()
+        .and_then(Result::ok);
+    let texts_manual = done.as_ref().is_none_or(|done| !done.texts_automatic);
+    let calls_manual = done.as_ref().is_none_or(|done| !done.calls_automatic);
+    let status_elsewhere = done.as_ref().is_some_and(|done| done.call_status_elsewhere);
     let _ =
-        s.db.call(move |c| email::set_setting(c, id, "hookManual", (!automatic).into()))
-            .await;
+        s.db.call(move |c| {
+            email::set_setting(c, id, "hookManual", texts_manual.into())?;
+            email::set_setting(c, id, "callHookManual", calls_manual.into())?;
+            email::set_setting(c, id, "callStatusElsewhere", status_elsewhere.into())
+        })
+        .await;
 }
 
 /// Ten minutes is long enough to choose; a restart or a later post simply asks again.
@@ -592,6 +632,7 @@ pub async fn connect(
         Ok(Some((id, Some(key)))) => {
             // Known from the start, so a stranger's guesses can't turn its first post away.
             s.known.set(crate::inbox::Class::Hook, &key, true);
+            s.known.set(crate::inbox::Class::Call, &key, true);
             set_up(&s, id, kind, settings, secret, &key).await;
             Redirect::to("/settings/texts?saved=1").into_response()
         }

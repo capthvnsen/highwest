@@ -1,5 +1,5 @@
 //! The paths strangers and providers reach without signing in: website forms (`/f/<key>`),
-//! unsubscribe links (`/u/<token>`), provider and workflow webhooks (`/h/<key>`) and the booking pages
+//! unsubscribe links (`/u/<token>`), provider and workflow webhooks (`/h/<key>`), call posts (`/c/<key>`) and the booking pages
 //! (`/b/<key>`, `/b/m/<token>`, drawn by `booking_ui`), safe with nothing in front of HighWest (contract/platform-calls.md). Nothing here reads a cookie or a person's
 //! statement, and the secret in a path never reaches a log or a page. What a request does is
 //! `inbox::apply`.
@@ -156,6 +156,7 @@ impl Known {
         let mut st = c.prepare(
             "SELECT 0, token FROM unsubscribe_tokens
              UNION ALL SELECT 1, key FROM connections WHERE state != 'removed'
+             UNION ALL SELECT 5, key FROM connections WHERE state != 'removed' AND channel = 'text'
              UNION ALL SELECT 2, key FROM workflow_hooks
              UNION ALL SELECT 3, key FROM booking_types
              UNION ALL SELECT 4, token FROM bookings WHERE token IS NOT NULL",
@@ -164,6 +165,7 @@ impl Known {
             let class = match r.get::<_, i64>(0)? {
                 0 => Class::Unsubscribe,
                 1 => Class::Hook,
+                5 => Class::Call,
                 2 => Class::Flow,
                 3 => Class::Booking,
                 _ => Class::Manage,
@@ -383,6 +385,7 @@ pub fn matched(path: &str) -> Option<(Class, &str)> {
         "f" => (Class::Form, key),
         "u" => (Class::Unsubscribe, key),
         "h" => (Class::Hook, key),
+        "c" => (Class::Call, key),
         "b" => match key.strip_prefix("m/") {
             Some(token) => (Class::Manage, token),
             None => (Class::Booking, key),
@@ -398,6 +401,7 @@ pub fn route(path: &str) -> Option<&'static str> {
         Class::Form => "/f/{key}",
         Class::Unsubscribe => "/u/{token}",
         Class::Hook | Class::Flow => "/h/{key}",
+        Class::Call => "/c/{key}",
         Class::Booking => "/b/{key}",
         Class::Manage => "/b/m/{token}",
     })
@@ -462,6 +466,7 @@ pub async fn serve(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> R
         Class::Form => gate.form(key, req).await,
         Class::Unsubscribe => gate.unsubscribe(key, req).await,
         Class::Hook | Class::Flow => gate.hook(key, req).await,
+        Class::Call => gate.call(key, req).await,
         Class::Booking | Class::Manage => gate.booking(class, key, req).await,
     }
 }
@@ -646,6 +651,88 @@ impl Gate {
             // The key cannot be opened until an admin reconnects: the provider should try again.
             Ok(_) => refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN),
             Err(res) => res,
+        }
+    }
+
+    /// A text provider's call post. The record is made first; a manually configured Telnyx
+    /// call's rejection command runs after its 200, while Twilio's rejection is the response.
+    async fn call(&self, key: String, req: Request) -> Response {
+        let class = Class::Call;
+        if req.method() != Method::POST {
+            return refuse(class, StatusCode::METHOD_NOT_ALLOWED, UNREAD);
+        }
+        let who = self.visitor(&req).await;
+        let Some(known) = self.admit(class, &key, &who) else {
+            return refuse(class, StatusCode::TOO_MANY_REQUESTS, AGAIN);
+        };
+        let wanted = key.clone();
+        let found = self
+            .job(class, false, move |c| {
+                Ok(crate::email::by_key(c, &wanted)?.filter(|conn| conn.channel == "text"))
+            })
+            .await;
+        let real = found.as_ref().ok().map(|conn| conn.is_some());
+        self.found(class, &key, &who, known, real);
+        let conn = match found {
+            Ok(Some(conn)) => conn,
+            Ok(None) => return refuse(class, StatusCode::NOT_FOUND, UNREAD),
+            Err(res) => return res,
+        };
+        let Ok(_place) = self.hooks.try_acquire() else {
+            return refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN);
+        };
+        let item = match self.read(class, key, req).await {
+            Ok(item) => item,
+            Err(res) => return res,
+        };
+        // The same signed-post discipline as `/h/`: good posts are unlimited, while an exact
+        // replay already answered this minute counts against the connection.
+        let once =
+            inbox::signed_call(&conn, &item, &self.checks()).then(|| carried(conn.id, &item));
+        if once.as_ref().is_none_or(|post| self.taken.has(post))
+            && !self.targets.take(format!("c {}", conn.id), HOOK_EACH)
+        {
+            return refuse(class, StatusCode::TOO_MANY_REQUESTS, AGAIN);
+        }
+        let done = self.apply_call(item).await;
+        if matches!(
+            done.as_ref().map(|done| done.outcome),
+            Ok("applied" | "repeat")
+        ) && let Some(post) = once
+        {
+            self.taken.take(post, 1);
+        }
+        let done = match done {
+            Ok(done) => done,
+            Err(res) => return res,
+        };
+        let inbox::CallDone {
+            outcome,
+            answer,
+            reject,
+        } = done;
+        if let Some((provider, reject)) = reject {
+            tokio::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || provider.reject_call(&reject)).await;
+            });
+        }
+        match outcome {
+            "applied" | "repeat" => match answer {
+                Some(crate::texts::CallAnswer::RejectBusy) => (
+                    [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+                    crate::texts::REJECT_BUSY_TWIML,
+                )
+                    .into_response(),
+                Some(crate::texts::CallAnswer::EmptyTwiml) => (
+                    [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+                    "<Response/>",
+                )
+                    .into_response(),
+                _ => StatusCode::OK.into_response(),
+            },
+            "no_connection" => refuse(class, StatusCode::NOT_FOUND, UNREAD),
+            "bad_signature" => refuse(class, StatusCode::FORBIDDEN, UNREAD),
+            _ => refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN),
         }
     }
 
@@ -972,6 +1059,20 @@ impl Gate {
         Ok(outcome)
     }
 
+    /// Applies an incoming call in one database job.
+    async fn apply_call(&self, item: Item) -> Result<inbox::CallDone, Response> {
+        let (class, now, hooks) = (item.class, item.received_at, self.checks());
+        let done = self
+            .job(class, false, move |c| {
+                inbox::apply_call(c, &item, now, &hooks)
+            })
+            .await?;
+        if done.outcome == "applied" {
+            self.nudge();
+        }
+        Ok(done)
+    }
+
     /// Who is asking, for the visitor limits: the bucket of a host's signed visitor statement,
     /// else the network that opened the connection, or the one a trusted proxy names. No other
     /// header is believed. Reads the request at once, so the answer borrows nothing from it.
@@ -1098,7 +1199,7 @@ pub(crate) fn said(status: StatusCode, sentence: &str) -> Response {
 /// A person gets a sentence; a provider only reads the status.
 fn refuse(class: Class, status: StatusCode, sentence: &str) -> Response {
     let mut res = match class {
-        Class::Hook | Class::Flow => status.into_response(),
+        Class::Hook | Class::Call | Class::Flow => status.into_response(),
         _ => said(status, sentence),
     };
     if matches!(

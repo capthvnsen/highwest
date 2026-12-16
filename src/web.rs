@@ -1616,14 +1616,17 @@ fn timeline(
                     div.timeline-quiet {
                         span {
                             @let action = row.action.as_deref().unwrap_or("changed");
+                            @let missed_call = action == "called" && row.text == "missed";
                             // The page is about this contact, so "created contact" says it twice.
-                            @if action == "created contact" && row.actor.starts_with("import:") {
+                            @if missed_call {
+                                "Missed call"
+                            } @else if action == "created contact" && row.actor.starts_with("import:") {
                                 "Added by import"
                             } @else {
                                 @let action = if action == "created contact" { "added this contact" } else { action };
                                 (format!("{} {action}", actor_label(&row.actor, &view.names)))
                             }
-                            @if !row.text.is_empty() {
+                            @if !row.text.is_empty() && !missed_call {
                                 ": "
                                 @if form { (consent_note_shown(&row.text)) } @else { (row.text) }
                             }

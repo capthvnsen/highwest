@@ -430,9 +430,9 @@ async fn opening_and_saving_unedited_changes_nothing_in_any_definition() {
     let t = setup().await;
     let member = t.person("member");
     t.sql(TWO_FORMS).await;
-    // The five starters, exactly as they ship.
-    assert_eq!(t.sql_i64("SELECT count(*) FROM workflows").await, 5);
-    for id in 1..=5 {
+    // The six starters, exactly as they ship.
+    assert_eq!(t.sql_i64("SELECT count(*) FROM workflows").await, 6);
+    for id in 1..=6 {
         save_everything_unedited(&t, &member, id).await;
     }
     let mut r = Rng(0x9e37_79b9_7f4a_7c15);

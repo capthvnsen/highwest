@@ -220,6 +220,7 @@ fn daily_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'static 
 pub fn trigger_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'static str>> {
     Ok(match t["type"].as_str() {
         Some("contact_added" | "started_by_hand") => None,
+        Some("call_missed") => (!connected(c, "text")?).then_some("Connect texts first."),
         Some("tag_added") => tag_of(&t["tag"]).is_none().then_some("Name the tag."),
         Some("deal_moved") => (!stage_exists(c, &t["stageId"])?).then_some("Pick a stage."),
         Some("form_submitted") => match &t["formId"] {
@@ -752,7 +753,10 @@ pub fn workflows_missing_a_form(c: &Connection) -> rusqlite::Result<Vec<(i64, St
 
 fn matches(t: &Value, workflow_id: i64, kind: &str, data: &Value) -> bool {
     match t["type"].as_str().unwrap_or("") {
-        "contact_added" => kind == "contact_added" && data["source"] != "inbound",
+        "contact_added" => {
+            kind == "contact_added" && !matches!(data["source"].as_str(), Some("inbound" | "call"))
+        }
+        "call_missed" => kind == "call_missed",
         "tag_added" => {
             kind == "tag_added" && tag_of(&t["tag"]).is_some_and(|tag| data["tag"] == tag)
         }
