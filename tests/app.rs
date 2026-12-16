@@ -13136,6 +13136,9 @@ mod tools;
 #[path = "app/mcp.rs"]
 mod mcp;
 
+#[path = "app/oauth.rs"]
+mod oauth;
+
 #[path = "app/calendar.rs"]
 mod calendar;
 

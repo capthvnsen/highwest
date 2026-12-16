@@ -24,6 +24,7 @@ mod import_ui;
 pub mod inbox;
 mod keys_ui;
 mod mcp;
+mod oauth;
 mod once;
 pub mod openrouter;
 mod outbox_ui;
@@ -537,6 +538,20 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/_bw/keys", post(api::platform_make))
         .route("/_bw/keys/revoke", post(api::platform_revoke))
         .route("/_bw/tools/{name}", post(tools::call))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth::authorization_server),
+        )
+        .route("/oauth/register", post(oauth::register))
+        .route(
+            "/oauth/authorize",
+            get(oauth::authorize_page).post(oauth::authorize_answer),
+        )
+        .route("/oauth/token", post(oauth::token))
         // Every method and every path below, so each answer there is JSON and needs a key.
         .route("/api/v1", any(api::call))
         .route("/api/v1/", any(api::call))

@@ -947,7 +947,7 @@ async fn every_other_route_gives_a_signed_out_caller_the_sign_in_answer() {
     let routes = routes();
     assert!(routes.len() > 100 && routes.contains(&"/contacts".to_owned()));
     for path in &routes {
-        if path == "/healthz" {
+        if highwest::auth::need_for(path) == highwest::auth::Need::Nothing {
             continue;
         }
         assert!(highwest::public::matched(path).is_none(), "{path}");

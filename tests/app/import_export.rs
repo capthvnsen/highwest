@@ -894,6 +894,8 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         "hook_reviews",
         "google_connections",
         "google_states",
+        "oauth_clients",
+        "oauth_codes",
     ] {
         assert_eq!(after.remove(table), Some(Vec::new()), "{table}");
     }

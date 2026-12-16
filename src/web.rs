@@ -366,6 +366,18 @@ pub(crate) fn shell(
     shell_parts(me, theme, back, title, crumbs, body, true)
 }
 
+/// The same frame for a page that has no use for the app script at all.
+pub(crate) fn shell_without_script(
+    me: &Person,
+    theme: Theme,
+    back: &str,
+    title: &str,
+    crumbs: &[(&str, &str)],
+    body: Markup,
+) -> Markup {
+    shell_parts(me, theme, back, title, crumbs, body, false)
+}
+
 fn shell_parts(
     me: &Person,
     theme: Theme,
