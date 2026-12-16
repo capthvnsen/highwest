@@ -1,4 +1,4 @@
-//! Settings, then Connect other apps, Agent activity: what each key and agent did, who approved
+//! Settings, then Apps, Agent activity: what each key and agent did, who approved
 //! the messages they drafted, and a way to put back a field they changed. Admins only, like the
 //! keys list, and only where the API is turned on.
 

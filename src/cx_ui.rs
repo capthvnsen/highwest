@@ -430,7 +430,7 @@ async fn render(
             @else { p.t-meta { "Only an admin can change these." } }
             @if saved { p.notice role="status" { "Saved." } }
             @if s.seal.is_none() {
-                div.state { h2.t-section { (NOT_HERE) } }
+                (crate::email_ui::needs_secret(NOT_HERE, admin))
             } @else {
                 (model_card(&p, admin, &typed))
                 (settings_form(&p, admin, &typed))
@@ -717,8 +717,8 @@ fn confirm(me: &Person, h: &HeaderMap, title: &str, what: &str, action: &str) ->
             form.stack method="post" action=(action) {
                 p { (what) }
                 div.form-actions {
-                    button.btn.btn-danger-solid type="submit" { "Yes, remove" }
-                    a.btn href=(HERE) { "Keep" }
+                    button.btn.btn-danger-solid type="submit" { (title) }
+                    a.btn href=(HERE) { "Cancel" }
                 }
             }
         }

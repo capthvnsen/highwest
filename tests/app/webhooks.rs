@@ -884,7 +884,7 @@ async fn a_person_can_test_turn_off_change_and_delete() {
         .get(&format!("{at}/delete"), Some(&t.person("admin")))
         .await
         .2;
-    assert!(confirm.contains("Yes, delete") && confirm.contains("Keep"));
+    assert!(confirm.contains(">Delete webhook</button>") && confirm.contains(">Cancel</a>"));
     assert_eq!(t.sql_i64("SELECT count(*) FROM webhooks").await, 1);
     let (status, to) = t.admin_hook_post(&format!("{at}/delete"), "").await;
     assert_eq!(

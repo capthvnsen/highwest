@@ -356,10 +356,15 @@ fn profile(me: &Person, theme: Theme, back: &str) -> Markup {
             div.menu {
                 div.menu-head { span { (me.name) } span.t-meta { (me.email) } }
                 div.menu-sep {}
-                form method="post" action="/theme" {
-                    input type="hidden" name="back" value=(back);
-                    @for (t, value, label) in [(Theme::Light, "light", "Light"), (Theme::Dark, "dark", "Dark"), (Theme::Device, "device", "Device")] {
-                        button.menu-item type="submit" name="theme" value=(value) aria-pressed=(t == theme) { (label) }
+                // No `back`: the page shows something once, and switching would load it away.
+                @if back.is_empty() {
+                    div.menu-head { span.t-meta { "Change the theme once you leave this page." } }
+                } @else {
+                    form method="post" action="/theme" {
+                        input type="hidden" name="back" value=(back);
+                        @for (t, value, label) in [(Theme::Light, "light", "Light"), (Theme::Dark, "dark", "Dark"), (Theme::Device, "device", "Device")] {
+                            button.menu-item type="submit" name="theme" value=(value) aria-pressed=(t == theme) { (label) }
+                        }
                     }
                 }
                 div.menu-sep {}
@@ -2772,6 +2777,8 @@ pub async fn restore_contact(
 
 #[derive(Deserialize)]
 pub struct OptOutForm {
+    // Defaulted, so anyone but an admin hears why before anything about the form.
+    #[serde(default)]
     channel: String,
 }
 
@@ -3454,10 +3461,10 @@ fn settings_markup(
     me: &Person,
     h: &HeaderMap,
     b: &Business,
-    problem: Option<(&'static str, &'static str)>,
+    problems: &[(&str, &str)],
     saved: bool,
 ) -> Markup {
-    let bad = |name: &str| problem.is_some_and(|(p, _)| p == name).then_some("true");
+    let bad = |name: &str| problems.iter().any(|(p, _)| *p == name).then_some("true");
     let zones = time::zone_names();
     let body = html! {
         main.page.page-form {
@@ -3468,8 +3475,11 @@ fn settings_markup(
             }
             (crate::forms_ui::settings_tabs("business"))
             @if saved { p.notice role="status" { "Saved." } }
-            @if let Some((_, msg)) = problem {
-                div.notice.notice-danger role="alert" { (icon(ALERT)) div.notice-body { span.notice-title { (msg) } } }
+            @if !problems.is_empty() {
+                div.notice.notice-danger role="alert" {
+                    (icon(ALERT))
+                    div.notice-body { @for (_, msg) in problems { span.notice-title { (msg) } } }
+                }
             }
             form.stack method="post" action="/settings" {
                 div.field {
@@ -3520,8 +3530,8 @@ fn settings_markup(
         me,
         theme_of(h),
         "/settings",
-        "Settings",
-        &[("Settings", "/settings")],
+        "Business",
+        &[("Settings", "/settings"), ("Business", "/settings")],
         body,
     )
 }
@@ -3541,7 +3551,7 @@ pub async fn settings(
         return settings_refused();
     }
     match s.db.call(|c| business_of(c)).await {
-        Ok(b) => settings_markup(&me, &h, &b, None, q.saved.is_some()).into_response(),
+        Ok(b) => settings_markup(&me, &h, &b, &[], q.saved.is_some()).into_response(),
         Err(_) => oops(),
     }
 }
@@ -3609,35 +3619,48 @@ pub async fn update_settings(
         .parse::<i64>()
         .ok()
         .filter(|n| (1..=crate::send::MAX_TEXTS_DAILY).contains(n));
-    let problem = if typed.name.chars().count() > 100 {
-        Some((
+    // Every problem at once, each naming its box, so one save shows all there is to fix.
+    let mut problems = Vec::new();
+    if typed.name.chars().count() > 100 {
+        problems.push((
             "business_name",
-            "Keep the business name under 100 characters.",
-        ))
-    } else if !typed.review.is_empty() && !crate::send::review_link_ok(&typed.review) {
-        Some((
+            "Business name: keep it to 100 characters or fewer.",
+        ));
+    }
+    if !typed.review.is_empty() && !crate::send::review_link_ok(&typed.review) {
+        problems.push((
             "review_link",
-            "Use a web address starting with https:// and no spaces.",
-        ))
-    } else if zone.is_none() {
-        Some(("time_zone", "Choose a time zone from the list."))
+            "Review link: use a web address starting with https:// and no spaces.",
+        ));
+    }
+    if zone.is_none() {
+        problems.push(("time_zone", "Choose a time zone from the list."));
+    }
+    if typed.from.trim().is_empty() || typed.until.trim().is_empty() {
+        problems.push((
+            "hours",
+            "Sending times: pick a time to send messages from and until.",
+        ));
     } else if crate::send::parse_hours(&hours).is_none() {
-        Some(("hours", "Send from a time before the time it stops."))
-    } else if limit.is_none() {
-        Some(("email_limit", "Use a number from 1 to 2,000."))
-    } else if texts.is_none() {
-        Some(("text_limit", "Use a number from 1 to 500."))
-    } else {
-        None
-    };
-    if problem.is_some() {
+        problems.push((
+            "hours",
+            "Sending times: send from a time before the time it stops.",
+        ));
+    }
+    if limit.is_none() {
+        problems.push(("email_limit", "Emails a day: use a number from 1 to 2,000."));
+    }
+    if texts.is_none() {
+        problems.push(("text_limit", "Texts a day: use a number from 1 to 500."));
+    }
+    if !problems.is_empty() {
         let mut shown = typed.clone();
         if shown.time_zone.is_empty() {
             shown.time_zone = saved.time_zone.clone();
         }
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
-            settings_markup(&me, &h, &shown, problem, false),
+            settings_markup(&me, &h, &shown, &problems, false),
         )
             .into_response();
     }

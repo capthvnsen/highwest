@@ -19,6 +19,19 @@ type S = State<Arc<AppState>>;
 
 pub(crate) const ALERT: &str = "M12 4 3 20h18L12 4ZM12 10v4M12 17h.01";
 
+/// Why a connection can't be made: the server was started without `HW_SECRET`. Only an admin
+/// is told about the setting.
+pub(crate) fn needs_secret(what: &str, admin: bool) -> Markup {
+    html! {
+        div.state {
+            h2.t-section { (what) }
+            @if admin { p.t-meta { (NEEDS_SECRET) } }
+        }
+    }
+}
+
+pub(crate) const NEEDS_SECRET: &str = "HighWest needs the HW_SECRET setting to keep keys safe, and this server was started without it. Whoever runs HighWest sets it, then restarts it.";
+
 pub(crate) fn admin_only() -> Response {
     bare(StatusCode::FORBIDDEN, "Only an admin can open Settings.")
 }
@@ -354,9 +367,7 @@ async fn render(
             &typed,
             after.checked.is_some(),
         ),
-        None if s.seal.is_none() => html! {
-            div.state { h2.t-section { "Email isn't available yet." } }
-        },
+        None if s.seal.is_none() => needs_secret("Email isn't available yet.", true),
         None => html! {
             @if after.route.is_some() {
                 div.notice.notice-accent role="status" {

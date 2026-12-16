@@ -437,7 +437,13 @@ async fn import_refuses_bad_files_plainly_before_anything_is_written() {
         (
             "contacts.csv",
             vec![b'a'; 1_000_001],
-            "Choose a smaller CSV file.",
+            "This file is over 1 MB. Split it into smaller CSV files.",
+        ),
+        // Past what the server reads at all: the same words, not "can't be read".
+        (
+            "contacts.csv",
+            vec![b'a'; 3_000_000],
+            "This file is over 1 MB. Split it into smaller CSV files.",
         ),
         (
             "contacts.csv",

@@ -33,7 +33,7 @@ pub(crate) fn settings_tabs(active: &str) -> Markup {
             a href="/settings/email" aria-current=[(active == "email").then_some("page")] { "Email" }
             a href="/settings/texts" aria-current=[(active == "texts").then_some("page")] { "Texts" }
             a href="/settings/cx" aria-current=[(active == "cx").then_some("page")] { "Cx Agent" }
-            // Short, so all seven share a phone's one line; each page keeps its full name.
+            // Short, so all seven share a phone's one line; page titles and crumbs say the same.
             a href="/settings/import-export" aria-current=[(active == "import-export").then_some("page")] { "Import" }
             a href="/settings/apps" aria-current=[(active == "apps").then_some("page")] { "Apps" }
         }
@@ -134,7 +134,8 @@ pub async fn add_form(State(s): S, Extension(me): Extension<Person>) -> Response
         inbox::create_form(c, &name, &actor, now_ms())
     });
     match made.await {
-        Ok(id) => Redirect::to(&format!("/settings/forms/{id}")).into_response(),
+        // Straight to its name, to be changed.
+        Ok(id) => Redirect::to(&format!("/settings/forms/{id}?new")).into_response(),
         Err(_) => oops(),
     }
 }
@@ -170,18 +171,22 @@ fn shown_of(f: &Form) -> Shown {
     }
 }
 
+/// `title`: the saved name, which heads the page even while a typed one is refused.
+#[allow(clippy::too_many_arguments)]
 fn settings_markup(
     me: &Person,
     h: &HeaderMap,
     id: i64,
+    title: &str,
     v: &Shown,
     problem: Option<(&str, &str)>,
     saved: bool,
+    new: bool,
 ) -> Response {
     let bad = |name: &str| problem.is_some_and(|(p, _)| p == name).then_some("true");
     let body = html! {
         main.page.page-form {
-            div.page-head { h1.t-page { (v.name) } }
+            div.page-head { h1.t-page { (title) } }
             (form_tabs(id, "settings"))
             @if saved { p.notice role="status" { "Saved." } }
             @if let Some((_, msg)) = problem {
@@ -190,7 +195,7 @@ fn settings_markup(
             form.stack method="post" action=(format!("/settings/forms/{id}")) {
                 div.field {
                     label for="name" { "Form name" }
-                    input.input id="name" name="name" type="text" autocomplete="off" maxlength="100" value=(v.name) aria-invalid=[bad("name")];
+                    input.input id="name" name="name" type="text" autocomplete="off" maxlength="100" value=(v.name) aria-invalid=[bad("name")] autofocus[new || bad("name").is_some()];
                 }
                 fieldset.form-fields {
                     legend.field-label { "Fields" }
@@ -198,7 +203,7 @@ fn settings_markup(
                         @let value = v.fields.get(*f).and_then(Value::as_str).unwrap_or("off");
                         div.switch-row {
                             label for=(format!("field_{f}")) { (label) }
-                            select.select id=(format!("field_{f}")) name=(format!("field_{f}")) aria-invalid=[bad(f)] {
+                            select.select id=(format!("field_{f}")) name=(format!("field_{f}")) aria-invalid=[bad(&format!("field_{f}"))] {
                                 option value="off" selected[value == "off"] { "Not shown" }
                                 option value="optional" selected[value == "optional"] { "Optional" }
                                 option value="required" selected[value == "required"] { "Required" }
@@ -226,11 +231,11 @@ fn settings_markup(
     page(
         me,
         h,
-        &v.name,
+        title,
         &[
             ("Settings", "/settings"),
             ("Forms", "/settings/forms"),
-            (&v.name, &format!("/settings/forms/{id}")),
+            (title, &format!("/settings/forms/{id}")),
         ],
         body,
     )
@@ -239,6 +244,7 @@ fn settings_markup(
 #[derive(Deserialize)]
 pub struct FormQuery {
     saved: Option<String>,
+    new: Option<String>,
 }
 
 pub async fn form_page(
@@ -268,7 +274,8 @@ pub async fn form_page(
             if let Some(last) = last.filter(|_| !shown.consent_on) {
                 shown.consent_text = last;
             }
-            settings_markup(&me, &h, id, &shown, None, q.saved.is_some())
+            let new = q.new.is_some();
+            settings_markup(&me, &h, id, &f.name, &shown, None, q.saved.is_some(), new)
         }
         Ok((None, _)) => bare(StatusCode::NOT_FOUND, "This form doesn't exist."),
         Err(_) => oops(),
@@ -298,16 +305,23 @@ fn read_post(p: &FormPost) -> Result<FormEdit, (Shown, &'static str, &'static st
         enabled: get("enabled") == "yes",
     };
     let off = |f: &str| fields[f] == "off";
-    let problem = if name.is_empty() || name.chars().count() > 100 {
+    let problem = if name.is_empty() {
+        Some(("name", "Give the form a name."))
+    } else if name.chars().count() > 100 {
         Some(("name", "Name the form in 100 characters or fewer."))
     } else if off("email") && off("phone") {
         Some((
-            "email",
+            "field_email",
             "Show email or phone so answers can find their contact.",
         ))
     } else if shown.consent_on && off("phone") {
-        Some(("phone", "Show the phone field to ask for consent to texts."))
-    } else if shown.consent_on && (consent_text.is_empty() || consent_text.chars().count() > 500) {
+        Some((
+            "field_phone",
+            "Show the phone field to ask for consent to texts.",
+        ))
+    } else if shown.consent_on && consent_text.is_empty() {
+        Some(("consent_text", "Write what people agree to."))
+    } else if shown.consent_on && consent_text.chars().count() > 500 {
         Some((
             "consent_text",
             "Write the consent wording in 500 characters or fewer.",
@@ -339,7 +353,13 @@ pub async fn save_form(
     let edit = match read_post(&p) {
         Ok(e) => e,
         Err((shown, field, msg)) => {
-            let mut res = settings_markup(&me, &h, id, &shown, Some((field, msg)), false);
+            let title = match s.db.call(move |c| inbox::form(c, id)).await {
+                Ok(Some(f)) => f.name,
+                Ok(None) => return bare(StatusCode::NOT_FOUND, "This form doesn't exist."),
+                Err(_) => return oops(),
+            };
+            let problem = Some((field, msg));
+            let mut res = settings_markup(&me, &h, id, &title, &shown, problem, false, false);
             *res.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
             return res;
         }

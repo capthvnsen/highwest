@@ -133,7 +133,7 @@ async fn mailgun_records_are_not_done_until_checked_then_done_or_failed_as_mailg
     let (status, to) = t.page_post("/setup/email", "admin", "").await;
     assert_eq!(
         (status, to.as_str()),
-        (StatusCode::SEE_OTHER, "/setup?done=records")
+        (StatusCode::SEE_OTHER, "/setup?saved=records")
     );
     let c = t.check().await;
     assert_eq!((c.spf.state, c.dkim.state), (Mark::Done, Mark::Failed));
@@ -148,7 +148,7 @@ async fn mailgun_records_are_not_done_until_checked_then_done_or_failed_as_mailg
 
     // DMARC is never looked up: it is the person's to check, with the record to add.
     assert_eq!(c.dmarc.state, Mark::Yourself);
-    let (_, _, page) = t.get("/setup?done=records", Some(&admin)).await;
+    let (_, _, page) = t.get("/setup?saved=records", Some(&admin)).await;
     assert!(page.contains("Check this yourself"), "{page}");
     assert!(
         page.contains(&format!("_dmarc.{MG_DOMAIN}")) && page.contains("v=DMARC1"),
@@ -220,7 +220,7 @@ async fn a_test_text_goes_through_the_outbox_once_and_three_an_hour_at_most() {
     let (status, to) = t.test_text_to("(415) 555-0199").await;
     assert_eq!(
         (status, to.as_str()),
-        (StatusCode::SEE_OTHER, "/setup?done=text")
+        (StatusCode::SEE_OTHER, "/setup?saved=text")
     );
     // It is in the normal outbox, from a person, to a contact made for the number.
     assert_eq!(t.outbox().await, ["queued - -"]);
@@ -351,7 +351,7 @@ async fn the_booking_button_makes_one_booking_page_when_pressed_twice() {
     for _ in 0..2 {
         assert_eq!(
             t.page_post("/setup/booking", "admin", "").await,
-            (StatusCode::SEE_OTHER, "/setup?done=booking".to_owned())
+            (StatusCode::SEE_OTHER, "/setup?saved=booking".to_owned())
         );
     }
     assert_eq!(t.count("SELECT count(*) FROM booking_types").await, 1);
@@ -393,7 +393,7 @@ async fn the_workflow_button_makes_one_draft_that_stays_a_draft() {
     for _ in 0..2 {
         assert_eq!(
             t.page_post("/setup/workflow", "admin", "").await,
-            (StatusCode::SEE_OTHER, "/setup?done=workflow".to_owned())
+            (StatusCode::SEE_OTHER, "/setup?saved=workflow".to_owned())
         );
     }
     let made = format!("SELECT count(*) FROM workflows WHERE name = '{FOLLOW_UP}'");

@@ -5,6 +5,7 @@ use crate::import_export::{self as ie, ImportPlan, ImportSummary, PendingImport}
 use crate::web::{bare, icon, oops, shell, theme_of};
 use crate::{AppState, db, now_ms};
 use axum::body::Bytes;
+use axum::extract::multipart::MultipartError;
 use axum::extract::{Extension, Form, Multipart, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -33,7 +34,7 @@ fn page(me: &Person, h: &HeaderMap, title: &str, body: Markup) -> Response {
         title,
         &[
             ("Settings", "/settings"),
-            ("Import and export", "/settings/import-export"),
+            ("Import", "/settings/import-export"),
         ],
         body,
     )
@@ -63,7 +64,7 @@ fn main_markup(problem: Option<&str>) -> Markup {
                     div.field {
                         label for="file" { "CSV file" }
                         input.input id="file" name="file" type="file" accept=".csv,text/csv" required aria-describedby="columns";
-                        p.t-meta id="columns" { "Columns read: Name (or First name and Last name), Email, Phone and Company." }
+                        p.t-meta id="columns" { "Columns read: Name (or First name and Last name), Email, Phone and Company. Up to 1 MB." }
                     }
                     button.btn.btn-primary type="submit" { (icon(UPLOAD)) "Preview import" }
                 }
@@ -86,7 +87,7 @@ pub async fn import_export_page(
     if me.role != Role::Admin {
         return refused();
     }
-    page(&me, &h, "Import and export", main_markup(None))
+    page(&me, &h, "Import", main_markup(None))
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -101,10 +102,10 @@ fn skipped_table(skipped: &[ie::SkippedRow]) -> Markup {
     html! {
         @if !skipped.is_empty() {
             table.table {
-                thead { tr { th { "Row" } th { "Why it was skipped" } } }
+                thead { tr { th { "Row" } th { "Name, email or phone" } th { "Why it was skipped" } } }
                 tbody {
                     @for row in skipped.iter().take(50) {
-                        tr { td.num { (row.row) } td { (row.reason) } }
+                        tr { td.num { (row.row) } td { (row.who) } td { (row.reason) } }
                     }
                 }
             }
@@ -140,12 +141,17 @@ fn preview_markup(id: &str, filename: &str, not_imported: &[String], plan: &Impo
                         label.choice { input.radio type="radio" form="import-go" name="matches" value="update-empty" required; span { "Fill empty fields on those contacts" } }
                     }
                 }
-                div.state-actions {
+                @if plan.added == 0 && plan.matched == 0 {
+                    p { "Nothing in this file can be imported. Fix the rows above, then choose the file again." }
+                }
+                div.form-actions {
                     // The browser's own send: reloading after a lost answer repeats it exactly,
                     // where reloading this preview would send the file again as a new import.
-                    form #import-go method="post" action="/settings/import-export/import" data-native {
-                        input type="hidden" name="import" value=(id);
-                        button.btn.btn-primary type="submit" disabled[plan.added == 0 && plan.matched == 0] { "Import contacts" }
+                    @if plan.added > 0 || plan.matched > 0 {
+                        form #import-go method="post" action="/settings/import-export/import" data-native {
+                            input type="hidden" name="import" value=(id);
+                            button.btn.btn-primary type="submit" { "Import contacts" }
+                        }
                     }
                     form method="post" action="/settings/import-export/cancel" {
                         input type="hidden" name="import" value=(id);
@@ -173,9 +179,9 @@ fn result_markup(summary: &ImportSummary) -> Markup {
                     div.row { div.row-main { span.row-title { (plural(summary.skipped.len(), "row skipped", "rows skipped")) } } }
                 }
                 (skipped_table(&summary.skipped))
-                div.state-actions {
+                div.form-actions {
                     a.btn.btn-primary href="/contacts" { "Contacts" }
-                    a.btn href="/settings/import-export" { "Import and export" }
+                    a.btn href="/settings/import-export" { "Import another file" }
                 }
             }
         }
@@ -183,15 +189,20 @@ fn result_markup(summary: &ImportSummary) -> Markup {
 }
 
 async fn upload(mut multipart: Multipart) -> Result<(String, Bytes), &'static str> {
-    while let Ok(Some(field)) = multipart.next_field().await {
+    // Past the size the server reads, either step can be the one that stops.
+    let unread = |e: MultipartError| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ie::Refusal::TooLarge.sentence()
+        } else {
+            "This CSV file can't be read."
+        }
+    };
+    while let Some(field) = multipart.next_field().await.map_err(unread)? {
         if field.name() != Some("file") {
             continue;
         }
         let filename = field.file_name().unwrap_or("").to_owned();
-        let bytes = field
-            .bytes()
-            .await
-            .map_err(|_| "This CSV file can't be read.")?;
+        let bytes = field.bytes().await.map_err(unread)?;
         return Ok((filename, bytes));
     }
     Err("Choose a CSV file.")
@@ -220,17 +231,12 @@ pub async fn preview_import(
     }
     let (filename, bytes) = match upload(multipart).await {
         Ok(file) => file,
-        Err(sentence) => return page(&me, &h, "Import and export", main_markup(Some(sentence))),
+        Err(sentence) => return page(&me, &h, "Import", main_markup(Some(sentence))),
     };
     let parsed = match ie::parse_file(&filename, &bytes) {
         Ok(parsed) => parsed,
         Err(refusal) => {
-            return page(
-                &me,
-                &h,
-                "Import and export",
-                main_markup(Some(refusal.sentence())),
-            );
+            return page(&me, &h, "Import", main_markup(Some(refusal.sentence())));
         }
     };
     let content = match String::from_utf8(bytes.to_vec()) {
@@ -239,7 +245,7 @@ pub async fn preview_import(
             return page(
                 &me,
                 &h,
-                "Import and export",
+                "Import",
                 main_markup(Some(ie::Refusal::Encoding.sentence())),
             );
         }
@@ -291,7 +297,7 @@ async fn import_response(
         return page(
             &me,
             &h,
-            "Import and export",
+            "Import",
             main_markup(Some(
                 "That import is no longer ready. Choose the file again.",
             )),
@@ -300,12 +306,7 @@ async fn import_response(
     let parsed = match ie::parse_file("contacts.csv", pending.content.as_bytes()) {
         Ok(parsed) => parsed,
         Err(refusal) => {
-            return page(
-                &me,
-                &h,
-                "Import and export",
-                main_markup(Some(refusal.sentence())),
-            );
+            return page(&me, &h, "Import", main_markup(Some(refusal.sentence())));
         }
     };
     let owner = me.email.clone();
@@ -339,7 +340,7 @@ pub async fn commit_import(
         return page(
             &me,
             &h,
-            "Import and export",
+            "Import",
             main_markup(Some(
                 "That import is no longer ready. Choose the file again.",
             )),

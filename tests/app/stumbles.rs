@@ -271,7 +271,7 @@ async fn saving_a_form_says_saved() {
         .submit("admin", &to, "name=Quote&field_email=required&enabled=yes")
         .await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
-    assert_eq!(next, format!("{to}?saved=1"));
+    assert_eq!(next, format!("{}?saved=1", to.trim_end_matches("?new")));
     assert!(
         t.page_of_admin(&next)
             .await

@@ -5522,7 +5522,7 @@ async fn the_settings_page_asks_no_more_than_it_must() {
     // The same way of asking before anything is removed.
     let confirm = t.cx_page("admin", "/settings/cx/key/remove").await;
     assert!(
-        confirm.contains(">Yes, remove</button>") && confirm.contains(">Keep</a>"),
+        confirm.contains(">Remove key</button>") && confirm.contains(">Cancel</a>"),
         "{confirm}"
     );
 }
