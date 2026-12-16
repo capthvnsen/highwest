@@ -924,6 +924,12 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         let added = row.split_off(row.len() - 3);
         assert!(added.iter().all(|v| v == "Null"), "{added:?}");
     }
+    // 0054 adds the missed-call starter after the review request.
+    let missed = after.get_mut("workflows").unwrap().pop().unwrap();
+    assert_eq!(
+        missed[1..3],
+        ["Text(\"Text back missed calls\")", "Text(\"off\")"]
+    );
     // 0052 adds the starter review request after the reminder.
     let review = after.get_mut("workflows").unwrap().pop().unwrap();
     assert_eq!(review[1..3], ["Text(\"Review request\")", "Text(\"off\")"]);
@@ -937,7 +943,7 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         if row[0] == "Text(\"workflows\")" {
             assert_eq!(
                 std::mem::replace(&mut row[1], "Integer(3)".into()),
-                "Integer(5)"
+                "Integer(6)"
             );
         }
     }

@@ -4,7 +4,7 @@
 //! fixed codes only, never provider text, which could echo a key.
 
 use crate::email::{
-    Found, HeldRequest, Hook, Incoming, Page, ProviderError, Secret, SetUp, agent, answer, header,
+    Found, HeldRequest, Hook, Incoming, Page, ProviderError, Secret, agent, answer, header,
     json_of, json_send, same,
 };
 use base64::Engine;
@@ -35,19 +35,63 @@ pub struct OutText<'a> {
     pub status_url: &'a str,
 }
 
+pub struct TextSetUp {
+    pub texts_automatic: bool,
+    pub calls_automatic: bool,
+    /// The number already reports call status somewhere else, which HighWest must not overwrite.
+    pub call_status_elsewhere: bool,
+}
+
+/// How a checked call post is answered. Twilio takes its instruction in the response;
+/// Telnyx takes a command after its 200.
+pub enum CallAnswer {
+    Empty,
+    EmptyTwiml,
+    RejectBusy,
+}
+
+/// Twilio's own no-answer rejection: as the first verb it never picks the call up, and `busy`
+/// asks for a busy signal rather than the not-in-service one.
+pub const REJECT_BUSY_TWIML: &str =
+    r#"<?xml version="1.0" encoding="UTF-8"?><Response><Reject reason="busy"/></Response>"#;
+
+/// The command that rejects one Telnyx call. `command_id` makes a webhook retry's repeated
+/// command one command at the provider.
+pub struct CallReject {
+    pub call_control_id: String,
+    pub command_id: String,
+}
+
+/// A call post read and checked. Recording is deduplicated by `once`; the answer or rejection
+/// is not, because the call is still ringing while a retry arrives.
+pub struct CallHook {
+    pub once: Option<String>,
+    pub items: Vec<Incoming>,
+    pub answer: CallAnswer,
+    pub reject: Option<CallReject>,
+}
+
 pub trait TextProvider: Send + Sync {
     /// The key works and the business's number is in this account.
     fn check(&self) -> Result<(), ProviderError>;
     /// The account's numbers HighWest may send texts from.
     fn numbers(&self) -> Result<Vec<String>, ProviderError>;
-    /// Points the number's incoming texts at HighWest's hook address where the key allows it.
-    fn set_up(&self, hook_url: &str) -> Result<SetUp, ProviderError>;
+    /// Points the number's incoming texts at HighWest's hook address, and its call-status
+    /// reports too where that changes no voice routing. It never writes the number's voice
+    /// answering address or takes over a call-control application.
+    fn set_up(&self, hook_url: &str, call_url: &str) -> Result<TextSetUp, ProviderError>;
     /// Sends one text; the provider's id for it.
     fn send(&self, m: &OutText) -> Result<String, ProviderError>;
     /// Looks for a text sent at or after `sent_at`. Only `Found` is ever acted on.
     fn find(&self, m: &OutText, sent_at: i64) -> Found;
     /// Checks the signature against the original URL, raw body and receipt time, then parses.
     fn read_hook(&self, held: &HeldRequest) -> Result<Hook, ProviderError>;
+    /// The same for a call-status report or incoming-call webhook.
+    fn read_call(&self, held: &HeldRequest) -> Result<CallHook, ProviderError>;
+    /// Rejects the call at the provider. Only Telnyx needs one; Twilio's answer carries it.
+    fn reject_call(&self, _reject: &CallReject) -> Result<(), ProviderError> {
+        Ok(())
+    }
     /// One page of texts in (Twilio) or blocked numbers (Telnyx) since `since`, from the
     /// provider's own list, for the start-up backstop; `page` is what an earlier call gave as
     /// the next one.
@@ -230,16 +274,18 @@ impl Twilio {
             .set("Authorization", &self.auth())
     }
 
-    /// The business number's own id in this account.
-    fn number_id(&self) -> Result<String, ProviderError> {
+    /// The business number's own row in this account.
+    fn number_row(&self) -> Result<Value, ProviderError> {
         let q = format!(
             "/IncomingPhoneNumbers.json?PhoneNumber={}",
             crate::web::url_encode(&self.number)
         );
         let res = answer(self.get(&q).call(), false).map_err(|(e, _)| e)?;
-        json_of(res)["incoming_phone_numbers"][0]["sid"]
-            .as_str()
-            .map(str::to_owned)
+        json_of(res)["incoming_phone_numbers"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .cloned()
+            .filter(|row| row["sid"].as_str().is_some_and(|sid| !sid.is_empty()))
             .ok_or(ProviderError::Permanent("unknown_number"))
     }
 
@@ -340,7 +386,7 @@ fn date(ms: i64) -> String {
 
 impl TextProvider for Twilio {
     fn check(&self) -> Result<(), ProviderError> {
-        self.number_id().map(|_| ())
+        self.number_row().map(|_| ())
     }
 
     fn numbers(&self) -> Result<Vec<String>, ProviderError> {
@@ -366,20 +412,44 @@ impl TextProvider for Twilio {
         Err(ProviderError::Temporary("too_many"))
     }
 
-    fn set_up(&self, hook_url: &str) -> Result<SetUp, ProviderError> {
-        let Ok(id) = self.number_id() else {
-            return Ok(SetUp { automatic: false });
+    fn set_up(&self, hook_url: &str, call_url: &str) -> Result<TextSetUp, ProviderError> {
+        let Ok(row) = self.number_row() else {
+            return Ok(TextSetUp {
+                texts_automatic: false,
+                calls_automatic: false,
+                call_status_elsewhere: false,
+            });
         };
-        let made = answer(
-            self.post(&format!(
-                "/IncomingPhoneNumbers/{}.json",
-                crate::web::url_encode(&id)
-            ))
-            .send_form(&[("SmsUrl", hook_url), ("SmsMethod", "POST")]),
+        let id = row["sid"].as_str().unwrap_or("");
+        let path = format!("/IncomingPhoneNumbers/{}.json", crate::web::url_encode(id));
+        let texts_automatic = answer(
+            self.post(&path)
+                .send_form(&[("SmsUrl", hook_url), ("SmsMethod", "POST")]),
             false,
-        );
-        Ok(SetUp {
-            automatic: made.is_ok(),
+        )
+        .is_ok();
+        let status_callback = row["status_callback"].as_str().unwrap_or("");
+        let status_method = row["status_callback_method"].as_str().unwrap_or("");
+        let call_status_elsewhere = !status_callback.is_empty() && status_callback != call_url;
+        // The status callback is a report after the call ends, not the number's voice answer.
+        // Another application's report address is left exactly as it is.
+        let calls_automatic = !call_status_elsewhere
+            && if status_callback == call_url && status_method == "POST" {
+                true
+            } else {
+                answer(
+                    self.post(&path).send_form(&[
+                        ("StatusCallback", call_url),
+                        ("StatusCallbackMethod", "POST"),
+                    ]),
+                    false,
+                )
+                .is_ok()
+            };
+        Ok(TextSetUp {
+            texts_automatic,
+            calls_automatic,
+            call_status_elsewhere,
         })
     }
 
@@ -495,6 +565,53 @@ impl TextProvider for Twilio {
         // Each status is taken once: a replayed 21610 cannot re-apply an old opt-out.
         let once = (!sid.is_empty()).then(|| format!("{sid}:{status}"));
         Ok(Hook { once, items })
+    }
+
+    fn read_call(&self, held: &HeldRequest) -> Result<CallHook, ProviderError> {
+        if held.method != "POST" || !self.signed(held) {
+            return Err(ProviderError::Permanent("bad_signature"));
+        }
+        let f = crate::email::form_fields(header(held, "content-type"), held.body);
+        let get = |k: &str| f.get(k).map_or("", String::as_str);
+        if get("AccountSid") != self.account {
+            return Err(ProviderError::Permanent("bad_signature"));
+        }
+        // A final CallStatus is the number's status callback; anything else is a voice request
+        // asking what to do with the call. Only the voice request is answered with a rejection,
+        // for the manual text-only setup. Twilio's signature carries no time: receipt time is
+        // when it happened.
+        let sid = get("CallSid");
+        let status = get("CallStatus");
+        let status_callback = matches!(
+            status,
+            "completed" | "busy" | "no-answer" | "failed" | "canceled"
+        );
+        let inbound = get("Direction") == "inbound";
+        let voice_request = inbound && !status_callback;
+        // shortcut: `completed` is answered even when what answered was voicemail, so it is
+        // never a miss; `failed` and `canceled` are only documented as a dial failure and a
+        // REST cancellation, not as the caller hanging up while the business's phone rang.
+        let missed =
+            inbound && !sid.is_empty() && (voice_request || matches!(status, "busy" | "no-answer"));
+        Ok(CallHook {
+            once: missed.then(|| sid.to_owned()),
+            items: if missed {
+                vec![Incoming::MissedCall {
+                    from: get("From").to_owned(),
+                    to: get("To").to_owned(),
+                    provider_id: Some(sid.to_owned()),
+                    at: held.received_at,
+                }]
+            } else {
+                Vec::new()
+            },
+            answer: if status_callback {
+                CallAnswer::EmptyTwiml
+            } else {
+                CallAnswer::RejectBusy
+            },
+            reject: None,
+        })
     }
 
     fn since(&self, since: i64, page: Option<&str>) -> Option<Result<Page, ProviderError>> {
@@ -690,29 +807,35 @@ impl TextProvider for Telnyx {
         Err(ProviderError::Temporary("too_many"))
     }
 
-    fn set_up(&self, hook_url: &str) -> Result<SetUp, ProviderError> {
-        let profile = self
-            .number_row()
-            .ok()
+    fn set_up(&self, hook_url: &str, _call_url: &str) -> Result<TextSetUp, ProviderError> {
+        let row = self.number_row().ok();
+        let profile = row
+            .as_ref()
             .and_then(|n| n["messaging_profile_id"].as_str().map(str::to_owned));
-        let Some(profile) = profile else {
-            return Ok(SetUp { automatic: false });
-        };
-        let made = answer(
-            json_send(
-                self.req(
-                    "PATCH",
-                    &format!(
-                        "/v2/messaging_profiles/{}",
-                        crate::web::url_encode(&profile)
+        let texts_automatic = profile.is_some_and(|profile| {
+            answer(
+                json_send(
+                    self.req(
+                        "PATCH",
+                        &format!(
+                            "/v2/messaging_profiles/{}",
+                            crate::web::url_encode(&profile)
+                        ),
                     ),
+                    json!({ "webhook_url": hook_url, "webhook_api_version": "2" }),
                 ),
-                json!({ "webhook_url": hook_url, "webhook_api_version": "2" }),
-            ),
-            false,
-        );
-        Ok(SetUp {
-            automatic: made.is_ok(),
+                false,
+            )
+            .is_ok()
+        });
+        // Telnyx documents no write that only reports a call here: repointing a Call Control
+        // application takes over the call, a SIP connection webhook makes the call programmable
+        // rather than ordinary trunking, and its TeXML update API requires the voice address.
+        // HighWest writes none of them; the manual addresses below are for an admin to choose.
+        Ok(TextSetUp {
+            texts_automatic,
+            calls_automatic: false,
+            call_status_elsewhere: false,
         })
     }
 
@@ -821,6 +944,62 @@ impl TextProvider for Telnyx {
             _ => vec![],
         };
         Ok(Hook { once, items })
+    }
+
+    fn read_call(&self, held: &HeldRequest) -> Result<CallHook, ProviderError> {
+        if held.method != "POST" || !self.signed(held) {
+            return Err(ProviderError::Permanent("bad_signature"));
+        }
+        let v: Value = serde_json::from_slice(held.body)
+            .map_err(|_| ProviderError::Permanent("unreadable"))?;
+        let d = &v["data"];
+        let p = &d["payload"];
+        let incoming =
+            d["event_type"] == "call.initiated" && p["direction"].as_str() == Some("incoming");
+        let at = d["occurred_at"]
+            .as_str()
+            .and_then(crate::email::rfc3339_ms)
+            .unwrap_or(held.received_at)
+            .min(held.received_at);
+        let once = d["id"].as_str().map(str::to_owned);
+        let control = p["call_control_id"].as_str().unwrap_or("");
+        let record = incoming && once.as_deref().is_some_and(|id| !id.is_empty());
+        Ok(CallHook {
+            once,
+            items: if record {
+                vec![Incoming::MissedCall {
+                    from: p["from"].as_str().unwrap_or("").to_owned(),
+                    to: p["to"].as_str().unwrap_or("").to_owned(),
+                    provider_id: (!control.is_empty()).then(|| control.to_owned()),
+                    at,
+                }]
+            } else {
+                Vec::new()
+            },
+            answer: CallAnswer::Empty,
+            reject: (incoming && !control.is_empty()).then(|| CallReject {
+                call_control_id: control.to_owned(),
+                command_id: control.to_owned(),
+            }),
+        })
+    }
+
+    fn reject_call(&self, reject: &CallReject) -> Result<(), ProviderError> {
+        answer(
+            json_send(
+                self.req(
+                    "POST",
+                    &format!(
+                        "/v2/calls/{}/actions/reject",
+                        crate::web::url_encode(&reject.call_control_id)
+                    ),
+                ),
+                json!({ "cause": "USER_BUSY", "command_id": reject.command_id.as_str() }),
+            ),
+            false,
+        )
+        .map(|_| ())
+        .map_err(|(e, _)| e)
     }
 
     /// Telnyx lists no texts in with their words, only the numbers it has blocked after a stop:

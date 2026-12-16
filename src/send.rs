@@ -750,8 +750,8 @@ pub enum StepOutcome {
 }
 
 /// The workflow's "Send email" and "Send text" steps. A run a person caused queues it;
-/// anything else (an agent, a form, a reply) waits for a person on Today, and so does a step
-/// more than a day late. A text with no consent for the number is skipped at once.
+/// anything else (an agent, a form, a reply, a missed call) waits for a person on Today, and so
+/// does a step more than a day late. A text with no consent for the number is skipped at once.
 #[allow(clippy::too_many_arguments)]
 pub fn step_message(
     c: &Connection,

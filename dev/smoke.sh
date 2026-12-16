@@ -32,6 +32,7 @@ curl -sS -X POST "$URL/u/AAAAAAAAAAAAAAAAAAAAAA" | grep -q "This link doesn" || 
 curl -sS -X POST --data email=a%40example.com "$URL/f/AAAAAAAAAAAAAAAAAAAAAA" | grep -q "taking answers" || fail "form post not answered"
 curl -sS "$URL/b/AAAAAAAAAAAAAAAAAAAAAA" | grep -q "This page doesn" || fail "booking page not answered"
 curl -sS "$URL/b/m/AAAAAAAAAAAAAAAAAAAAAA" | grep -q "This page doesn" || fail "manage link not answered"
+[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$URL/c/AAAAAAAAAAAAAAAAAAAAAA")" = 404 ] || fail "incoming-call post not answered"
 echo "ok: the public paths are answered without sign-in"
 echo "ok: admin added a contact, it survived a restart, the viewer cannot add, cross-site POST refused"
 key=$(as admin -X POST -H "Origin: $URL" --data "name=Smoke&access=read" "$URL/settings/keys" | grep -o 'hw_[A-Za-z0-9_-]\{43\}' | head -1)

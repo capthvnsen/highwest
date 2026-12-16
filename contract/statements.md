@@ -1,6 +1,6 @@
 # Statements: who is asking
 
-Every request to HighWest except `GET /healthz`, the public paths (`/f/`, `/u/`, `/h/`, `/b/`, `/.well-known/oauth-*`, `/oauth/register`, `/oauth/token`, platform-calls.md), `/api/v1` and `/mcp` (which read no statement and want a key of their own) carries one signed statement in the `x-tent-identity` header. `/oauth/authorize` is not a public path: it needs a person. HighWest has no passwords, sessions or user table. Plain `x-tent-email`, `x-tent-name` and `x-tent-role` headers are ignored. All of this holds unless `HW_SIGN_IN=built-in` (below).
+Every request to HighWest except `GET /healthz`, the public paths (`/f/`, `/u/`, `/h/`, `/c/`, `/b/`, `/.well-known/oauth-*`, `/oauth/register`, `/oauth/token`, platform-calls.md), `/api/v1` and `/mcp` (which read no statement and want a key of their own) carries one signed statement in the `x-tent-identity` header. `/oauth/authorize` is not a public path: it needs a person. HighWest has no passwords, sessions or user table. Plain `x-tent-email`, `x-tent-name` and `x-tent-role` headers are ignored. All of this holds unless `HW_SIGN_IN=built-in` (below).
 
 ## Format
 
@@ -15,7 +15,7 @@ Standard claims on every kind: `iss` = `HW_ISSUER`, `aud` = `HW_INSTALL_ID` (a s
 | `person` | `bw-person+jwt` | 300 s | `email`, `name`, `role` (`viewer`, `member`, `admin`) | every path except `/_bw/*`, `/healthz`, `/api/v1`, `/mcp` and the public paths |
 | `agent` | `bw-agent+jwt` | 60 s | `email` and `name` of the approving person, `role` (`viewer` or `member`), `act` = `{"id", "name"}` (`id` 1 to 128 characters), and for `start_workflow` only `approved` (tools.md) | `/_bw/tools/*` |
 | `platform` | `bw-platform+jwt` | 60 s | `sub` = `bluewest`, `use` = `wake-at`, `make-key` or `revoke-key`; the key uses have further claims below | the path that use names in platform-calls.md |
-| `visitor` | `bw-visitor+jwt` | 60 s | `bucket` (1 to 128 characters); no `jti` needed | `/f/`, `/u/`, `/h/`, `/b/` and the OAuth public paths only |
+| `visitor` | `bw-visitor+jwt` | 60 s | `bucket` (1 to 128 characters); no `jti` needed | `/f/`, `/u/`, `/h/`, `/c/`, `/b/` and the OAuth public paths only |
 
 A visitor statement says which signed-out visitor a host is forwarding, for the limits and nothing else. It is optional: a public request without a good one is counted by the address it came from, and is not refused. It is not one use: a replay only counts against the same visitor's limits, and keeping each one would be a database write for every stranger.
 
