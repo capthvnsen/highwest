@@ -46,6 +46,8 @@ if (who && hwStore.get("hw-who") !== who) {
   hwStore.drop("hw-back");
   // Reload must not say "Saved."
   if (location.search.includes("saved=")) history.replaceState(null, "", place(location.href) + location.hash);
+  // A refused save: straight to the box to fix.
+  document.querySelector("[aria-invalid=true]")?.focus();
   if (sheet && !sheet.contains(document.activeElement)) sheet.focus();
   // After styles; moving in a panel renames its link.
   if (!sheet && from) addEventListener("load", () => {

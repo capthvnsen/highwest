@@ -553,6 +553,9 @@ async fn the_move_page_already_has_the_next_stage_chosen() {
         page.contains(&format!("value=\"{}\" selected", stages[1].0)),
         "{page}"
     );
+    // Where it is now is said, on the page and in the list.
+    assert!(page.contains("Now in <span class=\"badge\">"), "{page}");
+    assert_eq!(page.matches(" (now)").count(), 1, "{page}");
     let last = stages.len() - 1;
     t.sql(&format!("UPDATE deals SET stage_id = {}", stages[last].0))
         .await;

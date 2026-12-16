@@ -156,7 +156,7 @@ fn view(r: &Report, me: &Person) -> Markup {
             r.last.bookings.to_string(),
         ),
         (
-            "New leads",
+            "New contacts",
             r.this.leads.to_string(),
             r.last.leads.to_string(),
         ),
@@ -171,7 +171,7 @@ fn view(r: &Report, me: &Person) -> Markup {
                 table.table {
                     thead { tr {
                         th scope="col" { span.sr { "Number" } }
-                        th.num scope="col" { "This week" br; span.t-meta { "from " (r.this_monday.strftime("%-d %b")) } }
+                        th.num scope="col" { "This week" br; span.t-meta { (r.this_monday.strftime("%-d %b")) " to today" } }
                         th.num scope="col" { "Last week" br; span.t-meta { (last_monday.strftime("%-d %b")) " to " (last_sunday.strftime("%-d %b")) } }
                     } }
                     tbody {
@@ -181,6 +181,7 @@ fn view(r: &Report, me: &Person) -> Markup {
                     }
                 }
             }
+            p.t-meta { "New contacts: everyone added that week, by hand, import, form or booking, archived since or not." }
             p.t-meta { "Median first reply time: for people who first wrote that week, how long until a person answered. Automatic replies and people not yet answered are left out." }
             p.t-meta { (crate::calendar_ui::zone_line(me, &r.zone)) }
         }

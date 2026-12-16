@@ -464,6 +464,8 @@ pub struct ContactFilter {
     pub limit: usize,
     /// Only contacts changed at or after this time.
     pub since: Option<i64>,
+    /// The rows just before `from` instead, nearest first: the page before it.
+    pub before: bool,
 }
 
 fn fts_query(q: &str) -> String {
@@ -498,10 +500,15 @@ fn like_query(q: &str) -> String {
 /// One page of contacts, most recent activity first; `from` is the last row of the previous page.
 pub fn contacts_page(c: &Connection, f: &ContactFilter) -> rusqlite::Result<Vec<ContactRow>> {
     let (at, id) = f.from.unwrap_or((i64::MAX, i64::MAX));
-    let mut sql = String::from(
+    let (after, order) = if f.before {
+        (">", "ASC")
+    } else {
+        ("<", "DESC")
+    };
+    let mut sql = format!(
         "SELECT c.id, c.first_name, c.last_name, c.email, c.phone, c.company, c.updated_at
          FROM contacts c
-         WHERE (c.updated_at, c.id) < (?1, ?2)",
+         WHERE (c.updated_at, c.id) {after} (?1, ?2)"
     );
     let mut args = vec![Value::Integer(at), Value::Integer(id)];
     match f.state.as_str() {
@@ -543,7 +550,9 @@ pub fn contacts_page(c: &Connection, f: &ContactFilter) -> rusqlite::Result<Vec<
             args.push(Value::Text(f.owner.clone()));
         }
     }
-    sql.push_str(" ORDER BY c.updated_at DESC, c.id DESC LIMIT ?");
+    sql.push_str(&format!(
+        " ORDER BY c.updated_at {order}, c.id {order} LIMIT ?"
+    ));
     let limit = if f.limit == 0 { PAGE } else { f.limit };
     args.push(Value::Integer(limit as i64 + 1));
     let mut st = c.prepare(&sql)?;
@@ -1600,16 +1609,26 @@ pub fn update_contact(
                     let detail = format!("{field}: {from} → {to}");
                     activity(&tx, actor, "edited contact", &object, &detail, now)?;
                 }
-            } else if !changed.is_empty() {
-                let fields: Vec<&str> = changed.iter().map(|c| c.0).collect();
-                activity(
-                    &tx,
-                    actor,
-                    "edited contact",
-                    &object,
-                    &fields.join(", "),
-                    now,
-                )?;
+            } else {
+                // The new owner is said by name, on a line of its own.
+                let fields: Vec<&str> = changed
+                    .iter()
+                    .map(|c| c.0)
+                    .filter(|f| *f != "owner")
+                    .collect();
+                if !fields.is_empty() {
+                    activity(
+                        &tx,
+                        actor,
+                        "edited contact",
+                        &object,
+                        &fields.join(", "),
+                        now,
+                    )?;
+                }
+                if let Some((_, _, to)) = changed.iter().find(|c| c.0 == "owner") {
+                    activity(&tx, actor, "changed owner", &object, to, now)?;
+                }
             }
             // An agent's edit already has the line, with the old and new address.
             if email_changed && !keyed {
@@ -2647,7 +2666,9 @@ pub fn today_tasks(
     today: &str,
     from: Option<(String, i64)>,
 ) -> rusqlite::Result<TodayTasks> {
-    const OPEN: &str = "t.done_at IS NULL AND (t.due_date IS NULL OR t.due_date <= ?1)";
+    // An archived contact's tasks wait for it to come back.
+    const OPEN: &str = "t.done_at IS NULL AND (t.due_date IS NULL OR t.due_date <= ?1)
+         AND NOT EXISTS (SELECT 1 FROM contacts a WHERE a.id = t.contact_id AND a.archived_at IS NOT NULL)";
     let count: i64 = c.query_row(
         &format!("SELECT count(*) FROM tasks t WHERE {OPEN}"),
         [today],
