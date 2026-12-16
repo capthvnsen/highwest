@@ -1739,7 +1739,10 @@ async fn a_screen_tells_each_change_once_and_a_save_that_changes_nothing_says_no
         t.did("admin", &tags, "tag=vip&action=add").await,
         by(&["contact.tagged"], ADA)
     );
-    assert_eq!(t.did("admin", &tags, "tag=vip&action=add").await, none);
+    // A tag it has already is said on the page, and sent nowhere.
+    let (status, page) = t.page_post(&tags, "admin", "tag=vip&action=add").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{page}");
+    assert_eq!(t.queued().await, none);
     assert_eq!(
         t.did("admin", &tags, "tag=vip&action=remove").await,
         by(&["contact.updated"], ADA)

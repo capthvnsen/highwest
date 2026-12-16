@@ -227,7 +227,7 @@ async fn a_date_is_read_in_one_shape_weekday_first() {
     assert!(
         t.page_of_admin(&format!("/contacts/{ada}"))
             .await
-            .contains(">Mon 10 Mar<")
+            .contains(">Mon 10 Mar 2031<")
     );
     let week = t.page_of_admin("/calendar?week=2031-03-10").await;
     assert!(week.contains("Week of Mon 10 Mar 2031"), "{week}");

@@ -349,7 +349,17 @@ fn card_time(e: &Entry, day: i64, next: i64, tz: &TimeZone) -> String {
         (true, true) => "All day".to_owned(),
         _ if e.start < day => format!("Until {}", clock(&calendar::zoned(e.end, tz))),
         _ if e.end > next => format!("From {}", clock(&calendar::zoned(e.start, tz))),
-        _ => span_words(e.start, e.end, tz),
+        _ => {
+            // A week's narrow column: "9:00–9:30 AM".
+            let (a, b) = (calendar::zoned(e.start, tz), calendar::zoned(e.end, tz));
+            if a.offset() != b.offset() {
+                span_words(e.start, e.end, tz)
+            } else if a.strftime("%p").to_string() == b.strftime("%p").to_string() {
+                format!("{}\u{2013}{}", a.strftime("%-I:%M"), clock(&b))
+            } else {
+                format!("{}\u{2013}{}", clock(&a), clock(&b))
+            }
+        }
     }
 }
 
@@ -400,8 +410,12 @@ fn days(w: &Week) -> Markup {
             @for i in 0..7usize {
                 @let (day, next) = (bounds[i], bounds[i + 1]);
                 @let on: Vec<&Entry> = w.entries.iter().filter(|e| e.start < next && e.end > day).collect();
-                section.day.day-empty[on.is_empty()] {
-                    h2.t-label { (calendar::zoned(day, &w.tz).strftime("%a %-d %b").to_string()) }
+                @let today = (day..next).contains(&now_ms());
+                section.day.day-empty[on.is_empty()] aria-current=[today.then_some("date")] {
+                    h2.t-label {
+                        (calendar::zoned(day, &w.tz).strftime("%a %-d %b").to_string())
+                        @if today { " " span.badge.badge-accent { "Today" } }
+                    }
                     @for e in on { (card(w, e, day, next)) }
                 }
             }

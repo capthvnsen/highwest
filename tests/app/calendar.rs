@@ -2273,7 +2273,7 @@ async fn the_week_shows_seven_days_filtered_by_person_and_stacks_on_a_phone() {
     assert_eq!(week.matches("<section class=\"day").count(), 7);
     assert_eq!(week.matches("class=\"day day-empty\"").count(), 6);
     assert!(
-        week.contains("10:00 AM to 10:30 AM")
+        week.contains("10:00\u{2013}10:30 AM")
             && week.contains("Times are in universal time until an admin chooses the time zone.")
     );
     let (_, kim) = t

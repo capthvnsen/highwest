@@ -162,7 +162,9 @@ async fn the_five_numbers_count_what_the_owner_means() {
         "Deals lost",
         "Median first reply time",
         "Bookings",
-        "New leads",
+        "New contacts",
+        "everyone added that week",
+        "to today",
         "1 h 20 min",
         "5 min",
     ] {

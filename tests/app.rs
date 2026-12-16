@@ -3065,7 +3065,7 @@ async fn failed_tag_and_consent_saves_keep_their_typed_values() {
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(body.contains("Keep tags under 100 characters."));
+    assert!(body.contains("Keep tags to 50 characters."));
     assert!(body.contains(&format!("value=\"{long_tag}\"")));
     assert!(
         body.contains("Add a note"),
@@ -13212,3 +13212,6 @@ mod walk3a;
 mod walk3b;
 #[path = "app/walk4a.rs"]
 mod walk4a;
+
+#[path = "app/qa_fixes.rs"]
+mod qa_fixes;
