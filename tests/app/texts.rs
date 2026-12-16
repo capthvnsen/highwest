@@ -144,7 +144,7 @@ impl TextFake {
     }
 
     /// Every send from now on is refused as opted out, in words each provider reads.
-    fn refuse_as_opted_out(&self) {
+    pub(super) fn refuse_as_opted_out(&self) {
         self.set(|s| {
             s.send_status = 400;
             s.send_body = json!({ "code": 21610, "errors": [{ "code": "40300" }] });

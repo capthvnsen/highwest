@@ -92,6 +92,10 @@ pub enum Need {
 pub fn need_for(path: &str) -> Need {
     match path {
         "/healthz" => Need::Nothing,
+        "/.well-known/oauth-protected-resource"
+        | "/.well-known/oauth-authorization-server"
+        | "/oauth/register"
+        | "/oauth/token" => Need::Nothing,
         "/api/v1" | "/mcp" => Need::Key,
         p if p.starts_with("/api/v1/") => Need::Key,
         "/_bw/wake-at" => Need::Platform("wake-at"),

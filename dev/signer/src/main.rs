@@ -1,9 +1,9 @@
 //! dev-signer: a test-only stand-in for BlueWest's edge, for running HighWest on this machine.
 //! It serves a throwaway key set, lets you pick one of three made-up people, and proxies to
-//! HighWest with a signed person statement. On the public paths (`/f/`, `/u/`, `/h/`, `/c/`, `/b/`) it needs
-//! nobody signed in and signs a visitor statement instead, as a host does. `/api/v1` it forwards
-//! without sign-in, as the edge will once the platform opens that path. It is never in the
-//! release image.
+//! HighWest with a signed person statement. On the public paths (`/f/`, `/u/`, `/h/`, `/c/`, `/b/` and
+//! OAuth's public endpoints) it needs nobody signed in and signs a visitor statement instead, as
+//! a host does. `/api/v1` and `/mcp` it forwards without sign-in. It is never in the release
+//! image.
 
 use axum::Router;
 use axum::body::Body;
@@ -105,6 +105,13 @@ fn open_path(path: &str) -> bool {
     ["/f/", "/u/", "/h/", "/c/", "/b/"]
         .iter()
         .any(|p| path.starts_with(p))
+        || matches!(
+            path,
+            "/.well-known/oauth-protected-resource"
+                | "/.well-known/oauth-authorization-server"
+                | "/oauth/register"
+                | "/oauth/token"
+        )
 }
 
 fn bar(who: Option<&str>) -> String {
@@ -140,15 +147,15 @@ fn drop_tent_headers(h: &mut axum::http::HeaderMap) {
     }
 }
 
-/// `/api/v1`, as the planned public path: no sign-in, no cookies, a key wanted
-/// before anything is forwarded, and a visitor statement. HighWest checks the key itself and
-/// does not need the statement.
+/// `/api/v1` and `/mcp`: no sign-in, no cookies and a visitor statement. `/api/v1` wants a key
+/// before anything is forwarded; `/mcp` goes on without one so HighWest's own 401 can point to
+/// OAuth. HighWest checks the key itself and does not need the statement.
 async fn public(State(s): State<Arc<Edge>>, mut req: Request) -> Response {
     let keyed = req
         .headers()
         .get(header::AUTHORIZATION)
         .is_some_and(|v| v.as_bytes().starts_with(b"Bearer hw_"));
-    if !keyed {
+    if !keyed && req.uri().path() != "/mcp" {
         return (
             StatusCode::UNAUTHORIZED,
             [
@@ -299,6 +306,7 @@ async fn main() {
         .route("/.well-known/tent-identity", get(keys))
         .route("/api/v1", any(public))
         .route("/api/v1/{*rest}", any(public))
+        .route("/mcp", any(public))
         .route("/_dev/signin", get(signin_page).post(signin))
         .fallback(proxy)
         .with_state(s);
@@ -316,7 +324,18 @@ mod tests {
 
     #[test]
     fn only_the_public_paths_go_through_signed_out() {
-        for path in ["/f/abc", "/u/abc", "/h/abc", "/c/abc", "/b/abc", "/b/m/abc"] {
+        for path in [
+            "/f/abc",
+            "/u/abc",
+            "/h/abc",
+            "/c/abc",
+            "/b/abc",
+            "/b/m/abc",
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-authorization-server",
+            "/oauth/register",
+            "/oauth/token",
+        ] {
             assert!(open_path(path), "{path}");
         }
         for path in [
@@ -330,6 +349,9 @@ mod tests {
             "/cx/abc",
             "/b",
             "/bx/abc",
+            "/oauth/authorize",
+            "/oauth/register/",
+            "/.well-known/oauth-protected-resource/mcp",
         ] {
             assert!(!open_path(path), "{path}");
         }

@@ -1478,6 +1478,12 @@ fn type_form(
                     }
                     p.t-meta { "People on a booking type take bookings Monday to Friday, 9 to 5, unless they saved their own hours." }
                 }
+                fieldset.field {
+                    legend.field-label { "Who gets a booking" }
+                    label.choice { input.radio type="radio" name="assign" value="free" checked[!f.take_turns]; span { "Whoever is free, with the fewest bookings that day" } }
+                    label.choice { input.radio type="radio" name="assign" value="turns" checked[f.take_turns]; span { "Take turns: the next free person" } }
+                    p.t-meta { "A time is offered when someone is free then: inside their hours and not busy on a connected calendar. Taking turns gives each booking to the free person whose last booking of this type is oldest. Only matters with more than one person." }
+                }
                 (number("gap", "Free time between bookings (minutes)", f.gap_minutes, 0, 1440))
                 (number("notice", "Earliest notice (hours)", f.notice_minutes / 60, 0, 720))
                 (number("ahead", "How far ahead (days)", f.days_ahead, 1, 365))
@@ -1542,6 +1548,7 @@ pub async fn type_page(
                         enabled: true,
                         // Whoever adds it is most likely to take it.
                         people: vec![creator],
+                        take_turns: false,
                     }),
                 ),
             };
@@ -1586,6 +1593,7 @@ fn type_fields(posted: &[(String, String)]) -> calendar::TypeFields {
         place: clean(get("place")),
         enabled: !get("enabled").is_empty(),
         people,
+        take_turns: get("assign") == "turns",
     }
 }
 
@@ -1665,7 +1673,7 @@ pub async fn save_type(
 // ---- Hours --------------------------------------------------------------------------------
 
 /// The hours the Hours page offers someone who has none yet: Monday to Friday, 9 to 5.
-fn usual_hours() -> calendar::Hours {
+pub(crate) fn usual_hours() -> calendar::Hours {
     (0..5).map(|d| (d, 540, 1020)).collect()
 }
 

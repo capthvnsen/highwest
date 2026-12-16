@@ -60,6 +60,13 @@ pub struct Replies {
     pub route: Option<bool>,
 }
 
+/// What a provider says of the sending domain's own records; None where it couldn't be asked
+/// or has no such record to tell.
+pub struct Sending {
+    pub spf: Option<bool>,
+    pub dkim: Option<bool>,
+}
+
 pub struct OutEmail<'a> {
     pub our_id: &'a str,
     pub from_name: &'a str,
@@ -224,6 +231,10 @@ pub trait EmailProvider: Send + Sync {
     }
     /// What `replies` would say, changing nothing at the provider.
     fn standing(&self, _address: &str, _hook_url: &str) -> Option<Replies> {
+        None
+    }
+    /// Whether the provider sees the domain's SPF and DKIM records. None when it can't say.
+    fn sending(&self) -> Option<Sending> {
         None
     }
     /// Undoes what `replies` made.
@@ -672,19 +683,24 @@ impl Mailgun {
             .set("Authorization", &self.auth())
     }
 
-    /// Whether Mailgun sees the domain's incoming-mail records. A key that may not ask for a
-    /// fresh look reads what Mailgun saw last.
-    fn receives(&self) -> Option<bool> {
+    /// What Mailgun says of the domain, asked to look again if the key may, else what it last
+    /// saw.
+    fn domain_view(&self) -> Option<Value> {
         let path = format!("/v4/domains/{}", self.domain);
         let fresh = agent()
             .put(&format!("{}{path}/verify", self.base))
             .set("Authorization", &self.auth())
             .call();
-        let v = json_of(
+        Some(json_of(
             answer(fresh, false)
                 .or_else(|_| answer(self.get(&path).call(), false))
                 .ok()?,
-        );
+        ))
+    }
+
+    /// Whether Mailgun sees the domain's incoming-mail records.
+    fn receives(&self) -> Option<bool> {
+        let v = self.domain_view()?;
         let mut mx = v["receiving_dns_records"]
             .as_array()?
             .iter()
@@ -808,6 +824,29 @@ impl EmailProvider for Mailgun {
         Some(Replies {
             route: self.route(address, hook_url).ok(),
             dns: self.receives(),
+        })
+    }
+
+    fn sending(&self) -> Option<Sending> {
+        let v = self.domain_view()?;
+        let records = v["sending_dns_records"].as_array()?;
+        // A record Mailgun doesn't list is not one it can say anything about.
+        let seen = |is: fn(&str, &str) -> bool| {
+            records
+                .iter()
+                .filter(|r| r["record_type"] == "TXT")
+                .filter(|r| {
+                    is(
+                        r["name"].as_str().unwrap_or(""),
+                        r["value"].as_str().unwrap_or(""),
+                    )
+                })
+                .map(|r| r["valid"] == "valid")
+                .reduce(|all, one| all && one)
+        };
+        Some(Sending {
+            spf: seen(|_, value| value.to_ascii_lowercase().starts_with("v=spf1")),
+            dkim: seen(|name, _| name.contains("_domainkey")),
         })
     }
 

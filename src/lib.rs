@@ -24,12 +24,14 @@ mod import_ui;
 pub mod inbox;
 mod keys_ui;
 mod mcp;
+mod oauth;
 mod once;
 pub mod openrouter;
 mod outbox_ui;
 pub mod public;
 pub mod report;
 pub mod send;
+pub mod setup;
 pub mod texts;
 mod texts_ui;
 pub mod time;
@@ -239,6 +241,11 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/", get(|| async { Redirect::to("/today") }))
         .route("/today", get(web::today))
         .route("/report", get(report::page))
+        .route("/setup", get(setup::page))
+        .route("/setup/email", post(setup::check_records))
+        .route("/setup/text", post(setup::send_text))
+        .route("/setup/booking", post(setup::make_booking))
+        .route("/setup/workflow", post(setup::make_workflow))
         .route("/settings", get(web::settings).post(web::update_settings))
         .route("/settings/time-zone", post(web::first_time_zone))
         .route(
@@ -531,6 +538,20 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/_bw/keys", post(api::platform_make))
         .route("/_bw/keys/revoke", post(api::platform_revoke))
         .route("/_bw/tools/{name}", post(tools::call))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth::authorization_server),
+        )
+        .route("/oauth/register", post(oauth::register))
+        .route(
+            "/oauth/authorize",
+            get(oauth::authorize_page).post(oauth::authorize_answer),
+        )
+        .route("/oauth/token", post(oauth::token))
         // Every method and every path below, so each answer there is JSON and needs a key.
         .route("/api/v1", any(api::call))
         .route("/api/v1/", any(api::call))

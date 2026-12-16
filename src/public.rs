@@ -9,6 +9,7 @@ use crate::flowhook;
 use crate::google::Seen;
 use crate::inbox::{self, Class, Hooks, Item};
 use crate::{AppState, now_ms};
+use axum::Json;
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -38,6 +39,11 @@ const BOOK_POSTS: u32 = 10;
 /// Requests a minute from one visitor that name no webhook key or unsubscribe token HighWest
 /// knows: past that, no more of them are looked up.
 const MISSES: u32 = 20;
+/// OAuth discovery a visitor may ask for a minute, and registration or token posts a minute.
+const OAUTH_LOOKUPS: u32 = 60;
+const OAUTH_POSTS: u32 = 30;
+/// Registration and token posts being read or applied at once.
+const OAUTH_IN_FLIGHT: usize = 8;
 /// Public-path database jobs waiting at once, apart from unsubscribes by links HighWest issued,
 /// which are always taken.
 const WAITING: usize = 256;
@@ -336,6 +342,9 @@ pub struct Gate {
     bookings: Semaphore,
     forms: Semaphore,
     hooks: Semaphore,
+    /// OAuth registration, token and discovery requests, apart from the paths strangers use.
+    oauth: Counts,
+    oauth_places: Semaphore,
     /// Posts to workflow addresses: counted and placed apart, so a flood of them leaves the
     /// providers' replies and STOP texts their room.
     flows: Counts,
@@ -355,6 +364,8 @@ impl Gate {
             booked: Hourly::default(),
             taken: Counts::default(),
             warned: Counts::default(),
+            oauth: Counts::default(),
+            oauth_places: Semaphore::new(OAUTH_IN_FLIGHT),
             bookings: Semaphore::new(IN_FLIGHT),
             forms: Semaphore::new(IN_FLIGHT),
             hooks: Semaphore::new(IN_FLIGHT),
@@ -396,8 +407,57 @@ pub fn route(path: &str) -> Option<&'static str> {
     })
 }
 
+/// The OAuth paths anyone may reach, and their one-minute limit for one visitor.
+fn oauth_path(path: &str) -> Option<(&'static str, u32)> {
+    Some(match path {
+        "/.well-known/oauth-protected-resource" | "/.well-known/oauth-authorization-server" => {
+            ("oauth metadata", OAUTH_LOOKUPS)
+        }
+        "/oauth/register" | "/oauth/token" => ("oauth posts", OAUTH_POSTS),
+        _ => return None,
+    })
+}
+
+fn oauth_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "error": "temporarily_unavailable" })),
+    )
+        .into_response()
+}
+
+fn oauth_busy() -> Response {
+    let mut res = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(serde_json::json!({ "error": "rate_limited" })),
+    )
+        .into_response();
+    res.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    res
+}
+
 /// Answers the public paths itself; every other request goes on to the sign-in check.
 pub async fn serve(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> Response {
+    if let Some((kind, most)) = oauth_path(req.uri().path()) {
+        // With the API off the handlers answer their ordinary 404; counting strangers then
+        // would tell them nothing useful and could only get in the way of turning it on.
+        if !gate.app.public_api {
+            return next.run(req).await;
+        }
+        let who = gate.visitor(&req).await;
+        if !gate.oauth.take(format!("{kind} {who}"), most) {
+            return oauth_busy();
+        }
+        let posting = matches!(req.uri().path(), "/oauth/register" | "/oauth/token");
+        let place = posting.then(|| gate.oauth_places.try_acquire());
+        if matches!(place, Some(Err(_))) {
+            return oauth_unavailable();
+        }
+        let res = next.run(req).await;
+        drop(place);
+        return res;
+    }
     let Some((class, key)) = matched(req.uri().path()) else {
         return next.run(req).await;
     };
