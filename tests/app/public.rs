@@ -2,8 +2,9 @@
 //! nothing in front.
 
 use super::texts::{
-    ADA_PHONE, hold_telnyx, hold_telnyx_call, hold_twilio, hold_twilio_call, sign_twilio,
-    telnyx_call, telnyx_event, telnyx_in, text_setup, twilio_call, twilio_call_status, twilio_in,
+    ADA_PHONE, hold_telnyx, hold_telnyx_call, hold_twilio, hold_twilio_call, hold_twilio_dial,
+    sign_twilio, telnyx_call, telnyx_event, telnyx_in, text_setup, twilio_call, twilio_call_status,
+    twilio_dial_result, twilio_in,
 };
 use super::*;
 use axum::extract::ConnectInfo;
@@ -46,7 +47,11 @@ fn open(peer: &str, path: &str) -> Request<Body> {
 /// A lined-up provider request, sent to the live path instead.
 pub(super) fn live(v: &Value) -> Request<Body> {
     let class = if v["class"] == "call" { "c" } else { "h" };
-    let path = format!("/{class}/{}", v["key"].as_str().unwrap());
+    let mut path = format!("/{class}/{}", v["key"].as_str().unwrap());
+    if let Some(query) = v["query"].as_str().filter(|q| !q.is_empty()) {
+        path.push('?');
+        path.push_str(query);
+    }
     let body = base64::engine::general_purpose::STANDARD
         .decode(v["body"].as_str().unwrap())
         .unwrap();
@@ -278,6 +283,158 @@ async fn a_signed_webhook_is_applied_live_once_and_only_for_highwests_own_addres
     let (code, h, _) = t.send(live(&w.held[0])).await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
     assert!(h.contains_key(header::RETRY_AFTER));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forwarding_answers_with_escaped_dial_twiml_and_dial_results_count_once() {
+    let (t, _fake) = text_setup("twilio").await;
+    t.forward_calls("+14155550188", "17").await;
+    let workflow = t
+        .live_workflow(
+            json!({ "v": 1, "triggers": [{ "type": "call_missed" }], "start": "a", "nodes": {
+            "a": { "type": "add_tag", "tag": "missed-back", "next": null } } }),
+        )
+        .await;
+    t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let key = t.text_key().await;
+    let at = highwest::now_ms();
+    let mut w = Strangers::new();
+    let item = |w: &Strangers, id: &str| {
+        live(
+            w.held
+                .iter()
+                .find(|item| item["id"] == id)
+                .expect("the held post"),
+        )
+    };
+    let missed_count = "SELECT count(*) FROM events WHERE type = 'call_missed'";
+
+    // The voice request itself is not a miss while forwarding is on. A caller id that is not
+    // a phone number is left out rather than put in the Dial answer.
+    let odd_caller = "+14155550155\"&<>";
+    let voice = hold_twilio_call(&mut w, &key, at, &twilio_call(odd_caller, "CAvoice"), None);
+    let (code, h, body) = t.send(item(&w, &voice)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(h[header::CONTENT_TYPE], "text/xml; charset=utf-8");
+    assert_eq!(
+        body,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Response><Dial timeout="17" action="{ISS}/c/{key}?dial=1" method="POST">+14155550188</Dial></Response>"#
+        )
+    );
+    assert!(!body.contains("record"));
+    let plain = hold_twilio_call(&mut w, &key, at, &twilio_call(ADA_PHONE, "CAplain"), None);
+    let (_, _, body) = t.send(item(&w, &plain)).await;
+    assert!(
+        body.contains(&format!(r#"callerId="{ADA_PHONE}""#)),
+        "{body}"
+    );
+    assert_eq!(t.sql_i64(missed_count).await, 0);
+
+    // A no-answer dial result is the one miss for the parent call. The caller is told a text
+    // is coming only because this contact consented and a call_missed workflow is on.
+    let dial = hold_twilio_dial(
+        &mut w,
+        &key,
+        at,
+        &twilio_dial_result(ADA_PHONE, "CAmiss", "no-answer"),
+        None,
+    );
+    let (code, _, body) = t.send(item(&w, &dial)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        r#"<?xml version="1.0" encoding="UTF-8"?><Response><Say>Sorry, nobody could take your call. We&apos;ll text you shortly.</Say><Hangup/></Response>"#
+    );
+    assert_eq!(t.sql_i64(missed_count).await, 1);
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM runs WHERE workflow_id = {workflow}"
+        ))
+        .await,
+        1
+    );
+
+    // Twilio's retry is answered the same way but records nothing again, and the parent call's
+    // status callback using the same CallSid cannot count it a second time either.
+    let (code, _, retry) = t.send(item(&w, &dial)).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(retry, body);
+    let status_same = hold_twilio_call(
+        &mut w,
+        &key,
+        at,
+        &twilio_call_status(ADA_PHONE, "CAmiss", "busy"),
+        None,
+    );
+    let (code, _, status_body) = t.send(item(&w, &status_same)).await;
+    assert_eq!(
+        (code, status_body.as_str()),
+        (StatusCode::OK, "<Response/>")
+    );
+    assert_eq!(t.sql_i64(missed_count).await, 1);
+
+    // In the opposite order the same once-only key still leaves one miss.
+    let reverse_status = hold_twilio_call(
+        &mut w,
+        &key,
+        at,
+        &twilio_call_status(ADA_PHONE, "CAreverse", "no-answer"),
+        None,
+    );
+    assert_eq!(t.send(item(&w, &reverse_status)).await.0, StatusCode::OK);
+    assert_eq!(t.sql_i64(missed_count).await, 2);
+    let reverse_dial = hold_twilio_dial(
+        &mut w,
+        &key,
+        at,
+        &twilio_dial_result(ADA_PHONE, "CAreverse", "busy"),
+        None,
+    );
+    assert_eq!(t.send(item(&w, &reverse_dial)).await.0, StatusCode::OK);
+    assert_eq!(t.sql_i64(missed_count).await, 2);
+
+    // Completed is not a miss. A bad signature over the dial address is refused; the good one
+    // above was signed over the full URL including ?dial=1.
+    let completed = hold_twilio_dial(
+        &mut w,
+        &key,
+        at,
+        &twilio_dial_result(ADA_PHONE, "CAcompleted", "completed"),
+        None,
+    );
+    let (code, _, completed_body) = t.send(item(&w, &completed)).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        completed_body,
+        r#"<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>"#
+    );
+    let bad = hold_twilio_dial(
+        &mut w,
+        &key,
+        at,
+        &twilio_dial_result(ADA_PHONE, "CAbad", "no-answer"),
+        Some("bm90IHRoZSBzaWduYXR1cmU="),
+    );
+    assert_eq!(t.send(item(&w, &bad)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(t.sql_i64(missed_count).await, 2);
+
+    // Without consent, even with the workflow on, the caller is not promised a text.
+    let stranger = "+14155550166";
+    let no_consent = hold_twilio_dial(
+        &mut w,
+        &key,
+        at,
+        &twilio_dial_result(stranger, "CAstranger", "failed"),
+        None,
+    );
+    let (code, _, body) = t.send(item(&w, &no_consent)).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        body,
+        r#"<?xml version="1.0" encoding="UTF-8"?><Response><Say>Sorry, nobody could take your call.</Say><Hangup/></Response>"#
+    );
+    assert_eq!(t.sql_i64(missed_count).await, 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -69,6 +69,8 @@ pub struct Item {
     pub key: String,
     pub received_at: i64,
     pub method: String,
+    /// The raw query of the request, without `?`: a provider signature covers it too.
+    pub query: String,
     /// Names in lower case.
     pub headers: BTreeMap<String, String>,
     pub body: Vec<u8>,
@@ -173,7 +175,11 @@ fn read_call(
     if conn.channel != "text" {
         return None;
     }
-    let url = format!("{}/c/{}", hooks.origin, conn.key);
+    let mut url = format!("{}/c/{}", hooks.origin, conn.key);
+    if !item.query.is_empty() {
+        url.push('?');
+        url.push_str(&item.query);
+    }
     let held = crate::email::HeldRequest {
         url: &url,
         method: &item.method,
@@ -259,6 +265,43 @@ fn call_done(outcome: &'static str) -> CallDone {
     }
 }
 
+/// Whether a live workflow starts on `call_missed`.
+fn call_missed_workflow_on(c: &Connection) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM workflows w JOIN workflow_versions v ON v.id = w.live_version_id
+           WHERE w.state = 'on' AND EXISTS (
+             SELECT 1 FROM json_each(v.definition, '$.triggers') t
+             WHERE json_extract(t.value, '$.type') = 'call_missed'))
+        ",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Whether the missed-call answer may promise a text: consent for exactly this number,
+/// no text opt-out, and a live `call_missed` workflow. The workflow itself still waits for
+/// a person under the ordinary sending rules.
+fn caller_can_be_told(c: &Connection, from: &str) -> rusqlite::Result<bool> {
+    let Some(phone) = address("text", from) else {
+        return Ok(false);
+    };
+    let id: Option<i64> = c
+        .query_row("SELECT id FROM contacts WHERE phone = ?1", [&phone], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(id) = id else {
+        return Ok(false);
+    };
+    let opted_out: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM opt_outs WHERE channel = 'text' AND address = ?1 AND state = 'out')",
+        [&phone],
+        |r| r.get(0),
+    )?;
+    Ok(crate::send::consented(c, id, &phone)? && !opted_out && call_missed_workflow_on(c)?)
+}
+
 fn hook_call_item(
     c: &Connection,
     item: &Item,
@@ -282,6 +325,14 @@ fn hook_call_item(
     };
     let provider =
         crate::texts::provider(&conn.provider, &conn.settings, &secret, &hooks.endpoints);
+    let dial_missed_from = if matches!(&hook.answer, crate::texts::CallAnswer::DialResult) {
+        hook.items.iter().find_map(|incoming| match incoming {
+            crate::email::Incoming::MissedCall { from, .. } => Some(from.clone()),
+            _ => None,
+        })
+    } else {
+        None
+    };
     let mut outcome = "applied";
     if let Some(once) = hook
         .once
@@ -304,9 +355,19 @@ fn hook_call_item(
     if outcome == "applied" {
         apply_incoming(c, &conn, &hook.items, now)?;
     }
+    let answer = if matches!(&hook.answer, crate::texts::CallAnswer::DialResult) {
+        let missed = dial_missed_from.is_some();
+        let text_back = match dial_missed_from.as_deref() {
+            Some(from) => caller_can_be_told(c, from)?,
+            None => false,
+        };
+        crate::texts::CallAnswer::Twiml(crate::texts::dial_result_twiml(missed, text_back))
+    } else {
+        hook.answer
+    };
     Ok(CallDone {
         outcome,
-        answer: Some(hook.answer),
+        answer: Some(answer),
         reject: match (provider, hook.reject) {
             (Some(provider), Some(reject)) => Some((provider, reject)),
             _ => None,

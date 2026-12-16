@@ -48,9 +48,22 @@ struct TextState {
     setup_posts: Vec<Value>,
     /// The call-status address Twilio's number already has; none is empty.
     twilio_status_callback: Option<String>,
+    /// The number's voice routing. None is Twilio's null; some empty string is a value
+    /// cleared through its form API.
+    twilio_voice_url: Option<String>,
+    twilio_voice_method: Option<String>,
+    twilio_voice_fallback_url: Option<String>,
+    twilio_voice_fallback_method: Option<String>,
+    twilio_voice_application_sid: Option<String>,
+    /// Whether the fake keeps a TwiML application when asked to clear it, as a provider
+    /// regression would. A good write is never enough on its own; HighWest reads it back.
+    twilio_voice_application_sticky: bool,
+    twilio_trunk_sid: Option<String>,
     send_status: u16,
     send_body: Value,
     setup_status: u16,
+    /// One-off Twilio set-up failures, for a write whose outcome is uncertain.
+    setup_failures: u64,
     /// Texts Twilio's list shows besides the ones sent through it.
     listed: Vec<Value>,
     list_status: u16,
@@ -83,9 +96,17 @@ impl TextFake {
                 rejections: Vec::new(),
                 setup_posts: Vec::new(),
                 twilio_status_callback: None,
+                twilio_voice_url: None,
+                twilio_voice_method: None,
+                twilio_voice_fallback_url: None,
+                twilio_voice_fallback_method: None,
+                twilio_voice_application_sid: None,
+                twilio_voice_application_sticky: false,
+                twilio_trunk_sid: None,
                 send_status: 200,
                 send_body: Value::Null,
                 setup_status: 200,
+                setup_failures: 0,
                 listed: Vec::new(),
                 list_status: 200,
                 find_visible: false,
@@ -126,6 +147,18 @@ impl TextFake {
 
     fn setup_posts(&self) -> Vec<Value> {
         self.state.lock().unwrap().setup_posts.clone()
+    }
+
+    /// Twilio's voice routing as the fake currently holds it.
+    fn twilio_voice(&self) -> [Option<String>; 5] {
+        let s = self.state.lock().unwrap();
+        [
+            s.twilio_voice_url.clone(),
+            s.twilio_voice_method.clone(),
+            s.twilio_voice_fallback_url.clone(),
+            s.twilio_voice_fallback_method.clone(),
+            s.twilio_voice_application_sid.clone(),
+        ]
     }
 
     fn calls(&self) -> Vec<String> {
@@ -196,6 +229,13 @@ impl TextFake {
             return match (method.as_str(), p) {
                 ("GET", "/IncomingPhoneNumbers.json") => {
                     let status_callback = st.twilio_status_callback.clone();
+                    let voice = (
+                        st.twilio_voice_url.clone(),
+                        st.twilio_voice_method.clone(),
+                        st.twilio_voice_fallback_url.clone(),
+                        st.twilio_voice_fallback_method.clone(),
+                        st.twilio_voice_application_sid.clone(),
+                    );
                     let row = |sid: &str, number: &str, sms: bool| {
                         let mut row = json!({ "sid": sid, "phone_number": number, "capabilities": { "sms": sms } });
                         if number == OURS {
@@ -204,6 +244,19 @@ impl TextFake {
                             row["status_callback_method"] = status_callback
                                 .as_ref()
                                 .map_or(Value::Null, |_| "POST".into());
+                            row["voice_url"] = voice.0.clone().map_or(Value::Null, Value::String);
+                            row["voice_method"] =
+                                voice.1.clone().map_or(Value::Null, Value::String);
+                            row["voice_fallback_url"] =
+                                voice.2.clone().map_or(Value::Null, Value::String);
+                            row["voice_fallback_method"] =
+                                voice.3.clone().map_or(Value::Null, Value::String);
+                            row["voice_application_sid"] =
+                                voice.4.clone().map_or(Value::Null, Value::String);
+                            row["trunk_sid"] = st
+                                .twilio_trunk_sid
+                                .clone()
+                                .map_or(Value::Null, Value::String);
                         }
                         row
                     };
@@ -227,8 +280,28 @@ impl TextFake {
                     if let Some(callback) = form["StatusCallback"].as_str() {
                         st.twilio_status_callback = Some(callback.to_owned());
                     }
+                    let update = |slot: &mut Option<String>, key: &str| {
+                        if let Some(v) = form[key].as_str() {
+                            *slot = Some(v.to_owned());
+                        }
+                    };
+                    update(&mut st.twilio_voice_url, "VoiceUrl");
+                    update(&mut st.twilio_voice_method, "VoiceMethod");
+                    update(&mut st.twilio_voice_fallback_url, "VoiceFallbackUrl");
+                    update(&mut st.twilio_voice_fallback_method, "VoiceFallbackMethod");
+                    if !(st.twilio_voice_application_sticky
+                        && form["VoiceApplicationSid"].as_str() == Some(""))
+                    {
+                        update(&mut st.twilio_voice_application_sid, "VoiceApplicationSid");
+                    }
                     st.setup_posts.push(json!({ "path": p, "msg": form }));
-                    json(st.setup_status, json!({}))
+                    let status = if st.setup_failures > 0 {
+                        st.setup_failures -= 1;
+                        500
+                    } else {
+                        st.setup_status
+                    };
+                    json(status, json!({}))
                 }
                 ("POST", "/Messages.json") => {
                     if st.send_status != 200 {
@@ -456,17 +529,20 @@ pub(super) fn twilio_in(from: &str, body: &str, sid: &str) -> Vec<(&'static str,
 
 /// Holds a Twilio post at one of the provider addresses, signed the way Twilio signs (or with
 /// `signature`).
-fn hold_twilio_kind(
+fn hold_twilio_kind_query(
     w: &mut Strangers,
-    class: &str,
-    path: &str,
+    (class, path, query): (&str, &str, &str),
     key: &str,
     at: i64,
     params: &[(&'static str, String)],
     signature: Option<&str>,
 ) -> String {
     let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let url = format!("{ISS}/{path}/{key}");
+    let mut url = format!("{ISS}/{path}/{key}");
+    if !query.is_empty() {
+        url.push('?');
+        url.push_str(query);
+    }
     let sig = signature.map_or_else(|| sign_twilio(&url, &pairs), str::to_owned);
     let id = w.hold(
         class,
@@ -478,10 +554,34 @@ fn hold_twilio_kind(
     );
     for item in &mut w.held {
         if item["id"] == id.as_str() {
+            item["query"] = query.into();
             item["headers"]["x-twilio-signature"] = sig.clone().into();
         }
     }
     id
+}
+
+fn hold_twilio_kind(
+    w: &mut Strangers,
+    class: &str,
+    path: &str,
+    key: &str,
+    at: i64,
+    params: &[(&'static str, String)],
+    signature: Option<&str>,
+) -> String {
+    hold_twilio_kind_query(w, (class, path, ""), key, at, params, signature)
+}
+
+/// Holds a Twilio post at the call address, as Twilio's `<Dial>` action callback.
+pub(super) fn hold_twilio_dial(
+    w: &mut Strangers,
+    key: &str,
+    at: i64,
+    params: &[(&'static str, String)],
+    signature: Option<&str>,
+) -> String {
+    hold_twilio_kind_query(w, ("call", "c", "dial=1"), key, at, params, signature)
 }
 
 /// Holds a Twilio post at the hook address.
@@ -505,6 +605,22 @@ pub(super) fn twilio_call_status(
         ("AccountSid", TW_SID.into()),
         ("CallSid", sid.into()),
         ("CallStatus", call_status.into()),
+        ("Direction", "inbound".into()),
+        ("From", from.into()),
+        ("To", OURS.into()),
+    ]
+}
+
+/// Twilio's post back after a forwarded `<Dial>` ends.
+pub(super) fn twilio_dial_result(
+    from: &str,
+    sid: &str,
+    dial_status: &str,
+) -> Vec<(&'static str, String)> {
+    vec![
+        ("AccountSid", TW_SID.into()),
+        ("CallSid", sid.into()),
+        ("DialCallStatus", dial_status.into()),
         ("Direction", "inbound".into()),
         ("From", from.into()),
         ("To", OURS.into()),
@@ -771,6 +887,22 @@ impl T {
     pub(super) async fn text_key(&self) -> String {
         self.sql_text("SELECT key FROM connections WHERE channel = 'text' AND state != 'removed'")
             .await
+    }
+
+    /// Saves the Calls setting as an admin, expecting success.
+    pub(super) async fn forward_calls(&self, phone: &str, ring_seconds: &str) {
+        let (status, _, page) = self
+            .email_post(
+                "/settings/texts/calls",
+                "admin",
+                &[
+                    ("call_mode", "forward"),
+                    ("forward_phone", phone),
+                    ("ring_seconds", ring_seconds),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
     }
 
     /// A contact with a phone number, and consent recorded by a person when `consent`.
@@ -1110,6 +1242,425 @@ async fn twilio_call_status_already_highwest_is_not_written_again() {
     let settings: Value = serde_json::from_str(&settings).unwrap();
     assert_eq!(settings["callHookManual"], false);
     assert_eq!(settings["callStatusElsewhere"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn twilio_forwarding_saves_replaces_and_restores_voice_setup_exactly() {
+    let (t, fake) = text_setup("twilio").await;
+    let voice_url = "https://voice.example/answer?token=voice-secret";
+    let app = "AP0123456789abcdef0123456789abcdef";
+    fake.set(|s| {
+        s.twilio_voice_url = Some(voice_url.into());
+        s.twilio_voice_method = Some("POST".into());
+        s.twilio_voice_fallback_url = None;
+        s.twilio_voice_fallback_method = None;
+        s.twilio_voice_application_sid = Some(app.into());
+    });
+    let before = fake.setup_posts().len();
+    t.forward_calls("+1 (212) 555-0188", "25").await;
+    let key = t.text_key().await;
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["calls"]["mode"], "forward");
+    assert_eq!(settings["calls"]["forwardTo"], "+12125550188");
+    assert_eq!(settings["calls"]["ringSeconds"], 25);
+    let saved = settings["calls"]["savedVoice"].clone();
+    assert_eq!(saved["voiceUrl"], voice_url);
+    assert_eq!(saved["voiceMethod"], "POST");
+    assert!(saved["voiceFallbackUrl"].is_null());
+    assert!(saved["voiceFallbackMethod"].is_null());
+    assert_eq!(saved["voiceApplicationSid"], app);
+    let posts = fake.setup_posts();
+    let take = posts[before..]
+        .iter()
+        .find(|p| p["msg"].get("VoiceUrl").is_some())
+        .expect("the voice routing write");
+    assert_eq!(
+        take["msg"]["VoiceUrl"].as_str(),
+        Some(format!("{ISS}/c/{key}").as_str())
+    );
+    assert_eq!(take["msg"]["VoiceMethod"].as_str(), Some("POST"));
+    assert_eq!(take["msg"]["VoiceApplicationSid"].as_str(), Some(""));
+    assert!(
+        take["msg"].get("VoiceFallbackUrl").is_none()
+            && take["msg"].get("VoiceFallbackMethod").is_none(),
+        "the fallback is saved for restore, not silently rewritten while forwarding"
+    );
+    assert_eq!(
+        fake.twilio_voice(),
+        [
+            Some(format!("{ISS}/c/{key}")),
+            Some("POST".into()),
+            None,
+            None,
+            Some(String::new()),
+        ]
+    );
+    let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
+    assert!(
+        page.contains("Forward to your phone")
+            && page.contains("(212) 555-0188")
+            && page.contains("25 seconds")
+            && page.contains("HighWest will answer every call to this number and pass it to your phone. Turn this off to put the number back as it was.")
+            && page.contains("Saved call setup: a voice address (POST), no fallback address, and a TwiML application."),
+        "{page}"
+    );
+    assert!(
+        !page.contains("voice.example") && !page.contains("voice-secret"),
+        "another service's webhook token is not shown"
+    );
+
+    // Saving a new phone or ring time while already forwarding must not read HighWest's own
+    // address over the saved original.
+    t.forward_calls("+1 (212) 555-0189", "30").await;
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["calls"]["forwardTo"], "+12125550189");
+    assert_eq!(settings["calls"]["ringSeconds"], 30);
+    assert_eq!(settings["calls"]["savedVoice"], saved);
+
+    let (status, _, page) = t
+        .email_post("/settings/texts/calls", "admin", &[("call_mode", "off")])
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert!(settings["calls"].is_null(), "{settings}");
+    let posts = fake.setup_posts();
+    let restore = posts
+        .iter()
+        .rev()
+        .find(|p| p["msg"].get("VoiceUrl").is_some())
+        .expect("the restore write");
+    assert_eq!(restore["msg"]["VoiceUrl"].as_str(), Some(voice_url));
+    assert_eq!(restore["msg"]["VoiceMethod"].as_str(), Some("POST"));
+    assert_eq!(restore["msg"]["VoiceFallbackUrl"].as_str(), Some(""));
+    assert!(restore["msg"].get("VoiceFallbackMethod").is_none());
+    assert_eq!(restore["msg"]["VoiceApplicationSid"].as_str(), Some(app));
+    assert_eq!(
+        fake.twilio_voice(),
+        [
+            Some(voice_url.into()),
+            Some("POST".into()),
+            Some(String::new()),
+            None,
+            Some(app.into()),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sip_trunked_number_cannot_be_forwarded() {
+    let (t, fake) = text_setup("twilio").await;
+    fake.set(|s| {
+        s.twilio_trunk_sid = Some("TK0123456789abcdef0123456789abcdef".into());
+    });
+    let before = fake.setup_posts().len();
+    let (status, _, page) = t
+        .email_post(
+            "/settings/texts/calls",
+            "admin",
+            &[
+                ("call_mode", "forward"),
+                ("forward_phone", "+14155550188"),
+                ("ring_seconds", "20"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(page.contains("A SIP trunk answers this number"), "{page}");
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert!(settings["calls"].is_null(), "{settings}");
+    assert_eq!(
+        fake.setup_posts().len(),
+        before,
+        "a trunked number is refused before any provider write"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_cannot_be_forwarded_to_the_texting_number_itself() {
+    let (t, fake) = text_setup("twilio").await;
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    let own = settings["number"].as_str().unwrap().to_owned();
+    let before = fake.setup_posts().len();
+    let (status, _, page) = t
+        .email_post(
+            "/settings/texts/calls",
+            "admin",
+            &[
+                ("call_mode", "forward"),
+                ("forward_phone", &own),
+                ("ring_seconds", "20"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        page.contains("Use a different phone from the texting number."),
+        "{page}"
+    );
+    assert_eq!(fake.setup_posts().len(), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_first_voice_write_keeps_the_saved_setup_for_a_retry() {
+    let (t, fake) = text_setup("twilio").await;
+    fake.set(|s| {
+        s.twilio_voice_url = Some("https://voice.example/before-failure".into());
+        s.twilio_voice_method = Some("POST".into());
+        s.setup_status = 500;
+    });
+    let (status, _, page) = t
+        .email_post(
+            "/settings/texts/calls",
+            "admin",
+            &[
+                ("call_mode", "forward"),
+                ("forward_phone", "+14155550188"),
+                ("ring_seconds", "20"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(page.contains("The old call setup is safe"), "{page}");
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["calls"]["mode"], "forward");
+    assert_eq!(
+        settings["calls"]["savedVoice"]["voiceUrl"], "https://voice.example/before-failure",
+        "an uncertain provider write never overwrites or drops the original routing"
+    );
+
+    fake.set(|s| s.setup_status = 200);
+    t.forward_calls("+14155550188", "20").await;
+    let key = t.text_key().await;
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(
+        settings["calls"]["savedVoice"]["voiceUrl"],
+        "https://voice.example/before-failure"
+    );
+    assert_eq!(
+        fake.twilio_voice()[0].as_deref(),
+        Some(format!("{ISS}/c/{key}").as_str())
+    );
+    let voice_writes = fake
+        .setup_posts()
+        .into_iter()
+        .filter(|p| p["msg"].get("VoiceUrl").is_some())
+        .count();
+    assert_eq!(
+        voice_writes, 3,
+        "point, cautious restore, then the retried point"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_failed_first_voice_write_rolls_the_settings_back() {
+    let (t, fake) = text_setup("twilio").await;
+    fake.set(|s| {
+        s.twilio_voice_url = Some("https://voice.example/rolled-back".into());
+        s.twilio_voice_method = Some("POST".into());
+        s.setup_failures = 1;
+    });
+    let (status, _, page) = t
+        .email_post(
+            "/settings/texts/calls",
+            "admin",
+            &[
+                ("call_mode", "forward"),
+                ("forward_phone", "+14155550188"),
+                ("ring_seconds", "20"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(page.contains("The old call setup is safe"), "{page}");
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert!(
+        settings["calls"].is_null(),
+        "once Twilio is certainly back as it was, the settings go back too: {settings}"
+    );
+    assert_eq!(
+        fake.twilio_voice()[0].as_deref(),
+        Some("https://voice.example/rolled-back")
+    );
+    let voice_writes = fake
+        .setup_posts()
+        .into_iter()
+        .filter(|p| p["msg"].get("VoiceUrl").is_some())
+        .count();
+    assert_eq!(voice_writes, 2, "the uncertain point and its restore");
+
+    t.forward_calls("+14155550188", "20").await;
+    let key = t.text_key().await;
+    assert_eq!(
+        fake.twilio_voice()[0].as_deref(),
+        Some(format!("{ISS}/c/{key}").as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twiml_application_that_will_not_clear_rolls_forwarding_back() {
+    let (t, fake) = text_setup("twilio").await;
+    let app = "AP0123456789abcdef0123456789abcdef";
+    fake.set(|s| {
+        s.twilio_voice_url = Some("https://voice.example/app-answer".into());
+        s.twilio_voice_method = Some("POST".into());
+        s.twilio_voice_application_sid = Some(app.into());
+        s.twilio_voice_application_sticky = true;
+    });
+    let (status, _, page) = t
+        .email_post(
+            "/settings/texts/calls",
+            "admin",
+            &[
+                ("call_mode", "forward"),
+                ("forward_phone", "+14155550188"),
+                ("ring_seconds", "20"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        page.contains("did not leave this number pointed at HighWest"),
+        "{page}"
+    );
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert!(settings["calls"].is_null(), "{settings}");
+    assert_eq!(
+        fake.twilio_voice(),
+        [
+            Some("https://voice.example/app-answer".into()),
+            Some("POST".into()),
+            Some(String::new()),
+            None,
+            Some(app.into()),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_voice_restore_keeps_the_saved_setup_until_a_retry_works() {
+    let (t, fake) = text_setup("twilio").await;
+    fake.set(|s| {
+        s.twilio_voice_url = Some("https://voice.example/original".into());
+        s.twilio_voice_method = Some("GET".into());
+    });
+    t.forward_calls("+14155550188", "20").await;
+    let before = fake.setup_posts().len();
+    fake.set(|s| s.setup_status = 500);
+    let (status, _, page) = t
+        .email_post("/settings/texts/calls", "admin", &[("call_mode", "off")])
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        page.contains("Twilio would not restore the old call setup")
+            && page.contains("Saved call setup:"),
+        "{page}"
+    );
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(
+        settings["calls"]["savedVoice"]["voiceUrl"],
+        "https://voice.example/original"
+    );
+    assert!(
+        fake.setup_posts()[before..]
+            .iter()
+            .any(|p| p["msg"].get("VoiceUrl").is_some()),
+        "the restore was tried"
+    );
+    fake.set(|s| s.setup_status = 200);
+    let (status, _, page) = t
+        .email_post("/settings/texts/calls", "admin", &[("call_mode", "off")])
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert!(settings["calls"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_texts_restores_voice_first_or_removes_nothing() {
+    let (t, fake) = text_setup("twilio").await;
+    fake.set(|s| {
+        s.twilio_voice_url = Some("https://voice.example/before-removal".into());
+        s.twilio_voice_method = Some("POST".into());
+    });
+    t.forward_calls("+14155550188", "20").await;
+    fake.set(|s| s.setup_status = 500);
+    let (status, _, page) = t.email_post("/settings/texts/remove", "admin", &[]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        page.contains("Twilio would not restore the old call setup"),
+        "{page}"
+    );
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM connections WHERE state != 'removed'")
+            .await,
+        1,
+        "a failed restore removes nothing"
+    );
+    fake.set(|s| s.setup_status = 200);
+    let (status, _, page) = t.email_post("/settings/texts/remove", "admin", &[]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM connections WHERE state != 'removed'")
+            .await,
+        0
+    );
+    let posts = fake.setup_posts();
+    let restore = posts
+        .iter()
+        .rev()
+        .find(|p| p["msg"].get("VoiceUrl").is_some())
+        .expect("the restore before removal");
+    assert_eq!(
+        restore["msg"]["VoiceUrl"].as_str(),
+        Some("https://voice.example/before-removal")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn telnyx_calls_setting_is_not_available_and_calls_are_admin_only() {
+    let (t, _fake) = text_setup("telnyx").await;
+    let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
+    assert!(page.contains("Not available for Telnyx numbers."), "{page}");
+    let (status, _, page) = t
+        .email_post(
+            "/settings/texts/calls",
+            "admin",
+            &[
+                ("call_mode", "forward"),
+                ("forward_phone", "+14155550188"),
+                ("ring_seconds", "20"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(page.contains("Not available for Telnyx numbers."), "{page}");
+
+    let (t, _fake) = text_setup("twilio").await;
+    for role in ["viewer", "member"] {
+        let (status, _, _) = t
+            .email_post(
+                "/settings/texts/calls",
+                role,
+                &[
+                    ("call_mode", "forward"),
+                    ("forward_phone", "+14155550188"),
+                    ("ring_seconds", "20"),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role}");
+    }
 }
 
 async fn an_existing_connection_is_not_rewritten_on_start(provider: &str) {
