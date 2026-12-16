@@ -244,6 +244,8 @@ pub struct TypeFields {
     pub place: String,
     pub enabled: bool,
     pub people: Vec<String>,
+    /// Bookings go round the free people in turn, not to whoever has the fewest that day.
+    pub take_turns: bool,
 }
 
 pub struct BookingType {
@@ -266,7 +268,7 @@ const TYPE_SELECT: &str =
     "SELECT id, name, minutes, gap_minutes, notice_minutes, days_ahead, details, place, enabled,
    EXISTS (SELECT 1 FROM booking_type_people p JOIN calendar_people k ON k.email = p.email
            WHERE p.type_id = t.id AND k.takes_bookings = 1),
-   key
+   key, take_turns
  FROM booking_types t";
 
 fn type_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookingType> {
@@ -282,6 +284,7 @@ fn type_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookingType> {
             place: r.get(7)?,
             enabled: r.get(8)?,
             people: Vec::new(),
+            take_turns: r.get(11)?,
         },
         staffed: r.get(9)?,
         key: r.get(10)?,
@@ -390,13 +393,14 @@ pub fn save_type(
         match id {
             Some(id) => id.to_string(),
             None => crate::inbox::random_key(),
-        }
+        },
+        f.take_turns
     ];
     let id = match id {
         Some(id) => {
             let n = tx.execute(
                 "UPDATE booking_types SET name = ?1, minutes = ?2, gap_minutes = ?3, notice_minutes = ?4,
-                   days_ahead = ?5, details = ?6, place = ?7, enabled = ?8, updated_at = ?9
+                   days_ahead = ?5, details = ?6, place = ?7, enabled = ?8, updated_at = ?9, take_turns = ?11
                  WHERE id = CAST(?10 AS INTEGER)",
                 values,
             )?;
@@ -408,8 +412,8 @@ pub fn save_type(
         None => {
             tx.execute(
                 "INSERT INTO booking_types (name, minutes, gap_minutes, notice_minutes, days_ahead, details,
-                   place, enabled, created_at, updated_at, key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
+                   place, enabled, created_at, updated_at, key, take_turns)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11)",
                 values,
             )?;
             tx.last_insert_rowid()
@@ -550,7 +554,9 @@ fn check_time(w: &Want, tz: &TimeZone, now: i64) -> Checked<()> {
 pub const NOBODY_TAKES: &str = "Nobody on this booking type takes bookings yet.";
 
 /// The person who gets this time: the one asked for, or whoever is free with the fewest bookings
-/// starting that day, then the longest since their last one, then by email.
+/// starting that day, then the longest since their last one, then by email. A type that takes
+/// turns skips the day's count and goes by the longest since their last booking of that type
+/// (none yet comes first).
 fn assign(
     c: &Connection,
     w: &Want,
@@ -620,17 +626,30 @@ fn assign(
             full = true;
             continue;
         }
-        let count: i64 = c.query_row(
-            "SELECT count(*) FROM bookings WHERE person_email = ?1 AND cancelled_at IS NULL
-               AND kind = 'booking' AND start_at >= ?2 AND start_at < ?3 AND id != ?4",
-            params![p, day, next, w.ignore],
-            |r| r.get(0),
-        )?;
-        let last: Option<i64> = c.query_row(
-            "SELECT last_assigned_at FROM calendar_people WHERE email = ?1",
-            [p],
-            |r| r.get(0),
-        )?;
+        let (count, last): (i64, Option<i64>) = if f.take_turns {
+            // Turns: only when this person last got one of this type counts.
+            let last = c.query_row(
+                "SELECT max(coalesce(assigned_at, created_at)) FROM bookings
+                 WHERE type_id = ?1 AND person_email = ?2 AND kind = 'booking'
+                   AND cancelled_at IS NULL AND id != ?3",
+                params![w.kind.id, p, w.ignore],
+                |r| r.get(0),
+            )?;
+            (0, last)
+        } else {
+            let count = c.query_row(
+                "SELECT count(*) FROM bookings WHERE person_email = ?1 AND cancelled_at IS NULL
+                   AND kind = 'booking' AND start_at >= ?2 AND start_at < ?3 AND id != ?4",
+                params![p, day, next, w.ignore],
+                |r| r.get(0),
+            )?;
+            let last = c.query_row(
+                "SELECT last_assigned_at FROM calendar_people WHERE email = ?1",
+                [p],
+                |r| r.get(0),
+            )?;
+            (count, last)
+        };
         // Staff may book outside hours, but someone working then goes first.
         let off = !within_hours(c, (w.start, w.end), p, tz)?;
         free.push((off, w.keep != Some(p.as_str()), count, last, p.clone()));
@@ -1109,8 +1128,8 @@ pub fn book(c: &Connection, r: &Request, actor: &str, now: i64, google: &Seen) -
     };
     tx.execute(
         "INSERT INTO bookings (kind, type_id, person_email, contact_id, start_at, end_at, gap_minutes,
-           source, request_key, created_at, updated_at, token, email, phone, visitor_zone)
-         VALUES ('booking', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11, ?12, ?13)",
+           source, request_key, created_at, updated_at, assigned_at, token, email, phone, visitor_zone)
+         VALUES ('booking', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9, ?10, ?11, ?12, ?13)",
         params![
             kind.id,
             person,
@@ -1205,7 +1224,8 @@ pub fn reschedule(
     }
     tx.execute(
         "UPDATE bookings SET person_email = ?1, start_at = ?2, end_at = ?3, revision = revision + 1,
-           updated_at = ?4 WHERE id = ?5",
+           updated_at = ?4, assigned_at = CASE WHEN person_email = ?1 THEN assigned_at ELSE ?4 END
+         WHERE id = ?5",
         params![person, want.start, want.end, now, id],
     )?;
     if person != old.person {

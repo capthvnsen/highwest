@@ -302,9 +302,13 @@ async fn a_double_tap_a_refresh_and_a_retry_book_once() {
     assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 1);
 }
 
-async fn rush(people: &[&'static str]) -> (T, Vec<Answer>) {
+async fn rush(people: &[&'static str], take_turns: bool) -> (T, Vec<Answer>) {
     let t = Arc::new(setup().await);
-    let (_, key) = shop(&t, people, open_kind(people)).await;
+    let fields = TypeFields {
+        take_turns,
+        ..open_kind(people)
+    };
+    let (_, key) = shop(&t, people, fields).await;
     let start = at(day(3), 10, 0);
     let tasks: Vec<_> = (0..50)
         .map(|_| {
@@ -321,8 +325,12 @@ async fn rush(people: &[&'static str]) -> (T, Vec<Answer>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifty_visitors_tapping_one_time_at_once_book_it_once_for_each_free_person() {
-    for people in [&[SAM][..], &[SAM, KIM, LEE][..]] {
-        let (t, answers) = rush(people).await;
+    for (people, take_turns) in [
+        (&[SAM][..], false),
+        (&[SAM, KIM, LEE][..], false),
+        (&[SAM, KIM, LEE][..], true),
+    ] {
+        let (t, answers) = rush(people, take_turns).await;
         let booked = answers
             .iter()
             .filter(|a| a.0 == StatusCode::SEE_OTHER)
