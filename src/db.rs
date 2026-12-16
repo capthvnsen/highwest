@@ -195,6 +195,18 @@ fn copy_path(db: &Path, version: usize) -> PathBuf {
 fn migration_one(c: &mut Connection, sql: &str, version: i64) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
     tx.execute_batch(sql)?;
+    // A rebuild done with foreign keys off must leave every reference whole, or nothing changes.
+    let broken: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+        r.get(0)
+    })?;
+    if broken > 0 {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+            Some(format!(
+                "migration {version} left {broken} broken references"
+            )),
+        ));
+    }
     if let Some((_, hook)) = MIGRATION_HOOKS
         .iter()
         .find(|(migration, _)| migration == &sql)

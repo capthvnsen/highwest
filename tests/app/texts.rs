@@ -1218,22 +1218,20 @@ async fn a_missed_call_text_respects_consent_and_sends_without_waiting_when_cons
     t.drain(highwest::now_ms() + 1_000).await;
     assert_eq!(
         t.sql_text(&format!(
-            "SELECT state || ' ' || coalesce(waiting_reason, '-') FROM messages WHERE contact_id = {ada}"
+            "SELECT state FROM messages WHERE contact_id = {ada}"
         ))
         .await,
-        "queued -",
-        "the missed-call text goes without waiting for a person once consent allows it"
+        "waiting",
+        "the missed-call text waits for a person, like every other text nobody typed"
     );
-    assert_eq!(t.pass(highwest::now_ms() + 1_000).await, 1);
-    assert_eq!(fake.sends().len(), 1);
-    let [to, from, words, _] = fake.sent(0);
+    t.pass(highwest::now_ms() + 1_000).await;
+    assert!(fake.sends().is_empty());
     assert_eq!(
-        (to.as_str(), from.as_str(), words.as_str()),
-        (
-            ADA_PHONE,
-            OURS,
-            "Sorry we missed your call — this is Lane Bakery. How can we help?"
-        )
+        t.sql_text(&format!(
+            "SELECT body FROM messages WHERE contact_id = {ada}"
+        ))
+        .await,
+        "Sorry we missed your call — this is Lane Bakery. How can we help?"
     );
 }
 

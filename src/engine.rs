@@ -986,15 +986,14 @@ struct Run {
     due_at: i64,
     definition: String,
     workflow_on: bool,
-    /// Who caused the event that started the run, and its kind.
+    /// Who caused the event that started the run.
     started_by: String,
-    event_type: String,
 }
 
 fn load_run(c: &Connection, id: i64) -> rusqlite::Result<Option<Run>> {
     c.query_row(
         "SELECT r.id, r.workflow_id, r.contact_id, e.deal_id, r.cause, e.depth, r.node_id, r.due_at,
-                v.definition, w.state = 'on', e.actor, e.type
+                v.definition, w.state = 'on', e.actor
          FROM runs r JOIN events e ON e.id = r.event_id
          JOIN workflow_versions v ON v.id = r.version_id
          JOIN workflows w ON w.id = r.workflow_id
@@ -1013,7 +1012,6 @@ fn load_run(c: &Connection, id: i64) -> rusqlite::Result<Option<Run>> {
                 definition: r.get(8)?,
                 workflow_on: r.get(9)?,
                 started_by: r.get(10)?,
-                event_type: r.get(11)?,
             })
         },
     )
@@ -1504,7 +1502,6 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
                 n,
                 &contact,
                 now,
-                run.event_type == "call_missed",
             )?;
             c.execute(
                 "UPDATE messages SET booking_at = (SELECT booking_by FROM runs WHERE id = ?1)
