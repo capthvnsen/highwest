@@ -17,6 +17,7 @@ use std::time::Instant;
 
 const SAM: &str = "sam@example.com";
 const KIM: &str = "kim@example.com";
+const LEE: &str = "lee@example.com";
 const MEMBER: &str = "member@example.com";
 const URLENCODED: &str = "application/x-www-form-urlencoded";
 const TAKEN: &str = "That time was just taken. Please pick another.";
@@ -1138,6 +1139,54 @@ async fn someone_else_who_is_free_still_takes_the_booking() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{page}");
     assert!(page.contains(UNAVAILABLE), "{page}");
     assert_eq!(t.sql_i64(BOOKINGS).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_type_taking_turns_skips_whoever_google_says_is_busy() {
+    let (t, fake) = rig().await;
+    let shop = shop(&t, &[SAM, KIM, LEE], 0).await;
+    t.run(|c| {
+        let mut f = calendar::booking_type(c, 1).unwrap().unwrap().fields;
+        f.take_turns = true;
+        calendar::save_type(c, Some(1), &f, "person:admin@example.com", 1)
+            .unwrap()
+            .unwrap();
+    })
+    .await;
+    connect(&t, KIM, "kim").await;
+    let date = day(3);
+    for time in [(9, 0), (9, 30), (10, 0)] {
+        let (status, page) = book(&t, &shop, at(date, time.0, time.1)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    }
+    assert_eq!(
+        t.sql_text(
+            "SELECT group_concat(person_email) FROM (SELECT person_email FROM bookings ORDER BY id)"
+        )
+        .await,
+        format!("{KIM},{LEE},{SAM}")
+    );
+    // Kim is next in turn, and busy at 11:00 on her own calendar.
+    let eleven = at(date, 11, 0);
+    fake.busy("kim", eleven, eleven + 30 * MIN);
+    let (_, page) = week(&t, &shop, date).await;
+    assert!(offers(&page, eleven), "{page}");
+    for _ in 0..2 {
+        let (status, page) = book(&t, &shop, eleven).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    }
+    assert_eq!(
+        t.sql_text(&format!(
+            "SELECT group_concat(person_email) FROM (SELECT person_email FROM bookings WHERE start_at = {eleven} ORDER BY id)"
+        ))
+        .await,
+        format!("{LEE},{SAM}")
+    );
+    // Lee and Sam have it; Kim is busy: nobody is free, and nothing is doubled.
+    let (status, page) = book(&t, &shop, eleven).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{page}");
+    assert!(page.contains(TAKEN), "{page}");
+    assert_eq!(t.sql_i64(BOOKINGS).await, 5);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

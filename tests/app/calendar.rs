@@ -57,6 +57,7 @@ pub(super) fn kind(people: &[&str]) -> TypeFields {
         place: String::new(),
         enabled: true,
         people: people.iter().map(|p| (*p).to_owned()).collect(),
+        take_turns: false,
     }
 }
 
@@ -835,6 +836,195 @@ fn whoever_is_free_goes_to_the_least_busy_then_the_longest_waiting_then_by_email
         .unwrap()
         .unwrap();
     assert_eq!(take(18, 0, now + 9), KIM);
+}
+
+fn turns(people: &[&str]) -> TypeFields {
+    TypeFields {
+        take_turns: true,
+        ..kind(people)
+    }
+}
+
+#[test]
+fn a_type_taking_turns_goes_by_the_oldest_booking_of_the_type_not_the_busiest_day() {
+    let tz = utc();
+    let d = date(2027, 5, 4);
+    let now = at(d, 0, 0, &tz);
+    // Sam holds two that day, taken first; Kim and Lee one each, taken later.
+    let who_next = |take_turns: bool| {
+        let c = rules();
+        team(&c, &[SAM, KIM, LEE]);
+        let fields = TypeFields {
+            take_turns,
+            ..kind(&[SAM, KIM, LEE])
+        };
+        let id = add_kind(&c, &fields);
+        for (who, h, m, n) in [
+            (SAM, 9, 0, 1),
+            (SAM, 9, 30, 2),
+            (KIM, 10, 0, 3),
+            (LEE, 10, 30, 4),
+        ] {
+            booked(&c, &ask(id, Some(who), at(d, h, m, &tz)), STAFF, now + n).unwrap();
+        }
+        let next = booked(&c, &ask(id, None, at(d, 14, 0, &tz)), STAFF, now + 5).unwrap();
+        who(&c, next)
+    };
+    assert_eq!(who_next(false), KIM, "the usual way: the fewest that day");
+    assert_eq!(who_next(true), SAM, "turns: the oldest booking of the type");
+}
+
+#[test]
+fn taking_turns_goes_round_three_people_and_skips_whoever_is_not_free() {
+    let c = rules();
+    team(&c, &[SAM, KIM, LEE]);
+    let id = add_kind(&c, &turns(&[SAM, KIM, LEE]));
+    let tz = utc();
+    let d = date(2027, 5, 4);
+    let now = at(d, 0, 0, &tz);
+    let take = |actor, h, m, n| {
+        booked(&c, &ask(id, None, at(d, h, m, &tz)), actor, now + n).map(|b| who(&c, b))
+    };
+    // Nobody has had one: by email. Then round again, in the same order.
+    for (n, (h, expect)) in [
+        (9, KIM),
+        (10, LEE),
+        (11, SAM),
+        (12, KIM),
+        (13, LEE),
+        (14, SAM),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(take(STAFF, h, 0, n as i64 + 1), Ok(expect.into()));
+    }
+    // Kim is next, and busy then: Lee, the next oldest, takes it.
+    calendar::block(
+        &c,
+        KIM,
+        at(d, 15, 0, &tz),
+        at(d, 15, 30, &tz),
+        "",
+        STAFF,
+        now,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(take(STAFF, 15, 0, 7), Ok(LEE.into()));
+    // Kim works mornings only now. For a form or a page nobody is booked outside their hours,
+    // so Kim, the oldest, is skipped and Sam has it.
+    let mornings = (0..7).map(|d| (d, 540, 720)).collect();
+    calendar::save_hours(&c, KIM, true, &mornings, STAFF, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(take(FORM, 16, 0, 8), Ok(SAM.into()));
+    assert_eq!(broken(&c), 0);
+}
+
+#[test]
+fn a_move_keeps_the_person_where_they_are_free_and_picks_again_where_they_are_not() {
+    let c = rules();
+    team(&c, &[SAM, KIM, LEE]);
+    let id = add_kind(&c, &turns(&[SAM, KIM, LEE]));
+    let tz = utc();
+    let d = date(2027, 5, 4);
+    let now = at(d, 0, 0, &tz);
+    let made: Vec<i64> = [(9, 1), (10, 2), (11, 3)]
+        .into_iter()
+        .map(|(h, n)| booked(&c, &ask(id, None, at(d, h, 0, &tz)), STAFF, now + n).unwrap())
+        .collect();
+    let (kims, lees) = (made[0], made[1]);
+    assert_eq!((who(&c, kims), who(&c, lees)), (KIM.into(), LEE.into()));
+    let assigned = |b: i64| -> i64 {
+        c.query_row("SELECT assigned_at FROM bookings WHERE id = ?1", [b], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    let go = |b: i64, h: u16, n: i64| {
+        let revision = calendar::entry(&c, b).unwrap().unwrap().revision;
+        calendar::reschedule(
+            &c,
+            b,
+            revision,
+            None,
+            at(d, h, 0, &tz),
+            FORM,
+            now + n,
+            &Default::default(),
+        )
+        .unwrap()
+        .map(|()| who(&c, b))
+        .map_err(|why| why.message)
+    };
+    // Lee is the oldest of the others, yet Kim is free at 12:00 and keeps it.
+    assert_eq!(go(kims, 12, 4), Ok(KIM.into()));
+    assert_eq!(
+        assigned(kims),
+        now + 1,
+        "not handed over, so not a new turn"
+    );
+    // Kim is not free at 13:00: the oldest of those who are, Lee, is picked again.
+    calendar::block(
+        &c,
+        KIM,
+        at(d, 13, 0, &tz),
+        at(d, 13, 30, &tz),
+        "",
+        STAFF,
+        now,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(go(kims, 13, 5), Ok(LEE.into()));
+    assert_eq!(assigned(kims), now + 5);
+    // Lee is free at 14:00 and keeps their own.
+    assert_eq!(go(lees, 14, 6), Ok(LEE.into()));
+    assert_eq!(broken(&c), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_booking_type_saves_how_it_hands_out_bookings_and_older_forms_keep_the_usual_way() {
+    let t = setup().await;
+    t.calendar(&[SAM, KIM], &[SAM]).await;
+    let form = format!(
+        "name=Intro&minutes=30&gap=0&notice=0&ahead=30&details=&place=&enabled=on&person={}&person={}",
+        fe(SAM),
+        fe(KIM)
+    );
+    let turns = || t.sql_i64("SELECT take_turns FROM booking_types WHERE id = 2");
+    let (status, _) = t.page_post("/calendar/types", "admin", &form).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(turns().await, 0, "a form without the choice");
+    let (_, page) = t.page_of("/calendar/types/2", "admin").await;
+    assert!(page.contains("Take turns: the next free person"), "{page}");
+    assert!(
+        page.contains(r#"value="free" checked"#) && !page.contains(r#"value="turns" checked"#),
+        "{page}"
+    );
+    let (status, _) = t
+        .page_post(
+            "/calendar/types/2",
+            "admin",
+            &format!("{form}&assign=turns"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(turns().await, 1);
+    let (_, page) = t.page_of("/calendar/types/2", "admin").await;
+    assert!(page.contains(r#"value="turns" checked"#), "{page}");
+    let (status, _) = t
+        .page_post("/calendar/types/2", "admin", &format!("{form}&assign=free"))
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(turns().await, 0);
+    assert_eq!(
+        t.sql_i64("SELECT take_turns FROM booking_types WHERE id = 1")
+            .await,
+        0,
+        "the other type is untouched"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
