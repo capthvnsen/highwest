@@ -1050,7 +1050,7 @@ fn answers(form: &Form, posted: &BTreeMap<String, String>) -> Answers {
 }
 
 /// The first value of each field HighWest reads; anything else posted is ignored.
-fn first_values(body: &[u8]) -> BTreeMap<String, String> {
+pub(crate) fn first_values(body: &[u8]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in form_urlencoded::parse(body) {
         if (FIELDS.contains(&k.as_ref()) || k == "consent" || k == HONEYPOT)
@@ -1169,16 +1169,21 @@ fn form_item(c: &Connection, item: &Item, now: i64) -> rusqlite::Result<&'static
     }
     let posted = first_values(&item.body);
     let honeypot = posted.get(HONEYPOT).is_some_and(|v| !v.trim().is_empty());
-    if !form.enabled || honeypot {
+    if honeypot {
         mark(c, form.id, item, "spam", now)?;
         return Ok("spam");
     }
+    // A person is waiting on these three: they are told, and nothing is kept.
+    if !form.enabled {
+        return Ok("off");
+    }
     let a = answers(&form, &posted);
-    // The form always shows email or phone (settings refuse otherwise); with neither typed
-    // there is nothing to follow up, which is what bots that skip fields send.
+    // The form always shows email or phone (settings refuse otherwise).
     if !a.shown.contains_key("email") && !a.shown.contains_key("phone") {
-        mark(c, form.id, item, "spam", now)?;
-        return Ok("spam");
+        return Ok("empty");
+    }
+    if a.shown.contains_key("email") && a.email.is_none() {
+        return Ok("bad_email");
     }
     // Consent counts only when the box is on and was ticked with a wording this form showed.
     let consent = match (&form.consent, posted.get("consent")) {

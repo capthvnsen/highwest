@@ -39,7 +39,7 @@ if (who && hwStore.get("hw-who") !== who) {
   const sheet = document.querySelector(".deal-sheet, .panel");
   const place = (href) => {
     const url = new URL(href, location.href);
-    for (const name of ["saved", "added", "do"]) url.searchParams.delete(name);
+    for (const name of ["saved", "added", "do", "mail", "told"]) url.searchParams.delete(name);
     return url.pathname + url.search;
   };
   const from = hwStore.get("hw-back");

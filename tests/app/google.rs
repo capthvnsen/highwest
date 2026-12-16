@@ -791,7 +791,7 @@ async fn a_google_busy_time_is_offered_and_booked_nowhere() {
     assert!(page.contains("Sam Poe is busy then."), "{page}");
     let (_, page) = staff_books(&t, &shop, "", date, "10:30").await;
     assert!(
-        page.contains("Nobody on this booking type is free then."),
+        page.contains("Everyone on this booking type is already booked, blocked or busy then."),
         "{page}"
     );
     // The key API and an agent's tools.

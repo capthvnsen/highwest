@@ -525,7 +525,7 @@ async fn a_new_workspace_takes_its_first_booking_and_each_refusal_says_where_to_
     let (status, page) = t.sends("/calendar/new", "admin", &again).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(
-        page.contains("Nobody on this booking type is free then."),
+        page.contains("Everyone on this booking type is already booked, blocked or busy then."),
         "{page}"
     );
 }
