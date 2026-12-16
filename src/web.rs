@@ -1360,6 +1360,8 @@ pub(crate) fn actor_label(actor: &str, staff: &[db::StaffRow]) -> String {
         "An import".to_owned()
     } else if actor == "cx" {
         "Cx Agent".to_owned()
+    } else if actor == "voice" {
+        "AI receptionist".to_owned()
     } else if actor == "provider" {
         "They".to_owned()
     } else {

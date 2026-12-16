@@ -720,10 +720,14 @@ impl Gate {
             Ok(done) => done,
             Err(res) => return res,
         };
+        if let Some(voice) = done.voice {
+            return self.answer_voice(voice).await;
+        }
         let inbox::CallDone {
             outcome,
             answer,
             reject,
+            ..
         } = done;
         if let Some((provider, reject)) = reject {
             tokio::spawn(async move {
@@ -1093,6 +1097,77 @@ impl Gate {
             self.nudge();
         }
         Ok(done)
+    }
+
+    /// Answers one checked voice post for a number in AI receptionist mode. The model is asked
+    /// with the database free, as in Cx Agent's passes; Twilio is never left waiting longer
+    /// than a short answer takes, even when the model is slow.
+    async fn answer_voice(&self, post: crate::texts::VoicePost) -> Response {
+        use crate::receptionist::Prepare;
+        let xml = |body: String| {
+            ([(header::CONTENT_TYPE, "text/xml; charset=utf-8")], body).into_response()
+        };
+        let mut waits = 0u32;
+        let ask = loop {
+            let seal = self.app.seal.clone();
+            let origin = self.app.origin.clone();
+            let voice = post.clone();
+            let at = self.app.call_time();
+            match self
+                .job(Class::Call, false, move |c| {
+                    crate::receptionist::prepare(c, &voice, &origin, seal.as_ref(), at)
+                })
+                .await
+            {
+                Err(res) => return res,
+                Ok(Prepare::Answer(twiml)) => return xml(twiml),
+                Ok(Prepare::Empty) => return xml("<Response/>".to_owned()),
+                Ok(Prepare::Ask(ask)) => break ask,
+                Ok(Prepare::Wait) => {
+                    waits += 1;
+                    if waits > 8 {
+                        return xml("<Response/>".to_owned());
+                    }
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
+            }
+        };
+        let ask = Arc::new(*ask);
+        let chat = self.app.cx.chat.clone();
+        let blocking = {
+            let ask = ask.clone();
+            move || {
+                chat.answer(
+                    &ask.key,
+                    &ask.model,
+                    &ask.prompt,
+                    &crate::receptionist::schema(),
+                    crate::receptionist::MAX_TOKENS,
+                )
+            }
+        };
+        let asked = tokio::task::spawn_blocking(blocking);
+        let result = match tokio::time::timeout(Duration::from_secs(10), asked).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(crate::openrouter::ModelError::Permanent("failed")),
+            Err(_) => Err(crate::openrouter::ModelError::Temporary("timeout")),
+        };
+        let origin = self.app.origin.clone();
+        let clock = self.app.clone();
+        let work = move |c: &mut Connection, google: &Seen| {
+            crate::receptionist::finalize(
+                c,
+                &ask,
+                result.clone(),
+                &origin,
+                clock.call_time(),
+                google,
+            )
+        };
+        match self.asking(Class::Call, Seen::fresh(), work).await {
+            Ok(twiml) => xml(twiml),
+            Err(res) => res,
+        }
     }
 
     /// Who is asking, for the visitor limits: the bucket of a host's signed visitor statement,

@@ -528,7 +528,10 @@ pub fn remove_key(c: &Connection, actor: &str, now: i64) -> rusqlite::Result<()>
 }
 
 /// The key, opened, with its sealed bytes. One that no longer opens needs pasting again.
-fn open_key(c: &Connection, seal: Option<&SealKey>) -> rusqlite::Result<Option<(Secret, Vec<u8>)>> {
+pub(crate) fn open_key(
+    c: &Connection,
+    seal: Option<&SealKey>,
+) -> rusqlite::Result<Option<(Secret, Vec<u8>)>> {
     let sealed: Option<Vec<u8>> = c
         .query_row(
             "SELECT secret_sealed FROM cx_model WHERE id = 1 AND state = 'connected'",
@@ -834,7 +837,7 @@ fn asks_for_person(text: &str) -> bool {
 }
 
 /// Whether a message asks if it is talking to a person or a machine. English only.
-fn asks_what_it_is(text: &str) -> bool {
+pub(crate) fn asks_what_it_is(text: &str) -> bool {
     const OPENS: [&str; 10] = [
         "are you",
         "are u",
@@ -1142,7 +1145,7 @@ const ABOUT_MONEY: [&str; 15] = [
 ];
 
 /// A reply that says or implies a human wrote it. English only.
-fn claims_human(reply: &str) -> bool {
+pub(crate) fn claims_human(reply: &str) -> bool {
     const WHO: [&str; 12] = [
         "i am",
         "im",
@@ -1237,7 +1240,7 @@ fn claims_human(reply: &str) -> bool {
 }
 
 /// A reply that says it comes from a machine, as one asked what it is has to.
-fn says_it_is_a_machine(reply: &str) -> bool {
+pub(crate) fn says_it_is_a_machine(reply: &str) -> bool {
     // "No bot here, just Sam" names a machine to deny being one.
     const NO: [&str; 7] = ["no", "not", "never", "isnt", "arent", "aint", "nope"];
     let machine = [
@@ -1854,7 +1857,7 @@ const NUMBER_WORDS: [&str; 30] = [
 
 /// Why a reply says something its cited knowledge does not: a link or address (`link`), or an
 /// amount or figure (`amount`), that is not written there word for word.
-fn ungrounded(reply: &str, cited: &[String]) -> Option<&'static str> {
+pub(crate) fn ungrounded(reply: &str, cited: &[String]) -> Option<&'static str> {
     let mut known = HashSet::new();
     let mut pairs = HashSet::new();
     for text in cited {
@@ -1893,7 +1896,7 @@ fn ungrounded(reply: &str, cited: &[String]) -> Option<&'static str> {
 }
 
 /// Plain text of a sensible length, asking at most one question.
-fn well_formed(reply: &str, channel: &str) -> bool {
+pub(crate) fn well_formed(reply: &str, channel: &str) -> bool {
     let max = if channel == "text" {
         TEXT_MAX
     } else {

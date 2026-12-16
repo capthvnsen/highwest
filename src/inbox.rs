@@ -255,6 +255,9 @@ pub struct CallDone {
         Box<dyn crate::texts::TextProvider>,
         crate::texts::CallReject,
     )>,
+    /// A signed voice or speech post for a number in AI receptionist mode. Nothing of it is
+    /// applied here: the receptionist's own tables answer it, outside this transaction.
+    pub voice: Option<crate::texts::VoicePost>,
 }
 
 fn call_done(outcome: &'static str) -> CallDone {
@@ -262,6 +265,7 @@ fn call_done(outcome: &'static str) -> CallDone {
         outcome,
         answer: None,
         reject: None,
+        voice: None,
     }
 }
 
@@ -323,6 +327,25 @@ fn hook_call_item(
     let Ok(hook) = read else {
         return Ok(call_done("bad_signature"));
     };
+    if let Some(mut voice) = hook.voice.clone() {
+        // A call the receptionist already answered is finished by it even when the mode was
+        // turned off or switched mid-call; anything else answers only while the mode is on.
+        let known: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM voice_calls WHERE connection_id = ?1 AND provider_sid = ?2)",
+            params![conn.id, voice.sid],
+            |r| r.get(0),
+        )?;
+        if crate::texts::receptionist(&conn.settings).is_some() || known {
+            voice.connection_id = conn.id;
+            voice.key = item.key.clone();
+            return Ok(CallDone {
+                outcome: "applied",
+                answer: None,
+                reject: None,
+                voice: Some(voice),
+            });
+        }
+    }
     let provider =
         crate::texts::provider(&conn.provider, &conn.settings, &secret, &hooks.endpoints);
     let dial_missed_from = if matches!(&hook.answer, crate::texts::CallAnswer::DialResult) {
@@ -372,6 +395,7 @@ fn hook_call_item(
             (Some(provider), Some(reject)) => Some((provider, reject)),
             _ => None,
         },
+        voice: None,
     })
 }
 

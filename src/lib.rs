@@ -29,6 +29,7 @@ mod once;
 pub mod openrouter;
 mod outbox_ui;
 pub mod public;
+pub mod receptionist;
 pub mod report;
 pub mod send;
 pub mod setup;
