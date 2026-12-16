@@ -161,6 +161,95 @@ async fn a_signed_out_visitor_sends_a_form_and_brings_no_rights_with_them() {
 /// An opt-out an app added can be removed by an admin; the person's own click on the link makes
 /// it theirs, and a repeat click then writes nothing as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_visitor_is_told_what_to_fix_and_an_off_form_says_so() {
+    let t = setup().await;
+    t.sql("INSERT OR REPLACE INTO settings (key, value) VALUES ('business_name', 'Lane & Co')")
+        .await;
+    let (_, key) = t.form_at("Contact us").await;
+    let (off, off_key) = t.form_at("Old form").await;
+    t.edit_form(off, &[], None, false).await;
+    let path = format!("/f/{key}");
+    let refused = [
+        (
+            "name=Ada+Lane&email=not-an-email&message=Call+%3Cme%3E",
+            "Check your email address.",
+        ),
+        (
+            "name=Ada+Lane&message=Call+%3Cme%3E",
+            "Type your email or phone, so they can reply.",
+        ),
+    ];
+    for (body, problem) in refused {
+        let (code, h, page) = t.send(post("203.0.113.1", &path, body)).await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{page}");
+        assert!(
+            page.contains(problem) && page.contains("Lane &amp; Co"),
+            "{page}"
+        );
+        // What they typed is kept, as text, and the form posts back where it came from.
+        assert!(
+            page.contains("value=\"Ada Lane\"") && page.contains("Call &lt;me&gt;</textarea>"),
+            "{page}"
+        );
+        assert!(
+            page.contains("<form method=\"post\" accept-charset=\"utf-8\">"),
+            "{page}"
+        );
+        assert!(!page.contains(&key) && !page.contains("<script"), "{page}");
+        assert!(
+            h[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .contains("form-action 'self'")
+        );
+    }
+    assert!(
+        t.send(post("203.0.113.1", &path, refused[0].0))
+            .await
+            .2
+            .contains("value=\"not-an-email\"")
+    );
+    assert_eq!(t.sql_i64("SELECT count(*) FROM submissions").await, 0);
+
+    // An off form keeps nothing and says it is off, not thanks.
+    let (code, _, page) = t
+        .send(post(
+            "203.0.113.1",
+            &format!("/f/{off_key}"),
+            "email=a%40example.com",
+        ))
+        .await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{page}");
+    assert!(
+        page.contains("This form isn") && page.contains("taking answers right now."),
+        "{page}"
+    );
+    assert!(!page.contains("Thanks") && !page.contains(&off_key));
+    assert_eq!(t.sql_i64("SELECT count(*) FROM submissions").await, 0);
+
+    // A bot still learns nothing: the hidden field is thanked, like a real answer.
+    for body in [
+        "website=x",
+        "website=x&email=not-an-email",
+        "email=ada%40example.com",
+    ] {
+        let (code, _, page) = t.send(post("203.0.113.1", &path, body)).await;
+        assert_eq!(code, StatusCode::OK, "{body}: {page}");
+        assert!(
+            page.contains("<p>Lane &amp; Co</p><h1>Thanks. Your answer was sent.</h1>"),
+            "{page}"
+        );
+    }
+    assert_eq!(
+        t.sql_text(
+            "SELECT group_concat(outcome) FROM (SELECT outcome FROM submissions ORDER BY id)"
+        )
+        .await,
+        "spam,spam,created"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_click_on_the_link_takes_over_an_opt_out_an_app_added() {
     let t = setup().await;
     unsubscribe_token(&t).await;
