@@ -53,6 +53,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0054_take_turns.sql"),
     include_str!("../migrations/0055_oauth.sql"),
     include_str!("../migrations/0056_missed_calls.sql"),
+    include_str!("../migrations/0057_built_in_sign_in.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;

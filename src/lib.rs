@@ -32,6 +32,7 @@ pub mod public;
 pub mod report;
 pub mod send;
 pub mod setup;
+pub mod sign_in;
 pub mod texts;
 mod texts_ui;
 pub mod time;
@@ -558,6 +559,28 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/api/v1/{*rest}", any(api::call))
         .route("/mcp", any(mcp::call))
         .fallback(web::not_found);
+    // Only with built-in sign-in: without it these paths stay unknown, as they always were.
+    let router = if state.statements.built_in() {
+        router
+            .route("/sign-in", get(sign_in::sign_in_page).post(sign_in::ask))
+            .route(
+                "/sign-in/{token}",
+                get(sign_in::link_page).post(sign_in::follow),
+            )
+            .route("/sign-out", post(sign_in::sign_out))
+            .route(
+                "/settings/people",
+                get(sign_in::people_page).post(sign_in::add_person),
+            )
+            .route("/settings/people/{id}", post(sign_in::change_role))
+            .route("/settings/people/{id}/remove", post(sign_in::remove_person))
+            .route(
+                "/settings/people/{id}/sign-out",
+                post(sign_in::sign_out_everywhere),
+            )
+    } else {
+        router
+    };
     #[cfg(debug_assertions)]
     let router = router.route("/_test/panic", get(web::test_panic));
     router

@@ -13188,6 +13188,8 @@ mod stumbles;
 
 #[path = "app/owner_rules.rs"]
 mod owner_rules;
+#[path = "app/sign_in.rs"]
+mod sign_in;
 
 #[path = "app/public.rs"]
 mod public;

@@ -45,6 +45,8 @@ pub struct Person {
     pub role: Role,
     /// Present when an agent acts as this person; empty for a person's own browser request.
     pub agent: Option<Agent>,
+    /// Signed in by HighWest itself (`HW_SIGN_IN=built-in`), so it signs them out too.
+    pub own_session: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +125,8 @@ pub struct Statements {
     pub issuer: String,
     pub audience: String,
     keys: KeySet,
+    /// `HW_SIGN_IN=built-in`: no statement is ever accepted, and people have sessions instead.
+    built_in: bool,
 }
 
 fn platform_agent_id(id: &str) -> bool {
@@ -147,6 +151,19 @@ impl Statements {
         &self.keys.url
     }
 
+    /// No signer at all: every statement is refused and people sign in with HighWest itself.
+    pub fn without_signer() -> Self {
+        Statements {
+            built_in: true,
+            ..Self::new(String::new(), String::new(), String::new())
+        }
+    }
+
+    /// Whether people sign in with HighWest itself (`HW_SIGN_IN=built-in`).
+    pub fn built_in(&self) -> bool {
+        self.built_in
+    }
+
     pub fn new(issuer: String, audience: String, identity_url: String) -> Self {
         Self::with_timing(issuer, audience, identity_url, KeyTiming::default())
     }
@@ -161,12 +178,16 @@ impl Statements {
             issuer,
             audience,
             keys: KeySet::new(identity_url, timing),
+            built_in: false,
         }
     }
 
     /// Every check of a statement except the jti repeat, which needs the database.
     /// Any failure is `None`: signed out.
     pub async fn check(&self, token: &str, need: Need, now: i64) -> Option<Checked> {
+        if self.built_in {
+            return None;
+        }
         let mut parts = token.split('.');
         let (h, b, s) = (parts.next()?, parts.next()?, parts.next()?);
         if parts.next().is_some() {
@@ -216,6 +237,7 @@ impl Statements {
                 name: claims["name"].as_str()?.to_owned(),
                 role,
                 agent: None,
+                own_session: false,
             })
         };
         let once = || -> Option<(String, i64)> {

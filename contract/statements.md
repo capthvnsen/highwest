@@ -1,6 +1,6 @@
 # Statements: who is asking
 
-Every request to HighWest except `GET /healthz`, the public paths (`/f/`, `/u/`, `/h/`, `/c/`, `/b/`, `/.well-known/oauth-*`, `/oauth/register`, `/oauth/token`, platform-calls.md), `/api/v1` and `/mcp` (which read no statement and want a key of their own) carries one signed statement in the `x-tent-identity` header. `/oauth/authorize` is not a public path: it needs a person. HighWest has no passwords, sessions or user table. Plain `x-tent-email`, `x-tent-name` and `x-tent-role` headers are ignored.
+Every request to HighWest except `GET /healthz`, the public paths (`/f/`, `/u/`, `/h/`, `/c/`, `/b/`, `/.well-known/oauth-*`, `/oauth/register`, `/oauth/token`, platform-calls.md), `/api/v1` and `/mcp` (which read no statement and want a key of their own) carries one signed statement in the `x-tent-identity` header. `/oauth/authorize` is not a public path: it needs a person. HighWest has no passwords, sessions or user table. Plain `x-tent-email`, `x-tent-name` and `x-tent-role` headers are ignored. All of this holds unless `HW_SIGN_IN=built-in` (below).
 
 ## Format
 
@@ -34,3 +34,12 @@ HighWest refuses a statement (401, treated as signed out) unless all hold:
 7. For `agent` and `platform`: `jti` (1 to 128 characters) has not been seen before. HighWest keeps each one in its database until `exp`, so a repeat is refused even after a restart.
 
 Roles are read fresh from every statement; HighWest stores none.
+
+## Built-in sign-in
+
+With `HW_SIGN_IN=built-in`, HighWest signs people in itself and reads no statement of any kind: `x-tent-identity` is ignored on every path, so person, agent, platform and visitor statements are all refused, `/_bw/*` answers `401` `{"error":"signed_out"}`, and `HW_ISSUER`, `HW_INSTALL_ID` and `HW_IDENTITY_URL` are not needed. `/api/v1` and `/mcp` take keys as before.
+
+A person is a row in HighWest's own list (Settings, People), with a role of `viewer`, `member` or `admin`. A page request is that person's when it carries a session cookie: `__Host-hw_session` when `HW_PUBLIC_URL` is https, otherwise `hw_session`; `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` on https, and a random 32-byte value kept only as SHA-256. A session lasts 30 days from its last use (moved on at most once a day), and ends on sign-out, on Sign out everywhere, and at once when the person is removed. The person's email, name (a name HighWest already holds for that email, or else the email) and role are read fresh on every request, so a role change applies on the next one. Every other rule in this file about what a person may do is unchanged, and the same-origin check on every `POST` still applies.
+
+`/sign-in` and `/sign-in/<token>` are open to anyone in this mode (platform-calls.md). Without a session every other page answers `401`, pointing at `/sign-in`.
+

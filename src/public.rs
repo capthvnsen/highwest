@@ -345,6 +345,8 @@ pub struct Gate {
     /// OAuth registration, token and discovery requests, apart from the paths strangers use.
     oauth: Counts,
     oauth_places: Semaphore,
+    /// The built-in sign-in pages, by visitor.
+    sign_in: Counts,
     /// Posts to workflow addresses: counted and placed apart, so a flood of them leaves the
     /// providers' replies and STOP texts their room.
     flows: Counts,
@@ -366,6 +368,7 @@ impl Gate {
             warned: Counts::default(),
             oauth: Counts::default(),
             oauth_places: Semaphore::new(OAUTH_IN_FLIGHT),
+            sign_in: Counts::default(),
             bookings: Semaphore::new(IN_FLIGHT),
             forms: Semaphore::new(IN_FLIGHT),
             hooks: Semaphore::new(IN_FLIGHT),
@@ -439,6 +442,17 @@ fn oauth_busy() -> Response {
 
 /// Answers the public paths itself; every other request goes on to the sign-in check.
 pub async fn serve(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> Response {
+    if gate.app.statements.built_in() && crate::sign_in::public(req.uri().path()) {
+        let who = gate.visitor(&req).await;
+        if !gate.sign_in.take(who, crate::sign_in::PER_VISITOR) {
+            return refuse(
+                Class::Form,
+                StatusCode::TOO_MANY_REQUESTS,
+                "Please try again in a minute.",
+            );
+        }
+        return next.run(req).await;
+    }
     if let Some((kind, most)) = oauth_path(req.uri().path()) {
         // With the API off the handlers answer their ordinary 404; counting strangers then
         // would tell them nothing useful and could only get in the way of turning it on.
@@ -1138,7 +1152,7 @@ fn network(ip: IpAddr) -> String {
     }
 }
 
-const STYLE: &str = "body{margin:0;font:16px/1.5 system-ui,sans-serif;background:#fff;color:#111}main{max-width:420px;margin:15vh auto;padding:0 16px;text-align:center}h1{font-size:22px;font-weight:600;letter-spacing:-.02em;margin:0 0 24px}button{font:inherit;font-weight:500;color:#1c1100;background:#e39b2d;border:1px solid #8a4e00;border-radius:6px;padding:10px 20px;min-height:44px;cursor:pointer}button:hover,button:active{filter:brightness(.9)}button:focus-visible{outline:2px solid #8a4e00;outline-offset:2px}@media (prefers-color-scheme:dark){body{background:#0b0b0b;color:#f2f2f2}button{background:#f2b048;border-color:#f5be63}button:focus-visible{outline-color:#f5be63}}";
+pub(crate) const STYLE: &str = "body{margin:0;font:16px/1.5 system-ui,sans-serif;background:#fff;color:#111}main{max-width:420px;margin:15vh auto;padding:0 16px;text-align:center}h1{font-size:22px;font-weight:600;letter-spacing:-.02em;margin:0 0 24px}button{font:inherit;font-weight:500;color:#1c1100;background:#e39b2d;border:1px solid #8a4e00;border-radius:6px;padding:10px 20px;min-height:44px;cursor:pointer}button:hover,button:active{filter:brightness(.9)}button:focus-visible{outline:2px solid #8a4e00;outline-offset:2px}@media (prefers-color-scheme:dark){body{background:#0b0b0b;color:#f2f2f2}button{background:#f2b048;border-color:#f5be63}button:focus-visible{outline-color:#f5be63}}";
 
 /// These pages load nothing: the app's own styles are behind sign-in.
 static CSP: LazyLock<HeaderValue> = LazyLock::new(|| policy(STYLE, None));
