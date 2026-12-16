@@ -139,13 +139,17 @@ fn connected_markup(conn: &Conn, origin: &str, typed: &Typed) -> Markup {
             }
         }
         // Closed once set up, never gone: a provider can accept it and still deliver elsewhere.
-        @let manual = conn.settings["hookManual"] != false || conn.settings["callHookManual"] != false;
+        // Connections from before call-status setup have no marker; their call setup is manual.
+        @let before_call_status_setup = conn.settings["callStatusElsewhere"].is_null();
+        @let manual = conn.settings["hookManual"] != false
+            || conn.settings["callHookManual"] != false
+            || before_call_status_setup;
         details.card.note-box open[manual] {
             summary { "Addresses for your provider" }
             @if manual {
-                div { "Paste these addresses where your provider sends incoming texts and calls." }
+                div { "HighWest set up only what it could without changing call handling. Paste the remaining addresses as the notes below explain." }
             } @else {
-                div.t-meta { "HighWest gave your provider these addresses. If incoming texts or calls don't arrive, paste them there yourself." }
+                div.t-meta { "HighWest gave your provider these addresses. If incoming texts or call reports don't arrive, check them there yourself." }
             }
             div.field {
                 label for="hook" { "Incoming texts" }
@@ -153,13 +157,25 @@ fn connected_markup(conn: &Conn, origin: &str, typed: &Typed) -> Markup {
                 div { button.btn.btn-sm type="button" data-copy="hook" hidden { "Copy" } }
             }
             div.field {
-                label for="call-hook" { "Incoming calls" }
+                label for="call-hook" { "Calls" }
                 input.input.mono id="call-hook" type="text" readonly value=(call_hook_url(origin, &conn.key));
                 div { button.btn.btn-sm type="button" data-copy="call-hook" hidden { "Copy" } }
             }
         }
-        p.t-meta { "HighWest doesn't answer voice calls. A caller hears a busy tone, and the missed call is put on their contact." }
-        @if conn.provider == "telnyx" {
+        @if conn.provider == "twilio" {
+            p.t-meta { "HighWest never changes how this number's voice calls are routed. It uses Twilio's final call-status reports for missed calls, and sets the report address only when it is empty or already HighWest's; only a final busy or no-answer status is a missed call." }
+            @if conn.settings["callStatusElsewhere"] == true {
+                p.t-meta { "The number already has another Status Callback URL. HighWest left it unchanged. If the other service no longer needs it, paste the call-status address there yourself as the number's Status Callback URL." }
+            } @else if conn.settings["callHookManual"] != false || before_call_status_setup {
+                p.t-meta { "If missed calls are not reported, paste the call-status address as the number's Status Callback URL." }
+            }
+            p.t-meta { "If this number is only for texts, you may instead paste the call-status address as its voice address; HighWest will turn calls away as busy and text back." }
+        } @else {
+            p.t-meta { "HighWest never changes how this number's calls are handled. It writes no Telnyx call webhook itself: Telnyx documents no automatic setup that only reports calls without changing call handling or writing the voice address." }
+            @if conn.settings["callHookManual"] != false || before_call_status_setup {
+                p.t-meta { "A number that takes calls has no non-destructive missed-call setup with Telnyx." }
+            }
+            p.t-meta { "If this number is only for texts, point its Call Control application's webhook (webhook API version 2) at the call-status address; HighWest will turn calls away as busy and text back. If the number takes calls, leave its voice setup as it is." }
             p.t-meta { "If Telnyx can't get a text through to HighWest, only a number it blocked after STOP can be read back. An ordinary reply, START or \u{201c}please stop\u{201d} is lost, so look in Telnyx if a reply seems to be missing." }
         }
         section.card.section {
@@ -326,6 +342,7 @@ fn settings_of(
     }
     settings["hookManual"] = true.into();
     settings["callHookManual"] = true.into();
+    settings["callStatusElsewhere"] = false.into();
     Ok(settings)
 }
 
@@ -368,10 +385,12 @@ async fn set_up(s: &Arc<AppState>, id: i64, kind: &str, settings: Value, secret:
         .and_then(Result::ok);
     let texts_manual = done.as_ref().is_none_or(|done| !done.texts_automatic);
     let calls_manual = done.as_ref().is_none_or(|done| !done.calls_automatic);
+    let status_elsewhere = done.as_ref().is_some_and(|done| done.call_status_elsewhere);
     let _ =
         s.db.call(move |c| {
             email::set_setting(c, id, "hookManual", texts_manual.into())?;
-            email::set_setting(c, id, "callHookManual", calls_manual.into())
+            email::set_setting(c, id, "callHookManual", calls_manual.into())?;
+            email::set_setting(c, id, "callStatusElsewhere", status_elsewhere.into())
         })
         .await;
 }

@@ -3,7 +3,7 @@
 
 use super::texts::{
     ADA_PHONE, hold_telnyx, hold_telnyx_call, hold_twilio, hold_twilio_call, sign_twilio,
-    telnyx_call, telnyx_event, telnyx_in, text_setup, twilio_call, twilio_in,
+    telnyx_call, telnyx_event, telnyx_in, text_setup, twilio_call, twilio_call_status, twilio_in,
 };
 use super::*;
 use axum::extract::ConnectInfo;
@@ -302,6 +302,52 @@ async fn a_signed_incoming_call_is_recorded_and_rejected_in_each_providers_way()
     assert_eq!(
         status(&t, open("203.0.113.1", &format!("/c/{key}"))).await,
         StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    // A bad signature is refused, and a final status callback is only acknowledged. The busy
+    // status records a second missed call; completed does not, even when it was voicemail.
+    hold_twilio_call(
+        &mut w,
+        &key,
+        at,
+        &twilio_call_status(ADA_PHONE, "CAbad", "busy"),
+        Some("bm90IHRoZSBzaWduYXR1cmU="),
+    );
+    assert_eq!(status(&t, live(&w.held[1])).await, StatusCode::FORBIDDEN);
+    hold_twilio_call(
+        &mut w,
+        &key,
+        at,
+        &twilio_call_status(ADA_PHONE, "CAstatus", "no-answer"),
+        None,
+    );
+    let (code, h, body) = t.send(live(&w.held[2])).await;
+    assert_eq!((code, body.as_str()), (StatusCode::OK, "<Response/>"));
+    assert_eq!(h[header::CONTENT_TYPE], "text/xml; charset=utf-8");
+    hold_twilio_call(
+        &mut w,
+        &key,
+        at,
+        &twilio_call_status(ADA_PHONE, "CAcompleted", "completed"),
+        None,
+    );
+    let (code, _, body) = t.send(live(&w.held[3])).await;
+    assert_eq!((code, body.as_str()), (StatusCode::OK, "<Response/>"));
+    // The final report of the manually rejected call shares its CallSid and is only a retry of
+    // the miss the voice request already recorded.
+    hold_twilio_call(
+        &mut w,
+        &key,
+        at,
+        &twilio_call_status(ADA_PHONE, "CAlive", "no-answer"),
+        None,
+    );
+    let (code, _, body) = t.send(live(&w.held[4])).await;
+    assert_eq!((code, body.as_str()), (StatusCode::OK, "<Response/>"));
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM activity WHERE action = 'called' AND detail = 'missed'")
+            .await,
+        2
     );
 
     let (t, fake) = text_setup("telnyx").await;

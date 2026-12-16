@@ -40,7 +40,7 @@ pub enum Class {
     Unsubscribe,
     /// `/h/<key>`
     Hook,
-    /// `/c/<key>`, a text provider's incoming-call webhook.
+    /// `/c/<key>`, a text provider's call post.
     Call,
     /// `/h/<key>` too, when the key is a workflow's own address.
     Flow,
@@ -163,7 +163,7 @@ fn read_hook(
     }
 }
 
-/// The provider's own reading of an incoming-call webhook, signed for `/c/<key>`.
+/// The provider's own reading of a call post, signed for `/c/<key>`.
 fn read_call(
     conn: &crate::email::Conn,
     secret: &Value,
@@ -192,7 +192,7 @@ pub(crate) fn signed(conn: &crate::email::Conn, item: &Item, hooks: &Hooks) -> b
         .is_some_and(|read| read.is_ok())
 }
 
-/// The same for an incoming-call webhook.
+/// The same for a call post.
 pub(crate) fn signed_call(conn: &crate::email::Conn, item: &Item, hooks: &Hooks) -> bool {
     crate::email::opened(conn, hooks.seal.as_ref())
         .and_then(|secret| read_call(conn, &secret, item, hooks))
@@ -240,7 +240,7 @@ fn hook_item(
     Ok("applied")
 }
 
-/// What applying an incoming-call webhook leaves for its answer: the outcome, the synchronous
+/// What applying a call post leaves for its answer: the outcome, the synchronous
 /// answer where the provider takes one, and the rejection command where it takes one afterwards.
 pub struct CallDone {
     pub outcome: &'static str,
@@ -314,7 +314,7 @@ fn hook_call_item(
     })
 }
 
-/// A provider's incoming-call webhook, in the same one-transaction discipline as its others.
+/// A provider's call post, in the same one-transaction discipline as its others.
 pub fn apply_call(
     c: &mut Connection,
     item: &Item,

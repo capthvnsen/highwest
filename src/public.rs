@@ -1,5 +1,5 @@
 //! The paths strangers and providers reach without signing in: website forms (`/f/<key>`),
-//! unsubscribe links (`/u/<token>`), provider and workflow webhooks (`/h/<key>`), incoming calls (`/c/<key>`) and the booking pages
+//! unsubscribe links (`/u/<token>`), provider and workflow webhooks (`/h/<key>`), call posts (`/c/<key>`) and the booking pages
 //! (`/b/<key>`, `/b/m/<token>`, drawn by `booking_ui`), safe with nothing in front of HighWest (contract/platform-calls.md). Nothing here reads a cookie or a person's
 //! statement, and the secret in a path never reaches a log or a page. What a request does is
 //! `inbox::apply`.
@@ -594,8 +594,8 @@ impl Gate {
         }
     }
 
-    /// A text provider's incoming-call webhook. The record is made first; Telnyx's rejection
-    /// command then runs after its 200, while Twilio's rejection is the response itself.
+    /// A text provider's call post. The record is made first; a manually configured Telnyx
+    /// call's rejection command runs after its 200, while Twilio's rejection is the response.
     async fn call(&self, key: String, req: Request) -> Response {
         let class = Class::Call;
         if req.method() != Method::POST {
@@ -661,6 +661,11 @@ impl Gate {
                 Some(crate::texts::CallAnswer::RejectBusy) => (
                     [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
                     crate::texts::REJECT_BUSY_TWIML,
+                )
+                    .into_response(),
+                Some(crate::texts::CallAnswer::EmptyTwiml) => (
+                    [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+                    "<Response/>",
                 )
                     .into_response(),
                 _ => StatusCode::OK.into_response(),

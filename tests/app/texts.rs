@@ -44,6 +44,10 @@ struct TextState {
     calls: Vec<String>,
     sends: Vec<Value>,
     rejections: Vec<Value>,
+    /// What set-up wrote, as `path` and the form or JSON body as `msg`.
+    setup_posts: Vec<Value>,
+    /// The call-status address Twilio's number already has; none is empty.
+    twilio_status_callback: Option<String>,
     send_status: u16,
     send_body: Value,
     setup_status: u16,
@@ -77,6 +81,8 @@ impl TextFake {
                 calls: Vec::new(),
                 sends: Vec::new(),
                 rejections: Vec::new(),
+                setup_posts: Vec::new(),
+                twilio_status_callback: None,
                 send_status: 200,
                 send_body: Value::Null,
                 setup_status: 200,
@@ -116,6 +122,10 @@ impl TextFake {
 
     pub(super) fn rejections(&self) -> Vec<Value> {
         self.state.lock().unwrap().rejections.clone()
+    }
+
+    fn setup_posts(&self) -> Vec<Value> {
+        self.state.lock().unwrap().setup_posts.clone()
     }
 
     fn calls(&self) -> Vec<String> {
@@ -185,7 +195,18 @@ impl TextFake {
             let p = rest.split('?').next().unwrap();
             return match (method.as_str(), p) {
                 ("GET", "/IncomingPhoneNumbers.json") => {
-                    let row = |sid: &str, number: &str, sms: bool| json!({ "sid": sid, "phone_number": number, "capabilities": { "sms": sms } });
+                    let status_callback = st.twilio_status_callback.clone();
+                    let row = |sid: &str, number: &str, sms: bool| {
+                        let mut row = json!({ "sid": sid, "phone_number": number, "capabilities": { "sms": sms } });
+                        if number == OURS {
+                            row["status_callback"] =
+                                status_callback.clone().map_or(Value::Null, Value::String);
+                            row["status_callback_method"] = status_callback
+                                .as_ref()
+                                .map_or(Value::Null, |_| "POST".into());
+                        }
+                        row
+                    };
                     let rows = if rest.contains("PhoneNumber=") {
                         if rest.contains(&enc(OURS)) {
                             json!([row("PN1", OURS, true)])
@@ -201,7 +222,14 @@ impl TextFake {
                     };
                     json(200, json!({ "incoming_phone_numbers": rows }))
                 }
-                ("POST", "/IncomingPhoneNumbers/PN1.json") => json(st.setup_status, json!({})),
+                ("POST", "/IncomingPhoneNumbers/PN1.json") => {
+                    let form = fake_form(&body);
+                    if let Some(callback) = form["StatusCallback"].as_str() {
+                        st.twilio_status_callback = Some(callback.to_owned());
+                    }
+                    st.setup_posts.push(json!({ "path": p, "msg": form }));
+                    json(st.setup_status, json!({}))
+                }
                 ("POST", "/Messages.json") => {
                     if st.send_status != 200 {
                         return json(st.send_status, st.send_body.clone());
@@ -320,9 +348,15 @@ impl TextFake {
                     json!({ "data": { "id": "cca-1", "application_name": "HighWest test" } }),
                 ),
                 ("PATCH", "/v2/call_control_applications/cca-1") => {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    st.setup_posts.push(json!({ "path": p, "msg": v }));
                     json(st.setup_status, json!({}))
                 }
-                ("PATCH", "/v2/messaging_profiles/mp-1") => json(st.setup_status, json!({})),
+                ("PATCH", "/v2/messaging_profiles/mp-1") => {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    st.setup_posts.push(json!({ "path": p, "msg": v }));
+                    json(st.setup_status, json!({}))
+                }
                 ("POST", "/v2/messages") => {
                     if st.send_status != 200 {
                         return json(st.send_status, st.send_body.clone());
@@ -461,16 +495,25 @@ pub(super) fn hold_twilio(
     hold_twilio_kind(w, "hook", "h", key, at, params, signature)
 }
 
-/// Twilio's start of an inbound call to the business's number.
-pub(super) fn twilio_call(from: &str, sid: &str) -> Vec<(&'static str, String)> {
+/// Twilio's inbound call to the business's number with one `CallStatus`.
+pub(super) fn twilio_call_status(
+    from: &str,
+    sid: &str,
+    call_status: &str,
+) -> Vec<(&'static str, String)> {
     vec![
         ("AccountSid", TW_SID.into()),
         ("CallSid", sid.into()),
-        ("CallStatus", "ringing".into()),
+        ("CallStatus", call_status.into()),
         ("Direction", "inbound".into()),
         ("From", from.into()),
         ("To", OURS.into()),
     ]
+}
+
+/// Twilio's start of an inbound call to the business's number.
+pub(super) fn twilio_call(from: &str, sid: &str) -> Vec<(&'static str, String)> {
+    twilio_call_status(from, sid, "ringing")
 }
 
 /// Holds a Twilio incoming-call post at the call address.
@@ -586,7 +629,7 @@ fn hold_call(
             w,
             key,
             at,
-            &twilio_call(from, &format!("CA{id}")),
+            &twilio_call_status(from, &format!("CA{id}"), "no-answer"),
             signature,
         )
     }
@@ -708,6 +751,7 @@ both!(
     a_plain_language_stop_shows_once_and_consent_shows_by_the_number,
     a_stop_after_the_backup_is_read_again_after_restore_before_any_text,
     a_badly_signed_call_is_refused_and_a_good_one_accepted,
+    an_existing_connection_is_not_rewritten_on_start,
     a_signed_missed_call_is_recorded_once_and_starts_its_workflow_once,
     a_missed_call_text_respects_consent_and_sends_without_waiting_when_consented,
 );
@@ -839,13 +883,32 @@ async fn twilio_connects_once_its_key_and_number_work_and_the_key_is_sealed() {
     assert_eq!(settings["callHookManual"], false);
     assert!(!has_bytes(&sealed.unwrap(), TW_TOKEN.as_bytes()));
     assert!(!settings.to_string().contains(TW_TOKEN));
-    // The number's incoming texts were pointed at HighWest's own hook address.
+    // The number's incoming texts and call-status reports were pointed at HighWest's own
+    // hook addresses, without one write to the number's voice routing.
+    let posts = fake.setup_posts();
     assert!(
-        fake.calls().iter().any(|c| c.starts_with(&format!(
-            "POST /tw/2010-04-01/Accounts/{TW_SID}/IncomingPhoneNumbers/PN1.json"
-        ))),
-        "{:?}",
-        fake.calls()
+        posts
+            .iter()
+            .any(|p| p["path"].as_str() == Some("/IncomingPhoneNumbers/PN1.json")),
+        "{posts:?}"
+    );
+    assert!(
+        posts
+            .iter()
+            .all(|p| p["msg"].get("VoiceUrl").is_none() && p["msg"].get("VoiceMethod").is_none()),
+        "{posts:?}"
+    );
+    assert!(
+        posts.iter().any(|p| p["msg"]["SmsUrl"].as_str()
+            == Some(format!("{ISS}/h/{key}").as_str())
+            && p["msg"]["SmsMethod"].as_str() == Some("POST")),
+        "{posts:?}"
+    );
+    assert!(
+        posts.iter().any(|p| p["msg"]["StatusCallback"].as_str()
+            == Some(format!("{ISS}/c/{key}").as_str())
+            && p["msg"]["StatusCallbackMethod"].as_str() == Some("POST")),
+        "{posts:?}"
     );
     let (_, _, page) = t.get("/settings/texts", Some(&admin)).await;
     assert!(
@@ -872,9 +935,10 @@ async fn telnyx_connects_and_a_key_that_no_longer_opens_needs_attention() {
             .any(|c| c == "PATCH /tx/v2/messaging_profiles/mp-1")
     );
     assert!(
-        fake.calls()
+        !fake
+            .calls()
             .iter()
-            .any(|c| c == "PATCH /tx/v2/call_control_applications/cca-1"),
+            .any(|c| c.contains("/v2/call_control_applications/")),
         "{:?}",
         fake.calls()
     );
@@ -903,7 +967,14 @@ async fn telnyx_connects_and_a_key_that_no_longer_opens_needs_attention() {
     t.connect_texts("telnyx").await;
     let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
     assert!(
-        page.contains("Paste these addresses where your provider sends incoming texts and calls.")
+        page.contains("Paste the remaining addresses as the notes below explain."),
+        "{page}"
+    );
+    assert!(
+        page.contains(
+            "If this number is only for texts, point its Call Control application's webhook (webhook API version 2)"
+        ),
+        "{page}"
     );
     // A new platform secret: the key no longer opens, once, and texts wait on Today.
     let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
@@ -925,6 +996,195 @@ async fn telnyx_connects_and_a_key_that_no_longer_opens_needs_attention() {
     let (_, _, today) = t2.get("/today", Some(&t2.person("admin"))).await;
     assert!(today.contains("Texts need attention."), "{today}");
     assert!(fake.sends().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn telnyx_setup_never_writes_a_call_connection() {
+    let (t, fake) = text_parts(Some(TEST_SECRET)).await;
+    let (status, _, page) = t.connect_texts("telnyx").await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["hookManual"], false);
+    assert_eq!(settings["callHookManual"], true);
+    assert_eq!(settings["callStatusElsewhere"], false);
+    let posts = fake.setup_posts();
+    assert!(
+        posts
+            .iter()
+            .any(|p| p["path"] == "/v2/messaging_profiles/mp-1"),
+        "{posts:?}"
+    );
+    assert!(
+        posts.iter().all(|p| !p["path"]
+            .as_str()
+            .is_some_and(|p| p.contains("texml_applications"))
+            && !p["path"]
+                .as_str()
+                .is_some_and(|p| p.contains("call_control_applications"))),
+        "{posts:?}"
+    );
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|c| c.contains("texml_applications") || c.contains("call_control_applications")),
+        "{:?}",
+        fake.calls()
+    );
+    let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
+    assert!(
+        page.contains("writes no Telnyx call webhook itself")
+            && page.contains("A number that takes calls has no non-destructive missed-call setup")
+            && page.contains(
+                "If this number is only for texts, point its Call Control application's webhook (webhook API version 2)"
+            ),
+        "{page}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn twilio_leaves_another_call_status_address_alone() {
+    let (t, fake) = text_parts(Some(TEST_SECRET)).await;
+    fake.set(|s| {
+        s.twilio_status_callback = Some("https://elsewhere.example/call-status".into());
+    });
+    let (status, _, _) = t.connect_texts("twilio").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (_, settings, key, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["hookManual"], false);
+    assert_eq!(settings["callHookManual"], true);
+    assert_eq!(settings["callStatusElsewhere"], true);
+    let posts = fake.setup_posts();
+    assert!(
+        posts
+            .iter()
+            .all(|p| p["msg"].get("StatusCallback").is_none()
+                && p["msg"].get("StatusCallbackMethod").is_none()
+                && p["msg"].get("VoiceUrl").is_none()
+                && p["msg"].get("VoiceMethod").is_none()),
+        "{posts:?}"
+    );
+    assert!(
+        posts
+            .iter()
+            .any(|p| p["msg"]["SmsUrl"].as_str() == Some(format!("{ISS}/h/{key}").as_str())),
+        "{posts:?}"
+    );
+    let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
+    assert!(
+        page.contains("already has another Status Callback URL")
+            && page.contains("HighWest left it unchanged")
+            && page.contains("paste the call-status address"),
+        "{page}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn twilio_call_status_already_highwest_is_not_written_again() {
+    let (t, fake) = text_setup("twilio").await;
+    let before = fake.setup_posts().len();
+    let (status, _, page) = t
+        .email_post(
+            "/settings/texts/key",
+            "admin",
+            &[("account", TW_SID), ("auth_token", TW_TOKEN)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    let posts = fake.setup_posts();
+    let new = &posts[before..];
+    assert!(
+        new.iter().any(|p| p["msg"].get("SmsUrl").is_some()),
+        "{new:?}"
+    );
+    assert!(
+        new.iter().all(|p| p["msg"].get("StatusCallback").is_none()
+            && p["msg"].get("StatusCallbackMethod").is_none()
+            && p["msg"].get("VoiceUrl").is_none()
+            && p["msg"].get("VoiceMethod").is_none()),
+        "{new:?}"
+    );
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["callHookManual"], false);
+    assert_eq!(settings["callStatusElsewhere"], false);
+}
+
+async fn an_existing_connection_is_not_rewritten_on_start(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let before = fake.calls().len();
+    t.db.close().await;
+    let _t2 = setup_parts(
+        t.path.clone(),
+        t.key.clone(),
+        KeyTiming::default(),
+        fake.endpoints(),
+        Some(TEST_SECRET),
+        false,
+    )
+    .await;
+    tokio::task::yield_now().await;
+    let calls = fake.calls();
+    let writes: Vec<String> = calls[before..]
+        .iter()
+        .filter(|c| c.starts_with("POST ") || c.starts_with("PATCH ") || c.starts_with("PUT "))
+        .cloned()
+        .collect();
+    assert!(writes.is_empty(), "{writes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn twilio_final_call_status_decides_whether_a_call_was_missed() {
+    let (t, _fake) = text_setup("twilio").await;
+    let key = t.text_key().await;
+    let at = highwest::now_ms();
+    let caller = "+14155550155";
+    let mut w = Strangers::new();
+    hold_twilio_call(
+        &mut w,
+        &key,
+        at,
+        &twilio_call_status(caller, "CAbusy", "busy"),
+        None,
+    );
+    for (sid, status) in [
+        ("CAcomplete", "completed"),
+        ("CAfailed", "failed"),
+        ("CAcanceled", "canceled"),
+    ] {
+        hold_twilio_call(
+            &mut w,
+            &key,
+            at,
+            &twilio_call_status(caller, sid, status),
+            None,
+        );
+    }
+    hold_twilio_call(
+        &mut w,
+        &key,
+        at,
+        &twilio_call_status(caller, "CAbusy", "busy"),
+        None,
+    );
+    w.arrive(&t).await;
+    assert_eq!(
+        w.all_outcomes(),
+        ["applied", "applied", "applied", "applied", "repeat"]
+    );
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM activity WHERE action = 'called' AND detail = 'missed'")
+            .await,
+        1,
+        "only the final busy status is a miss"
+    );
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM events WHERE type = 'call_missed'")
+            .await,
+        1
+    );
 }
 
 async fn only_an_admin_connects_texts_and_providers_are_named_only_on_that_screen(provider: &str) {
