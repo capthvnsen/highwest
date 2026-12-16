@@ -3186,7 +3186,10 @@ fn today_markup(
         && inbox.hooks.dropped.is_empty();
     let body = html! {
         main.page {
-            div.page-head { h1.t-page { "Today" } }
+            div.page-head {
+                h1.t-page { "Today" }
+                a.btn href="/report" { "Weekly numbers" }
+            }
             (first_zone(me, zone))
             // The time zone comes from the browser; the name only a person knows.
             @if unnamed {
