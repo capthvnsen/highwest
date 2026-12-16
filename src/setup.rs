@@ -642,6 +642,7 @@ pub async fn make_booking(State(s): S, Extension(me): Extension<Person>) -> Resp
                 place: String::new(),
                 enabled: true,
                 people: vec![email.clone()],
+                take_turns: false,
             };
             let Ok(id) = calendar::save_type(c, None, &fields, &actor, now)? else {
                 return Ok(None);

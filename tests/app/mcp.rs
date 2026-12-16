@@ -536,7 +536,10 @@ async fn mcp_takes_only_a_pasted_key_never_a_cookie_or_a_sign_in() {
             let (status, h, body) = t.raw(method, "/mcp", &all, call.clone()).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{headers:?}: {body}");
             assert_eq!(body, r#"{"error":"bad_key"}"#);
-            assert_eq!(h[header::WWW_AUTHENTICATE], "Bearer");
+            assert_eq!(
+                h[header::WWW_AUTHENTICATE],
+                format!("Bearer resource_metadata=\"{ISS}/.well-known/oauth-protected-resource\"")
+            );
         }
     }
     let (status, _, _) = t

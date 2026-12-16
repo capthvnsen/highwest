@@ -42,11 +42,13 @@ pub struct Key {
     pub email: String,
     /// The platform agent this key belongs to, when one made it.
     pub for_agent: Option<String>,
+    /// The OAuth client that connected this key, when one did.
+    pub oauth_client: Option<String>,
     pub created_at: i64,
     pub used_at: Option<i64>,
 }
 
-const COLUMNS: &str = "k.id, k.name, k.hint, k.writes, k.starts, k.created_by, k.for_agent, k.created_at, k.used_at, k.hash";
+const COLUMNS: &str = "k.id, k.name, k.hint, k.writes, k.starts, k.created_by, k.for_agent, k.created_at, k.used_at, k.hash, k.oauth_client";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<(Key, Vec<u8>)> {
     Ok((
@@ -60,6 +62,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<(Key, Vec<u8>)> {
             for_agent: r.get(6)?,
             created_at: r.get(7)?,
             used_at: r.get(8)?,
+            oauth_client: r.get(10)?,
         },
         r.get(9)?,
     ))
@@ -82,7 +85,7 @@ pub fn one(c: &Connection, id: &str) -> rusqlite::Result<Option<Key>> {
 }
 
 /// Takes as long wherever two hashes first differ.
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     let differ = a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y));
     a.len() == b.len() && std::hint::black_box(differ) == 0
 }
@@ -119,7 +122,7 @@ impl Hashes {
         Ok(hashes)
     }
 
-    fn reread(&self, c: &Connection) -> rusqlite::Result<()> {
+    pub(crate) fn reread(&self, c: &Connection) -> rusqlite::Result<()> {
         let live = live_rows(c)?
             .into_iter()
             .map(|(_, hash)| Live { hash, full: [0; 2] })
@@ -162,7 +165,7 @@ pub enum Made {
     Paused,
 }
 
-fn random(n: usize) -> String {
+pub(crate) fn random(n: usize) -> String {
     let mut b = vec![0u8; n];
     getrandom::getrandom(&mut b).expect("system randomness");
     B64.encode(b)
@@ -180,10 +183,29 @@ pub fn make(
     now: i64,
 ) -> rusqlite::Result<Made> {
     let tx = c.transaction()?;
-    if engine::paused(&tx)? {
+    let made = make_inner(&tx, name, writes, starts, email, for_agent, None, now)?;
+    tx.commit()?;
+    hashes.reread(c)?;
+    Ok(made)
+}
+
+/// The key insert, inside the caller's transaction so OAuth can make its code one-use in the
+/// same write. `hashes` is read again by that caller after the commit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_inner(
+    c: &Connection,
+    name: &str,
+    writes: bool,
+    starts: bool,
+    email: &str,
+    for_agent: Option<&str>,
+    oauth_client: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<Made> {
+    if engine::paused(c)? {
         return Ok(Made::Paused);
     }
-    let count: i64 = tx.query_row(
+    let count: i64 = c.query_row(
         "SELECT count(*) FROM api_keys WHERE revoked_at IS NULL",
         [],
         |r| r.get(0),
@@ -194,9 +216,9 @@ pub fn make(
     let key = format!("{PREFIX}{}", random(32));
     let id = format!("key-{}", random(9));
     let hash: Hash = Sha256::digest(&key).into();
-    tx.execute(
-        "INSERT INTO api_keys (id, name, hash, hint, writes, starts, created_by, for_agent, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    c.execute(
+        "INSERT INTO api_keys (id, name, hash, hint, writes, starts, created_by, for_agent, created_at, oauth_client)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             id,
             name,
@@ -206,20 +228,19 @@ pub fn make(
             starts,
             email,
             for_agent,
-            now
+            now,
+            oauth_client
         ],
     )?;
-    db::touch_agent(&tx, &id, name, now)?;
+    db::touch_agent(c, &id, name, now)?;
     db::activity(
-        &tx,
+        c,
         &format!("person:{email}"),
         "made a key",
         &format!("key:{id}"),
         name,
         now,
     )?;
-    tx.commit()?;
-    hashes.reread(c)?;
     Ok(Made::Yes(MadeKey { id, key }))
 }
 
@@ -231,15 +252,26 @@ pub fn revoke(
     now: i64,
 ) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
-    let changed = tx.execute(
+    revoke_inner(&tx, id, actor, now)?;
+    tx.commit()?;
+    hashes.reread(c)
+}
+
+/// The revocation itself, inside the caller's transaction; answers whether a live key changed.
+pub(crate) fn revoke_inner(
+    c: &Connection,
+    id: &str,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let changed = c.execute(
         "UPDATE api_keys SET revoked_at = ?2, revoked_why = 'person' WHERE id = ?1 AND revoked_at IS NULL",
         params![id, now],
     )?;
     if changed == 1 {
-        db::activity(&tx, actor, "revoked a key", &format!("key:{id}"), "", now)?;
+        db::activity(c, actor, "revoked a key", &format!("key:{id}"), "", now)?;
     }
-    tx.commit()?;
-    hashes.reread(c)
+    Ok(changed == 1)
 }
 
 /// Revokes every live key belonging to one platform agent but `keep`; answers how many.

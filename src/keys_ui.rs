@@ -91,7 +91,10 @@ pub(crate) fn section(me: &Person, origin: &str, paused: bool, k: &Keys) -> Mark
                         div.row.inbox-row {
                             div.row-main {
                                 span.row-title { span { (key.name) } }
-                                span.row-sub.row-to { span.mono { (key.hint) "…" } " · " (access_words(key)) }
+                                span.row-sub.row-to {
+                                    span.mono { (key.hint) "…" } " · " (access_words(key))
+                                    @if key.oauth_client.is_some() { " · connected tool" }
+                                }
                                 span.row-sub.row-to {
                                     "Made by " (crate::web::actor_label(&format!("person:{}", key.email), &k.staff))
                                     " on " (time::moment_label(key.created_at, &k.zone))

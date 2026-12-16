@@ -86,6 +86,20 @@ fn error(id: Option<&Value>, w: Wrong) -> Response {
     (w.status, Json(out)).into_response()
 }
 
+/// The key refusal, with the OAuth protected-resource discovery a tool needs (RFC 9728).
+fn bad_key(s: &AppState) -> Response {
+    let mut res = api::bad_key();
+    let challenge = format!(
+        "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+        s.origin
+    );
+    res.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_str(&challenge).expect("the origin is printable"),
+    );
+    res
+}
+
 pub async fn call(State(s): State<Arc<AppState>>, req: Request) -> Response {
     let mut res = answer(&s, req).await;
     res.headers_mut()
@@ -116,7 +130,7 @@ async fn answer(s: &AppState, req: Request) -> Response {
         );
     }
     let Some(hash) = api::live_hash(s, &parts.headers) else {
-        return api::bad_key();
+        return bad_key(s);
     };
     if parts.method != Method::POST {
         let mut res = api::refuse(
@@ -358,7 +372,7 @@ async fn dispatch(
                     w.data = Some(body);
                     Err(w)
                 }
-                Ok(None) => Ok(Done::Response(api::bad_key())),
+                Ok(None) => Ok(Done::Response(bad_key(s))),
                 Err(_) => Err(try_again()),
             }
         }
@@ -413,7 +427,7 @@ async fn dispatch(
             .await;
             let (status, mut body) = match done {
                 Ok(Some(done)) => done,
-                Ok(None) => return Ok(Done::Response(api::bad_key())),
+                Ok(None) => return Ok(Done::Response(bad_key(s))),
                 Err(_) => return Err(try_again()),
             };
             if body["error"] == "unknown_tool" {
