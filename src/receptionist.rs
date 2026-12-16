@@ -302,6 +302,22 @@ fn current_mode(c: &Connection, connection: i64) -> rusqlite::Result<Option<text
 }
 
 fn prune(c: &Connection, now: i64) -> rusqlite::Result<()> {
+    // A call whose status callback goes to another service is finished here, well after any
+    // turn could still come, so pruning never drops what a caller said unseen.
+    let stale: Vec<(i64, String)> = c
+        .prepare(
+            "SELECT connection_id, provider_sid FROM voice_calls
+             WHERE outcome = 'active' AND started_at < ?1",
+        )?
+        .query_map([now - MAX_CALL_MS - 2 * 60_000], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (connection, sid) in stale {
+        if let Some(mut call) = load_call(c, connection, &sid)? {
+            hung_up(c, &mut call, None, now)?;
+        }
+    }
     c.execute("DELETE FROM voice_calls WHERE started_at < ?1", [now - DAY])?;
     Ok(())
 }
@@ -452,6 +468,32 @@ fn continue_now(
     save_call(c, call.id, &call.state, &call.transcript)
 }
 
+/// Ends a call the caller hung up on. Words still waiting on the model, or posted with the
+/// hang-up itself, are part of what they said.
+fn hung_up(
+    c: &Connection,
+    call: &mut CallRow,
+    last: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let waiting: Vec<String> = c
+        .prepare(
+            "SELECT speech FROM voice_turns WHERE call_id = ?1 AND answer IS NULL ORDER BY turn",
+        )?
+        .query_map([call.id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for said in waiting.iter().map(String::as_str).chain(last) {
+        call.transcript = append_line(&call.transcript, "Caller", said);
+    }
+    save_call(c, call.id, &call.state, &call.transcript)?;
+    c.execute(
+        "UPDATE voice_calls SET outcome = 'hungup', finished_at = coalesce(finished_at, ?1) WHERE id = ?2",
+        params![now, call.id],
+    )?;
+    call.outcome = "hungup".into();
+    hand_off(c, call, now)
+}
+
 /// Reads and prepares one signed speech post. Nothing here waits on Google or the network.
 pub fn prepare(
     c: &Connection,
@@ -466,12 +508,7 @@ pub fn prepare(
         if let Some(mut call) = load_call(&tx, post.connection_id, &post.sid)?
             && call.outcome == "active"
         {
-            tx.execute(
-                "UPDATE voice_calls SET outcome = 'hungup', finished_at = coalesce(finished_at, ?1) WHERE id = ?2",
-                params![now, call.id],
-            )?;
-            call.outcome = "hungup".into();
-            hand_off(&tx, &mut call, now)?;
+            hung_up(&tx, &mut call, post.speech.as_deref(), now)?;
         }
         tx.commit()?;
         return Ok(Prepare::Empty);
@@ -715,6 +752,15 @@ fn say_allowed(say: &str, speech: &str, cited: &[String]) -> bool {
     if cx::asks_what_it_is(speech) && !cx::says_it_is_a_machine(say) {
         return false;
     }
+    // Times offered are in the transcript, so the grounding check alone would let the model
+    // confirm one; only HighWest's own words after a real booking may.
+    let lower = say.to_lowercase();
+    if ["booked", "scheduled", "confirmed", "reserved", "all set"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        return false;
+    }
     cx::well_formed(say, "text") && cx::ungrounded(say, cited).is_none()
 }
 
@@ -852,13 +898,34 @@ fn hand_off(c: &Connection, call: &mut CallRow, now: i64) -> rusqlite::Result<()
     if call.handed_off_at.is_some() {
         return Ok(());
     }
-    // A caller who never said anything, or whose number reads as no contact, leaves nothing
-    // for a person: hanging up on the greeting is not work, and makes no contact either.
+    // A caller who never said anything leaves nothing for a person: hanging up on the
+    // greeting is not work, and makes no contact either.
     let silent = !call.transcript.lines().any(|l| l.starts_with("Caller:"));
     let contact = if silent {
         None
+    } else if let Some(id) = caller_contact(c, &call.state, &call_caller(c, call.id)?, now)? {
+        Some(id)
     } else {
-        caller_contact(c, &call.state, &call_caller(c, call.id)?, now)?
+        // A withheld number still leaves its message, on a contact of its own: never one
+        // matched by a number the caller only said.
+        let (first, last) = call
+            .state
+            .caller_name
+            .split_once(char::is_whitespace)
+            .map_or((call.state.caller_name.as_str(), ""), |(a, b)| {
+                (a, b.trim())
+            });
+        let new = NewContact {
+            first_name: first.to_owned(),
+            last_name: last.to_owned(),
+            email: None,
+            phone: None,
+            company: String::new(),
+        };
+        match db::insert_contact(c, &new, None, "call", &Origin::of(ACTOR), now)? {
+            db::Added::Yes(id) => Some(id),
+            _ => None,
+        }
     };
     let Some(contact) = contact else {
         c.execute(
@@ -1172,6 +1239,32 @@ pub fn finalize(
                 tx.commit()?;
                 return Ok(answer);
             };
+            // As on the booking page, one caller holds at most this many times to come.
+            let held: i64 = tx.query_row(
+                "SELECT count(*) FROM bookings WHERE contact_id = ?1 AND start_at > ?2 AND cancelled_at IS NULL",
+                params![contact, now],
+                |r| r.get(0),
+            )?;
+            if held >= calendar::PUBLIC_PER_ADDRESS {
+                let say =
+                    "I can't book more times for you on this line. I can take a message instead.";
+                state.offered.clear();
+                let answer = gather_twiml(say, origin, &ask.hook_key, ask.turn + 1);
+                update_after_model(
+                    &tx,
+                    &mut call,
+                    ask.turn,
+                    &ask.speech,
+                    &state,
+                    say,
+                    &answer,
+                    None,
+                    None,
+                    now,
+                )?;
+                tx.commit()?;
+                return Ok(answer);
+            }
             let request = calendar::Request {
                 type_id: kind.id,
                 person: None,

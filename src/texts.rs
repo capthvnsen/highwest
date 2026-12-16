@@ -916,7 +916,7 @@ impl TextProvider for Twilio {
             && !self.receptionist
             && ((voice_request && self.forwarding.is_none())
                 || matches!(status, "busy" | "no-answer"));
-        let speech = turn.filter(|_| !status_callback).and_then(|_| {
+        let speech = turn.and_then(|_| {
             let said: String = get("SpeechResult").chars().take(1_000).collect();
             (!said.trim().is_empty()).then(|| said.trim().to_owned())
         });
