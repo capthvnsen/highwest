@@ -8504,7 +8504,7 @@ async fn forms_settings_are_for_admins_and_work_without_scripts() {
     let (status, to) = t.page_post("/settings/forms", "admin", "").await;
     assert_eq!(
         (status, to.as_str()),
-        (StatusCode::SEE_OTHER, "/settings/forms/1")
+        (StatusCode::SEE_OTHER, "/settings/forms/1?new")
     );
     let admin = t.person("admin");
     let (_, _, list) = t.get("/settings/forms", Some(&admin)).await;
@@ -13196,6 +13196,9 @@ mod report;
 
 #[path = "app/setup_check.rs"]
 mod setup_check;
+
+#[path = "app/settings_walk.rs"]
+mod settings_walk;
 
 #[path = "app/walk3a.rs"]
 mod walk3a;

@@ -336,7 +336,7 @@ details .notice-danger { margin-bottom: var(--s2); }
 /* Booking an existing contact: the boxes for a new one stand down while empty. */
 form:has(#contact_id option:checked:not([value=""])) .new-contact:not(:has(input:not(:placeholder-shown))) { display: none; }
 .new-contact { display: grid; gap: var(--s2); }
-input[type="file"] { padding-top: 3px; padding-bottom: 3px; }
+input[type="file"] { padding-top: 3px; padding-bottom: 3px; font-size: var(--t-14); }
 input[type="file"]::file-selector-button { height: 28px; margin-right: var(--s3); padding: 0 var(--s3); border: 1px solid var(--field-edge); border-radius: var(--r-sm); background: var(--raised); color: var(--text); font: 500 var(--t-12)/1 var(--font-ui); cursor: pointer; }
 /* A form's own gap is the space between its fields. */
 .stack > .field, .stack-sm > .field { margin: 0; }

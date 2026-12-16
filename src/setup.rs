@@ -339,11 +339,15 @@ fn view(c: &Check, said: &Said, typed: &str) -> Markup {
             }
             p.t-meta { "Each step tells you what to fix. Nothing here changes by itself: every button below is one click." }
             section.card.section aria-label="Email records" {
-                h2.t-section { "Email records" }
-                // Not connected or a broken key says the same of all three: say it once.
+                // Not connected or a broken key says the same of all three: say it once, in the
+                // same shape as the other cards.
                 @if c.spf.said == c.dmarc.said {
-                    (item("SPF, DKIM and DMARC", &c.spf, false))
+                    div.section-head { h2.t-section { "Email records" } (chip(c.spf.state)) }
+                    p.t-meta { "SPF, DKIM and DMARC" }
+                    p { (c.spf.said) }
+                    @if let Some((label, href)) = &c.spf.fix { div { a.btn href=(href) { (label) } } }
                 } @else {
+                    h2.t-section { "Email records" }
                     (item("SPF", &c.spf, false))
                     (item("DKIM", &c.dkim, false))
                     (item("DMARC", &c.dmarc, false))
@@ -394,7 +398,10 @@ fn view(c: &Check, said: &Said, typed: &str) -> Markup {
 }
 
 fn admin_only() -> Response {
-    bare(StatusCode::FORBIDDEN, "Only an admin can open Setup check.")
+    bare(
+        StatusCode::FORBIDDEN,
+        "Only an admin can open Setup check. Ask an admin if email or texts need connecting.",
+    )
 }
 
 async fn show(
@@ -405,9 +412,21 @@ async fn show(
     said: Said<'_>,
     typed: &str,
 ) -> Response {
-    let Ok(c) = s.db.call(|c| check(c)).await else {
+    let Ok(mut c) = s.db.call(|c| check(c)).await else {
         return oops();
     };
+    // Connecting can't work on this server: say what it needs, not a button back to that.
+    if s.seal.is_none() {
+        for r in [&mut c.spf, &mut c.dkim, &mut c.dmarc, &mut c.text] {
+            if r.fix
+                .as_ref()
+                .is_some_and(|(label, _)| label.starts_with("Connect"))
+            {
+                r.fix = None;
+                r.said = format!("{} {}", r.said, crate::email_ui::NEEDS_SECRET);
+            }
+        }
+    }
     (
         status,
         shell(
@@ -415,7 +434,7 @@ async fn show(
             theme_of(h),
             "/setup",
             "Setup check",
-            &[("Today", "/today"), ("Setup check", "/setup")],
+            &[("Settings", "/settings"), ("Setup check", "/setup")],
             view(&c, &said, typed),
         ),
     )
@@ -424,7 +443,8 @@ async fn show(
 
 #[derive(Deserialize, Default)]
 pub struct Flash {
-    done: Option<String>,
+    /// `saved`, so the script takes it off the address and a reload doesn't say it again.
+    saved: Option<String>,
 }
 
 pub async fn page(
@@ -436,7 +456,7 @@ pub async fn page(
     if me.role != Role::Admin {
         return admin_only();
     }
-    let said = match q.done.as_deref() {
+    let said = match q.saved.as_deref() {
         Some("records") => Said::Good("Checked just now."),
         Some("text") => Said::Good("Test text queued. It goes out in a moment."),
         Some("booking") => Said::Good("Booking page created."),
@@ -489,7 +509,7 @@ pub async fn check_records(
         })
         .await;
     match kept {
-        Ok(()) => Redirect::to("/setup?done=records").into_response(),
+        Ok(()) => Redirect::to("/setup?saved=records").into_response(),
         Err(_) => oops(),
     }
 }
@@ -593,7 +613,7 @@ pub async fn send_text(
     let said = match tried {
         Ok(Tried::Queued) => {
             s.outbox.notify_one();
-            return Redirect::to("/setup?done=text").into_response();
+            return Redirect::to("/setup?saved=text").into_response();
         }
         Ok(Tried::TooMany) => {
             format!("That's {TEXTS_AN_HOUR} test texts in the last hour. Try again later.")
@@ -666,7 +686,7 @@ pub async fn make_booking(State(s): S, Extension(me): Extension<Person>) -> Resp
             if let Some(key) = key {
                 s.known.set(crate::inbox::Class::Booking, &key, true);
             }
-            Redirect::to("/setup?done=booking").into_response()
+            Redirect::to("/setup?saved=booking").into_response()
         }
         Err(_) => oops(),
     }
@@ -704,7 +724,7 @@ pub async fn make_workflow(State(s): S, Extension(me): Extension<Person>) -> Res
         })
         .await;
     match made {
-        Ok(()) => Redirect::to("/setup?done=workflow").into_response(),
+        Ok(()) => Redirect::to("/setup?saved=workflow").into_response(),
         Err(_) => oops(),
     }
 }

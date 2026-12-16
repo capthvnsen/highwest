@@ -1,4 +1,4 @@
-//! Settings, then Connect other apps: add a webhook, read its log, test it,
+//! Settings, then Apps: add a webhook, read its log, test it,
 //! turn it off and delete it. Admins only. The signing secret is on one answer, once.
 
 use crate::auth::{Person, Role};
@@ -24,14 +24,21 @@ const NO_SECRET: &str = "Webhooks can't be added on this server yet.";
 const OFF: &str = "Turn the webhook on, then send it again.";
 
 pub(crate) fn page(me: &Person, h: &HeaderMap, here: (&str, &str), body: Markup) -> Markup {
-    let mut crumbs = vec![
-        ("Settings", "/settings"),
-        ("Connect other apps", "/settings/apps"),
-    ];
+    let mut crumbs = vec![("Settings", "/settings"), ("Apps", "/settings/apps")];
     if here.1 != "/settings/apps" {
         crumbs.push(here);
     }
     shell(me, theme_of(h), here.1, here.0, &crumbs, body)
+}
+
+/// A page holding a secret shown once: it has no theme switch, which would reload it away.
+pub(crate) fn once_page(me: &Person, h: &HeaderMap, title: &str, body: Markup) -> Markup {
+    let crumbs = [
+        ("Settings", "/settings"),
+        ("Apps", "/settings/apps"),
+        (title, ""),
+    ];
+    shell(me, theme_of(h), "", title, &crumbs, body)
 }
 
 fn off_words(why: Option<&str>) -> &'static str {
@@ -114,7 +121,7 @@ pub async fn apps_page(
     if me.role != Role::Admin {
         return admin_only();
     }
-    let api = s.public_api;
+    let (api, sealed) = (s.public_api, s.seal.is_some());
     let Ok((hooks, failing, paused, keys)) =
         s.db.call(move |c| {
             let keys = api.then(|| crate::keys_ui::load(c)).transpose()?;
@@ -139,15 +146,18 @@ pub async fn apps_page(
             section.section {
                 div.section-head {
                     h2.t-section { "Webhooks" }
-                    @if !hooks.is_empty() { a.btn href="/settings/apps/new" { (icon(PLUS)) "Add webhook" } }
+                    @if sealed && !hooks.is_empty() { a.btn href="/settings/apps/new" { (icon(PLUS)) "Add webhook" } }
                 }
-                @if hooks.is_empty() {
+                @if !sealed {
+                    (crate::email_ui::needs_secret(NO_SECRET, true))
+                } @else if hooks.is_empty() {
                     div.state {
                         h3.t-section { "No webhooks yet" }
                         p.t-meta { "A webhook tells another app when something changes here." }
                         div.state-actions { a.btn href="/settings/apps/new" { (icon(PLUS)) "Add webhook" } }
                     }
-                } @else {
+                }
+                @if !hooks.is_empty() {
                     div.rows {
                         @for w in &hooks {
                             a.row href=(format!("/settings/apps/{}", w.id)) {
@@ -163,7 +173,7 @@ pub async fn apps_page(
             @if let Some(keys) = &keys { (crate::keys_ui::section(&me, &s.origin, paused, keys)) }
         }
     };
-    page(&me, &h, ("Connect other apps", "/settings/apps"), body).into_response()
+    page(&me, &h, ("Apps", "/settings/apps"), body).into_response()
 }
 
 // ---- Adding ---------------------------------------------------------------------------------
@@ -185,9 +195,24 @@ fn new_markup(me: &Person, h: &HeaderMap, url: &str, events: &[String], typed: &
     page(me, h, ("Add webhook", "/settings/apps/new"), body)
 }
 
-pub async fn new_page(Extension(me): Extension<Person>, h: HeaderMap) -> Response {
+/// In place of a form that could never save.
+fn no_secret_markup(me: &Person, h: &HeaderMap) -> Markup {
+    let body = html! {
+        main.page.page-form {
+            div.page-head { h1.t-page { "Add webhook" } }
+            (crate::email_ui::needs_secret(NO_SECRET, true))
+            div { a.btn href="/settings/apps" { "Back to Apps" } }
+        }
+    };
+    page(me, h, ("Add webhook", "/settings/apps/new"), body)
+}
+
+pub async fn new_page(State(s): S, Extension(me): Extension<Person>, h: HeaderMap) -> Response {
     if me.role != Role::Admin {
         return admin_only();
+    }
+    if s.seal.is_none() {
+        return no_secret_markup(&me, &h).into_response();
     }
     new_markup(&me, &h, "", &[], &Typed::default()).into_response()
 }
@@ -214,7 +239,7 @@ pub async fn add(
             .into_response()
     };
     let Some(seal) = s.seal.clone() else {
-        return refuse(("", NO_SECRET));
+        return (StatusCode::CONFLICT, no_secret_markup(&me, &h)).into_response();
     };
     let (url, events) = match read(&s, &f).await {
         Ok(read) => read,
@@ -247,7 +272,7 @@ pub async fn add(
     };
     (
         [(header::CACHE_CONTROL, "no-store")],
-        page(&me, &h, ("Webhook added", "/settings/apps/new"), body),
+        once_page(&me, &h, "Webhook added", body),
     )
         .into_response()
 }
@@ -630,8 +655,8 @@ pub async fn delete_page(
                 p.mono.hook-address { (w.url) }
                 p { "HighWest stops sending to this address and forgets its log." }
                 div.form-actions {
-                    button.btn.btn-danger-solid type="submit" { "Yes, delete" }
-                    a.btn href=(format!("/settings/apps/{id}")) { "Keep" }
+                    button.btn.btn-danger-solid type="submit" { "Delete webhook" }
+                    a.btn href=(format!("/settings/apps/{id}")) { "Cancel" }
                 }
             }
         }

@@ -284,7 +284,10 @@ fn conversation_list(
             }
             @if empty_unfiltered {
                 div.state.conv-state {
-                    h2.t-section { "No conversations yet. Open a contact to write." }
+                    h2.t-section {
+                        "No conversations yet."
+                        @if !viewer { " Open a contact to write." }
+                    }
                 }
             } @else if no_match {
                 div.state.conv-state {

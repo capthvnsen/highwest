@@ -1842,7 +1842,7 @@ async fn an_admin_makes_a_key_sees_it_once_and_revokes_it() {
     let revoke = format!("/settings/keys/{id}/revoke");
     let confirm = t.page_of_admin(&revoke).await;
     assert!(
-        confirm.contains("Yes, revoke") && confirm.contains("Keep"),
+        confirm.contains(">Revoke key</button>") && confirm.contains(">Cancel</a>"),
         "{confirm}"
     );
     // Looking at the question revokes nothing.
@@ -1883,7 +1883,7 @@ async fn a_key_form_is_checked_and_ten_keys_is_the_most() {
         ("name=&access=read".to_owned(), "Give the key a name."),
         (
             format!("name={long}&access=read"),
-            "Name it in under 60 characters.",
+            "Name the key in 60 characters or fewer.",
         ),
         ("name=A".to_owned(), "Pick what it may do."),
         ("name=A&access=admin".to_owned(), "Pick what it may do."),

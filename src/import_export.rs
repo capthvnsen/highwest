@@ -39,7 +39,7 @@ impl Refusal {
     pub fn sentence(self) -> &'static str {
         match self {
             Refusal::WrongType => "Choose a CSV file.",
-            Refusal::TooLarge => "Choose a smaller CSV file.",
+            Refusal::TooLarge => "This file is over 1 MB. Split it into smaller CSV files.",
             Refusal::Encoding => "Use a UTF-8 CSV file.",
             Refusal::Columns => "This CSV file has too many columns.",
             Refusal::LongLine => "This CSV file has a line that's too long.",
@@ -61,7 +61,35 @@ pub struct ValidRow {
 #[derive(Clone)]
 pub struct SkippedRow {
     pub row: usize,
+    /// The row's name, or else its email or phone, so it can be found in the file.
+    pub who: String,
     pub reason: &'static str,
+}
+
+fn who(first: &str, last: &str, email: &str, phone: &str) -> String {
+    let name = format!("{first} {last}");
+    [name.trim(), email.trim(), phone.trim()]
+        .into_iter()
+        .find(|v| !v.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+impl SkippedRow {
+    fn of(r: &ValidRow, reason: &'static str) -> SkippedRow {
+        let c = &r.contact;
+        let who = who(
+            &c.first_name,
+            &c.last_name,
+            c.email.as_deref().unwrap_or(""),
+            c.phone.as_deref().unwrap_or(""),
+        );
+        SkippedRow {
+            row: r.row,
+            who,
+            reason,
+        }
+    }
 }
 
 pub struct ParsedImport {
@@ -191,7 +219,11 @@ pub fn parse_file(filename: &str, bytes: &[u8]) -> Result<ParsedImport, Refusal>
         let row = index + 2;
         match web::validate(&form) {
             Ok((contact, _)) => parsed.rows.push(ValidRow { row, contact }),
-            Err((_, reason, _)) => parsed.skipped.push(SkippedRow { row, reason }),
+            Err((_, reason, _)) => parsed.skipped.push(SkippedRow {
+                row,
+                who: who(&form.first_name, &form.last_name, &form.email, &form.phone),
+                reason,
+            }),
         }
     }
     if parsed.rows.is_empty() && parsed.skipped.is_empty() {
@@ -263,24 +295,22 @@ fn classify(
     };
     for row in rows {
         if seen.repeated(&row.contact) {
-            plan.skipped.push(SkippedRow {
-                row: row.row,
-                reason: "This row repeats an email address or phone number earlier in the file.",
-            });
+            plan.skipped.push(SkippedRow::of(
+                row,
+                "This row repeats an email address or phone number earlier in the file.",
+            ));
             continue;
         }
         let found = matches(c, &row.contact)?;
         seen.add(&row.contact);
         if found.len() > 1 {
-            plan.skipped.push(SkippedRow {
-                row: row.row,
-                reason: "This row matches more than one contact.",
-            });
+            plan.skipped.push(SkippedRow::of(
+                row,
+                "This row matches more than one contact.",
+            ));
         } else if found.first().is_some_and(|(_, archived, ..)| *archived) {
-            plan.skipped.push(SkippedRow {
-                row: row.row,
-                reason: "This contact is archived.",
-            });
+            plan.skipped
+                .push(SkippedRow::of(row, "This contact is archived."));
         } else if found.is_empty() {
             plan.added += 1;
         } else {
@@ -384,31 +414,30 @@ pub fn commit_rows(
         let tx = c.transaction()?;
         for row in chunk {
             if seen.repeated(&row.contact) {
-                summary.skipped.push(SkippedRow {
-                    row: row.row,
-                    reason: "This row repeats an email address or phone number earlier in the file.",
-                });
+                summary.skipped.push(SkippedRow::of(
+                    row,
+                    "This row repeats an email address or phone number earlier in the file.",
+                ));
                 continue;
             }
             let found = matches(&tx, &row.contact)?;
             seen.add(&row.contact);
             if found.len() > 1 {
-                summary.skipped.push(SkippedRow {
-                    row: row.row,
-                    reason: "This row matches more than one contact.",
-                });
+                summary.skipped.push(SkippedRow::of(
+                    row,
+                    "This row matches more than one contact.",
+                ));
             } else if found.first().is_some_and(|(_, archived, ..)| *archived) {
-                summary.skipped.push(SkippedRow {
-                    row: row.row,
-                    reason: "This contact is archived.",
-                });
+                summary
+                    .skipped
+                    .push(SkippedRow::of(row, "This contact is archived."));
             } else if let Some(found) = found.first() {
                 summary.matched += 1;
                 match choice {
-                    MatchChoice::Skip => summary.skipped.push(SkippedRow {
-                        row: row.row,
-                        reason: "This row matches a contact already in Contacts.",
-                    }),
+                    MatchChoice::Skip => summary.skipped.push(SkippedRow::of(
+                        row,
+                        "This row matches a contact already in Contacts.",
+                    )),
                     MatchChoice::UpdateEmpty => {
                         if update_match(&tx, found, &row.contact, actor, now)? {
                             summary.updated += 1;
@@ -421,12 +450,9 @@ pub fn commit_rows(
                     db::Added::Yes(_) => summary.added += 1,
                     // The one writer makes this unreachable after the match check, but a duplicate
                     // can still never become a partial overwrite.
-                    db::Added::EmailTaken | db::Added::PhoneTaken => {
-                        summary.skipped.push(SkippedRow {
-                            row: row.row,
-                            reason: "This row matches more than one contact.",
-                        })
-                    }
+                    db::Added::EmailTaken | db::Added::PhoneTaken => summary.skipped.push(
+                        SkippedRow::of(row, "This row matches more than one contact."),
+                    ),
                 }
             }
         }

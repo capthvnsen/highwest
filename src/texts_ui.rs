@@ -435,7 +435,7 @@ async fn render(
     };
     let body = match &conn {
         Some(conn) => connected_markup(conn, &s.origin, &typed, &types),
-        None if s.seal.is_none() => html! { div.state { h2.t-section { (NOT_HERE) } } },
+        None if s.seal.is_none() => crate::email_ui::needs_secret(NOT_HERE, true),
         None => html! { (connect_form(kind, &typed)) (keep_number_card()) },
     };
     let body = html! {

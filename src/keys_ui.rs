@@ -1,4 +1,4 @@
-//! Settings, then Connect other apps, the keys list: make a key, see it once,
+//! Settings, then Apps, the keys list: make a key, see it once,
 //! revoke it. Admins only, and only where the API is turned on.
 
 use crate::api::{self, Key, Made};
@@ -49,7 +49,7 @@ fn copyable(id: &str, label: &str, value: &str) -> Markup {
         div.field {
             div.section-head.copy-head {
                 label for=(id) { (label) }
-                button.btn.btn-sm type="button" data-copy=(id) hidden { "Copy" }
+                button.btn.btn-sm type="button" data-copy=(id) aria-label=(format!("Copy {label}")) hidden { "Copy" }
             }
             input.input.mono id=(id) type="text" readonly value=(value);
         }
@@ -137,7 +137,7 @@ fn new_markup(me: &Person, h: &HeaderMap, typed: &Typed) -> Markup {
             form.stack method="post" action="/settings/keys" {
                 div.field {
                     label for="name" { "Name" }
-                    input.input id="name" name="name" type="text" autocomplete="off" maxlength="60" value=(typed.get("name")) aria-invalid=[typed.bad("name")];
+                    input.input id="name" name="name" type="text" autocomplete="off" value=(typed.get("name")) aria-invalid=[typed.bad("name")];
                 }
                 fieldset.field {
                     legend.label { "What it may do" }
@@ -188,7 +188,7 @@ pub async fn add(
         return refuse(("name", "Give the key a name."));
     }
     if name.chars().count() > 60 {
-        return refuse(("name", "Name it in under 60 characters."));
+        return refuse(("name", "Name the key in 60 characters or fewer."));
     }
     let writes = match f.get("access").map(String::as_str) {
         Some("read") => false,
@@ -223,7 +223,7 @@ pub async fn add(
     };
     (
         [(header::CACHE_CONTROL, "no-store")],
-        page(&me, &h, ("Key made", "/settings/keys/new"), body),
+        crate::webhooks_ui::once_page(&me, &h, "Key made", body),
     )
         .into_response()
 }
@@ -253,8 +253,8 @@ pub async fn revoke_page(
                 p.hook-address { (key.name) " · " span.mono { (key.hint) "…" } }
                 p { "An app using this key stops working at once." }
                 div.form-actions {
-                    button.btn.btn-danger-solid type="submit" { "Yes, revoke" }
-                    a.btn href="/settings/apps" { "Keep" }
+                    button.btn.btn-danger-solid type="submit" { "Revoke key" }
+                    a.btn href="/settings/apps" { "Cancel" }
                 }
             }
         }
