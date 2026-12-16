@@ -1335,7 +1335,7 @@ async fn twilio_forwarding_saves_replaces_and_restores_voice_setup_exactly() {
     assert_eq!(restore["msg"]["VoiceUrl"].as_str(), Some(voice_url));
     assert_eq!(restore["msg"]["VoiceMethod"].as_str(), Some("POST"));
     assert_eq!(restore["msg"]["VoiceFallbackUrl"].as_str(), Some(""));
-    assert_eq!(restore["msg"]["VoiceFallbackMethod"].as_str(), Some(""));
+    assert!(restore["msg"].get("VoiceFallbackMethod").is_none());
     assert_eq!(restore["msg"]["VoiceApplicationSid"].as_str(), Some(app));
     assert_eq!(
         fake.twilio_voice(),
@@ -1343,7 +1343,7 @@ async fn twilio_forwarding_saves_replaces_and_restores_voice_setup_exactly() {
             Some(voice_url.into()),
             Some("POST".into()),
             Some(String::new()),
-            Some(String::new()),
+            None,
             Some(app.into()),
         ]
     );
@@ -1377,6 +1377,32 @@ async fn a_sip_trunked_number_cannot_be_forwarded() {
         before,
         "a trunked number is refused before any provider write"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_cannot_be_forwarded_to_the_texting_number_itself() {
+    let (t, fake) = text_setup("twilio").await;
+    let (_, settings, _, _) = t.connection().await.unwrap();
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    let own = settings["number"].as_str().unwrap().to_owned();
+    let before = fake.setup_posts().len();
+    let (status, _, page) = t
+        .email_post(
+            "/settings/texts/calls",
+            "admin",
+            &[
+                ("call_mode", "forward"),
+                ("forward_phone", &own),
+                ("ring_seconds", "20"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        page.contains("Use a different phone from the texting number."),
+        "{page}"
+    );
+    assert_eq!(fake.setup_posts().len(), before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1513,7 +1539,7 @@ async fn a_twiml_application_that_will_not_clear_rolls_forwarding_back() {
             Some("https://voice.example/app-answer".into()),
             Some("POST".into()),
             Some(String::new()),
-            Some(String::new()),
+            None,
             Some(app.into()),
         ]
     );

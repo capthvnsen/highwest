@@ -309,8 +309,8 @@ async fn forwarding_answers_with_escaped_dial_twiml_and_dial_results_count_once(
     };
     let missed_count = "SELECT count(*) FROM events WHERE type = 'call_missed'";
 
-    // The voice request itself is not a miss while forwarding is on. Every value in the Dial
-    // answer is XML-escaped, including a caller id with characters XML cannot carry raw.
+    // The voice request itself is not a miss while forwarding is on. A caller id that is not
+    // a phone number is left out rather than put in the Dial answer.
     let odd_caller = "+14155550155\"&<>";
     let voice = hold_twilio_call(&mut w, &key, at, &twilio_call(odd_caller, "CAvoice"), None);
     let (code, h, body) = t.send(item(&w, &voice)).await;
@@ -319,10 +319,16 @@ async fn forwarding_answers_with_escaped_dial_twiml_and_dial_results_count_once(
     assert_eq!(
         body,
         format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?><Response><Dial timeout="17" action="{ISS}/c/{key}?dial=1" method="POST" callerId="+14155550155&quot;&amp;&lt;&gt;">+14155550188</Dial></Response>"#
+            r#"<?xml version="1.0" encoding="UTF-8"?><Response><Dial timeout="17" action="{ISS}/c/{key}?dial=1" method="POST">+14155550188</Dial></Response>"#
         )
     );
     assert!(!body.contains("record"));
+    let plain = hold_twilio_call(&mut w, &key, at, &twilio_call(ADA_PHONE, "CAplain"), None);
+    let (_, _, body) = t.send(item(&w, &plain)).await;
+    assert!(
+        body.contains(&format!(r#"callerId="{ADA_PHONE}""#)),
+        "{body}"
+    );
     assert_eq!(t.sql_i64(missed_count).await, 0);
 
     // A no-answer dial result is the one miss for the parent call. The caller is told a text

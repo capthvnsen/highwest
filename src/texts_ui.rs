@@ -688,6 +688,17 @@ pub async fn save_calls(
                 Ok(phone) => phone,
                 Err(p) => return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await,
             };
+            if conn.settings["number"].as_str() == Some(phone.as_str()) {
+                // Forwarding a number to itself would ring HighWest's own answer again.
+                return refuse(
+                    (
+                        "forward_phone",
+                        "Use a different phone from the texting number.",
+                    ),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                )
+                .await;
+            }
             let ring_seconds = match ring_seconds_of(&f) {
                 Ok(n) => n,
                 Err(p) => return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await,

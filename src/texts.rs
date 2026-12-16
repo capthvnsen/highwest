@@ -140,7 +140,9 @@ impl VoiceRouting {
         v.as_deref().unwrap_or("")
     }
 
-    fn form(&self) -> [(&'static str, &str); 5] {
+    /// An empty method is left out: Twilio takes only GET or POST there, and a method means
+    /// nothing without its address.
+    fn form(&self) -> Vec<(&'static str, &str)> {
         [
             ("VoiceUrl", Self::value(&self.voice_url)),
             ("VoiceMethod", Self::value(&self.voice_method)),
@@ -154,6 +156,9 @@ impl VoiceRouting {
                 Self::value(&self.voice_application_sid),
             ),
         ]
+        .into_iter()
+        .filter(|(k, v)| !(k.ends_with("Method") && v.is_empty()))
+        .collect()
     }
 }
 
@@ -197,13 +202,24 @@ fn xml(s: &str) -> String {
 fn forward_twiml(held: &HeldRequest, forwarding: &Forwarding, caller: &str) -> String {
     let base = held.url.split_once('?').map_or(held.url, |(base, _)| base);
     let action = format!("{base}?dial=1");
+    // A withheld or odd caller id would make Twilio refuse the dial; its default is used instead.
+    let caller_id = if phone_shaped(caller) {
+        format!(r#" callerId="{}""#, xml(caller))
+    } else {
+        String::new()
+    };
     format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><Response><Dial timeout="{}" action="{}" method="POST" callerId="{}">{}</Dial></Response>"#,
+        r#"<?xml version="1.0" encoding="UTF-8"?><Response><Dial timeout="{}" action="{}" method="POST"{caller_id}>{}</Dial></Response>"#,
         forwarding.ring_seconds,
         xml(&action),
-        xml(caller),
         xml(&forwarding.to)
     )
+}
+
+/// E.164: a plus and 8 to 15 digits.
+fn phone_shaped(s: &str) -> bool {
+    s.strip_prefix('+')
+        .is_some_and(|d| (8..=15).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The answer to Twilio's post back after `<Dial>` ends. No answer is recorded, and only a
