@@ -7530,7 +7530,7 @@ impl Strangers {
         let id = format!("h-{:06}", self.seq);
         self.held.push(json!({
             "id": id, "class": class, "key": key, "receivedAt": at,
-            "method": method,
+            "method": method, "query": "",
             "headers": { "content-type": content_type },
             "body": base64::engine::general_purpose::STANDARD.encode(body),
         }));
@@ -7568,6 +7568,7 @@ impl Strangers {
                 key: v["key"].as_str().unwrap().to_owned(),
                 received_at: v["receivedAt"].as_i64().unwrap(),
                 method: v["method"].as_str().unwrap().to_owned(),
+                query: v["query"].as_str().unwrap_or("").to_owned(),
                 headers: serde_json::from_value(v["headers"].clone()).unwrap(),
                 body: base64::engine::general_purpose::STANDARD
                     .decode(v["body"].as_str().unwrap())

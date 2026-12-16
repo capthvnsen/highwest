@@ -11,6 +11,7 @@ use axum::extract::{Extension, Form, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
+use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -48,6 +49,118 @@ fn key_help(kind: &str) -> (&'static str, &'static str) {
 
 fn call_hook_url(origin: &str, key: &str) -> String {
     format!("{origin}/c/{key}")
+}
+
+/// What was there before, without the addresses themselves: another service's webhook address
+/// can carry a token in its query, and the page is not where that secret is repeated.
+fn saved_voice_words(saved: &texts::VoiceRouting) -> String {
+    let filled = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.is_empty());
+    let voice = if filled(&saved.voice_url) {
+        let method = saved.voice_method.as_deref().unwrap_or("POST");
+        format!("a voice address ({method})")
+    } else {
+        "no voice address".to_owned()
+    };
+    let fallback = if filled(&saved.voice_fallback_url) {
+        let method = saved.voice_fallback_method.as_deref().unwrap_or("POST");
+        format!("a fallback address ({method})")
+    } else {
+        "no fallback address".to_owned()
+    };
+    let app = if filled(&saved.voice_application_sid) {
+        "a TwiML application"
+    } else {
+        "no TwiML application"
+    };
+    format!("{voice}, {fallback}, and {app}")
+}
+
+/// The Calls setting. Off is the default; the mode value leaves room for a future mode that
+/// answers here instead of forwarding.
+fn calls_card(conn: &Conn, typed: &Typed) -> Markup {
+    let forwarding = texts::forwarding(&conn.settings);
+    let (mode_value, phone_value, ring_value) = if typed.fields.is_some() {
+        (
+            typed.get("call_mode").to_owned(),
+            typed.get("forward_phone").to_owned(),
+            typed.get("ring_seconds").to_owned(),
+        )
+    } else {
+        (
+            if forwarding.is_some() {
+                "forward"
+            } else {
+                "off"
+            }
+            .to_owned(),
+            forwarding
+                .as_ref()
+                .map_or(String::new(), |f| shown_phone(&f.to).into_owned()),
+            forwarding
+                .as_ref()
+                .map_or("20".to_owned(), |f| f.ring_seconds.to_string()),
+        )
+    };
+    let forward = mode_value == "forward";
+    let saved_words = texts::saved_voice(&conn.settings)
+        .as_ref()
+        .map(saved_voice_words);
+    html! {
+        section.card.section id="calls" {
+            div.section-head {
+                h2.t-section { "Calls" }
+                span.t-meta { @if forwarding.is_some() { "Forward to your phone" } @else { "Off" } }
+            }
+            @if conn.provider != "twilio" {
+                p { "Not available for Telnyx numbers." }
+            } @else {
+                dl.answers {
+                    dt { "Mode" } dd { @if forwarding.is_some() { "Forward to your phone" } @else { "Off" } }
+                    @if let Some(f) = &forwarding {
+                        dt { "Rings" } dd.mono { (shown_phone(&f.to)) }
+                        dt { "Ring time" } dd { (f.ring_seconds) " seconds" }
+                    }
+                }
+                @if forwarding.is_some() {
+                    @match saved_words {
+                        Some(words) => p.t-meta { "Saved call setup: " (words) "." },
+                        None => div.notice.notice-danger role="alert" {
+                            (icon(ALERT))
+                            div.notice-body { span.notice-title { "The saved call setup is missing, so HighWest can't put the number back as it was." } }
+                        },
+                    }
+                }
+                form.stack-sm method="post" action="/settings/texts/calls" {
+                    fieldset.field {
+                        legend.field-label { "Calls mode" }
+                        label.choice {
+                            input.radio type="radio" name="call_mode" value="off" checked[!forward];
+                            span { "Off" }
+                        }
+                        label.choice {
+                            input.radio type="radio" name="call_mode" value="forward" checked[forward];
+                            span { "Forward to your phone" }
+                        }
+                    }
+                    div.field {
+                        label for="forward_phone" { "Phone to ring" }
+                        input.input.mono id="forward_phone" name="forward_phone" type="tel" autocomplete="off" maxlength="40" value=(phone_value) aria-invalid=[typed.bad("forward_phone")];
+                        div.t-meta { "A US or Canadian number." }
+                    }
+                    div.field {
+                        label for="ring_seconds" { "Ring time in seconds" }
+                        input.input id="ring_seconds" name="ring_seconds" type="number" min="10" max="40" step="1" value=(ring_value) aria-invalid=[typed.bad("ring_seconds")];
+                        div.t-meta { "10 to 40 seconds. 20 is the usual choice." }
+                    }
+                    div.notice role="note" {
+                        (icon(ALERT))
+                        div.notice-body { span.notice-title { "HighWest will answer every call to this number and pass it to your phone. Turn this off to put the number back as it was." } }
+                    }
+                    div.form-actions { button.btn type="submit" { "Save calls" } }
+                }
+            }
+        }
+    }
 }
 
 fn key_inputs(kind: &str, typed: &Typed) -> Markup {
@@ -163,7 +276,7 @@ fn connected_markup(conn: &Conn, origin: &str, typed: &Typed) -> Markup {
             }
         }
         @if conn.provider == "twilio" {
-            p.t-meta { "HighWest never changes how this number's voice calls are routed. It uses Twilio's final call-status reports for missed calls, and sets the report address only when it is empty or already HighWest's; only a final busy or no-answer status is a missed call." }
+            p.t-meta { "While Calls is off, HighWest never changes how this number's voice calls are routed. It uses Twilio's final call-status reports for missed calls, and sets the report address only when it is empty or already HighWest's; only a final busy or no-answer status is a missed call. Forwarding in Calls is the only setting that makes HighWest answer calls." }
             @if conn.settings["callStatusElsewhere"] == true {
                 p.t-meta { "The number already has another Status Callback URL. HighWest left it unchanged. If the other service no longer needs it, paste the call-status address there yourself as the number's Status Callback URL." }
             } @else if conn.settings["callHookManual"] != false || before_call_status_setup {
@@ -178,6 +291,7 @@ fn connected_markup(conn: &Conn, origin: &str, typed: &Typed) -> Markup {
             p.t-meta { "If this number is only for texts, point its Call Control application's webhook (webhook API version 2) at the call-status address; HighWest will turn calls away as busy and text back. If the number takes calls, leave its voice setup as it is." }
             p.t-meta { "If Telnyx can't get a text through to HighWest, only a number it blocked after STOP can be read back. An ordinary reply, START or \u{201c}please stop\u{201d} is lost, so look in Telnyx if a reply seems to be missing." }
         }
+        (calls_card(conn, typed))
         section.card.section {
             div.section-head { h2.t-section { @if attention { "Reconnect" } @else { "Replace key" } } }
             form.stack-sm method="post" action="/settings/texts/key" {
@@ -213,17 +327,24 @@ fn page(me: &Person, h: &HeaderMap, body: Markup) -> Markup {
     )
 }
 
-/// Loads the text connection, marking it as needing attention when its key no longer opens.
-async fn load(s: &Arc<AppState>) -> Result<Option<Conn>, crate::db::DbError> {
+/// Loads the text connection and its key, marking it as needing attention when that key no longer opens.
+async fn load_with_secret(
+    s: &Arc<AppState>,
+) -> Result<Option<(Conn, Option<Value>)>, crate::db::DbError> {
     let seal = s.seal.clone();
     s.db.call(move |c| {
         let Some(mut conn) = email::active(c, "text")? else {
             return Ok(None);
         };
-        email::unsealed(c, &mut conn, seal.as_ref(), now_ms())?;
-        Ok(Some(conn))
+        let secret = email::unsealed(c, &mut conn, seal.as_ref(), now_ms())?;
+        Ok(Some((conn, secret)))
     })
     .await
+}
+
+/// Loads the text connection, marking it as needing attention when its key no longer opens.
+async fn load(s: &Arc<AppState>) -> Result<Option<Conn>, crate::db::DbError> {
+    Ok(load_with_secret(s).await?.map(|(conn, _)| conn))
 }
 
 #[derive(Deserialize, Default)]
@@ -393,6 +514,340 @@ async fn set_up(s: &Arc<AppState>, id: i64, kind: &str, settings: Value, secret:
             email::set_setting(c, id, "callStatusElsewhere", status_elsewhere.into())
         })
         .await;
+}
+
+const RESTORE_FAILED: &str =
+    "Twilio would not restore the old call setup. The saved setup is still here; try again.";
+const RESTORE_KEY: &str = "Paste the key again before HighWest can restore the old call setup.";
+const CHANGE_KEY: &str = "Paste the key again before HighWest can change this number's call setup.";
+const MISSING_SAVED: &str =
+    "The saved call setup is missing, so HighWest can't put the number back as it was.";
+
+/// Writes the connection's whole settings object and the audit line with it. The saved voice
+/// routing's only durable copy is in those settings, so callers order provider writes carefully.
+fn save_call_settings(
+    c: &rusqlite::Connection,
+    id: i64,
+    settings: &Value,
+    actor: &str,
+    action: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let tx = c.unchecked_transaction()?;
+    let changed = tx.execute(
+        "UPDATE connections SET settings = ?1, updated_at = ?2 WHERE id = ?3 AND state != 'removed'",
+        params![settings.to_string(), now, id],
+    )? == 1;
+    if changed {
+        crate::db::activity(&tx, actor, action, &format!("connection:{id}"), "", now)?;
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
+/// Restores the saved voice routing if this connection has one. `Ok(false)` means there was
+/// nothing to restore. A refusal changes no settings, so the saved copy is never lost.
+async fn restore_saved_voice(
+    s: &Arc<AppState>,
+    conn: &Conn,
+    secret: Option<Value>,
+) -> Result<bool, &'static str> {
+    let has_calls = !conn.settings["calls"].is_null();
+    let Some(saved) = texts::saved_voice(&conn.settings) else {
+        return if has_calls {
+            Err(MISSING_SAVED)
+        } else {
+            Ok(false)
+        };
+    };
+    if conn.provider != "twilio" {
+        return Err("Not available for Telnyx numbers.");
+    }
+    let Some(secret) = secret else {
+        return Err(RESTORE_KEY);
+    };
+    let Some(p) = texts::provider(&conn.provider, &conn.settings, &secret, &s.endpoints) else {
+        return Err(RESTORE_FAILED);
+    };
+    match tokio::task::spawn_blocking(move || p.restore_voice(&saved)).await {
+        Ok(Ok(())) => Ok(true),
+        _ => Err(RESTORE_FAILED),
+    }
+}
+
+fn forward_phone_of(f: &HashMap<String, String>) -> Result<String, (&'static str, &'static str)> {
+    let raw = f.get("forward_phone").map_or(String::new(), |v| clean(v));
+    match typed_phone(&raw) {
+        Ok(Some(n)) if texts::textable(&n) => Ok(n),
+        _ => Err((
+            "forward_phone",
+            "Use a US or Canadian phone number, like +1 415 555 0123.",
+        )),
+    }
+}
+
+fn ring_seconds_of(f: &HashMap<String, String>) -> Result<u32, (&'static str, &'static str)> {
+    let raw = f.get("ring_seconds").map_or(String::new(), |v| clean(v));
+    let seconds = if raw.is_empty() {
+        Some(20)
+    } else {
+        raw.parse::<u32>().ok()
+    };
+    match seconds {
+        Some(n) if (10..=40).contains(&n) => Ok(n),
+        _ => Err(("ring_seconds", "Use a ring time from 10 to 40 seconds.")),
+    }
+}
+
+fn voice_problem(e: email::ProviderError) -> (&'static str, &'static str) {
+    match e {
+        email::ProviderError::Permanent("trunked") => (
+            "",
+            "A SIP trunk answers this number in Twilio, so HighWest can't forward its calls.",
+        ),
+        email::ProviderError::Permanent("unknown_number") => {
+            ("", "That number isn't in this Twilio account.")
+        }
+        _ => (
+            "",
+            "Twilio wouldn't change this number's call setup. Nothing was saved; try again.",
+        ),
+    }
+}
+
+/// Saves the Calls mode. Turning forwarding on first saves what Twilio had, then points the
+/// number here; turning it off writes that saved routing back before the settings forget it.
+pub async fn save_calls(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Form(f): Form<HashMap<String, String>>,
+) -> Response {
+    if me.role != Role::Admin {
+        return admin_only();
+    }
+    let Some((conn, secret)) = (match load_with_secret(&s).await {
+        Ok(found) => found,
+        Err(_) => return oops(),
+    }) else {
+        return Redirect::to("/settings/texts").into_response();
+    };
+    let kind = conn.provider.clone();
+    let refuse = |problem, status| {
+        let s = s.clone();
+        let (me, h, f, kind) = (&me, &h, &f, kind.clone());
+        async move {
+            let typed = Typed {
+                problem: Some(problem),
+                fields: Some(f),
+            };
+            render(&s, me, h, &kind, typed, status, None).await
+        }
+    };
+    if conn.provider != "twilio" {
+        return refuse(
+            ("", "Not available for Telnyx numbers."),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    }
+    let mode = f.get("call_mode").map_or("", String::as_str);
+    let actor = format!("person:{}", me.email);
+    match mode {
+        "off" => {
+            if conn.settings["calls"].is_null() {
+                return Redirect::to("/settings/texts?saved=calls").into_response();
+            }
+            if let Err(message) = restore_saved_voice(&s, &conn, secret).await {
+                return refuse(("", message), StatusCode::UNPROCESSABLE_ENTITY).await;
+            }
+            let mut settings = conn.settings.clone();
+            if let Some(o) = settings.as_object_mut() {
+                o.remove("calls");
+            }
+            let id = conn.id;
+            let saved =
+                s.db.call(move |c| {
+                    save_call_settings(
+                        c,
+                        id,
+                        &settings,
+                        &actor,
+                        "turned off call forwarding",
+                        now_ms(),
+                    )
+                })
+                .await;
+            match saved {
+                Ok(_) => Redirect::to("/settings/texts?saved=calls").into_response(),
+                Err(_) => oops(),
+            }
+        }
+        "forward" => {
+            let phone = match forward_phone_of(&f) {
+                Ok(phone) => phone,
+                Err(p) => return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await,
+            };
+            let ring_seconds = match ring_seconds_of(&f) {
+                Ok(n) => n,
+                Err(p) => return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await,
+            };
+            let Some(secret_value) = secret.clone() else {
+                return refuse(("", CHANGE_KEY), StatusCode::UNPROCESSABLE_ENTITY).await;
+            };
+            let Some(p) =
+                texts::provider(&conn.provider, &conn.settings, &secret_value, &s.endpoints)
+            else {
+                return refuse(("", "Pick a provider."), StatusCode::UNPROCESSABLE_ENTITY).await;
+            };
+            let already_forwarding = texts::forwarding(&conn.settings).is_some();
+            let voice_url = call_hook_url(&s.origin, &conn.key);
+            let p: Arc<dyn texts::TextProvider> = Arc::from(p);
+            let saved_voice = if already_forwarding {
+                match texts::saved_voice(&conn.settings) {
+                    Some(saved) => saved,
+                    None => {
+                        return refuse(("", MISSING_SAVED), StatusCode::UNPROCESSABLE_ENTITY).await;
+                    }
+                }
+            } else {
+                let reader = p.clone();
+                match tokio::task::spawn_blocking(move || reader.read_voice()).await {
+                    Ok(Ok(saved)) => saved,
+                    Ok(Err(e)) => {
+                        return refuse(voice_problem(e), StatusCode::UNPROCESSABLE_ENTITY).await;
+                    }
+                    Err(_) => {
+                        return refuse(
+                            (
+                                "",
+                                "Twilio wouldn't read this number's call setup. Nothing was saved; try again.",
+                            ),
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                        )
+                        .await;
+                    }
+                }
+            };
+
+            // The saved routing is durable before HighWest asks Twilio to point the number here.
+            // If the database will not take it, the provider is never touched.
+            let mut calls = json!({
+                "mode": "forward",
+                "forwardTo": phone,
+                "ringSeconds": ring_seconds,
+            });
+            calls["savedVoice"] = saved_voice.to_settings();
+            let previous_settings = conn.settings.clone();
+            let mut settings = conn.settings.clone();
+            settings["calls"] = calls;
+            let id = conn.id;
+            let write_settings = settings.clone();
+            let write_actor = actor.clone();
+            let action = if already_forwarding {
+                "changed call forwarding"
+            } else {
+                "turned on call forwarding"
+            };
+            let saved =
+                s.db.call(move |c| {
+                    save_call_settings(c, id, &write_settings, &write_actor, action, now_ms())
+                })
+                .await;
+            match saved {
+                Ok(true) => {}
+                Ok(false) => return Redirect::to("/settings/texts").into_response(),
+                Err(_) => return oops(),
+            }
+
+            let expected_voice = voice_url.clone();
+            let writer = p.clone();
+            let pointed = tokio::task::spawn_blocking(move || writer.point_voice(&voice_url)).await;
+            let mut problem = match pointed {
+                Ok(Ok(())) => None,
+                Ok(Err(email::ProviderError::Permanent("trunked"))) => Some((
+                    "",
+                    "A SIP trunk answers this number in Twilio, so HighWest can't forward its calls.",
+                )),
+                Ok(Err(email::ProviderError::Permanent("unknown_number"))) => {
+                    Some(("", "That number isn't in this Twilio account."))
+                }
+                Ok(Err(_)) => Some((
+                    "",
+                    "Twilio wouldn't change this number's call setup. The old call setup is safe; try again.",
+                )),
+                Err(_) => Some((
+                    "",
+                    "Twilio wouldn't change this number's call setup. The old call setup is safe; try again.",
+                )),
+            };
+            if problem.is_none() {
+                // A TwiML application supersedes the voice address whether or not Twilio's
+                // answer admits that clearing it failed. Read the number back before saying
+                // forwarding is on.
+                let checker = p.clone();
+                let expected = expected_voice.clone();
+                let effective = match tokio::task::spawn_blocking(move || {
+                    checker.read_voice().map(|now| {
+                        now.voice_url.as_deref() == Some(expected.as_str())
+                            && now
+                                .voice_method
+                                .as_deref()
+                                .is_some_and(|m| m.eq_ignore_ascii_case("POST"))
+                            && matches!(now.voice_application_sid.as_deref(), None | Some(""))
+                    })
+                })
+                .await
+                {
+                    Ok(Ok(effective)) => effective,
+                    _ => false,
+                };
+                if !effective {
+                    problem = Some((
+                        "",
+                        "Twilio did not leave this number pointed at HighWest. The old call setup is safe; try again.",
+                    ));
+                }
+            }
+            if let Some(problem) = problem {
+                // A failed write can still have reached Twilio. Put the routing we just read back;
+                // only when that succeeds is it safe for the settings to forget the copy again.
+                if !already_forwarding {
+                    let restorer = p.clone();
+                    let restore = saved_voice.clone();
+                    let restored = matches!(
+                        tokio::task::spawn_blocking(move || restorer.restore_voice(&restore)).await,
+                        Ok(Ok(()))
+                    );
+                    if restored {
+                        let rollback_settings = previous_settings.clone();
+                        let rollback_actor = actor.clone();
+                        let _ =
+                            s.db.call(move |c| {
+                                save_call_settings(
+                                    c,
+                                    id,
+                                    &rollback_settings,
+                                    &rollback_actor,
+                                    "could not turn on call forwarding",
+                                    now_ms(),
+                                )
+                            })
+                            .await;
+                    }
+                }
+                return refuse(problem, StatusCode::UNPROCESSABLE_ENTITY).await;
+            }
+            Redirect::to("/settings/texts?saved=calls").into_response()
+        }
+        _ => {
+            refuse(
+                ("call_mode", "Pick Off or Forward to your phone."),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            )
+            .await
+        }
+    }
 }
 
 /// Ten minutes is long enough to choose; a restart or a later post simply asks again.
@@ -712,6 +1167,9 @@ pub async fn remove_page(State(s): S, Extension(me): Extension<Person>, h: Heade
             div.page-head { h1.t-page { "Remove texts" } }
             form.stack method="post" action="/settings/texts/remove" {
                 p { "HighWest forgets the " (provider_name(&conn.provider)) " key and stops sending texts. Texts already sent and opt-outs are kept." }
+                @if texts::forwarding(&conn.settings).is_some() {
+                    p { "The number's saved call setup is restored before texts are removed. If that fails, nothing is removed." }
+                }
                 div.form-actions {
                     button.btn.btn-danger-solid type="submit" { "Remove texts" }
                     a.btn href="/settings/texts" { "Cancel" }
@@ -734,9 +1192,33 @@ pub async fn remove_page(State(s): S, Extension(me): Extension<Person>, h: Heade
     .into_response()
 }
 
-pub async fn remove(State(s): S, Extension(me): Extension<Person>) -> Response {
+pub async fn remove(State(s): S, Extension(me): Extension<Person>, h: HeaderMap) -> Response {
     if me.role != Role::Admin {
         return admin_only();
+    }
+    let Some((conn, secret)) = (match load_with_secret(&s).await {
+        Ok(found) => found,
+        Err(_) => return oops(),
+    }) else {
+        return Redirect::to("/settings/texts").into_response();
+    };
+    // HighWest cannot forget the only copy of the routing it has to put back. Restore first,
+    // and leave the connection in place if Twilio refuses it.
+    if let Err(message) = restore_saved_voice(&s, &conn, secret).await {
+        let typed = Typed {
+            problem: Some(("", message)),
+            fields: None,
+        };
+        return render(
+            &s,
+            &me,
+            &h,
+            &conn.provider,
+            typed,
+            StatusCode::CONFLICT,
+            None,
+        )
+        .await;
     }
     let actor = format!("person:{}", me.email);
     match s

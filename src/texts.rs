@@ -48,6 +48,11 @@ pub enum CallAnswer {
     Empty,
     EmptyTwiml,
     RejectBusy,
+    /// A complete TwiML document, already escaped.
+    Twiml(String),
+    /// Twilio's post back after a forwarded dial; the inbox answers it once it knows
+    /// whether the caller can be told that a text is coming.
+    DialResult,
 }
 
 /// Twilio's own no-answer rejection: as the first verb it never picks the call up, and `busy`
@@ -71,6 +76,149 @@ pub struct CallHook {
     pub reject: Option<CallReject>,
 }
 
+/// The voice routing a Twilio number had before HighWest took it over. `None` is what
+/// Twilio returned as null; restoring writes the empty value Twilio's form API uses for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceRouting {
+    pub voice_url: Option<String>,
+    pub voice_method: Option<String>,
+    pub voice_fallback_url: Option<String>,
+    pub voice_fallback_method: Option<String>,
+    pub voice_application_sid: Option<String>,
+}
+
+impl VoiceRouting {
+    fn text(row: &Value, key: &str) -> Result<Option<String>, ProviderError> {
+        match row.get(key) {
+            Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            _ => Err(ProviderError::Temporary("unreadable")),
+        }
+    }
+
+    fn from_twilio(row: &Value) -> Result<VoiceRouting, ProviderError> {
+        Ok(VoiceRouting {
+            voice_url: Self::text(row, "voice_url")?,
+            voice_method: Self::text(row, "voice_method")?,
+            voice_fallback_url: Self::text(row, "voice_fallback_url")?,
+            voice_fallback_method: Self::text(row, "voice_fallback_method")?,
+            voice_application_sid: Self::text(row, "voice_application_sid")?,
+        })
+    }
+
+    pub(crate) fn to_settings(&self) -> Value {
+        json!({
+            "voiceUrl": self.voice_url,
+            "voiceMethod": self.voice_method,
+            "voiceFallbackUrl": self.voice_fallback_url,
+            "voiceFallbackMethod": self.voice_fallback_method,
+            "voiceApplicationSid": self.voice_application_sid,
+        })
+    }
+
+    /// The saved form of a routing. Anything but strings and nulls is no routing at all:
+    /// it is never guessed at, because restoring wrong would take the number somewhere new.
+    pub fn from_settings(v: &Value) -> Option<VoiceRouting> {
+        if !v.is_object() {
+            return None;
+        }
+        let text = |key: &str| match v.get(key) {
+            Some(Value::Null) => Some(None),
+            Some(Value::String(s)) => Some(Some(s.clone())),
+            _ => None,
+        };
+        Some(VoiceRouting {
+            voice_url: text("voiceUrl")?,
+            voice_method: text("voiceMethod")?,
+            voice_fallback_url: text("voiceFallbackUrl")?,
+            voice_fallback_method: text("voiceFallbackMethod")?,
+            voice_application_sid: text("voiceApplicationSid")?,
+        })
+    }
+
+    fn value(v: &Option<String>) -> &str {
+        v.as_deref().unwrap_or("")
+    }
+
+    fn form(&self) -> [(&'static str, &str); 5] {
+        [
+            ("VoiceUrl", Self::value(&self.voice_url)),
+            ("VoiceMethod", Self::value(&self.voice_method)),
+            ("VoiceFallbackUrl", Self::value(&self.voice_fallback_url)),
+            (
+                "VoiceFallbackMethod",
+                Self::value(&self.voice_fallback_method),
+            ),
+            (
+                "VoiceApplicationSid",
+                Self::value(&self.voice_application_sid),
+            ),
+        ]
+    }
+}
+
+/// How a Twilio number's calls are forwarded while its Calls setting is on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Forwarding {
+    pub to: String,
+    pub ring_seconds: u32,
+}
+
+/// The forwarding mode in a connection's settings, or None while Calls is off.
+/// Unknown or incomplete settings are off rather than a voice answer invented from them.
+pub fn forwarding(settings: &Value) -> Option<Forwarding> {
+    let calls = &settings["calls"];
+    if calls["mode"] != "forward" {
+        return None;
+    }
+    let to = calls["forwardTo"].as_str()?.to_owned();
+    let ring_seconds = u32::try_from(calls["ringSeconds"].as_u64()?).ok()?;
+    saved_voice(settings)?;
+    (textable(&to) && (10..=40).contains(&ring_seconds)).then_some(Forwarding { to, ring_seconds })
+}
+
+/// The saved voice routing in a connection's settings, if a complete one is there.
+pub fn saved_voice(settings: &Value) -> Option<VoiceRouting> {
+    VoiceRouting::from_settings(&settings["calls"]["savedVoice"])
+}
+
+/// XML text or an attribute value. Every value Twilio did not itself invent is passed
+/// through this before it goes into TwiML.
+fn xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// The voice answer while forwarding is on. Twilio's `<Dial>` documentation says the caller's
+/// number may be passed through: the `From` number of its inbound request is an allowed caller id.
+fn forward_twiml(held: &HeldRequest, forwarding: &Forwarding, caller: &str) -> String {
+    let base = held.url.split_once('?').map_or(held.url, |(base, _)| base);
+    let action = format!("{base}?dial=1");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Response><Dial timeout="{}" action="{}" method="POST" callerId="{}">{}</Dial></Response>"#,
+        forwarding.ring_seconds,
+        xml(&action),
+        xml(caller),
+        xml(&forwarding.to)
+    )
+}
+
+/// The answer to Twilio's post back after `<Dial>` ends. No answer is recorded, and only a
+/// missed call is told anything before the hangup.
+pub fn dial_result_twiml(missed: bool, text_back: bool) -> String {
+    let say = if !missed {
+        ""
+    } else if text_back {
+        "<Say>Sorry, nobody could take your call. We&apos;ll text you shortly.</Say>"
+    } else {
+        "<Say>Sorry, nobody could take your call.</Say>"
+    };
+    format!(r#"<?xml version="1.0" encoding="UTF-8"?><Response>{say}<Hangup/></Response>"#)
+}
+
 pub trait TextProvider: Send + Sync {
     /// The key works and the business's number is in this account.
     fn check(&self) -> Result<(), ProviderError>;
@@ -91,6 +239,22 @@ pub trait TextProvider: Send + Sync {
     /// Rejects the call at the provider. Only Telnyx needs one; Twilio's answer carries it.
     fn reject_call(&self, _reject: &CallReject) -> Result<(), ProviderError> {
         Ok(())
+    }
+
+    /// Reads the number's voice routing. Only Twilio can do this without a manual Call
+    /// Control application.
+    fn read_voice(&self) -> Result<VoiceRouting, ProviderError> {
+        Err(ProviderError::Permanent("unsupported"))
+    }
+
+    /// Points the number at HighWest again without reading its current routing into the saved one.
+    fn point_voice(&self, _voice_url: &str) -> Result<(), ProviderError> {
+        Err(ProviderError::Permanent("unsupported"))
+    }
+
+    /// Writes back a routing `read_voice` returned, empty values included.
+    fn restore_voice(&self, _saved: &VoiceRouting) -> Result<(), ProviderError> {
+        Err(ProviderError::Permanent("unsupported"))
     }
     /// One page of texts in (Twilio) or blocked numbers (Telnyx) since `since`, from the
     /// provider's own list, for the start-up backstop; `page` is what an earlier call gave as
@@ -244,6 +408,7 @@ pub struct Twilio {
     pub account: String,
     pub token: Secret,
     pub number: String,
+    pub forwarding: Option<Forwarding>,
 }
 
 impl Twilio {
@@ -272,6 +437,43 @@ impl Twilio {
         agent()
             .post(&self.path(rest))
             .set("Authorization", &self.auth())
+    }
+
+    /// The update path of the business number's own row.
+    fn number_path(&self) -> Result<String, ProviderError> {
+        let row = self.number_row()?;
+        let id = row["sid"].as_str().unwrap_or("");
+        Ok(format!(
+            "/IncomingPhoneNumbers/{}.json",
+            crate::web::url_encode(id)
+        ))
+    }
+
+    /// The number's voice routing before HighWest points it here. A SIP trunk answers first in
+    /// Twilio, and this feature does not take a trunk over.
+    fn voice_before(&self) -> Result<(String, VoiceRouting), ProviderError> {
+        let row = self.number_row()?;
+        if row["trunk_sid"].as_str().is_some_and(|sid| !sid.is_empty()) {
+            return Err(ProviderError::Permanent("trunked"));
+        }
+        let id = row["sid"].as_str().unwrap_or("");
+        let path = format!("/IncomingPhoneNumbers/{}.json", crate::web::url_encode(id));
+        Ok((path, VoiceRouting::from_twilio(&row)?))
+    }
+
+    fn point_voice_at(&self, path: &str, voice_url: &str) -> Result<(), ProviderError> {
+        answer(
+            self.post(path).send_form(&[
+                ("VoiceUrl", voice_url),
+                ("VoiceMethod", "POST"),
+                // A TwiML App answers before every voice URL, so it is cleared while HighWest
+                // answers and written back by `restore_voice`.
+                ("VoiceApplicationSid", ""),
+            ]),
+            false,
+        )
+        .map_err(|(e, _)| e)?;
+        Ok(())
     }
 
     /// The business number's own row in this account.
@@ -453,6 +655,22 @@ impl TextProvider for Twilio {
         })
     }
 
+    fn read_voice(&self) -> Result<VoiceRouting, ProviderError> {
+        let (_, before) = self.voice_before()?;
+        Ok(before)
+    }
+
+    fn point_voice(&self, voice_url: &str) -> Result<(), ProviderError> {
+        let (path, _) = self.voice_before()?;
+        self.point_voice_at(&path, voice_url)
+    }
+
+    fn restore_voice(&self, saved: &VoiceRouting) -> Result<(), ProviderError> {
+        let path = self.number_path()?;
+        answer(self.post(&path).send_form(&saved.form()), false).map_err(|(e, _)| e)?;
+        Ok(())
+    }
+
     fn send(&self, m: &OutText) -> Result<String, ProviderError> {
         let res = answer(
             self.post("/Messages.json").send_form(&[
@@ -576,11 +794,36 @@ impl TextProvider for Twilio {
         if get("AccountSid") != self.account {
             return Err(ProviderError::Permanent("bad_signature"));
         }
-        // A final CallStatus is the number's status callback; anything else is a voice request
-        // asking what to do with the call. Only the voice request is answered with a rejection,
-        // for the manual text-only setup. Twilio's signature carries no time: receipt time is
-        // when it happened.
+        // Twilio signs the whole URL it called, query included. `dial=1` is the post back of
+        // the `<Dial>` above, not the number's end-of-call status callback.
+        let dial_result = held.url.split_once('?').is_some_and(|(_, q)| {
+            form_urlencoded::parse(q.as_bytes())
+                .any(|(k, v)| k.as_ref() == "dial" && v.as_ref() == "1")
+        });
         let sid = get("CallSid");
+        let at = held.received_at;
+        if dial_result {
+            let missed =
+                matches!(get("DialCallStatus"), "no-answer" | "busy" | "failed") && !sid.is_empty();
+            return Ok(CallHook {
+                once: missed.then(|| sid.to_owned()),
+                items: if missed {
+                    vec![Incoming::MissedCall {
+                        from: get("From").to_owned(),
+                        to: get("To").to_owned(),
+                        provider_id: Some(sid.to_owned()),
+                        at,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                answer: CallAnswer::DialResult,
+                reject: None,
+            });
+        }
+        // A final CallStatus is the number's status callback; anything else is a voice request
+        // asking what to do with the call. Twilio's signature carries no time: receipt time is
+        // when it happened.
         let status = get("CallStatus");
         let status_callback = matches!(
             status,
@@ -591,8 +834,11 @@ impl TextProvider for Twilio {
         // shortcut: `completed` is answered even when what answered was voicemail, so it is
         // never a miss; `failed` and `canceled` are only documented as a dial failure and a
         // REST cancellation, not as the caller hanging up while the business's phone rang.
-        let missed =
-            inbound && !sid.is_empty() && (voice_request || matches!(status, "busy" | "no-answer"));
+        // A forwarded call is not a miss before its dial result says so.
+        let missed = inbound
+            && !sid.is_empty()
+            && ((voice_request && self.forwarding.is_none())
+                || matches!(status, "busy" | "no-answer"));
         Ok(CallHook {
             once: missed.then(|| sid.to_owned()),
             items: if missed {
@@ -600,13 +846,15 @@ impl TextProvider for Twilio {
                     from: get("From").to_owned(),
                     to: get("To").to_owned(),
                     provider_id: Some(sid.to_owned()),
-                    at: held.received_at,
+                    at,
                 }]
             } else {
                 Vec::new()
             },
             answer: if status_callback {
                 CallAnswer::EmptyTwiml
+            } else if let Some(forwarding) = &self.forwarding {
+                CallAnswer::Twiml(forward_twiml(held, forwarding, get("From")))
             } else {
                 CallAnswer::RejectBusy
             },
@@ -1029,6 +1277,7 @@ pub fn provider(
             account: s(settings, "account"),
             token: Secret(s(secret, "authToken")),
             number: s(settings, "number"),
+            forwarding: forwarding(settings),
         })),
         "telnyx" => Some(Box::new(Telnyx {
             base: endpoints.telnyx.clone(),
@@ -1138,6 +1387,28 @@ mod tests {
         ] {
             assert!(!textable(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn forwarding_is_off_without_a_complete_saved_voice_setup() {
+        let voice = json!({
+            "voiceUrl": null,
+            "voiceMethod": null,
+            "voiceFallbackUrl": null,
+            "voiceFallbackMethod": null,
+            "voiceApplicationSid": null,
+        });
+        let mut calls = json!({
+            "mode": "forward",
+            "forwardTo": "+14155550123",
+            "ringSeconds": 20,
+            "savedVoice": voice,
+        });
+        assert!(forwarding(&json!({ "calls": calls.clone() })).is_some());
+        calls["savedVoice"] = Value::Null;
+        assert_eq!(forwarding(&json!({ "calls": calls.clone() })), None);
+        calls["savedVoice"] = json!({ "voiceUrl": null });
+        assert_eq!(forwarding(&json!({ "calls": calls.clone() })), None);
     }
 
     #[test]

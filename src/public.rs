@@ -742,6 +742,9 @@ impl Gate {
                     "<Response/>",
                 )
                     .into_response(),
+                Some(crate::texts::CallAnswer::Twiml(twiml)) => {
+                    ([(header::CONTENT_TYPE, "text/xml; charset=utf-8")], twiml).into_response()
+                }
                 _ => StatusCode::OK.into_response(),
             },
             "no_connection" => refuse(class, StatusCode::NOT_FOUND, UNREAD),
@@ -1052,6 +1055,11 @@ impl Gate {
             key,
             received_at: now_ms(),
             method: parts.method.as_str().to_owned(),
+            query: if class == Class::Call {
+                parts.uri.query().unwrap_or("").to_owned()
+            } else {
+                String::new()
+            },
             headers,
             body,
         })
@@ -1122,7 +1130,7 @@ impl Gate {
 /// A digest of what a webhook carried: the connection, the headers a check reads and the body.
 fn carried(connection: i64, item: &Item) -> String {
     let mut hash = Sha256::new();
-    hash.update(format!("{connection} {:?}\n", item.headers));
+    hash.update(format!("{connection} {} {:?}\n", item.query, item.headers));
     hash.update(&item.body);
     STANDARD.encode(hash.finalize())
 }

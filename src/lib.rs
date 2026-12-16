@@ -273,6 +273,7 @@ pub fn app(state: Arc<AppState>) -> Router {
             get(texts_ui::texts_page).post(texts_ui::connect),
         )
         .route("/settings/texts/key", post(texts_ui::replace_key))
+        .route("/settings/texts/calls", post(texts_ui::save_calls))
         .route("/settings/texts/numbers", post(texts_ui::numbers))
         .route(
             "/settings/texts/remove",
