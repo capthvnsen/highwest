@@ -120,7 +120,25 @@ fn prune_clients(c: &Connection, now: i64) -> rusqlite::Result<()> {
         "DELETE FROM oauth_clients WHERE token_at IS NULL AND created_at < ?1",
         [now - CLIENT_DAY],
     )?;
+    // A code a day past its expiry can no longer be exchanged or replayed to any effect.
+    c.execute(
+        "DELETE FROM oauth_codes WHERE expires_at < ?1",
+        [now - CLIENT_DAY],
+    )?;
     Ok(())
+}
+
+/// At the cap, the oldest client with no live key makes room, so a burst of registrations
+/// cannot shut out a real tool for a day. Only clients whose keys all still work are kept.
+fn make_room(c: &Connection) -> rusqlite::Result<bool> {
+    let gone = c.execute(
+        "DELETE FROM oauth_clients WHERE id = (
+           SELECT id FROM oauth_clients o WHERE NOT EXISTS (
+             SELECT 1 FROM api_keys k WHERE k.oauth_client = o.id AND k.revoked_at IS NULL)
+           ORDER BY created_at, id LIMIT 1)",
+        [],
+    )?;
+    Ok(gone == 1)
 }
 
 fn host_port(authority: &str) -> Option<(&str, Option<&str>)> {
@@ -177,6 +195,19 @@ fn redirect_ok(uri: &str) -> bool {
     let Some((host, _)) = host_port(authority) else {
         return false;
     };
+    let plain = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .map_or_else(
+            || {
+                host.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            },
+            |v6| v6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':'),
+        );
+    if !plain {
+        return false;
+    }
     match scheme {
         "https" => true,
         "http" => host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]",
@@ -270,7 +301,7 @@ pub async fn register(State(s): State<Arc<AppState>>, req: Request) -> Response 
         .call(move |c| {
             prune_clients(c, now)?;
             let count: i64 = c.query_row("SELECT count(*) FROM oauth_clients", [], |r| r.get(0))?;
-            if count >= CLIENTS_MOST {
+            if count >= CLIENTS_MOST && !make_room(c)? {
                 return Ok(Registered::Cap);
             }
             let id = format!("client-{}", api::random(16));
@@ -474,6 +505,21 @@ pub async fn authorize_page(State(s): State<Arc<AppState>>, req: Request) -> Res
             let mut res = authorize_markup(&me, &parts.headers, &valid).into_response();
             res.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            // Browsers hold a form's redirect to form-action too, so the tool's origin is allowed.
+            let scheme = valid
+                .redirect_uri
+                .split_once("://")
+                .map_or("https", |(s, _)| s);
+            let csp = crate::web::CSP.replace(
+                "form-action 'self'",
+                &format!(
+                    "form-action 'self' {scheme}://{}",
+                    redirect_host(&valid.redirect_uri)
+                ),
+            );
+            if let Ok(v) = HeaderValue::from_str(&csp) {
+                res.headers_mut().insert(header::CONTENT_SECURITY_POLICY, v);
+            }
             res
         }
         Ok(AuthCheck::Invalid(message)) => invalid_page(message),
@@ -776,6 +822,8 @@ mod tests {
             "http://tool.example/callback",
             "http://127.0.0.1.evil.example/callback",
             "https://tool.example/callback#fragment",
+            "https://a;script-src/callback",
+            "https://a,b.example/callback",
             "https://user@tool.example/callback",
             "https:///callback",
             "ftp://tool.example/callback",

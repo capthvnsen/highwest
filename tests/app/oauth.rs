@@ -403,10 +403,29 @@ async fn oauth_clients_are_capped_at_one_hundred() {
         ));
     }
     t.sql(&inserts).await;
+    // A burst cannot shut a real tool out: the oldest client with no live key makes room.
+    let (status, out) = register(&t, "One more", &[REDIRECT]).await;
+    assert_eq!(status, StatusCode::CREATED, "{out}");
+    assert_eq!(t.sql_i64("SELECT count(*) FROM oauth_clients").await, 100);
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM oauth_clients WHERE id = 'client-{:022}'",
+            0
+        ))
+        .await,
+        0
+    );
+    // Only when every client holds a working key is the next one refused.
+    t.sql("UPDATE oauth_clients SET token_at = 1").await;
+    t.sql(
+        "INSERT INTO api_keys (id, name, hash, hint, writes, starts, created_by, created_at, oauth_client)
+         SELECT 'key-' || printf('%012d', rowid), 'Tool', randomblob(32), 'hw_abc', 0, 0, 'a@example.com', 1, id
+         FROM oauth_clients",
+    )
+    .await;
     let (status, out) = register(&t, "One too many", &[REDIRECT]).await;
     assert_eq!(status, StatusCode::CONFLICT, "{out}");
     assert_eq!(out["error"], "client_cap");
-    assert_eq!(t.sql_i64("SELECT count(*) FROM oauth_clients").await, 100);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
