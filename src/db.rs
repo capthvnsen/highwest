@@ -54,6 +54,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0055_oauth.sql"),
     include_str!("../migrations/0056_missed_calls.sql"),
     include_str!("../migrations/0057_built_in_sign_in.sql"),
+    include_str!("../migrations/0058_ai_receptionist.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;
@@ -2156,7 +2157,7 @@ pub(crate) fn owner_known(c: &Connection, owner: Option<&str>) -> rusqlite::Resu
 }
 
 fn cause_of(actor: &str) -> &'static str {
-    if actor.starts_with("agent:") || actor == "cx" {
+    if actor.starts_with("agent:") || actor == "cx" || actor == "voice" {
         "agent"
     } else if ["form:", "booking:", "hook:"]
         .iter()

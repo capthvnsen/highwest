@@ -956,6 +956,9 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
     assert!(after.remove("daily_fires").unwrap().is_empty());
     // 0052 adds an empty table of booking ends.
     assert!(after.remove("booking_ends").unwrap().is_empty());
+    // 0058 adds empty tables of voice calls and their turns.
+    assert!(after.remove("voice_calls").unwrap().is_empty());
+    assert!(after.remove("voice_turns").unwrap().is_empty());
     assert_eq!(before, after, "migration changed a row");
     let version: i64 = c
         .query_row("PRAGMA user_version", [], |r| r.get(0))

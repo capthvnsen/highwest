@@ -74,6 +74,25 @@ pub struct CallHook {
     pub items: Vec<Incoming>,
     pub answer: CallAnswer,
     pub reject: Option<CallReject>,
+    /// A checked Twilio voice or speech post for the receptionist. Telnyx never has one.
+    pub voice: Option<VoicePost>,
+}
+
+/// The parts of one signed Twilio call post the receptionist needs. `connection_id` and `key`
+/// are filled in by the inbox, which knows which connection the secret address belongs to.
+#[derive(Clone)]
+pub struct VoicePost {
+    pub connection_id: i64,
+    pub key: String,
+    pub sid: String,
+    pub from: String,
+    pub to: String,
+    /// None is the first voice answer; a number is the speech turn in the action address.
+    pub turn: Option<u32>,
+    pub speech: Option<String>,
+    /// Twilio's final call-status callback, which never carries speech.
+    pub status_callback: bool,
+    pub at: i64,
 }
 
 /// The voice routing a Twilio number had before HighWest took it over. `None` is what
@@ -182,6 +201,33 @@ pub fn forwarding(settings: &Value) -> Option<Forwarding> {
     (textable(&to) && (10..=40).contains(&ring_seconds)).then_some(Forwarding { to, ring_seconds })
 }
 
+/// The AI receptionist mode in a connection's settings, or None while Calls is off.
+/// Unknown or incomplete settings are off rather than a voice answer invented from them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receptionist {
+    /// None answers messages only; a booking type the admin picked may offer times.
+    pub booking_type: Option<i64>,
+}
+
+pub fn receptionist(settings: &Value) -> Option<Receptionist> {
+    let calls = &settings["calls"];
+    if calls["mode"] != "receptionist" {
+        return None;
+    }
+    let booking_type = match calls.get("bookingType") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_i64()?),
+    };
+    saved_voice(settings)?;
+    Some(Receptionist { booking_type })
+}
+
+/// Whether either answering mode is on, for switching between them without reading the
+/// number's routing again or overwriting the one saved copy.
+pub fn calls_answered(settings: &Value) -> bool {
+    forwarding(settings).is_some() || receptionist(settings).is_some()
+}
+
 /// The saved voice routing in a connection's settings, if a complete one is there.
 pub fn saved_voice(settings: &Value) -> Option<VoiceRouting> {
     VoiceRouting::from_settings(&settings["calls"]["savedVoice"])
@@ -189,7 +235,7 @@ pub fn saved_voice(settings: &Value) -> Option<VoiceRouting> {
 
 /// XML text or an attribute value. Every value Twilio did not itself invent is passed
 /// through this before it goes into TwiML.
-fn xml(s: &str) -> String {
+pub(crate) fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -425,6 +471,7 @@ pub struct Twilio {
     pub token: Secret,
     pub number: String,
     pub forwarding: Option<Forwarding>,
+    pub receptionist: bool,
 }
 
 impl Twilio {
@@ -811,11 +858,23 @@ impl TextProvider for Twilio {
             return Err(ProviderError::Permanent("bad_signature"));
         }
         // Twilio signs the whole URL it called, query included. `dial=1` is the post back of
-        // the `<Dial>` above, not the number's end-of-call status callback.
-        let dial_result = held.url.split_once('?').is_some_and(|(_, q)| {
-            form_urlencoded::parse(q.as_bytes())
-                .any(|(k, v)| k.as_ref() == "dial" && v.as_ref() == "1")
-        });
+        // the `<Dial>` above, not the number's end-of-call status callback. `turn=N` is the
+        // receptionist's `<Gather>` speech post.
+        let mut dial_result = false;
+        let mut turn = None;
+        if let Some((_, q)) = held.url.split_once('?') {
+            for (k, v) in form_urlencoded::parse(q.as_bytes()) {
+                if k.as_ref() == "dial" && v.as_ref() == "1" {
+                    dial_result = true;
+                } else if k.as_ref() == "turn" {
+                    let read = v.parse::<u32>().ok().filter(|n| *n <= 100);
+                    if turn.is_some() || read.is_none() {
+                        return Err(ProviderError::Permanent("bad_turn"));
+                    }
+                    turn = read;
+                }
+            }
+        }
         let sid = get("CallSid");
         let at = held.received_at;
         if dial_result {
@@ -835,6 +894,7 @@ impl TextProvider for Twilio {
                 },
                 answer: CallAnswer::DialResult,
                 reject: None,
+                voice: None,
             });
         }
         // A final CallStatus is the number's status callback; anything else is a voice request
@@ -853,8 +913,24 @@ impl TextProvider for Twilio {
         // A forwarded call is not a miss before its dial result says so.
         let missed = inbound
             && !sid.is_empty()
+            && !self.receptionist
             && ((voice_request && self.forwarding.is_none())
                 || matches!(status, "busy" | "no-answer"));
+        let speech = turn.filter(|_| !status_callback).and_then(|_| {
+            let said: String = get("SpeechResult").chars().take(1_000).collect();
+            (!said.trim().is_empty()).then(|| said.trim().to_owned())
+        });
+        let voice = (inbound && !sid.is_empty()).then(|| VoicePost {
+            connection_id: 0,
+            key: String::new(),
+            sid: sid.to_owned(),
+            from: get("From").to_owned(),
+            to: get("To").to_owned(),
+            turn,
+            speech,
+            status_callback,
+            at,
+        });
         Ok(CallHook {
             once: missed.then(|| sid.to_owned()),
             items: if missed {
@@ -875,6 +951,7 @@ impl TextProvider for Twilio {
                 CallAnswer::RejectBusy
             },
             reject: None,
+            voice,
         })
     }
 
@@ -1241,6 +1318,7 @@ impl TextProvider for Telnyx {
                 Vec::new()
             },
             answer: CallAnswer::Empty,
+            voice: None,
             reject: (incoming && !control.is_empty()).then(|| CallReject {
                 call_control_id: control.to_owned(),
                 command_id: control.to_owned(),
@@ -1294,6 +1372,7 @@ pub fn provider(
             token: Secret(s(secret, "authToken")),
             number: s(settings, "number"),
             forwarding: forwarding(settings),
+            receptionist: receptionist(settings).is_some(),
         })),
         "telnyx" => Some(Box::new(Telnyx {
             base: endpoints.telnyx.clone(),
