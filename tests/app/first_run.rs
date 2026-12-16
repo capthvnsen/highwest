@@ -164,12 +164,13 @@ fn the_chosen_theme_is_marked_in_the_menu() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dead_ends_lead_back_to_today() {
     let t = setup().await;
-    for path in ["/contacts/999", "/settings"] {
+    // Or back to the part of the app they are in.
+    for (path, back) in [
+        ("/contacts/999", "href=\"/contacts\">Back to Contacts</a>"),
+        ("/settings", "href=\"/today\">Back to Today</a>"),
+    ] {
         let seen = page(&t, "member", path).await;
-        assert!(
-            seen.contains("href=\"/today\">Back to Today</a>"),
-            "{path}: {seen}"
-        );
+        assert!(seen.contains(back), "{path}: {seen}");
     }
 }
 

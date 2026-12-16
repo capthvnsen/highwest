@@ -158,6 +158,12 @@ pub async fn guard(State(s): S, mut req: Request, next: Next) -> Response {
     if let Some(platform) = checked.platform {
         req.extensions_mut().insert(platform);
     }
+    let asked = (
+        checked.person.clone(),
+        theme_of(req.headers()),
+        req.uri().path().to_owned(),
+        req.method() == Method::GET,
+    );
     if let Some(p) = checked.person {
         let email = p.email.clone();
         let name = p.name.clone();
@@ -179,6 +185,9 @@ pub async fn guard(State(s): S, mut req: Request, next: Next) -> Response {
     }
     let write = req.method() == Method::POST;
     let mut res = next.run(req).await;
+    if let (Some(me), theme, path, get) = &asked {
+        res = framed(res, me, *theme, path, *get);
+    }
     if let Some(cookie) = again {
         res.headers_mut().append(header::SET_COOKIE, cookie);
     }
@@ -252,6 +261,51 @@ pub async fn test_panic() -> Response {
     panic!("test panic")
 }
 
+/// What a plain page said, so a signed-in person can get it inside the app's frame.
+#[derive(Clone)]
+struct Said(String);
+
+/// A missing page or a refusal, in the app's frame, with the way back to the part it is in.
+fn framed(res: Response, me: &Person, theme: Theme, path: &str, get: bool) -> Response {
+    let plain = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/plain"));
+    let (status, msg) = match res.extensions().get::<Said>() {
+        // An address that can't be read, such as `/workflows/new`, is a page that isn't there.
+        _ if get && plain && res.status() == StatusCode::BAD_REQUEST => {
+            (StatusCode::NOT_FOUND, "This page doesn't exist.".to_owned())
+        }
+        Some(Said(msg))
+            if matches!(res.status(), StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) =>
+        {
+            (res.status(), msg.clone())
+        }
+        _ => return res,
+    };
+    let admin = me.role == crate::auth::Role::Admin;
+    let (part, href) = match path.split('/').nth(1).unwrap_or("") {
+        "conversations" | "messages" => ("Conversations", "/conversations"),
+        "contacts" => ("Contacts", "/contacts"),
+        "pipeline" => ("Pipeline", "/pipeline"),
+        "calendar" => ("Calendar", "/calendar"),
+        "workflows" | "runs" => ("Workflows", "/workflows"),
+        "settings" if admin => ("Settings", "/settings"),
+        _ => ("Today", "/today"),
+    };
+    let forbidden = status == StatusCode::FORBIDDEN;
+    let body = html! {
+        main.state {
+            h1.t-section { (msg) }
+            @if forbidden { p.t-meta { "Ask an admin if you need this." } }
+            div.state-actions { a.btn.btn-primary href=(href) { "Back to " (part) } }
+        }
+    };
+    let title = if forbidden { "No access" } else { "Not found" };
+    let back = if get { path } else { href };
+    (status, shell(me, theme, back, title, &[(part, href)], body)).into_response()
+}
+
 pub(crate) fn bare(status: StatusCode, msg: &str) -> Response {
     bare_with(status, msg, "Back to Today")
 }
@@ -280,7 +334,9 @@ fn bare_at(status: StatusCode, msg: &str, (way, href): (&str, &str)) -> Response
             }
         }
     };
-    (status, page).into_response()
+    let mut res = (status, page).into_response();
+    res.extensions_mut().insert(Said(msg.to_owned()));
+    res
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -545,6 +601,7 @@ pub(crate) fn url_encode(s: &str) -> String {
 #[derive(Deserialize, Default)]
 pub struct ListQuery {
     from: Option<String>,
+    before: Option<String>,
     #[serde(default)]
     q: String,
     #[serde(default)]
@@ -657,12 +714,15 @@ pub async fn contacts(
             "Search text is not valid.",
         );
     }
-    let from = q.from.as_deref().and_then(|f| {
+    let cursor = |f: &str| {
         let (at, id) = f.split_once('.')?;
         Some((at.parse().ok()?, id.parse().ok()?))
-    });
+    };
+    let before = q.before.as_deref().and_then(cursor);
+    let from = before.or_else(|| q.from.as_deref().and_then(cursor));
     let filter = ContactFilter {
         from,
+        before: before.is_some(),
         q: q.q.trim().to_owned(),
         tag: q.tag.trim().to_lowercase(),
         owner: match q.owner.as_str() {
@@ -692,14 +752,31 @@ pub async fn contacts(
     let Ok((mut rows, tags, staff, any, (owners_differ, archived))) = result else {
         return oops();
     };
-    let next_from = (rows.len() > db::PAGE).then(|| {
+    if before.is_some() {
+        // Nothing before these: they are the first page.
+        if rows.len() <= db::PAGE {
+            return Redirect::to(&list_path(&q.q, &q.tag, &q.owner, &q.state, None))
+                .into_response();
+        }
         rows.truncate(db::PAGE);
-        let last = &rows[db::PAGE - 1];
-        format!("{}.{}", last.updated_at, last.id)
+        rows.reverse();
+    }
+    let more = before.is_some() || rows.len() > db::PAGE;
+    rows.truncate(db::PAGE);
+    let next = rows.last().filter(|_| more).map(|last| {
+        let f = format!("{}.{}", last.updated_at, last.id);
+        list_path(&q.q, &q.tag, &q.owner, &q.state, Some(&f))
     });
-    let next = next_from
-        .as_deref()
-        .map(|f| list_path(&q.q, &q.tag, &q.owner, &q.state, Some(f)));
+    let previous = from.map(|_| {
+        let first = list_path(&q.q, &q.tag, &q.owner, &q.state, None);
+        match rows.first() {
+            Some(r) => {
+                let and = if first.contains('?') { '&' } else { '?' };
+                format!("{first}{and}before={}.{}", r.updated_at, r.id)
+            }
+            None => first,
+        }
+    });
     let now = now_ms();
     let can_write = me.role.can_write();
     let filtering =
@@ -778,7 +855,12 @@ pub async fn contacts(
                         }
                     }
                 }
-                @if let Some(next) = next { div.pager { a.btn href=(next) { "Next page" } } }
+                @if previous.is_some() || next.is_some() {
+                    div.pager {
+                        @if let Some(previous) = previous { a.btn href=(previous) { "Previous page" } }
+                        @if let Some(next) = next { a.btn href=(next) { "Next page" } }
+                    }
+                }
             }
         }
     };
@@ -1079,8 +1161,25 @@ fn viewer_refused() -> Response {
     )
 }
 
+fn pipeline_refused() -> Response {
+    bare(
+        StatusCode::FORBIDDEN,
+        "You can see the pipeline but not change it.",
+    )
+}
+
 fn admin_refused() -> Response {
     bare(StatusCode::FORBIDDEN, "Only an admin can delete a contact.")
+}
+
+fn duplicate_problem(duplicate: &db::ContactDuplicate) -> Problem {
+    let msg = match (duplicate.archived, duplicate.field) {
+        (true, "email") => "An archived contact has this email.",
+        (true, _) => "An archived contact has this phone number.",
+        (false, "email") => "Another contact has this email.",
+        (false, _) => "Another contact has this phone number.",
+    };
+    (duplicate.field, msg, Some(duplicate.id))
 }
 
 async fn archived_duplicate(
@@ -1147,20 +1246,11 @@ pub async fn add_contact(
         })
         .await
     {
-        Ok((Some(duplicate), _)) => {
-            let msg = match (duplicate.archived, duplicate.field) {
-                (true, "email") => "An archived contact has this email.",
-                (true, _) => "An archived contact has this phone number.",
-                (false, "email") => "Another contact has this email.",
-                (false, _) => "Another contact has this phone number.",
-            };
-            let p = (duplicate.field, msg, Some(duplicate.id));
-            (
-                StatusCode::CONFLICT,
-                contact_form(&me, &h, &f, Some(p), None),
-            )
-                .into_response()
-        }
+        Ok((Some(duplicate), _)) => (
+            StatusCode::CONFLICT,
+            contact_form(&me, &h, &f, Some(duplicate_problem(&duplicate)), None),
+        )
+            .into_response(),
         Ok((None, Some(Added::Yes(id)))) => {
             Redirect::to(&format!("/contacts/{id}")).into_response()
         }
@@ -1274,7 +1364,12 @@ pub async fn update_contact(
             );
         }
     };
-    let archived = archived_duplicate(&s, &n, id).await;
+    let (email, phone) = (n.email.clone(), n.phone.clone());
+    let duplicate =
+        s.db.call(move |c| db::contact_with(c, email.as_deref(), phone.as_deref(), id))
+            .await
+            .ok()
+            .flatten();
     let actor = actor_of(&me);
     let now = now_ms();
     let owner_for_db = owner.clone();
@@ -1284,38 +1379,15 @@ pub async fn update_contact(
     match result {
         Ok(UpdateResult::Yes) => Redirect::to(&format!("/contacts/{id}")).into_response(),
         Ok(UpdateResult::Missing) => not_found().await,
-        Ok(UpdateResult::EmailTaken) => edit_problem_response(
-            &me,
-            &h,
-            id,
-            &staff,
-            &f,
-            StatusCode::CONFLICT,
-            match archived.filter(|(_, field)| *field == "email") {
-                Some((archived_id, _)) => (
-                    "email",
-                    "An archived contact has this email.",
-                    Some(archived_id),
-                ),
-                None => ("email", "Another contact has this email.", None),
-            },
-        ),
-        Ok(UpdateResult::PhoneTaken) => edit_problem_response(
-            &me,
-            &h,
-            id,
-            &staff,
-            &f,
-            StatusCode::CONFLICT,
-            match archived.filter(|(_, field)| *field == "phone") {
-                Some((archived_id, _)) => (
-                    "phone",
-                    "An archived contact has this phone number.",
-                    Some(archived_id),
-                ),
+        Ok(UpdateResult::EmailTaken | UpdateResult::PhoneTaken) => {
+            let taken = matches!(result, Ok(UpdateResult::EmailTaken));
+            let problem = match duplicate.filter(|d| (d.field == "email") == taken) {
+                Some(d) => duplicate_problem(&d),
+                None if taken => ("email", "Another contact has this email.", None),
                 None => ("phone", "Another contact has this phone number.", None),
-            },
-        ),
+            };
+            edit_problem_response(&me, &h, id, &staff, &f, StatusCode::CONFLICT, problem)
+        }
         Ok(UpdateResult::OwnerUnknown) => edit_problem_response(
             &me,
             &h,
@@ -1485,7 +1557,7 @@ fn inspector(
                 }
                 @if can_write {
                     form.inline-form method="post" action=(format!("/contacts/{id}/tags")) {
-                        input.input type="text" name="tag" value=(typed_tag) autocomplete="off" aria-label="Tag";
+                        input.input type="text" name="tag" value=(typed_tag) autocomplete="off" maxlength=(TAG_MAX) aria-label="Tag";
                         input type="hidden" name="action" value="add";
                         button.btn.btn-sm type="submit" { "Add tag" }
                     }
@@ -1660,7 +1732,13 @@ fn timeline(
                             }
                             span.t-meta { (ago(now, row.at)) }
                         }
-                        div.note-body { (row.text) }
+                        @match long_head(&row.text) {
+                            Some(head) => details.long-note {
+                                summary.note-body { (head) "\u{2026} " span.link { "Show all" } }
+                                div.note-body { (row.text) }
+                            },
+                            None => div.note-body { (row.text) },
+                        }
                     }
                 } @else {
                     div.timeline-quiet {
@@ -1672,11 +1750,14 @@ fn timeline(
                                 "Missed call"
                             } @else if action == "created contact" && row.actor.starts_with("import:") {
                                 "Added by import"
+                            } @else if action == "changed owner" {
+                                (actor_label(&row.actor, &view.names)) " changed the owner to "
+                                (owner_label(Some(row.text.as_str()).filter(|t| !t.is_empty()), &view.names))
                             } @else {
                                 @let action = if action == "created contact" { "added this contact" } else { action };
                                 (format!("{} {action}", actor_label(&row.actor, &view.names)))
                             }
-                            @if !row.text.is_empty() && !missed_call {
+                            @if !row.text.is_empty() && !missed_call && action != "changed owner" {
                                 ": "
                                 @if form { (consent_note_shown(&row.text)) } @else { (row.text) }
                             }
@@ -1690,6 +1771,20 @@ fn timeline(
             }
         }
     }
+}
+
+/// The start of a note too long to show whole in the timeline, ending at a space.
+fn long_head(text: &str) -> Option<&str> {
+    text.char_indices().nth(600)?;
+    let head = &text[..text
+        .char_indices()
+        .nth(400)
+        .map_or(text.len(), |(at, _)| at)];
+    Some(
+        head.rsplit_once(char::is_whitespace)
+            .map_or(head, |(start, _)| start)
+            .trim_end(),
+    )
 }
 
 /// A message in the timeline: what it is, where it got to, and its text.
@@ -2518,12 +2613,20 @@ pub async fn tag_contact(
         return viewer_refused();
     }
     let tag = clean(&f.tag).to_lowercase();
+    // Old tags stay removable whatever they hold.
+    let adding = f.action == "add";
     let problem = if tag.is_empty() {
         Some((StatusCode::UNPROCESSABLE_ENTITY, "Add a tag."))
-    } else if tag.chars().count() > 100 {
+    } else if tag.chars().count() > 100 || adding && tag.chars().count() > TAG_MAX {
         Some((
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Keep tags under 100 characters.",
+            "Keep tags to 50 characters.",
+        ))
+    } else if adding && tag.contains(',') {
+        // The tag filter would show "a,b" as one tag, never as a and b.
+        Some((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Tags can't have commas. Add each tag on its own.",
         ))
     } else {
         None
@@ -2564,14 +2667,44 @@ pub async fn tag_contact(
     let now = now_ms();
     match s
         .db
-        .call(move |c| db::tag_contact(c, id, &tag, add, &actor, now))
+        .call(move |c| {
+            use rusqlite::OptionalExtension;
+            let had = c
+                .query_row(
+                    "SELECT 1 FROM contact_tags WHERE contact_id = ?1 AND tag = ?2",
+                    rusqlite::params![id, tag],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if add && had {
+                return Ok(None);
+            }
+            db::tag_contact(c, id, &tag, add, &actor, now).map(Some)
+        })
         .await
     {
-        Ok(true) => Redirect::to(&format!("/contacts/{id}")).into_response(),
-        Ok(false) => not_found().await,
+        Ok(Some(true)) => Redirect::to(&format!("/contacts/{id}")).into_response(),
+        Ok(Some(false)) => not_found().await,
+        Ok(None) => {
+            contact_input_problem(
+                &s,
+                &me,
+                &h,
+                id,
+                StatusCode::CONFLICT,
+                ContactFeedback {
+                    tag: Some(("It already has this tag.", "")),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
         Err(_) => oops(),
     }
 }
+
+const TAG_MAX: usize = 50;
 
 #[derive(Deserialize)]
 pub struct ConsentForm {
@@ -2898,7 +3031,7 @@ pub async fn delete_contact(
         Err(_) => return oops(),
     };
     let title = contact_title(&view.contact);
-    if f.name.trim() != title {
+    if f.name.trim().to_lowercase() != title.trim().to_lowercase() {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             delete_page(
@@ -2976,7 +3109,11 @@ pub(crate) fn due_label(due: &str, now: i64, zone: &str) -> String {
     let Ok(today) = time::date_at_ms(now, zone) else {
         return "No date".into();
     };
-    let when = date.strftime("%a %-d %b").to_string();
+    let when = if date.year() == today.year() {
+        date.strftime("%a %-d %b").to_string()
+    } else {
+        date.strftime("%a %-d %b %Y").to_string()
+    };
     if date < today {
         format!("Overdue · {when}")
     } else if date == today {
@@ -3039,6 +3176,7 @@ fn task_rows(
                                     " · "
                                     a.link-quiet href=(format!("/pipeline/deals/{deal}")) { (title) }
                                 }
+                                " · " (owner_label(task.owner_email.as_deref(), staff))
                             } @else {
                                 (owner_label(task.owner_email.as_deref(), staff))
                             }
@@ -3169,7 +3307,7 @@ pub async fn add_deal_task(
     Form(f): Form<TaskForm>,
 ) -> Response {
     if !me.role.can_write() {
-        return viewer_refused();
+        return pipeline_refused();
     }
     let n = match validate_task(&f) {
         Ok(n) => n,
@@ -4219,7 +4357,7 @@ pub async fn new_deal(
     Query(typed): Query<DealForm>,
 ) -> Response {
     if !me.role.can_write() {
-        return viewer_refused();
+        return pipeline_refused();
     }
     // Search sends the whole form, so it comes back as typed; a plain visit starts fresh.
     let mut f = if q.contact_q.is_some() {
@@ -4268,7 +4406,7 @@ pub async fn add_deal(
     Form(f): Form<DealForm>,
 ) -> Response {
     if !me.role.can_write() {
-        return viewer_refused();
+        return pipeline_refused();
     }
     let n = match validate_new_deal(&f) {
         Ok(n) => n,
@@ -4683,7 +4821,7 @@ pub async fn update_deal(
     Form(mut f): Form<DealEditForm>,
 ) -> Response {
     if !me.role.can_write() {
-        return viewer_refused();
+        return pipeline_refused();
     }
     match s.db.call(move |c| db::deal(c, id)).await {
         Ok(Some(deal)) => f.currency = deal.currency,
@@ -4733,12 +4871,17 @@ fn move_page_markup(me: &Person, h: &HeaderMap, deal: &db::Deal, stages: &[db::S
                     }
                     span.num { (format_money(deal.value_cents, &deal.currency)) }
                 }
+                @if let Some(stage) = stages.get(now).filter(|s| s.id == deal.stage_id) {
+                    p { "Now in " span.badge { (stage.name) } }
+                }
                 form.stack method="post" action=(format!("/pipeline/deals/{id}/move")) {
                     div.field {
-                        label for="stage" { "Stage" }
+                        label for="stage" { "Move to" }
                         select.select id="stage" name="stage_id" {
                             @for stage in stages {
-                                option value=(stage.id) selected[stage.id == next] { (stage.name) }
+                                option value=(stage.id) selected[stage.id == next] {
+                                    (stage.name) @if stage.id == deal.stage_id { " (now)" }
+                                }
                             }
                         }
                     }
@@ -4767,7 +4910,7 @@ pub async fn move_deal_page(
     Path(id): Path<i64>,
 ) -> Response {
     if !me.role.can_write() {
-        return viewer_refused();
+        return pipeline_refused();
     }
     let data =
         s.db.call(move |c| Ok((db::deal(c, id)?, db::stage_list(c)?)))
@@ -4795,7 +4938,7 @@ pub async fn move_deal(
     Form(f): Form<MoveDealForm>,
 ) -> Response {
     if !me.role.can_write() {
-        return viewer_refused();
+        return pipeline_refused();
     }
     let Some(stage_id) = positive_id(&f.stage_id) else {
         return bare(StatusCode::UNPROCESSABLE_ENTITY, "Choose a stage.");
@@ -4867,7 +5010,7 @@ pub async fn add_deal_note(
     Form(f): Form<NoteForm>,
 ) -> Response {
     if !me.role.can_write() {
-        return viewer_refused();
+        return pipeline_refused();
     }
     let body = clean_note(&f.body);
     if body.is_empty() {

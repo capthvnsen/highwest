@@ -236,6 +236,12 @@ test("a refused save drawn again closes on escape only once the typing is cleare
   assert.equal(close.clicks, 2);
 });
 
+test("a refused save puts the cursor in the box to fix", () => {
+  const box = input("email", "not-an-email");
+  load({ found: { "[aria-invalid=true]": box } });
+  assert.ok(box.focused);
+});
+
 test("a click outside closes an open menu", async () => {
   const menu = new Node({ open: true });
   const page = load({ found: { "details.profile[open], details.actions-menu[open], details.phone-menu[open]": [menu] } });

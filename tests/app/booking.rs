@@ -219,6 +219,8 @@ async fn a_stranger_picks_a_time_and_books_with_the_pages_alone() {
         "Pick a time",
         "Time zone",
         "Later",
+        // Beside the times, not only in the box above them.
+        "Times in ",
     ] {
         assert!(week.contains(said), "{said}: {week}");
     }
@@ -236,6 +238,11 @@ async fn a_stranger_picks_a_time_and_books_with_the_pages_alone() {
     let (_, _, details) = visit(&t, &format!("{path}?tz=UTC&at={tomorrow}")).await;
     assert!(
         details.contains("Your details") && details.contains("at 10:00 AM"),
+        "{details}"
+    );
+    assert!(
+        details.contains("aria-describedby=\"phone-why\"")
+            && details.contains("So you can be reached about this booking."),
         "{details}"
     );
     let body = filled(
@@ -259,11 +266,16 @@ async fn a_stranger_picks_a_time_and_books_with_the_pages_alone() {
         "Add to calendar",
         "Reschedule",
         "Cancel booking",
-        "Save this page to change your booking.",
+        "Keep this page's link to change or cancel your booking.",
     ] {
         assert!(page.contains(said), "{said}: {page}");
     }
     assert!(!page.contains("emailed") && !page.contains("<script"));
+    // The business's email setup is for its staff, not the visitor.
+    assert!(
+        !page.contains("available") && !page.contains("role=\"alert\""),
+        "{page}"
+    );
     let row = t
         .sql_text("SELECT source || ' ' || length(token) || ' ' || email || ' ' || phone || ' ' || visitor_zone FROM bookings")
         .await;
@@ -1089,7 +1101,14 @@ async fn a_visitor_moves_and_cancels_with_the_link_alone() {
     let body = filled(&confirm, &[]);
     let to = location(&send(&t, &manage, &body).await);
     assert!(to.contains("done=moved"), "{to}");
-    assert!(visit(&t, &to).await.2.contains("Your new time is booked"));
+    let moved = visit(&t, &to).await.2;
+    assert!(
+        moved.contains("Your new time is booked")
+            && moved.contains("Keep this page's link")
+            && !moved.contains("available")
+            && !moved.contains("role=\"alert\""),
+        "{moved}"
+    );
     // Whoever had it keeps it, and sending the same answer again says the same.
     location(&send(&t, &manage, &body).await);
     assert_eq!(
@@ -1135,7 +1154,13 @@ async fn a_visitor_moves_and_cancels_with_the_link_alone() {
     assert!(confirm.contains(">Cancel booking</button>") && confirm.contains("Keep booking"));
     let body = filled(&confirm, &[]);
     location(&send(&t, &manage, &body).await);
-    location(&send(&t, &manage, &body).await);
+    let to = location(&send(&t, &manage, &body).await);
+    // A calm page: nothing red that reads as if the cancel failed.
+    let done = visit(&t, &to).await.2;
+    assert!(
+        done.contains("Cancelled") && !done.contains("role=\"alert\"") && !done.contains("email"),
+        "{done}"
+    );
     let (_, _, page) = visit(&t, &manage).await;
     assert!(
         page.contains("Cancelled") && page.contains("Book again"),

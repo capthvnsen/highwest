@@ -20,15 +20,16 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-const STYLE: &str = ":root{--bg:#fff;--fg:#111;--mut:#5c5c5c;--line:#8f8f8f;--blue:#e39b2d;--edge:#8a4e00;--link:#8a4e00;--red:#b42318}@media (prefers-color-scheme:dark){:root{--bg:#0b0b0b;--fg:#f2f2f2;--mut:#a6a6a6;--line:#6b6b6b;--link:#f5be63;--blue:#f2b048;--edge:#f5be63;color-scheme:dark}}body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}main{max-width:520px;margin:0 auto;padding:32px 16px 48px;overflow-wrap:anywhere}h1{font-size:24px;line-height:1.25;font-weight:600;letter-spacing:-.02em;margin:0 0 4px}h2{font-size:17px;font-weight:600;margin:32px 0 12px}h3{font-size:14px;font-weight:600;margin:20px 0 8px}p{margin:0 0 8px}.mut{color:var(--mut)}.pre{white-space:pre-line}a{color:var(--link)}[hidden]{display:none!important}label{display:block;font-size:14px;margin:0 0 4px}input,select{box-sizing:border-box;width:100%;min-height:44px;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 12px}.field{margin:0 0 16px}.check{display:flex;gap:12px;align-items:center;min-height:44px;margin:0 0 16px}.check input{width:20px;min-height:20px;height:20px;margin:0;accent-color:var(--blue)}.zone{display:flex;gap:8px;align-items:flex-end}.zone>div{flex:1;min-width:0}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:16px 0 0}.week{justify-content:space-between;font-variant-numeric:tabular-nums}.times{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;font-variant-numeric:tabular-nums}.times .btn{padding:8px 2px;border-color:color-mix(in srgb,var(--line) 50%,transparent)}@media (min-width:480px){.times{grid-template-columns:repeat(4,minmax(0,1fr))}}.btn,button{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:8px 16px;font:500 16px/1.25 system-ui,sans-serif;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:6px;text-decoration:none;cursor:pointer;transition:background-color .12s,border-color .12s}.btn:hover,button:hover{background:color-mix(in srgb,var(--fg) 5%,var(--bg))}.btn:active,button:active{background:color-mix(in srgb,var(--fg) 9%,var(--bg))}.time{color:var(--link)}.primary{color:#1c1100;background:var(--blue);border-color:var(--edge)}.danger{color:#fff;background:var(--red);border-color:var(--red)}.primary:hover,.primary:active{background:var(--blue);filter:brightness(.9)}.danger:hover,.danger:active{background:var(--red);filter:brightness(.92)}:focus-visible{outline:2px solid var(--link);outline-offset:2px}@media (prefers-reduced-motion:reduce){*{transition:none!important}}.notice{border-left:3px solid var(--blue);padding:4px 0 4px 12px;margin:0 0 16px}.notice[role]{border-color:var(--red);color:var(--red)}input[aria-invalid],select[aria-invalid]{border:2px solid var(--red)}";
+pub(crate) const STYLE: &str = ":root{--bg:#fff;--fg:#111;--mut:#5c5c5c;--line:#8f8f8f;--blue:#e39b2d;--edge:#8a4e00;--link:#8a4e00;--red:#b42318}@media (prefers-color-scheme:dark){:root{--bg:#0b0b0b;--fg:#f2f2f2;--mut:#a6a6a6;--line:#6b6b6b;--link:#f5be63;--blue:#f2b048;--edge:#f5be63;color-scheme:dark}}body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}main{max-width:520px;margin:0 auto;padding:32px 16px 48px;overflow-wrap:anywhere}h1{font-size:24px;line-height:1.25;font-weight:600;letter-spacing:-.02em;margin:0 0 4px}h2{font-size:17px;font-weight:600;margin:32px 0 12px}h3{font-size:14px;font-weight:600;margin:20px 0 8px}p{margin:0 0 8px}.mut{color:var(--mut)}.pre{white-space:pre-line}a{color:var(--link)}[hidden]{display:none!important}label{display:block;font-size:14px;margin:0 0 4px}input,select,textarea{box-sizing:border-box;width:100%;min-height:44px;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 12px}[type=checkbox]{width:auto;min-height:0}.field{margin:0 0 16px}.check{display:flex;gap:12px;align-items:center;min-height:44px;margin:0 0 16px}.check input{width:20px;min-height:20px;height:20px;margin:0;accent-color:var(--blue)}.zone{display:flex;gap:8px;align-items:flex-end}.zone>div{flex:1;min-width:0}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:16px 0 0}.week{justify-content:space-between;font-variant-numeric:tabular-nums}.times{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;font-variant-numeric:tabular-nums}.times .btn{padding:8px 2px;border-color:color-mix(in srgb,var(--line) 50%,transparent)}@media (min-width:480px){.times{grid-template-columns:repeat(4,minmax(0,1fr))}}.btn,button{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:8px 16px;font:500 16px/1.25 system-ui,sans-serif;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:6px;text-decoration:none;cursor:pointer;transition:background-color .12s,border-color .12s}.btn:hover,button:hover{background:color-mix(in srgb,var(--fg) 5%,var(--bg))}.btn:active,button:active{background:color-mix(in srgb,var(--fg) 9%,var(--bg))}.time{color:var(--link)}.primary{color:#1c1100;background:var(--blue);border-color:var(--edge)}.danger{color:#fff;background:var(--red);border-color:var(--red)}.primary:hover,.primary:active{background:var(--blue);filter:brightness(.9)}.danger:hover,.danger:active{background:var(--red);filter:brightness(.92)}:focus-visible{outline:2px solid var(--link);outline-offset:2px}@media (prefers-reduced-motion:reduce){*{transition:none!important}}.notice{border-left:3px solid var(--blue);padding:4px 0 4px 12px;margin:0 0 16px}.notice[role]{border-color:var(--red);color:var(--red)}input[aria-invalid],select[aria-invalid]{border:2px solid var(--red)}";
 
 /// Switches the times to the visitor's zone, once: the address then says which.
 const SCRIPT: &str = "(()=>{const s=document.getElementById(\"tz\"),u=new URL(location.href);if(!s||u.searchParams.has(\"tz\"))return;const z=Intl.DateTimeFormat().resolvedOptions().timeZone;if(z&&z!==s.value){u.searchParams.set(\"tz\",z);location.replace(u)}})();";
 
-static PLAIN: LazyLock<HeaderValue> = LazyLock::new(|| policy(STYLE, None));
+pub(crate) static PLAIN: LazyLock<HeaderValue> = LazyLock::new(|| policy(STYLE, None));
 static SCRIPTED: LazyLock<HeaderValue> = LazyLock::new(|| policy(STYLE, Some(SCRIPT)));
 static ZONES: LazyLock<Vec<String>> = LazyLock::new(time::zone_names);
 
+const KEEP_LINK: &str = "Keep this page's link to change or cancel your booking.";
 const TAKEN: &str = "That time was just taken. Please pick another.";
 const AGAIN: &str = "Please pick your time again.";
 /// The most weeks one "Next available" reads, as it holds the database. The page offers more.
@@ -367,6 +368,7 @@ fn week(
             span.mut { (from.strftime("%-d %b").to_string()) " to " (later(from, 6)?.strftime("%-d %b").to_string()) }
             span { @if more { a.btn href=(p.link(zone, &format!("&from={}", later(from, 7)?))) { "Later" } } }
         }
+        p.mut { "Times in " (zone_words(&zone.name)) }
         @if days.is_empty() {
             h3 { "No times this week" }
             @if more { a.btn href=(p.link(zone, &format!("&from={}&next=1", later(from, 7)?))) { "Next available" } }
@@ -404,12 +406,14 @@ fn details(
         key => key.to_owned(),
     };
     let bad = |name: &str| problem.is_some_and(|(p, _)| p == name).then_some("true");
-    let input = |name: &str, label: &str, kind: &str, auto: &str, max: usize| {
+    let input = |name: &str, label: &str, kind: &str, auto: &str, max: usize, why: Option<&str>| {
+        let hint = format!("{name}-why");
         html! {
             div.field {
                 label for=(name) { (label) }
                 input id=(name) name=(name) type=(kind) autocomplete=(auto) maxlength=(max) required
-                    value=(get(typed, name)) aria-invalid=[bad(name)];
+                    value=(get(typed, name)) aria-invalid=[bad(name)] aria-describedby=[why.map(|_| &hint)];
+                @if let Some(why) = why { p.mut id=(hint) { (why) } }
             }
         }
     };
@@ -439,9 +443,9 @@ fn details(
                 input type="hidden" name="at" value=(at);
             }
             input type="hidden" name="tz" value=(zone.name);
-            (input("name", "Name", "text", "name", 100))
-            (input("email", "Email", "email", "email", 254))
-            (input("phone", "Phone", "tel", "tel", 40))
+            (input("name", "Name", "text", "name", 100, None))
+            (input("email", "Email", "email", "email", 254, None))
+            (input("phone", "Phone", "tel", "tel", 40, Some("So you can be reached about this booking.")))
             label.check {
                 input type="checkbox" name="consent" value="yes" checked[!get(typed, "consent").is_empty()];
                 span { (inbox::CONSENT) }
@@ -720,10 +724,11 @@ fn standing(
     let emailed = told && !held && booking_mail::emailing(c, m.entry.id, now)?;
     let body = html! {
         h1 { (title) }
+        // Never the business's own setup: email it hasn't connected is for its staff to see.
         @if (moved || cancelled) && held {
-            p.notice role="alert" { "We didn't email you about this change: we send one address at most three booking emails a day." }
-        } @else if (moved || cancelled) && !emailed {
-            p.notice role="alert" { "We couldn't email you about this change: email isn't available right now." }
+            p.mut { "We didn't email you about this change: we send one address at most three booking emails a day." }
+        } @else if moved && !emailed {
+            p.mut { (KEEP_LINK) }
         }
         @if let Some(problem) = problem { p.notice role="alert" { (problem) } }
         (summary(c, m)?)
@@ -742,9 +747,9 @@ fn standing(
                     @if emailed {
                         "We're emailing you these links."
                     } @else if held {
-                        "We didn't email you: we send one address at most three booking emails a day. Save this page to change your booking."
+                        "We didn't email you: we send one address at most three booking emails a day. " (KEEP_LINK)
                     } @else {
-                        "We couldn't email you: email isn't available right now. Save this page to change your booking."
+                        (KEEP_LINK)
                     }
                 }
             }

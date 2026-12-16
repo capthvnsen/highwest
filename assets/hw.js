@@ -39,13 +39,15 @@ if (who && hwStore.get("hw-who") !== who) {
   const sheet = document.querySelector(".deal-sheet, .panel");
   const place = (href) => {
     const url = new URL(href, location.href);
-    for (const name of ["saved", "added", "do"]) url.searchParams.delete(name);
+    for (const name of ["saved", "added", "do", "mail", "told"]) url.searchParams.delete(name);
     return url.pathname + url.search;
   };
   const from = hwStore.get("hw-back");
   hwStore.drop("hw-back");
   // Reload must not say "Saved."
   if (location.search.includes("saved=")) history.replaceState(null, "", place(location.href) + location.hash);
+  // A refused save: straight to the box to fix.
+  document.querySelector("[aria-invalid=true]")?.focus();
   if (sheet && !sheet.contains(document.activeElement)) sheet.focus();
   // After styles; moving in a panel renames its link.
   if (!sheet && from) addEventListener("load", () => {

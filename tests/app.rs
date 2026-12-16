@@ -3065,7 +3065,7 @@ async fn failed_tag_and_consent_saves_keep_their_typed_values() {
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(body.contains("Keep tags under 100 characters."));
+    assert!(body.contains("Keep tags to 50 characters."));
     assert!(body.contains(&format!("value=\"{long_tag}\"")));
     assert!(
         body.contains("Add a note"),
@@ -7997,11 +7997,12 @@ async fn two_matching_contacts_wait_for_a_person_and_never_merge() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_answer_with_an_unreadable_address_waits_and_one_with_none_is_spam() {
+async fn an_answer_with_an_unreadable_phone_waits_and_one_without_a_way_to_reply_keeps_nothing() {
     let t = setup().await;
     let (_, key) = t.form_at("Contact us").await;
     let mut w = Strangers::new();
-    w.form(
+    // A visitor is waiting on both: the page asks them to fix it, so nothing is kept.
+    let bad_email = w.form(
         &key,
         ago_ms(2_000),
         &[
@@ -8010,8 +8011,7 @@ async fn an_answer_with_an_unreadable_address_waits_and_one_with_none_is_spam() 
             ("message", "hello"),
         ],
     );
-    // Review M4: with neither an email nor a phone typed there is no one to follow up.
-    w.form(
+    let neither = w.form(
         &key,
         ago_ms(1_500),
         &[("name", "Second"), ("message", "buy pills")],
@@ -8022,35 +8022,26 @@ async fn an_answer_with_an_unreadable_address_waits_and_one_with_none_is_spam() 
         &[("name", "Third"), ("phone", "call me")],
     );
     w.arrive(&t).await;
+    assert_eq!(w.outcome(&bad_email), "bad_email");
+    assert_eq!(w.outcome(&neither), "empty");
     assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 0);
     assert_eq!(
         t.sql_text("SELECT group_concat(outcome || ' ' || answers, ',') FROM submissions")
             .await,
-        "needs_review {\"email\":\"not an email\",\"message\":\"hello\",\"name\":\"Only A Name\"},spam {},needs_review {\"name\":\"Third\",\"phone\":\"call me\"}"
+        "needs_review {\"name\":\"Third\",\"phone\":\"call me\"}"
     );
     let (_, _, page) = t.get("/today", Some(&t.person("member"))).await;
-    assert!(page.contains("Check the email or phone.") && page.contains("Only A Name"));
+    assert!(page.contains("Check the email or phone.") && page.contains("Third"));
     assert_eq!(
-        t.page_post("/today/answers/1", "member", "choice=new")
+        t.page_post("/today/answers/1", "member", "choice=ignore")
             .await
             .0,
         StatusCode::SEE_OTHER
-    );
-    assert_eq!(
-        t.page_post("/today/answers/3", "member", "choice=ignore")
-            .await
-            .0,
-        StatusCode::SEE_OTHER
-    );
-    assert_eq!(
-        t.sql_text("SELECT first_name || '|' || last_name || '|' || source FROM contacts")
-            .await,
-        "Only|A Name|form"
     );
     assert_eq!(
         t.sql_text("SELECT group_concat(outcome) FROM submissions")
             .await,
-        "created,spam,ignored"
+        "ignored"
     );
 }
 
@@ -8217,7 +8208,7 @@ async fn spam_unknown_and_malformed_requests_are_dropped() {
     assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 0);
     for (id, outcome) in [
         (honeypot, "spam"),
-        (disabled, "spam"),
+        (disabled, "off"),
         (unknown, "unknown_form"),
         (get, "not_a_form"),
         (json_post, "not_a_form"),
@@ -8225,13 +8216,13 @@ async fn spam_unknown_and_malformed_requests_are_dropped() {
     ] {
         assert_eq!(w.outcome(&id), outcome, "{id}");
     }
-    // Spam keeps no answers.
+    // Spam keeps no answers, and an off form keeps nothing at all.
     assert_eq!(
         t.sql_text(&format!(
             "SELECT group_concat(answers) FROM submissions WHERE form_id IN ({form}, {off})"
         ))
         .await,
-        "{},{}"
+        "{}"
     );
 }
 
@@ -8310,12 +8301,12 @@ async fn hostile_text_is_cut_and_never_reflected_unescaped() {
         ago_ms(2_000),
         &[
             ("name", &script),
-            ("email", "not-an-address"),
+            ("phone", "not-a-number"),
             ("company", "<img src=x onerror=alert(1)>"),
             ("message", &script),
         ],
     );
-    // No email or phone, so it waits on Today with its text shown.
+    // A phone that can't be read, so it waits on Today with its text shown.
     w.arrive(&t).await;
     let (_, _, page) = t.get("/today", Some(&t.person("member"))).await;
     assert!(!page.contains("<script>alert"), "{page}");
@@ -9052,7 +9043,7 @@ async fn stranger_text_is_escaped_and_never_a_live_link() {
         ago_ms(1_000),
         &[
             ("name", "<script>alert(2)</script>"),
-            ("email", "nobody"),
+            ("phone", "nobody"),
             ("message", evil),
         ],
     );
@@ -13215,3 +13206,6 @@ mod walk3a;
 mod walk3b;
 #[path = "app/walk4a.rs"]
 mod walk4a;
+
+#[path = "app/qa_fixes.rs"]
+mod qa_fixes;

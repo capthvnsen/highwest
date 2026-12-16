@@ -257,6 +257,8 @@ struct Week {
     saved: bool,
     /// And it left a booking outside its person's working hours.
     outside: bool,
+    /// What became of the booking just changed, as a sentence.
+    what: String,
     /// And these of its emails will not go, and why.
     unsent: Vec<String>,
     /// As `Today::google`; read for the week itself, not behind a panel.
@@ -291,6 +293,7 @@ fn load_week(
         connected: google::linked(c, &me.email)?.is_some(),
         saved: false,
         outside: false,
+        what: String::new(),
         unsent: Vec::new(),
         broken: Vec::new(),
         this: calendar::monday(today) == Some(monday),
@@ -349,7 +352,17 @@ fn card_time(e: &Entry, day: i64, next: i64, tz: &TimeZone) -> String {
         (true, true) => "All day".to_owned(),
         _ if e.start < day => format!("Until {}", clock(&calendar::zoned(e.end, tz))),
         _ if e.end > next => format!("From {}", clock(&calendar::zoned(e.start, tz))),
-        _ => span_words(e.start, e.end, tz),
+        _ => {
+            // A week's narrow column: "9:00–9:30 AM".
+            let (a, b) = (calendar::zoned(e.start, tz), calendar::zoned(e.end, tz));
+            if a.offset() != b.offset() {
+                span_words(e.start, e.end, tz)
+            } else if a.strftime("%p").to_string() == b.strftime("%p").to_string() {
+                format!("{}\u{2013}{}", a.strftime("%-I:%M"), clock(&b))
+            } else {
+                format!("{}\u{2013}{}", clock(&a), clock(&b))
+            }
+        }
     }
 }
 
@@ -400,8 +413,12 @@ fn days(w: &Week) -> Markup {
             @for i in 0..7usize {
                 @let (day, next) = (bounds[i], bounds[i + 1]);
                 @let on: Vec<&Entry> = w.entries.iter().filter(|e| e.start < next && e.end > day).collect();
-                section.day.day-empty[on.is_empty()] {
-                    h2.t-label { (calendar::zoned(day, &w.tz).strftime("%a %-d %b").to_string()) }
+                @let today = (day..next).contains(&now_ms());
+                section.day.day-empty[on.is_empty()] aria-current=[today.then_some("date")] {
+                    h2.t-label {
+                        (calendar::zoned(day, &w.tz).strftime("%a %-d %b").to_string())
+                        @if today { " " span.badge.badge-accent { "Today" } }
+                    }
                     @for e in on { (card(w, e, day, next)) }
                 }
             }
@@ -446,9 +463,10 @@ fn week_page(w: &Week, h: &HeaderMap, sheet: Option<Markup>) -> Markup {
                     }
                 }
             }
+            @let what = if w.what.is_empty() { "Saved." } else { &w.what };
             @if w.saved && w.unsent.is_empty() {
                 p.notice role="status" {
-                    "Saved."
+                    (what)
                     @if w.outside { " This booking is outside working hours." }
                 }
             } @else if w.saved {
@@ -456,7 +474,7 @@ fn week_page(w: &Week, h: &HeaderMap, sheet: Option<Markup>) -> Markup {
                     (icon(ALERT))
                     div.notice-body {
                         span.notice-title {
-                            "Saved."
+                            (what)
                             @if w.outside { " This booking is outside working hours." }
                         }
                         @for line in &w.unsent { span { (line) } }
@@ -528,6 +546,19 @@ pub async fn week(
             w.broken = broken_google(c, &w.me.email, admin, google)?;
             if let Some(id) = q.mail.filter(|_| saved) {
                 w.unsent = crate::booking_mail::unsent(c, id, q.told, now)?;
+                if let Some(e) = calendar::entry(c, id)? {
+                    let when = when_words(e.start, e.end, &w.tz);
+                    w.what = if e.cancelled {
+                        format!("Cancelled {}'s booking, {when}.", e.contact)
+                    } else if e.revision == 1 {
+                        format!("Booked {}, {when}, with {}.", e.contact, e.person_name)
+                    } else {
+                        format!(
+                            "Saved {}'s booking: {when}, with {}.",
+                            e.contact, e.person_name
+                        )
+                    };
+                }
             }
             Ok(w)
         })
@@ -720,6 +751,7 @@ fn new_sheet(
                 }
                 (person_select(&people, &f.person, problem))
                 (date_time(&f.date, &f.time, problem))
+                p.t-meta { "You can book outside working hours. The calendar says so once it's booked." }
                 (tell)
                 div.form-actions { button.btn.btn-primary type="submit" { "Book" } }
             }
@@ -1381,8 +1413,10 @@ pub async fn types(
                             }
                             div.row-end {
                                 span.badge { (if t.fields.enabled { "On" } else { "Off" }) }
-                                input type="hidden" id=(format!("link{}", t.id)) value=(link_of(&s.origin, &t.key));
+                                @let link = link_of(&s.origin, &t.key);
+                                input type="hidden" id=(format!("link{}", t.id)) value=(link);
                                 button.btn.btn-sm type="button" data-copy=(format!("link{}", t.id)) hidden { "Copy link" }
+                                a.btn.btn-sm href=(link) { "Open page" }
                             }
                         }
                     }
@@ -1451,7 +1485,7 @@ fn type_form(
         main.page.page-form {
             div.page-head { h1.t-page { (title) } }
             (notice(problem))
-            @if !email { div.notice role="status" { "Connect email in Settings so customers get confirmations." } }
+            @if !email { div.notice role="status" { "Connect email in " a href="/settings/email" { "Settings" } " so customers get confirmations." } }
             @if let Some(link) = link {
                 div.field {
                     label for="link" { "Booking link" }
@@ -1496,7 +1530,10 @@ fn type_form(
                     input.input id="place" name="place" maxlength="200" autocomplete="off" value=(f.place) aria-invalid=[bad(problem, "place")];
                 }
                 label.switch-row { span { "On" } input.switch type="checkbox" name="enabled" checked[f.enabled]; }
-                div.form-actions { button.btn.btn-primary type="submit" { (if id.is_some() { "Save" } else { "Add" }) } }
+                div.form-actions {
+                    button.btn.btn-primary type="submit" { (if id.is_some() { "Save" } else { "Add" }) }
+                    a.btn href="/calendar/types" { "Cancel" }
+                }
             }
         }
     };
@@ -1733,6 +1770,13 @@ fn typed_hours(b: &Boxes) -> Result<calendar::Hours, Refusal> {
                 0 => 1440,
                 m => m,
             };
+            if minute(from) >= end {
+                return Err(Refusal {
+                    field: "hours",
+                    message: format!("On {word}, From must be before To."),
+                    customer_limit: false,
+                });
+            }
             out.push((day as u8, minute(from), end));
         }
     }
@@ -1767,7 +1811,10 @@ fn hours_page(
                 div { (crate::web::pick("Person", &people)) }
             }
             (notice(problem))
-            @if saved { p.notice role="status" { "Saved." } }
+            @let no_days = b.contains_key("takes") && (0..DAYS.len()).all(|d| !b.contains_key(&format!("day{d}")));
+            @if saved && no_days {
+                div.notice.notice-accent role="status" { div.notice-body { span.notice-title { "Saved. No days are ticked, so " (name) " won't get any bookings." } } }
+            } @else if saved { p.notice role="status" { "Saved." } }
             @if unsaved {
                 div.notice.notice-accent role="status" { div.notice-body { span.notice-title { "Not taking bookings yet. Press Save to start." } } }
             }

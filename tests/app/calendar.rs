@@ -238,47 +238,108 @@ async fn the_first_booking_type_works_without_a_second_save() {
 async fn every_calendar_save_says_saved() {
     let t = setup().await;
     let id = t.calendar(&[SAM], &[SAM]).await;
-    let said = "<p class=\"notice\" role=\"status\">Saved.</p>";
     let d = day(7);
-    let check = async |path: &str, form: String| {
+    // `said` starts the notice: a booking's names what became of it.
+    let check = async |path: &str, form: String, said: &str| {
         let (status, to) = t.page_post(path, "admin", &form).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{path}: {to}");
         assert!(to.ends_with("&saved=1"), "{path}: {to}");
         let (_, page) = t.page_of(&to, "admin").await;
+        let plain = format!("<p class=\"notice\" role=\"status\">{said}");
         // With no email connected, a change the customer was to hear about says that too.
-        let unsent = "<span class=\"notice-title\">Saved.</span><span>No email was sent: email isn't connected.</span>";
+        let unsent = format!("<span class=\"notice-title\">{said}");
         assert!(
-            page.contains(said) || page.contains(unsent),
+            page.contains(&plain) || page.contains(&unsent),
             "{path}: {page}"
         );
-        assert!(
-            !t.page_of(&to.replace("&saved=1", ""), "admin")
-                .await
-                .1
-                .contains(said)
-        );
+        let again = t.page_of(&to.replace("&saved=1", ""), "admin").await.1;
+        assert!(!again.contains(&plain) && !again.contains(&unsent));
     };
     check(
         "/calendar/hours",
         format!("who={}&takes=on&day0=on&a0from=09%3A00&a0to=17%3A00&day1=on&a1from=09%3A00&a1to=17%3A00&day2=on&a2from=09%3A00&a2to=17%3A00&day3=on&a3from=09%3A00&a3to=17%3A00&day4=on&a4from=09%3A00&a4to=17%3A00&day5=on&a5from=09%3A00&a5to=17%3A00&day6=on&a6from=09%3A00&a6to=17%3A00", fe(SAM)),
+        "Saved.</p>",
     )
     .await;
-    check("/calendar/new", booking_form(id, SAM, d, "10:00", "Bo")).await;
+    let when = d.strftime("%a %-d %b %Y").to_string();
+    check(
+        "/calendar/new",
+        booking_form(id, SAM, d, "10:00", "Bo"),
+        &format!("Booked Bo, {when}, 10:00 AM to 10:30 AM"),
+    )
+    .await;
     check(
         "/calendar/bookings/1/reschedule",
         format!("revision=1&person={}&date={d}&time=11%3A00", fe(SAM)),
+        &format!("Saved Bo's booking: {when}, 11:00 AM to 11:30 AM"),
     )
     .await;
-    check("/calendar/bookings/1/cancel", "revision=2".into()).await;
+    check(
+        "/calendar/bookings/1/cancel",
+        "revision=2".into(),
+        "Cancelled Bo's booking, ",
+    )
+    .await;
     check(
         "/calendar/block",
         format!("person={}&from={d}T13%3A00&until={d}T14%3A00", fe(SAM)),
+        "Saved.</p>",
     )
     .await;
     let block = t
         .sql_i64("SELECT id FROM bookings WHERE contact_id IS NULL")
         .await;
-    check(&format!("/calendar/bookings/{block}/remove"), String::new()).await;
+    check(
+        &format!("/calendar/bookings/{block}/remove"),
+        String::new(),
+        "Saved.</p>",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hours_with_no_day_ticked_warn_and_booking_types_lead_to_their_page() {
+    let t = setup().await;
+    let id = t.calendar(&[SAM], &[SAM]).await;
+    let warned = "No days are ticked, so ";
+    let (status, to) = t
+        .page_post(
+            "/calendar/hours",
+            "admin",
+            &format!("who={}&takes=on", fe(SAM)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
+    let page = t.page_of(&to, "admin").await.1;
+    assert!(
+        page.contains(warned) && page.contains(" won't get any bookings."),
+        "{page}"
+    );
+    // Not taking bookings at all is what they asked for: plain "Saved."
+    let (_, to) = t
+        .page_post("/calendar/hours", "admin", &format!("who={}", fe(SAM)))
+        .await;
+    assert!(!t.page_of(&to, "admin").await.1.contains(warned));
+
+    let key = t
+        .sql_text(&format!("SELECT key FROM booking_types WHERE id = {id}"))
+        .await;
+    let list = t.page_of("/calendar/types", "admin").await.1;
+    assert!(
+        list.contains(&format!("/b/{key}\">Open page</a>")),
+        "{list}"
+    );
+    let form = t.page_of("/calendar/types/new", "admin").await.1;
+    assert!(
+        form.contains("<a href=\"/settings/email\">Settings</a>")
+            && form.contains("<a class=\"btn\" href=\"/calendar/types\">Cancel</a>"),
+        "{form}"
+    );
+    let sheet = t.page_of("/calendar/new", "admin").await.1;
+    assert!(
+        sheet.contains("You can book outside working hours."),
+        "{sheet}"
+    );
 }
 
 // ---- Never double booked ------------------------------------------------------------------
@@ -342,7 +403,10 @@ async fn fifty_bookings_at_once_with_three_people_book_one_each() {
     let lost = out
         .iter()
         .filter(|(s, body)| {
-            *s == StatusCode::CONFLICT && body.contains("Nobody on this booking type is free then.")
+            *s == StatusCode::CONFLICT
+                && body.contains(
+                    "Everyone on this booking type is already booked, blocked or busy then.",
+                )
         })
         .count();
     assert_eq!((won, lost), (3, 47));
@@ -1546,7 +1610,7 @@ async fn an_admin_manages_booking_types_and_anyones_hours_and_blocks() {
         ("day0=on&a0from=09%3A00", "Add a From and a To for Monday."),
         (
             "day1=on&a1from=12%3A00&a1to=09%3A00",
-            "Each From must be before its To.",
+            "On Tuesday, From must be before To.",
         ),
         (
             "day0=on&a0from=09%3A00&a0to=12%3A00&b0from=11%3A00&b0to=13%3A00",
@@ -2273,7 +2337,7 @@ async fn the_week_shows_seven_days_filtered_by_person_and_stacks_on_a_phone() {
     assert_eq!(week.matches("<section class=\"day").count(), 7);
     assert_eq!(week.matches("class=\"day day-empty\"").count(), 6);
     assert!(
-        week.contains("10:00 AM to 10:30 AM")
+        week.contains("10:00\u{2013}10:30 AM")
             && week.contains("Times are in universal time until an admin chooses the time zone.")
     );
     let (_, kim) = t

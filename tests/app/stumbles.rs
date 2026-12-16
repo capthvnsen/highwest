@@ -188,7 +188,7 @@ async fn a_publish_address_refuses_with_a_page() {
                     .starts_with("text/html")
             );
             assert!(page.contains("Only an admin can publish"), "{page}");
-            assert!(page.contains("Back to Today"), "{page}");
+            assert!(page.contains("Back to Workflows"), "{page}");
             assert!(!page.contains("not_allowed"), "{page}");
         }
     }

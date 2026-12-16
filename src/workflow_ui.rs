@@ -368,18 +368,33 @@ fn problems(view: &Value) -> HashMap<String, Vec<String>> {
 
 /// A problem's words, linked to where it is fixed for the person who can fix it.
 fn problem_words(message: &str, admin: bool) -> Markup {
-    let to = match message {
-        "Connect email first." | "Connect email or texts first." => Some("/settings/email"),
-        "Connect texts first." => Some("/settings/texts"),
-        "Turn on Cx Agent first." => Some("/settings/cx"),
-        _ => None,
-    };
     html! {
-        @match to.filter(|_| admin) {
+        @match fixed_at(message).filter(|_| admin) {
             Some(to) => a href=(to) { (message) },
             None => (message),
         }
     }
+}
+
+/// Where a problem fixed outside the workflow is fixed.
+fn fixed_at(message: &str) -> Option<&'static str> {
+    match message {
+        "Connect email first." | "Connect email or texts first." => Some("/settings/email"),
+        "Connect texts first." => Some("/settings/texts"),
+        "Turn on Cx Agent first." => Some("/settings/cx"),
+        _ => None,
+    }
+}
+
+/// On the publish page a problem leads to its step, or to wherever else it is fixed.
+fn publish_problem(id: i64, node: &str, message: &str) -> Markup {
+    let to = fixed_at(message)
+        .map(str::to_owned)
+        .unwrap_or_else(|| match node {
+            "" | "trigger" => format!("/workflows/{id}"),
+            step => format!("/workflows/{id}?step={}", url_encode(step)),
+        });
+    html! { a href=(to) { (message) } }
 }
 
 fn problem_markup(map: &HashMap<String, Vec<String>>, node: &str, admin: bool) -> Markup {
@@ -3898,7 +3913,10 @@ pub async fn save_name_page(
             ));
         }
         let name = clean(&sent);
-        if sent == edit::line(&was) || name.is_empty() {
+        if name.is_empty() {
+            return Ok(Change::Refused("Give it a name.", Panel::Closed));
+        }
+        if sent == edit::line(&was) {
             return Ok(Change::Done(seal(&Value::from(was)), Panel::Closed));
         }
         engine::save_draft(c, id, Some(&name), &view["draft"], actor, now_ms())?;
@@ -4675,7 +4693,7 @@ fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
     html! {
         div.workflow-top {
             div.workflow-title {
-                h1.t-page { "What changes" }
+                h1.t-page { "Review and publish" }
                 // A phone shows no breadcrumb, so the page says whose changes these are.
                 span.t-meta { (txt(view, "name")) }
                 @if !changed.is_empty() { span.t-meta { "Changed by " (changed) } }
@@ -4689,12 +4707,13 @@ fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
                 @for (node, messages) in problem_map.iter().collect::<BTreeMap<_, _>>() {
                     @if !lines.iter().any(|line| !node.is_empty() && line.key == *node) {
                         @for message in messages {
-                            p { (problem_words(message, true)) }
+                            p { (publish_problem(id, node, message)) }
                         }
                     }
                 }
             }
         }
+        h2.t-section { "What changes" }
         div.diff-list {
             @for line in &lines {
                 div.diff-row {
@@ -4703,7 +4722,9 @@ fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
                         span.diff-node { (line.label) }
                         span.diff-text { (sentence_case(&line.text)) }
                         @if !line.detail.is_empty() { span.diff-detail { (line.detail) } }
-                        @if !line.key.is_empty() { (problem_markup(&problem_map, &line.key, true)) }
+                        @for message in problem_map.get(&line.key).into_iter().flatten().filter(|_| !line.key.is_empty()) {
+                            div.step-problem role="alert" { (publish_problem(id, &line.key, message)) }
+                        }
                     }
                 }
             }
@@ -4752,7 +4773,7 @@ pub async fn publish_diff_page(
         &me,
         theme_of(&h),
         &format!("/workflows/{id}/publish"),
-        "What changes",
+        "Review and publish",
         &[
             ("Workflows", "/workflows"),
             (&txt(view, "name"), &format!("/workflows/{id}")),
@@ -4811,7 +4832,7 @@ pub async fn publish_page(
                     &me,
                     theme_of(&h),
                     &format!("/workflows/{id}/publish"),
-                    "What changes",
+                    "Review and publish",
                     &[
                         ("Workflows", "/workflows"),
                         (&txt(view, "name"), &format!("/workflows/{id}")),

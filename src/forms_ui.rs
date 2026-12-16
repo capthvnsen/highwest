@@ -12,7 +12,7 @@ use maud::{Markup, html};
 use rusqlite::OptionalExtension as _;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 type S = State<Arc<AppState>>;
@@ -483,33 +483,41 @@ pub async fn delete_form(
 /// The plain HTML a person pastes into a website: no script, no style, nothing loaded
 /// from HighWest. It posts straight to HighWest's `/f/<key>`.
 pub fn snippet(f: &Form, origin: &str) -> String {
+    html! {
+        form method="post" action=(format!("{origin}/f/{}", f.key)) accept-charset="utf-8" {
+            (form_fields(f, None))
+            "\n"
+        }
+    }
+    .into_string()
+}
+
+/// The snippet's fields and Send button, holding what a visitor typed when given.
+pub(crate) fn form_fields(f: &Form, typed: Option<&BTreeMap<String, String>>) -> Markup {
+    let typed_in = |name: &str| typed.and_then(|t| t.get(name));
     let input = |name: &str, label: &str, kind: &str, auto: &str, max: usize| {
         let field = f.field(name);
         html! {
             @if field != "off" {
-                "\n  " p { label { (label) " " input name=(name) type=(kind) autocomplete=(auto) maxlength=(max) required[field == "required"]; } }
+                "\n  " p { label { (label) " " input name=(name) type=(kind) autocomplete=(auto) maxlength=(max) required[field == "required"] value=[typed_in(name)]; } }
             }
         }
     };
     let message = f.field("message");
     html! {
-        form method="post" action=(format!("{origin}/f/{}", f.key)) accept-charset="utf-8" {
-            (input("name", "Name", "text", "name", inbox::FIELD_MAX[0]))
-            (input("email", "Email", "email", "email", inbox::FIELD_MAX[1]))
-            (input("phone", "Phone", "tel", "tel", inbox::FIELD_MAX[2]))
-            (input("company", "Company", "text", "organization", inbox::FIELD_MAX[3]))
-            @if message != "off" {
-                "\n  " p { label { "Message " textarea name="message" maxlength=(inbox::FIELD_MAX[4]) required[message == "required"] {} } }
-            }
-            @if let Some((id, text)) = &f.consent {
-                "\n  " p { label { input type="checkbox" name="consent" value=(id); " " (text) } }
-            }
-            "\n  " p hidden { label { "Leave this empty " input name=(inbox::HONEYPOT) tabindex="-1" autocomplete="off"; } }
-            "\n  " p { button type="submit" { "Send" } }
-            "\n"
+        (input("name", "Name", "text", "name", inbox::FIELD_MAX[0]))
+        (input("email", "Email", "email", "email", inbox::FIELD_MAX[1]))
+        (input("phone", "Phone", "tel", "tel", inbox::FIELD_MAX[2]))
+        (input("company", "Company", "text", "organization", inbox::FIELD_MAX[3]))
+        @if message != "off" {
+            "\n  " p { label { "Message " textarea name="message" maxlength=(inbox::FIELD_MAX[4]) required[message == "required"] { (typed_in("message").map_or("", String::as_str)) } } }
         }
+        @if let Some((id, text)) = &f.consent {
+            "\n  " p { label { input type="checkbox" name="consent" value=(id) checked[typed_in("consent").is_some()]; " " (text) } }
+        }
+        "\n  " p hidden { label { "Leave this empty " input name=(inbox::HONEYPOT) tabindex="-1" autocomplete="off"; } }
+        "\n  " p { button type="submit" { "Send" } }
     }
-    .into_string()
 }
 
 pub async fn snippet_page(

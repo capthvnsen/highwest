@@ -1142,7 +1142,9 @@ async fn the_pages_offer_email_only_once_it_is_connected() {
         let admin = t.person("admin");
         let page = t.get("/calendar/types/new", Some(&admin)).await.2;
         assert_eq!(
-            page.contains("Connect email in Settings so customers get confirmations."),
+            page.contains(
+                "Connect email in <a href=\"/settings/email\">Settings</a> so customers get confirmations."
+            ),
             !connected,
             "{page}"
         );
@@ -1187,7 +1189,7 @@ async fn the_pages_offer_email_only_once_it_is_connected() {
             "{page}"
         );
         assert_eq!(
-            page.contains("Save this page to change your booking."),
+            page.contains("Keep this page's link to change or cancel your booking."),
             !connected,
             "{page}"
         );
@@ -1515,7 +1517,7 @@ async fn staff_are_told_on_the_spot_which_booking_email_will_not_go() {
 
     let page = told("/calendar/new", &book("09:00", "fine%40example.com")).await;
     assert!(
-        page.contains("Saved.") && !page.contains("not sent") && !page.contains("wasn't"),
+        page.contains("Booked Bo, ") && !page.contains("not sent") && !page.contains("wasn't"),
         "{page}"
     );
 
@@ -1582,7 +1584,7 @@ async fn staff_are_told_on_the_spot_which_booking_email_will_not_go() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stranger_is_told_when_no_email_can_go_and_never_who_opted_out() {
+async fn a_stranger_never_learns_why_no_email_went_nor_who_opted_out() {
     let (t, _, kind) = ready().await;
     let start = NOON + 3 * DAY_MS;
     let id = t.public_booking(kind, "zed@example.com", start, NOON).await;
@@ -1618,8 +1620,12 @@ async fn a_stranger_is_told_when_no_email_can_go_and_never_who_opted_out() {
         "text/plain",
         b"",
     );
+    // Why no email went is the business's to see, on Today, not the visitor's.
     let page = t.send(get).await.2;
-    assert!(page.contains("email you about this change"), "{page}");
+    assert!(
+        page.contains("Cancelled") && !page.contains("email") && !page.contains("role=\"alert\""),
+        "{page}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
