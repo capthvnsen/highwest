@@ -1665,7 +1665,7 @@ pub async fn save_type(
 // ---- Hours --------------------------------------------------------------------------------
 
 /// The hours the Hours page offers someone who has none yet: Monday to Friday, 9 to 5.
-fn usual_hours() -> calendar::Hours {
+pub(crate) fn usual_hours() -> calendar::Hours {
     (0..5).map(|d| (d, 540, 1020)).collect()
 }
 

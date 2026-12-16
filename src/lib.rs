@@ -30,6 +30,7 @@ mod outbox_ui;
 pub mod public;
 pub mod report;
 pub mod send;
+pub mod setup;
 pub mod texts;
 mod texts_ui;
 pub mod time;
@@ -239,6 +240,11 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/", get(|| async { Redirect::to("/today") }))
         .route("/today", get(web::today))
         .route("/report", get(report::page))
+        .route("/setup", get(setup::page))
+        .route("/setup/email", post(setup::check_records))
+        .route("/setup/text", post(setup::send_text))
+        .route("/setup/booking", post(setup::make_booking))
+        .route("/setup/workflow", post(setup::make_workflow))
         .route("/settings", get(web::settings).post(web::update_settings))
         .route("/settings/time-zone", post(web::first_time_zone))
         .route(
