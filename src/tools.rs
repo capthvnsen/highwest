@@ -2280,7 +2280,7 @@ fn add_opt_out(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let path = format!("/contacts/{id}");
     let address = address_of(ctx, contact, text, &path)?;
     hard_room(c, ctx, &path)?;
-    let added = inbox::add_opt_out(c, id, &channel, &address, &ctx.actor, ctx.now)?;
+    let added = inbox::add_opt_out(c, Some(id), &channel, &address, &ctx.actor, ctx.now)?;
     let mut a = answer(json!({
         "url": ctx.url(&path),
         "contact": { "id": id },

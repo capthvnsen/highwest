@@ -1909,6 +1909,9 @@ async fn an_import_tells_each_row_once_and_an_unchanged_file_says_nothing() {
     assert_eq!(told(csv("")).await, ["contact.created"]);
     assert_eq!(told(csv("")).await, [""; 0]);
     assert_eq!(told(csv("Bakery")).await, ["contact.updated"]);
+    let mut both = told("email,tags,DND\nada@example.com,vip,yes\n".into()).await;
+    both.sort();
+    assert_eq!(both, ["contact.opted_out", "contact.tagged"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

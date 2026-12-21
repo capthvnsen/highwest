@@ -4688,7 +4688,7 @@ fn ai_replies_section(draft: &Value) -> Markup {
                         li { p { "Step " (number) ": " @if txt(n, "goal").is_empty() { "no goal" } @else { "goal \u{201c}" (txt(n, "goal")) "\u{201d}" } } }
                     }
                 }
-                p { "Each reply waits as a draft unless auto-reply is on and its rules allow it. In runs started or moved on by a form, a webhook, a booking page, an import, a key or an agent, it always waits." }
+                p { "Each reply waits as a draft unless auto-reply is on and its rules allow it. In runs started or moved on by a form, a webhook, a booking page, a key or an agent, it always waits." }
             }
         }
     }
@@ -4702,7 +4702,7 @@ fn sends_itself(def: &Value) -> Markup {
             .any(|n| n["type"] == "send_email" || n["type"] == "send_text")
     });
     html! {
-        @if sends { p { "Once this workflow is on, its messages send by themselves, except those an agent or an import causes." } }
+        @if sends { p { "Once this workflow is on, its messages send by themselves, except those an agent or a key causes." } }
     }
 }
 

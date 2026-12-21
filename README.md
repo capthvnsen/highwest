@@ -118,7 +118,20 @@ The connection caps stop one address from taking HighWest down, not many. About 
 
 Only an admin can publish a workflow or turn it on, and that is the permission to send: once it is on, its emails and texts go by themselves. Every message still keeps to consent, opt-outs, sending hours and the daily limits. One that meets a daily limit goes when the limit lifts, or waits on Today if that is more than 3 days after it was written.
 
-These wait on Today for a person instead: anything an agent, a key or an imported list caused, anything more than a day late or from before a restore, and an email to an address nobody has checked. Messages set off by strangers (forms, webhooks, online bookings, replies and missed calls) send by themselves up to 60 an hour; past that they wait on Today, and once 200 messages wait there, more are skipped and Today says so.
+These wait on Today for a person instead: anything an agent or a key caused, anything more than a day late or from before a restore, and an email to an address nobody has checked. Messages set off by strangers (forms, webhooks, online bookings, replies and missed calls) send by themselves up to 60 an hour; past that they wait on Today, and once 200 messages wait there, more are skipped and Today says so.
+
+Importing contacts starts no workflows and sends nothing.
+
+## Moving contacts in
+
+An admin imports a CSV file in Settings, Import: up to 5 MB, 50,000 rows and 200 columns. Name the columns in the first row. These are read, and the preview lists the rest and counts everything before anything is written:
+
+- Name (or First name and Last name), Email, Phone, Company.
+- Tags, split on commas and semicolons.
+- Email opt out, Text opt out (or SMS opt out), and Do not contact, DND or Unsubscribed, which name no channel and so cover both. Yes, true, 1, y, on, x, opted out, unsubscribed and stop mean opted out; no, false, 0, off and empty mean not. Any other value is shown on the preview and taken as opted out. Opt-outs are recorded for every row with a valid address, even one that is skipped, and an import never removes one.
+- Text consent (or SMS consent, SMS opt in). It is recorded only when the admin ticks the box saying the file is the business's record of it, and never for a number that is opted out, already has a consent decision or can't get texts.
+
+Export contacts writes the same columns, so an export can be imported again.
 
 ## Google Calendar
 

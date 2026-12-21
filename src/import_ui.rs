@@ -1,7 +1,7 @@
 //! Settings → Import and export.
 
 use crate::auth::{Person, Role};
-use crate::import_export::{self as ie, ImportPlan, ImportSummary, PendingImport};
+use crate::import_export::{self as ie, ImportSummary, PendingImport};
 use crate::web::{bare, icon, oops, shell, theme_of};
 use crate::{AppState, db, now_ms};
 use axum::body::Bytes;
@@ -64,7 +64,7 @@ fn main_markup(problem: Option<&str>) -> Markup {
                     div.field {
                         label for="file" { "CSV file" }
                         input.input id="file" name="file" type="file" accept=".csv,text/csv" required aria-describedby="columns";
-                        p.t-meta id="columns" { "Columns read: Name (or First name and Last name), Email, Phone and Company. Up to 1 MB." }
+                        p.t-meta id="columns" { "Columns read: Name (or First name and Last name), Email, Phone, Company, Tags, Email opt out, Text opt out, Do not contact and Text consent. Up to 5 MB and 50,000 rows." }
                     }
                     button.btn.btn-primary type="submit" { (icon(UPLOAD)) "Preview import" }
                 }
@@ -98,23 +98,94 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-fn skipped_table(skipped: &[ie::SkippedRow]) -> Markup {
+fn rows_table(rows: &[ie::SkippedRow], what: &str, why: &str) -> Markup {
     html! {
-        @if !skipped.is_empty() {
+        @if !rows.is_empty() {
             table.table {
-                thead { tr { th { "Row" } th { "Name, email or phone" } th { "Why it was skipped" } } }
+                thead { tr { th { "Row" } th { (what) } th { (why) } } }
                 tbody {
-                    @for row in skipped.iter().take(50) {
+                    @for row in rows.iter().take(50) {
                         tr { td.num { (row.row) } td { (row.who) } td { (row.reason) } }
                     }
                 }
             }
-            @if skipped.len() > 50 { p.t-meta { "+" (skipped.len() - 50) " more" } }
+            @if rows.len() > 50 { p.t-meta { "+" (rows.len() - 50) " more" } }
         }
     }
 }
 
-fn preview_markup(id: &str, filename: &str, not_imported: &[String], plan: &ImportPlan) -> Markup {
+fn skipped_table(skipped: &[ie::SkippedRow]) -> Markup {
+    rows_table(skipped, "Name, email or phone", "Why it was skipped")
+}
+
+fn count_row(words: &str) -> Markup {
+    html! { div.row { div.row-main { span.row-title { (words) } } } }
+}
+
+/// Opt-out values nobody should guess at, and what is done with them.
+fn unclear_table(parsed: &ie::ParsedImport) -> Markup {
+    html! {
+        @if !parsed.unclear.is_empty() {
+            div.notice.notice-danger {
+                (icon(ALERT))
+                div.notice-body {
+                    span.notice-title { "Some opt-out values are unclear. Everyone with one is treated as opted out." }
+                }
+            }
+            table.table {
+                thead { tr { th { "Column" } th { "Value" } th { "Rows" } th { "Opted out of" } } }
+                tbody {
+                    @for ((column, value), u) in parsed.unclear.iter().take(50) {
+                        tr {
+                            td { (column) }
+                            td { (value) }
+                            td {
+                                "Row " (u.first_row)
+                                @if u.rows > 1 { " and " (u.rows - 1) " more" }
+                            }
+                            td {
+                                @if u.out.email && u.out.text { "Email and texts" } @else if u.out.email { "Email" } @else { "Texts" }
+                            }
+                        }
+                    }
+                }
+            }
+            @if parsed.unclear.len() > 50 { p.t-meta { "+" (parsed.unclear.len() - 50) " more" } }
+        }
+    }
+}
+
+fn not_imported(columns: &[String]) -> Markup {
+    let outs: Vec<&str> = columns
+        .iter()
+        .map(String::as_str)
+        .filter(|h| ie::sounds_like_out(h))
+        .collect();
+    html! {
+        @if !outs.is_empty() {
+            div.notice.notice-danger {
+                (icon(ALERT))
+                div.notice-body {
+                    span.notice-title { "Not read, but may be opt-outs: " (outs.join(", ")) }
+                    span { "To record one, name it Email opt out, Text opt out or Do not contact, then choose the file again." }
+                }
+            }
+        }
+        @if columns.len() > 10 {
+            details.reveal {
+                summary.btn.btn-sm { "Show " (columns.len()) " columns not imported" }
+                p.t-meta { (columns.join(", ")) }
+            }
+        } @else if !columns.is_empty() {
+            p { "Not imported: " (columns.join(", ")) }
+        }
+    }
+}
+
+fn preview_markup(id: &str, filename: &str, planning: &ie::Planning) -> Markup {
+    let (parsed, plan) = (&planning.parsed, &planning.plan);
+    let consents = plan.consents_new + plan.consents_matched;
+    let usable = plan.added + plan.matched + plan.email_outs + plan.text_outs > 0;
     html! {
         main.page.page-form {
             div.page-head { h1.t-page { "Settings" } }
@@ -122,16 +193,35 @@ fn preview_markup(id: &str, filename: &str, not_imported: &[String], plan: &Impo
             section.card.section {
                 div.section-head { h2.t-section { "Import contacts" } }
                 div.t-meta { (filename) }
+                p { "Importing starts no workflows and sends nothing." }
                 div.rows {
-                    div.row { div.row-main { span.row-title { (plural(plan.added, "new contact", "new contacts")) } } }
+                    (count_row(&plural(plan.added, "new contact", "new contacts")))
                     @if plan.matched > 0 {
-                        div.row { div.row-main { span.row-title { (plural(plan.matched, "row matches a contact already in Contacts", "rows match contacts already in Contacts")) } } }
+                        (count_row(&plural(plan.matched, "row matches a contact already in Contacts", "rows match contacts already in Contacts")))
                     }
-                    div.row { div.row-main { span.row-title { (plural(plan.skipped.len(), "row skipped", "rows skipped")) } } }
+                    (count_row(&plural(plan.skipped.len(), "row skipped", "rows skipped")))
+                    @if plan.tags_new > 0 {
+                        (count_row(&plural(plan.tags_new, "tag to add to new contacts", "tags to add to new contacts")))
+                    }
+                    @if parsed.outs.email {
+                        (count_row(&plural(plan.email_outs, "email opt-out to record", "email opt-outs to record")))
+                    }
+                    @if parsed.outs.text {
+                        (count_row(&plural(plan.text_outs, "text opt-out to record", "text opt-outs to record")))
+                    }
+                    @if parsed.consent {
+                        (count_row(&plural(consents, "text consent to record, if you tick the box", "text consents to record, if you tick the box")))
+                    }
                 }
-                @if !not_imported.is_empty() {
-                    p { "Not imported: " (not_imported.join(", ")) }
+                @if parsed.outs.any() {
+                    p.t-meta { "Opt-outs are recorded for every row with a valid address, skipped rows too. An import never removes one." }
                 }
+                (unclear_table(parsed))
+                @if parsed.unclear_consent > 0 {
+                    p { (plural(parsed.unclear_consent, "unclear value in the consent column counts as no consent.", "unclear values in the consent column count as no consent.")) }
+                }
+                (not_imported(&parsed.not_imported))
+                (rows_table(&parsed.bad_tags, "Tag", "Why it won't be added"))
                 (skipped_table(&plan.skipped))
                 @if plan.matched > 0 {
                     // Outside the button row, joined to the import form by its id.
@@ -139,15 +229,30 @@ fn preview_markup(id: &str, filename: &str, not_imported: &[String], plan: &Impo
                         legend.field-label { "Rows that match a contact" }
                         label.choice { input.radio type="radio" form="import-go" name="matches" value="skip" required; span { "Skip them" } }
                         label.choice { input.radio type="radio" form="import-go" name="matches" value="update-empty" required; span { "Fill empty fields on those contacts" } }
+                        p.t-meta {
+                            "Filling updates " (plural(plan.updates, "contact", "contacts"))
+                            " and adds " (plural(plan.tags_matched, "tag", "tags")) ". "
+                            @if plan.consents_matched > 0 {
+                                (plural(plan.consents_matched, "of the text consents is", "of the text consents are")) " recorded only if you fill. "
+                            }
+                            @if parsed.outs.any() { "Opt-outs are recorded either way." }
+                        }
                     }
                 }
-                @if plan.added == 0 && plan.matched == 0 {
+                @if consents > 0 {
+                    label.choice {
+                        input.check type="checkbox" form="import-go" name="consent" value="yes";
+                        span { "These people agreed to get texts from this business. The consent column in this file is our record of it." }
+                    }
+                    p.t-meta { "If you leave this empty, consent isn't imported." }
+                }
+                @if !usable {
                     p { "Nothing in this file can be imported. Fix the rows above, then choose the file again." }
                 }
                 div.form-actions {
                     // The browser's own send: reloading after a lost answer repeats it exactly,
                     // where reloading this preview would send the file again as a new import.
-                    @if plan.added > 0 || plan.matched > 0 {
+                    @if usable {
                         form #import-go method="post" action="/settings/import-export/import" data-native {
                             input type="hidden" name="import" value=(id);
                             button.btn.btn-primary type="submit" { "Import contacts" }
@@ -163,7 +268,13 @@ fn preview_markup(id: &str, filename: &str, not_imported: &[String], plan: &Impo
     }
 }
 
-fn result_markup(summary: &ImportSummary) -> Markup {
+/// What was done. `outs` and `consent` say which columns the file had.
+fn result_markup(
+    summary: &ImportSummary,
+    outs: ie::Channels,
+    consent: bool,
+    vouched: bool,
+) -> Markup {
     html! {
         main.page.page-form {
             div.page-head { h1.t-page { "Settings" } }
@@ -171,13 +282,26 @@ fn result_markup(summary: &ImportSummary) -> Markup {
             section.card.section {
                 div.section-head { h2.t-section { "Import finished" } }
                 div.rows {
-                    div.row { div.row-main { span.row-title { (plural(summary.added, "contact added", "contacts added")) } } }
+                    (count_row(&plural(summary.added, "contact added", "contacts added")))
                     @if summary.matched > 0 {
-                        div.row { div.row-main { span.row-title { (plural(summary.matched, "row matched a contact already in Contacts", "rows matched contacts already in Contacts")) } } }
+                        (count_row(&plural(summary.matched, "row matched a contact already in Contacts", "rows matched contacts already in Contacts")))
                     }
-                    div.row { div.row-main { span.row-title { (plural(summary.updated, "contact updated", "contacts updated")) } } }
-                    div.row { div.row-main { span.row-title { (plural(summary.skipped.len(), "row skipped", "rows skipped")) } } }
+                    (count_row(&plural(summary.updated, "contact updated", "contacts updated")))
+                    (count_row(&plural(summary.skipped.len(), "row skipped", "rows skipped")))
+                    @if summary.tags > 0 {
+                        (count_row(&plural(summary.tags, "tag added", "tags added")))
+                    }
+                    @if outs.email {
+                        (count_row(&plural(summary.email_outs, "email opt-out recorded", "email opt-outs recorded")))
+                    }
+                    @if outs.text {
+                        (count_row(&plural(summary.text_outs, "text opt-out recorded", "text opt-outs recorded")))
+                    }
+                    @if consent {
+                        (count_row(&plural(summary.consents, "text consent recorded", "text consents recorded")))
+                    }
                 }
+                @if consent && !vouched { p.t-meta { "Consent wasn't imported, because the box wasn't ticked." } }
                 (skipped_table(&summary.skipped))
                 div.form-actions {
                     a.btn.btn-primary href="/contacts" { "Contacts" }
@@ -213,6 +337,11 @@ fn prune_and_insert(s: &AppState, id: String, pending: PendingImport) -> bool {
         Ok(mut map) => {
             let now = now_ms();
             map.retain(|_, p| now - p.at <= ie::PENDING_KEEP_MS);
+            while map.len() >= ie::PENDING_MOST
+                && let Some(oldest) = map.iter().min_by_key(|(_, p)| p.at).map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
             map.insert(id, pending);
             true
         }
@@ -239,25 +368,21 @@ pub async fn preview_import(
             return page(&me, &h, "Import", main_markup(Some(refusal.sentence())));
         }
     };
-    let content = match String::from_utf8(bytes.to_vec()) {
-        Ok(content) => content,
-        Err(_) => {
-            return page(
-                &me,
-                &h,
-                "Import",
-                main_markup(Some(ie::Refusal::Encoding.sentence())),
-            );
+    let mut planning = ie::Planning::new(parsed);
+    // Each step is its own turn on the database thread, so a long file holds up nobody.
+    let planning = loop {
+        let step =
+            s.db.call(move |c| planning.step(c).map(|more| (planning, more)))
+                .await;
+        match step {
+            Ok((done, false)) => break done,
+            Ok((next, true)) => planning = next,
+            Err(_) => return oops(),
         }
-    };
-    let not_imported = parsed.not_imported.clone();
-    let plan = match s.db.call(move |c| ie::plan(c, &parsed)).await {
-        Ok(plan) => plan,
-        Err(_) => return oops(),
     };
     let id = crate::email::random_token();
     let pending = PendingImport {
-        content,
+        content: bytes,
         actor: format!("import:{}", me.email),
         at: now_ms(),
     };
@@ -268,7 +393,7 @@ pub async fn preview_import(
         &me,
         &h,
         "Import contacts",
-        preview_markup(&id, &filename, &not_imported, &plan),
+        preview_markup(&id, &filename, &planning),
     )
 }
 
@@ -276,6 +401,7 @@ pub async fn preview_import(
 pub struct ImportForm {
     import: String,
     matches: Option<String>,
+    consent: Option<String>,
 }
 
 fn take_pending(s: &AppState, id: &str) -> Option<PendingImport> {
@@ -291,6 +417,7 @@ async fn import_response(
     h: HeaderMap,
     pending: PendingImport,
     choice: ie::MatchChoice,
+    vouched: bool,
 ) -> Response {
     let actor = format!("import:{}", me.email);
     if pending.actor != actor {
@@ -303,23 +430,37 @@ async fn import_response(
             )),
         );
     }
-    let parsed = match ie::parse_file("contacts.csv", pending.content.as_bytes()) {
+    let parsed = match ie::parse_file("contacts.csv", &pending.content) {
         Ok(parsed) => parsed,
         Err(refusal) => {
             return page(&me, &h, "Import", main_markup(Some(refusal.sentence())));
         }
     };
-    let owner = me.email.clone();
-    let commit_actor = actor.clone();
-    let summary = match s
-        .db
-        .call(move |c| ie::commit_rows(c, &parsed, choice, &commit_actor, &owner, now_ms()))
-        .await
-    {
-        Ok(summary) => summary,
-        Err(_) => return oops(),
+    drop(pending);
+    let (outs, consent) = (parsed.outs, parsed.consent);
+    let mut import = ie::Import::new(parsed, choice, vouched, &me.email);
+    // As the preview: what each step writes is whole, and the next waits its turn.
+    let summary = loop {
+        let step =
+            s.db.call(move |c| import.step(c, now_ms()).map(|more| (import, more)))
+                .await;
+        match step {
+            Ok((done, false)) => break done.done,
+            Ok((next, true)) => import = next,
+            Err(_) => {
+                return bare(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "The import stopped partway. Choose the same file again and fill empty fields on contacts that match, to finish it.",
+                );
+            }
+        }
     };
-    page(&me, &h, "Import finished", result_markup(&summary))
+    page(
+        &me,
+        &h,
+        "Import finished",
+        result_markup(&summary, outs, consent, vouched),
+    )
 }
 
 pub async fn commit_import(
@@ -346,7 +487,8 @@ pub async fn commit_import(
             )),
         );
     };
-    import_response(s, me, h, pending, choice).await
+    let vouched = f.consent.as_deref() == Some("yes");
+    import_response(s, me, h, pending, choice, vouched).await
 }
 
 pub async fn cancel_import(

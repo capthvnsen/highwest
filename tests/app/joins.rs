@@ -598,7 +598,7 @@ async fn an_event_that_ends_a_wait_does_not_also_start_that_workflow_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_event_from_an_agent_or_an_import_makes_a_run_wait_for_approval() {
+async fn an_event_from_an_agent_or_an_unknown_actor_makes_a_run_wait_for_approval() {
     let t = team().await;
     t.sql("INSERT INTO connections (channel, provider, key, settings, secret_sealed, state, created_by, created_at, updated_at)
            VALUES ('email', 'mailgun', 'AAAAAAAAAAAAAAAAAAAAAA', '{}', x'00', 'connected', 'x', 1, 1)").await;
@@ -613,11 +613,11 @@ async fn an_event_from_an_agent_or_an_import_makes_a_run_wait_for_approval() {
         (ADMIN, ADMIN, "person", "queued -"),
         (ADMIN, "agent:a1", "agent", "waiting -"),
         (ADMIN, "form:1", "form", "queued -"),
-        (ADMIN, "import:1", "system", "waiting -"),
+        (ADMIN, "something:1", "system", "waiting -"),
         ("agent:a1", ADMIN, "agent", "waiting agent"),
         ("agent:a1", "form:1", "agent", "waiting agent"),
         ("form:1", ADMIN, "form", "queued -"),
-        ("form:1", "import:1", "form", "waiting form"),
+        ("form:1", "something:1", "form", "waiting form"),
         ("form:1", "agent:a1", "agent", "waiting agent"),
     ] {
         let n = t.sql_i64("SELECT count(*) FROM contacts").await;

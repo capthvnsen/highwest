@@ -1764,7 +1764,7 @@ pub fn set_consent(
     actor: &str,
     now: i64,
 ) -> rusqlite::Result<ConsentSet> {
-    let tx = c.unchecked_transaction()?;
+    let tx = unit(c)?;
     let Some(k) = contact(&tx, id)? else {
         return Ok(ConsentSet::Missing);
     };
@@ -2197,7 +2197,8 @@ fn cause_of(actor: &str) -> &'static str {
         "person"
     } else {
         // The schedule, a workflow, an import, or an actor this build doesn't know: never a
-        // person. `engine::start_runs` holds the messages of the last two for one.
+        // person. An import starts no runs (`event`), and `engine::start_runs` holds the messages of
+        // the last two for a person.
         "system"
     }
 }
@@ -2223,7 +2224,7 @@ impl<'a> Origin<'a> {
     }
 }
 
-/// Writes an event and, in the same transaction, starts the runs it triggers.
+/// Writes an event and, in the same transaction, starts the runs it triggers. An import's starts none.
 pub fn event(
     c: &Connection,
     kind: &str,
@@ -2249,7 +2250,10 @@ pub fn event(
         ],
     )?;
     let id = c.last_insert_rowid();
-    crate::engine::start_runs(c, id, now)?;
+    // Moving a list in starts no workflow and moves no waiting one on.
+    if !by.actor.starts_with("import:") {
+        crate::engine::start_runs(c, id, now)?;
+    }
     Ok(id)
 }
 

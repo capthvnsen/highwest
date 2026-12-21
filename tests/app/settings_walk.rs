@@ -197,7 +197,7 @@ async fn an_import_with_nothing_to_add_says_so_and_names_its_rows() {
     );
     assert!(!page.contains("Import contacts</button>"), "{page}");
     let form = t.page_of_admin("/settings/import-export").await;
-    assert!(form.contains("Up to 1 MB."), "{form}");
+    assert!(form.contains("Up to 5 MB and 50,000 rows."), "{form}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -332,7 +332,8 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route(
             "/settings/import-export/preview",
-            post(import_ui::preview_import).route_layer(DefaultBodyLimit::max(1_100_000)),
+            post(import_ui::preview_import)
+                .route_layer(DefaultBodyLimit::max(import_export::MAX_FILE + 100_000)),
         )
         .route(
             "/settings/import-export/import",

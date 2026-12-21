@@ -631,12 +631,33 @@ pub fn opt_out(
     )
 }
 
+/// An opt-out in an imported list, on the timeline of whoever has the address. One HighWest
+/// already holds is left exactly as it is, and `note` names the import, so no admin can remove it.
+/// False: it was already opted out.
+pub(crate) fn import_opt_out(
+    c: &Connection,
+    channel: &str,
+    address: &str,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    if opted_out(c, channel, address)? {
+        return Ok(false);
+    }
+    let (email, phone) = match channel {
+        "email" => (Some(address), None),
+        _ => (None, Some(address)),
+    };
+    let contact = db::contact_with(c, email, phone, 0)?.map(|k| k.id);
+    add_opt_out(c, contact, channel, address, actor, now)
+}
+
 /// An opt-out an agent heard of somewhere else. `note` names the agent, which is what lets an
 /// admin remove it; one HighWest already holds stays whose it was, only no older than now.
 /// False: it was already opted out.
 pub(crate) fn add_opt_out(
     c: &Connection,
-    contact: i64,
+    contact: Option<i64>,
     channel: &str,
     address: &str,
     actor: &str,
@@ -658,14 +679,12 @@ pub(crate) fn add_opt_out(
            note = excluded.note",
         params![channel, address, now, actor],
     )?;
-    db::activity(
-        c,
-        actor,
-        "recorded an opt-out",
-        &format!("contact:{contact}"),
-        &format!("{channel}: {address}"),
-        now,
-    )?;
+    // With no contact, no address: a line about one goes when they are deleted, this one stays.
+    let (object, detail) = match contact {
+        Some(id) => (format!("contact:{id}"), format!("{channel}: {address}")),
+        None => ("opt_outs".to_owned(), channel.to_owned()),
+    };
+    db::activity(c, actor, "recorded an opt-out", &object, &detail, now)?;
     // The table does not say who changed it, so the waiting webhook lines are told here.
     c.execute(
         "UPDATE webhook_deliveries SET actor = ?1 WHERE actor = '' AND +state = 'waiting'",
@@ -722,12 +741,11 @@ pub(crate) fn remove_agent_opt_out(
     Ok(true)
 }
 
-fn opted_out(c: &Connection, number: &str) -> rusqlite::Result<bool> {
-    c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM opt_outs WHERE channel = 'text' AND address = ?1 AND state = 'out')",
-        [number],
-        |r| r.get(0),
-    )
+pub(crate) fn opted_out(c: &Connection, channel: &str, address: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM opt_outs WHERE channel = ?1 AND address = ?2 AND state = 'out')",
+    )?
+    .query_row([channel, address], |r| r.get(0))
 }
 
 /// A start word undoes a stop, at the time it happened: the latest event wins and on a tie the
@@ -1972,9 +1990,9 @@ pub fn receive_reply(c: &Connection, r: &Reply, now: i64) -> rusqlite::Result<Op
                 // "Yes", "Start" or "Unstop" is a reply like any other. For a number someone
                 // consented for it is also recorded at its own time, so it reopens the number
                 // when it came after a STOP, in whatever order the two arrive.
-                let was_out = opted_out(c, &from)?;
+                let was_out = opted_out(c, "text", &from)?;
                 opt_in(c, "text", &from, "keyword", r.at, now)?;
-                if was_out && !opted_out(c, &from)? {
+                if was_out && !opted_out(c, "text", &from)? {
                     flag = Some("start");
                 }
             }
