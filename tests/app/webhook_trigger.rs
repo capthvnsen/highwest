@@ -496,10 +496,10 @@ async fn a_post_never_changes_consent_opt_out_or_owner() {
     assert_eq!(count(&t, "runs").await, 1);
 }
 
-// ---- Every message waits ---------------------------------------------------------------------
+// ---- Its messages send by themselves -----------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_message_of_a_webhook_run_waits_through_web_requests_waits_and_joins() {
+async fn every_message_of_a_webhook_run_sends_through_web_requests_waits_and_joins() {
     let (t, _dns, rx) = world().await;
     mail_row(&t).await;
     let send = |next: Value| json!({ "type": "send_email", "subject": "Order", "body": "About {order}", "next": next });
@@ -515,7 +515,6 @@ async fn every_message_of_a_webhook_run_waits_through_web_requests_waits_and_joi
         })),
     )
     .await;
-    // The real clock: the discard below is a person's click, which carries the real time.
     let at = highwest::now_ms();
     arrive(
         &t,
@@ -530,28 +529,12 @@ async fn every_message_of_a_webhook_run_waits_through_web_requests_waits_and_joi
     assert_eq!(rx.count(), 1);
     assert_eq!(messages(&t).await, "");
     t.drain(at + 2 * HOUR).await;
-    assert_eq!(messages(&t).await, "waiting form");
-    let first = t.sql_i64("SELECT min(id) FROM messages").await;
-    let seen = t.seen(first).await;
-    assert_eq!(
-        t.email_post(
-            &format!("/messages/{first}/discard"),
-            "member",
-            &[("seen", &seen)]
-        )
-        .await
-        .0,
-        StatusCode::SEE_OTHER
-    );
-    t.drain(at + 3 * HOUR).await;
-    assert_eq!(messages(&t).await, "discarded form, waiting form");
+    assert_eq!(messages(&t).await, "queued -, queued -");
     assert_eq!(
         t.sql_text(&format!("SELECT cause FROM runs WHERE workflow_id = {id}"))
             .await,
         "form"
     );
-    let today = page(&t, "member", "/today").await;
-    assert!(today.contains("From a webhook"), "{today}");
     let run = t.sql_i64("SELECT id FROM runs").await;
     let drawn = page(&t, "member", &format!("/runs/{run}")).await;
     assert!(
@@ -561,7 +544,7 @@ async fn every_message_of_a_webhook_run_waits_through_web_requests_waits_and_joi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_contact_a_webhook_made_sends_nothing_unapproved_elsewhere() {
+async fn a_contact_a_webhook_made_starts_other_workflows_that_send() {
     let t = setup().await;
     mail_row(&t).await;
     t.live_workflow(
@@ -571,7 +554,7 @@ async fn a_contact_a_webhook_made_sends_nothing_unapproved_elsewhere() {
     .await;
     let (_, key) = running(&t, noting()).await;
     arrive(&t, &key, json!({ "email": "bo@example.com" }), T0).await;
-    assert_eq!(messages(&t).await, "waiting form");
+    assert_eq!(messages(&t).await, "queued -");
     assert_eq!(count(&t, "runs").await, 2);
 }
 
@@ -1387,7 +1370,8 @@ async fn a_webhook_workflow_is_built_with_links_and_forms_alone() {
     assert_eq!(draft().await, before);
     let publish = page(&t, "admin", &format!("/workflows/{id}/publish")).await;
     assert!(
-        publish.contains("Every message a webhook leads to waits for approval on Today."),
+        publish.contains("Anyone with the webhook's address can start this workflow.")
+            && !publish.contains("waits for approval"),
         "{publish}"
     );
     // A new trigger of this kind can be added too, and only one.
@@ -1469,7 +1453,7 @@ async fn testing_with_a_sample_contact_needs_no_post_and_writes_nothing() {
     let path = format!("/workflows/{send}?panel=test&contact=sample");
     let page = untouched(&t, &fake, &member, &path).await;
     assert!(
-        page.contains("Would wait on Today: From a webhook."),
+        page.contains("Would email ") && !page.contains("Would wait on Today"),
         "{page}"
     );
 }

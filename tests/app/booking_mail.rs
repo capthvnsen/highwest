@@ -769,17 +769,32 @@ async fn a_reminder_goes_a_day_before_and_ends_when_its_booking_moves_or_is_canc
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reminder_a_stranger_caused_waits_for_a_person_and_never_goes_after_the_start() {
+async fn a_reminder_a_stranger_caused_sends_and_one_held_never_goes_after_the_start() {
     let (t, fake, kind) = ready().await;
     t.reminder().await;
+    let start = NOON + 2 * DAY_MS;
+    t.public_booking(kind, "cy@example.com", start, NOON).await;
+    t.drain(NOON).await;
+    t.drain(start - DAY_MS).await;
+    t.deliver(start - DAY_MS).await;
+    assert_eq!(t.reminders().await, "sent -");
+    assert_eq!(reminded(&fake), 1);
+    // The hour's own sends are used up from here on, so the rest wait for a person.
+    t.sql(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
+         INSERT INTO messages (channel, direction, our_id, to_addr, subject, body, state, created_at, sent_at, by_stranger)
+         SELECT 'email', 'out', printf('s%021d', i), 'x@example.net', 'x', 'x', 'sent', {}, 1, 1 FROM n",
+        NOON + 30 * DAY_MS
+    ))
+    .await;
     let start = NOON + 3 * DAY_MS;
     let id = t.public_booking(kind, "ada@example.com", start, NOON).await;
     t.drain(NOON).await;
     t.deliver(NOON).await;
     t.drain(start - DAY_MS).await;
-    assert_eq!(t.reminders().await, "waiting form");
+    assert_eq!(t.reminders().await, "sent -; waiting form");
     t.deliver(start - DAY_MS).await;
-    assert_eq!(reminded(&fake), 0);
+    assert_eq!(reminded(&fake), 1);
     let admin = t.person("admin");
     let today = t.get("/today", Some(&admin)).await.2;
     assert!(today.contains("From an online booking"), "{today}");
@@ -791,7 +806,7 @@ async fn a_reminder_a_stranger_caused_waits_for_a_person_and_never_goes_after_th
     assert!(page.contains("Started by an online booking"), "{page}");
     // Nobody answered before the booking began.
     t.drain(start).await;
-    assert_eq!(t.reminders().await, "discarded form");
+    assert_eq!(t.reminders().await, "sent -; discarded form");
     let step = "SELECT state || ' ' || result FROM run_steps WHERE node_id = 'b' ORDER BY run_id DESC LIMIT 1";
     assert_eq!(t.sql_text(step).await, "skipped The booking had started");
     assert_eq!(t.run_of(id).await, "done finished");
@@ -812,10 +827,13 @@ async fn a_reminder_a_stranger_caused_waits_for_a_person_and_never_goes_after_th
         .await;
     t.run(move |c| send::approve(c, message, &seen, None, ADMIN, start + 1).unwrap())
         .await;
-    assert_eq!(t.reminders().await, "discarded form; discarded form");
+    assert_eq!(
+        t.reminders().await,
+        "sent -; discarded form; discarded form"
+    );
     assert_eq!(t.sql_text(step).await, "skipped The booking had started");
     t.deliver(start + 2).await;
-    assert_eq!(reminded(&fake), 0);
+    assert_eq!(reminded(&fake), 1);
 }
 
 /// The run is over once the reminder is queued, so ending runs alone would let it go.
@@ -1104,7 +1122,7 @@ async fn the_starter_reminder_can_be_tested_on_a_sample_and_read_on_a_past_run()
             page.contains("Would wait until ") && page.contains("Would email "),
             "{page}"
         );
-        assert!(page.contains("online booking"), "{page}");
+        assert!(!page.contains("wait on Today"), "{page}");
     }
     t.reminder().await;
     t.staff_booking(kind, "ada@example.com", NOON + 3 * DAY_MS, NOON)
@@ -1877,4 +1895,69 @@ async fn without_a_review_link_the_message_is_not_made_and_the_scheduler_wakes_f
         .sql_text("SELECT group_concat(result) FROM run_steps WHERE node_id = 'd'")
         .await;
     assert!(why.contains("No review link"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_booking_event_sends_by_itself_unless_an_agent_made_or_moved_the_booking() {
+    let (t, _fake, kind) = ready().await;
+    for event in ["booking_made", "booking_moved", "booking_ended"] {
+        t.live_workflow(
+            json!({ "v": 2, "triggers": [{ "type": event }], "start": "a", "nodes": {
+            "a": { "type": "send_email", "subject": event, "body": "Hi", "next": null } } }),
+        )
+        .await;
+    }
+    // The first message is about the old time, so moving the booking takes it back.
+    let visitor = calendar::visitor_actor(kind);
+    for (n, (made, moved, wanted)) in [
+        (
+            visitor.as_str(),
+            visitor.as_str(),
+            "discarded -, queued -, queued -",
+        ),
+        (ADMIN, ADMIN, "discarded -, queued -, queued -"),
+        (
+            ADMIN,
+            "agent:a1:max@example.com",
+            "discarded -, waiting agent, waiting agent",
+        ),
+        ("voice", ADMIN, "discarded agent, queued -, waiting agent"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = NOON + (2 + n as i64) * DAY_MS;
+        let email = format!("b{n}@example.com");
+        // The address was on file already, so nobody has to check it.
+        t.contact_at(&email, ADMIN, NOON).await;
+        let id = t
+            .make(ask(kind, SAM, start, known(&email), true), made, NOON)
+            .await;
+        t.drain(NOON).await;
+        let first = if made == "voice" {
+            "waiting agent"
+        } else {
+            "queued -"
+        };
+        assert_eq!(
+            t.reminders().await.split("; ").last(),
+            Some(first),
+            "{made}"
+        );
+        t.move_to(id, None, start + HOUR_MS, moved, NOON).await;
+        t.drain(NOON).await;
+        let end = t
+            .sql_i64(&format!("SELECT end_at FROM bookings WHERE id = {id}"))
+            .await;
+        t.drain(end).await;
+        assert_eq!(
+            t.sql_text(&format!(
+                "SELECT group_concat(m.state || ' ' || coalesce(m.waiting_reason, '-'), ', ' ORDER BY m.id)
+                 FROM messages m JOIN runs r ON r.id = m.run_id WHERE r.booking_id = {id}"
+            ))
+            .await,
+            wanted,
+            "{made} {moved}"
+        );
+    }
 }

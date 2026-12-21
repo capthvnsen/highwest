@@ -391,7 +391,7 @@ fn update_match(
 /// Applies an already parsed file, at most 500 rows in one transaction. Matching rows are skipped
 /// or fill only empty fields, as the person chose; no import overwrites a value, owner, consent or
 /// archived state. New contacts are source `import` and their events carry an import actor, so
-/// anything they cause waits for a person.
+/// any message they cause, however many workflows later, waits for a person.
 pub fn commit_rows(
     c: &mut Connection,
     parsed: &ParsedImport,

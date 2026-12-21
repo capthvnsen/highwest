@@ -284,8 +284,8 @@ fn call_missed_workflow_on(c: &Connection) -> rusqlite::Result<bool> {
 }
 
 /// Whether the missed-call answer may promise a text: consent for exactly this number,
-/// no text opt-out, and a live `call_missed` workflow. The workflow itself still waits for
-/// a person under the ordinary sending rules.
+/// no text opt-out, and a live `call_missed` workflow. Its text still keeps the
+/// ordinary sending rules.
 fn caller_can_be_told(c: &Connection, from: &str) -> rusqlite::Result<bool> {
     let Some(phone) = address("text", from) else {
         return Ok(false);
@@ -1311,7 +1311,7 @@ fn fill(c: &Connection, id: i64, a: &Answers, actor: &str, now: i64) -> rusqlite
 
 /// Creates or fills the contact, records consent, the message as a note, and one
 /// `form_submitted` event. The cause is always `form`, whoever pressed the button on Today,
-/// so whatever a workflow would send because of it waits for a person.
+/// so whatever a workflow sends because of it counts as a stranger's doing.
 /// None when a new contact's email or phone was taken in the meantime.
 fn apply_submission(
     c: &Connection,

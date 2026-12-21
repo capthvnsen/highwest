@@ -1625,7 +1625,7 @@ async fn a_message_with_a_saved_value_obeys_every_send_check() {
     let id = t.live_workflow(def).await;
     for (actor, waits, opted_out) in [
         (ADMIN, "queued -", false),
-        ("form:1", "waiting form", false),
+        ("form:1", "queued -", false),
         ("agent:a1:max@example.com", "waiting agent", false),
         (ADMIN, "", true),
     ] {

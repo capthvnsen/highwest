@@ -160,6 +160,7 @@ const OPT_OUTS: &str = "channel IN ('email', 'text') AND address IN (?1, ?2)";
 const MESSAGES: &str = "id IN (
     SELECT id FROM messages WHERE direction = 'out' AND sent_at > ?1
     UNION ALL SELECT id FROM messages WHERE state IN ('waiting', 'unconfirmed') AND state = 'waiting'
+    UNION ALL SELECT id FROM messages WHERE by_stranger = 1 AND created_at > ?1
     UNION ALL SELECT id FROM messages
       WHERE flag = 'asked_stop' AND flag_done_at IS NULL AND from_addr IN (?2, ?3))";
 const COUNTED: &str = "id IN (SELECT run_id FROM messages
@@ -267,6 +268,11 @@ fn scratch(taken: Taken, ask: &Ask, seal: &SealKey) -> rusqlite::Result<(Connect
         "UPDATE runs SET state = 'done', ended_at = 0, due_at = NULL, waiting_for = NULL",
         [],
     )?;
+    // Nor may their messages go.
+    c.execute(
+        "UPDATE messages SET state = 'discarded' WHERE state = 'queued'",
+        [],
+    )?;
     // A booking trigger is tried with a pretend booking, a week past the longest wait before it.
     let booking = if ask.trigger.starts_with("booking_") {
         let before = ask.definition["nodes"]
@@ -320,7 +326,7 @@ fn scratch(taken: Taken, ask: &Ask, seal: &SealKey) -> rusqlite::Result<(Connect
         "contact_replied" => "provider",
         "webhook" => "hook:0",
         "daily" | "booking_ended" => "schedule",
-        // A booking a stranger made is the stricter way: what would wait is shown waiting.
+        // A booking a stranger made is the stricter way: their messages are counted.
         "booking_made" | "booking_moved" | "booking_cancelled" => "booking:0",
         _ => ask.actor,
     };
@@ -377,7 +383,7 @@ fn at(c: &Connection, run: i64) -> rusqlite::Result<At> {
 }
 
 /// Makes what a wait waits for happen to the contact in the copy, through the real writes, so
-/// the real engine releases the wait. A form or a booking is a stranger's: the stricter way, so what would wait is shown waiting.
+/// the real engine releases the wait. A form or a booking is a stranger's: the stricter way, for their messages are counted.
 fn happen(
     c: &Connection,
     run: i64,
@@ -999,6 +1005,17 @@ mod tests {
                 );
             }
         }
+        // The hour's own sends to strangers are used up.
+        if r.one(8) {
+            for _ in 0..send::STRANGER_HOUR {
+                message(c, 2, "email", "discarded", None, now - 1000, None);
+            }
+            c.execute(
+                "UPDATE messages SET by_stranger = 1 WHERE state = 'discarded'",
+                [],
+            )
+            .unwrap();
+        }
         // A flood of messages waiting on Today: from forms in the last hour, or from an import.
         if r.one(12) {
             let run = r.one(2).then(|| {
@@ -1056,9 +1073,9 @@ mod tests {
         reason: Option<String>,
     }
 
-    /// What a wait waits for, really done to the contact by the person or the stranger.
-    fn does(c: &Connection, e: &Value, now: i64) {
-        let person = Origin::of(PERSON);
+    /// What a wait waits for, really done to the contact by `actor` or the stranger.
+    fn does(c: &Connection, e: &Value, actor: &str, now: i64) {
+        let person = Origin::of(actor);
         match e["type"].as_str().unwrap() {
             "tag_added" => {
                 let tag = e["tag"].as_str().unwrap().trim().to_lowercase();
@@ -1112,6 +1129,7 @@ mod tests {
         c: &mut Connection,
         workflow: i64,
         trigger: &Value,
+        by: &str,
         replied: &HashSet<String>,
         now: i64,
     ) -> Real {
@@ -1119,10 +1137,10 @@ mod tests {
         let (actor, data) = match kind {
             "form_submitted" => ("form:7", json!({ "formId": 7 })),
             "contact_replied" => ("provider", json!({ "channel": "email" })),
-            "tag_added" => (PERSON, json!({ "tag": "a" })),
-            "deal_moved" => (PERSON, json!({ "toStage": trigger["stageId"] })),
-            "started_by_hand" => (PERSON, json!({ "workflowId": workflow })),
-            _ => (PERSON, json!({ "source": "manual" })),
+            "tag_added" => (by, json!({ "tag": "a" })),
+            "deal_moved" => (by, json!({ "toStage": trigger["stageId"] })),
+            "started_by_hand" => (by, json!({ "workflowId": workflow })),
+            _ => (by, json!({ "source": "manual" })),
         };
         db::event(c, kind, 1, None, data.to_string(), &Origin::of(actor), now).unwrap();
         let run: i64 = c
@@ -1153,7 +1171,7 @@ mod tests {
                 let definition: Value = serde_json::from_str(&definition).unwrap();
                 let event = &definition["nodes"][&is.node]["event"];
                 if !event.is_null() {
-                    does(c, event, now);
+                    does(c, event, by, now);
                     continue;
                 }
             }
@@ -1309,7 +1327,9 @@ mod tests {
              INSERT INTO workflow_versions (id, workflow_id, number, definition, published_by, published_at)
                VALUES (700, 200, 1, '{}', 'x', 1);
              INSERT INTO events (id, type, contact_id, data, actor, cause, created_at)
-               VALUES (700, 'contact_added', 2, '{}', 'import:1', 'system', 1)",
+               VALUES (700, 'contact_added', 2, '{}', 'import:1', 'system', 1);
+             -- Only an agent wrote the address, so the message would wait.
+             UPDATE contacts SET email_from_agent = 1 WHERE id = 1",
         )
         .unwrap();
         c.execute(
@@ -1377,6 +1397,11 @@ mod tests {
                 .filter(|(_, n)| (!n["reply"].is_null() || !n["event"].is_null()) && r.one(2))
                 .map(|(id, _)| id.clone())
                 .collect();
+            let actor = if r.one(5) {
+                "agent:a1:o@example.com"
+            } else {
+                PERSON
+            };
 
             let (before, changes) = (everything(&c), c.total_changes());
             let walk = walk(
@@ -1386,7 +1411,7 @@ mod tests {
                     definition: &def,
                     contact: Some(1),
                     trigger: trigger["type"].as_str().unwrap(),
-                    actor: PERSON,
+                    actor,
                     replied: &replied,
                     stop_at: &HashMap::new(),
                 },
@@ -1414,7 +1439,7 @@ mod tests {
                 [],
             )
             .unwrap();
-            let real = really(&mut copy, 100, &trigger, &replied, now);
+            let real = really(&mut copy, 100, &trigger, actor, &replied, now);
 
             let context = format!("seed {seed}: {def}");
             let mut steps: Vec<Row> = walk
@@ -1478,6 +1503,10 @@ mod tests {
                 };
                 seen.insert(format!("{kind}{how}: {} {}", s.state, s.result));
                 if let Some(m) = &s.message {
+                    // Sending hours open every day, so only a limit holds one for longer.
+                    if m.sent_at.is_some_and(|sent| sent > s.at + 24 * HOUR) {
+                        seen.insert("put off by a limit".to_owned());
+                    }
                     let later = m.sent_at.is_some_and(|sent| sent > s.at);
                     seen.insert(format!(
                         "fate {} {} {} later={later}",
@@ -1554,8 +1583,7 @@ mod tests {
             "fate sent  agent later=false",
             "fate queued   later=false",
             "fate failed bad_address  later=false",
-            "fate failed daily_limit  later=false",
-            "fate failed contact_limit  later=false",
+            "put off by a limit",
             "fate failed asked_stop  later=false",
             "end Finished",
             "end StoppedByStep",

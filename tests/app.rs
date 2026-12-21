@@ -11603,7 +11603,7 @@ async fn an_opt_out_that_arrives_after_a_start_beats_an_overdue_step() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn agent_and_form_caused_sends_wait_for_a_person_and_approval_queues_them() {
+async fn agent_caused_sends_wait_for_a_person_and_approval_queues_them() {
     let (t, fake) = mail_setup().await;
     let now = highwest::now_ms();
     t.live_workflow(mailer("go", "Hi {first_name}", "Hello"))
@@ -11612,17 +11612,17 @@ async fn agent_and_form_caused_sends_wait_for_a_person_and_approval_queues_them(
     let bo = t.named("bo@example.com", "Bo", now).await;
     t.tag_at(ada, "go", "agent:a1:member@example.com", now)
         .await;
-    t.tag_at(bo, "go", "form:1", now).await;
+    t.tag_at(bo, "go", "cx", now).await;
     t.drain(now).await;
-    assert_eq!(t.outbox().await, ["waiting agent -", "waiting form -"]);
+    assert_eq!(t.outbox().await, ["waiting agent -", "waiting agent -"]);
     assert_eq!(t.pass(highwest::now_ms()).await, 0);
     assert!(fake.sends().is_empty());
     assert!(t.tags(ada).await == ["go"], "the run waits");
     let (_, _, page) = t.get("/today", Some(&t.person("viewer"))).await;
     assert!(
         page.contains("ada@example.com")
-            && page.contains("From an agent for")
-            && page.contains("From a form"),
+            && page.contains("bo@example.com")
+            && page.contains("From an agent for"),
         "{page}"
     );
     assert!(!page.contains("/messages/1/send"), "a viewer can't send");
@@ -11670,7 +11670,7 @@ async fn agent_and_form_caused_sends_wait_for_a_person_and_approval_queues_them(
             .0,
         StatusCode::SEE_OTHER
     );
-    assert_eq!(t.outbox().await, ["queued agent -", "discarded form -"]);
+    assert_eq!(t.outbox().await, ["queued agent -", "discarded agent -"]);
     t.drain(highwest::now_ms()).await;
     assert_eq!(t.tags(ada).await, ["emailed", "go"]);
     assert_eq!(
@@ -11758,14 +11758,19 @@ async fn limits_hold_a_runaway_workflow_and_say_so() {
     t.drain(now).await;
     while t.pass(highwest::now_ms()).await > 0 {}
     assert_eq!(fake.sends().len(), 3);
+    // The workflow's own two are put off, not lost.
     assert_eq!(
-        t.outbox()
-            .await
-            .iter()
-            .filter(|s| s.ends_with("daily_limit"))
-            .count(),
-        2
+        t.sql_text("SELECT group_concat(state, ' ') FROM (SELECT state FROM messages ORDER BY id)")
+            .await,
+        "sent sent sent queued queued"
     );
+    // Booking mail that meets the limit is not sent, and Today says so.
+    t.sql(
+        "INSERT INTO messages (contact_id, channel, direction, our_id, to_addr, subject, body, state, error_code, created_at)
+         SELECT id, 'email', 'out', printf('d%021d', id), email, 'Booked', 'Hi', 'failed', 'daily_limit', unixepoch() * 1000
+         FROM contacts ORDER BY id LIMIT 2",
+    )
+    .await;
     let (_, _, page) = t.get("/today", Some(&t.person("member"))).await;
     assert!(
         page.contains("Today&#x27;s email limit was reached. 2 messages weren&#x27;t sent.")
@@ -12600,14 +12605,21 @@ async fn a_burst_of_form_posts_cannot_pile_up_messages_and_turning_off_discards_
     let (t, _fake) = mail_setup().await;
     let now = highwest::now_ms() + 1_000;
     let wf = t.live_workflow(mailer("go", "Hi", "Hello")).await;
-    for i in 0..32 {
-        let id = t.named(&format!("f{i}@example.com"), "F", now).await;
+    // 60 send by themselves, then 200 wait on Today, and the rest are skipped.
+    t.sql(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 262)
+         INSERT INTO contacts (first_name, email, source, created_at, updated_at)
+         SELECT 'F', 'f' || i || '@example.com', 'form', {now}, {now} FROM n"
+    ))
+    .await;
+    for id in 1..=262 {
         t.tag_at(id, "go", "form:1", now).await;
     }
     t.drain(now).await;
     let states = t.outbox().await;
-    assert_eq!(states.len(), 30);
-    assert!(states.iter().all(|s| s == "waiting form -"));
+    assert_eq!(states.len(), 260);
+    assert!(states[..60].iter().all(|s| s == "queued - -"));
+    assert!(states[60..].iter().all(|s| s == "waiting form -"));
     let skipped = t
         .sql_i64(&format!(
             "SELECT count(*) FROM run_steps WHERE result = '{}'",
@@ -12861,14 +12873,14 @@ fn an_h7_run_parked_at_a_send_step_comes_back_to_a_person_after_the_upgrade() {
         0
     );
     c.execute("INSERT INTO connections (channel, provider, key, settings, secret_sealed, state, created_by, created_at, updated_at) VALUES ('email', 'mailgun', 'AAAAAAAAAAAAAAAAAAAAAA', '{}', x'00', 'connected', 'x', 1, 1)", []).unwrap();
-    engine::tick(&mut c, 10_000).unwrap();
-    // A form caused it: it waits for a person on Today, and it is never queued blind.
+    engine::tick(&mut c, 5_000 + 2 * DAY_MS).unwrap();
+    // It parked long before the upgrade: it waits for a person on Today, never queued blind.
     let m: (String, String) = c
         .query_row("SELECT state, waiting_reason FROM messages", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
         .unwrap();
-    assert_eq!(m, ("waiting".into(), "form".into()));
+    assert_eq!(m, ("waiting".into(), "late".into()));
     assert_eq!(
         c.query_row(
             "SELECT value FROM settings WHERE key = 'email_daily_limit'",
@@ -13064,7 +13076,7 @@ async fn today_has_no_filled_button_on_its_rows() {
     t.live_workflow(mailer("go", "Hi", "Hello")).await;
     for (i, email) in ["ada@example.com", "bo@example.com"].iter().enumerate() {
         let id = t.named(email, "Ada", now + i as i64).await;
-        t.tag_at(id, "go", "form:1", now).await;
+        t.tag_at(id, "go", "agent:a1:member@example.com", now).await;
     }
     t.drain(now).await;
     let (_, _, page) = t.get("/today", Some(&t.person("member"))).await;
@@ -13209,3 +13221,6 @@ mod walk4a;
 
 #[path = "app/qa_fixes.rs"]
 mod qa_fixes;
+
+#[path = "app/self_send.rs"]
+mod self_send;

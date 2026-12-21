@@ -403,8 +403,8 @@ fn apply(
     Ok(())
 }
 
-/// The one event a post makes. Its actor is a stranger's, so its cause is `form`: every message
-/// that follows waits for a person.
+/// The one event a post makes. Its actor is a stranger's, so its cause is `form`: the messages
+/// that follow count toward what strangers may set off.
 fn start(
     c: &Connection,
     workflow: i64,

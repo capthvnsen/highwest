@@ -288,7 +288,12 @@ async fn the_limit_still_holds_for_everyone_else_and_every_other_check_still_dec
     let page = t.page_of_admin(&format!("/contacts/{ada}")).await;
     assert!(page.contains("Send email"), "{page}");
     t.pass(highwest::now_ms()).await;
-    assert_eq!(t.last_out().await, "failed - contact_limit");
+    // Put off until the first of the three is a day old, not lost.
+    assert_eq!(t.last_out().await, "queued - -");
+    let due = t
+        .sql_i64("SELECT due_at FROM messages ORDER BY id DESC LIMIT 1")
+        .await;
+    assert!(due > highwest::now_ms() + 60_000, "{due}");
 
     // An agent's draft, approved by a person, is still capped.
     t.tool_ok(
