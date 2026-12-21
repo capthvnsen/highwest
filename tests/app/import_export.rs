@@ -83,7 +83,7 @@ pub(super) async fn import_csv_choice(t: &T, csv: &str, choice: &str) -> (Status
             &admin,
             Some(ISS),
             Some("same-origin"),
-            &form_body(&[("import", &id), ("matches", choice)]),
+            &form_body(&[("import", id.as_str()), ("matches", choice)]),
         )
         .await;
     (status, result)
@@ -436,14 +436,19 @@ async fn import_refuses_bad_files_plainly_before_anything_is_written() {
         ("contacts.txt", good.to_vec(), "Choose a CSV file."),
         (
             "contacts.csv",
-            vec![b'a'; 1_000_001],
-            "This file is over 1 MB. Split it into smaller CSV files.",
+            vec![b'a'; 5_000_001],
+            "This file is over 5 MB. Split it into smaller CSV files.",
         ),
         // Past what the server reads at all: the same words, not "can't be read".
         (
             "contacts.csv",
-            vec![b'a'; 3_000_000],
-            "This file is over 1 MB. Split it into smaller CSV files.",
+            vec![b'a'; 7_000_000],
+            "This file is over 5 MB. Split it into smaller CSV files.",
+        ),
+        (
+            "contacts.csv",
+            format!("email\n{}", "a\n".repeat(50_001)).into_bytes(),
+            "This file has over 50,000 rows. Split it into smaller CSV files.",
         ),
         (
             "contacts.csv",
@@ -663,127 +668,532 @@ async fn export_is_inert_has_no_secret_and_is_recorded() {
     );
 }
 
-fn contact_added_email_then_text() -> Value {
-    json!({ "v": 1, "triggers": [{ "type": "contact_added" }], "start": "a", "nodes": {
-        "a": { "type": "send_email", "subject": "Hi", "body": "Hello", "next": "b" },
-        "b": { "type": "send_text", "body": "Hello", "next": null } } })
+/// Previews as the admin, and answers with the page.
+async fn previewed(t: &T, csv: &str) -> String {
+    let (status, _, page) = t
+        .post_csv(
+            "/settings/import-export/preview",
+            &t.person("admin"),
+            Some(ISS),
+            Some("same-origin"),
+            "contacts.csv",
+            csv.as_bytes(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    page
 }
 
-async fn connect_both_channels(t: &T, now: i64) {
-    t.db.call(move |c| {
-        c.execute(
-            "INSERT INTO connections (channel, provider, key, settings, secret_sealed, state, created_by, created_at, updated_at)
-             VALUES ('email', 'mailgun', 'eeeeeeeeeeeeeeeeeeeeee', '{}', x'00', 'connected', 'person:admin@example.com', ?1, ?1)",
-            [now],
-        )?;
-        c.execute(
-            "INSERT INTO connections (channel, provider, key, settings, secret_sealed, state, created_by, created_at, updated_at)
-             VALUES ('text', 'twilio', 'tttttttttttttttttttttt', '{}', x'00', 'connected', 'person:admin@example.com', ?1, ?1)",
-            [now],
-        )?;
-        Ok(())
-    })
-    .await
-    .unwrap();
+/// Previews and imports with the consent box ticked, and answers with both pages.
+async fn import_vouched(t: &T, csv: &str, choice: &str) -> (String, String) {
+    let preview = previewed(t, csv).await;
+    let id = hidden_import(&preview);
+    let (status, result) = t
+        .sends(
+            "/settings/import-export/import",
+            "admin",
+            &[
+                ("import", id.as_str()),
+                ("matches", choice),
+                ("consent", "yes"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    (preview, result)
+}
+
+fn has(page: &str, words: &[&str]) {
+    for w in words {
+        assert!(page.contains(w), "{w}: {page}");
+    }
+}
+
+const OUTS: &str = "SELECT coalesce(group_concat(channel || ' ' || address || ' ' || state || ' ' || source || ' ' || coalesce(note, '-'), '; '), '')
+     FROM (SELECT * FROM opt_outs ORDER BY channel, address)";
+const OUT_ADDRESSES: &str = "SELECT coalesce(group_concat(channel || ' ' || address, '; '), '')
+     FROM (SELECT * FROM opt_outs WHERE state = 'out' ORDER BY channel, address)";
+const TAGS: &str = "SELECT coalesce(group_concat(contact_id || ' ' || tag, '; '), '')
+     FROM (SELECT * FROM contact_tags ORDER BY contact_id, tag)";
+const CONSENTS: &str = "SELECT coalesce(group_concat(text_consent_phone, ' '), '')
+     FROM (SELECT * FROM contacts WHERE text_consent = 'yes' ORDER BY id)";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_starts_no_workflow_and_moves_no_waiting_one_on() {
+    let t = setup().await;
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "contact_added" }], "start": "a", "nodes": {
+        "a": { "type": "add_note", "body": "Hello", "next": null } } }),
+    )
+    .await;
+    t.live_workflow(json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "vip" }], "start": "a", "nodes": {
+        "a": { "type": "add_note", "body": "Hello", "next": null } } })).await;
+    let waits = t
+        .live_workflow(json!({ "v": 2, "triggers": [{ "type": "tag_added", "tag": "start" }], "start": "w", "nodes": {
+        "w": { "type": "wait", "event": { "type": "tag_added", "tag": "vip" }, "limit": { "days": 2 }, "happened": "a", "next": null },
+        "a": { "type": "add_note", "body": "Moved on", "next": null } } }))
+        .await;
+    let now = highwest::now_ms();
+    t.sql(
+        "INSERT INTO contacts (first_name, email, source, created_at, updated_at) VALUES ('Ada', 'ada@example.com', 'manual', 1, 1)",
+    )
+    .await;
+    t.tag_at(1, "start", ADMIN, now).await;
+    t.drain(now).await;
+    let runs = "SELECT group_concat(workflow_id || ' ' || state || ' ' || node_id, '; ') FROM runs";
+    let before = t.sql_text(runs).await;
+    assert_eq!(before, format!("{waits} waiting w"));
+
+    let mut csv = String::from("first_name,email,tags\nAda,ada@example.com,VIP\n");
+    for i in 0..1000 {
+        csv.push_str(&format!("P{i},p{i}@example.com,vip\n"));
+    }
+    let (status, result) = import_csv(&t, &csv).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    has(
+        &result,
+        &[
+            "1000 contacts added",
+            "1 contact updated",
+            "1001 tags added",
+        ],
+    );
+    t.drain(highwest::now_ms()).await;
+    assert_eq!(t.sql_text(runs).await, before);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM notes").await, 0);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM messages").await, 0);
+    // The same change by a person still does both.
+    t.db.call(move |c| db::tag_contact(c, 1, "vip", false, ADMIN, now))
+        .await
+        .unwrap();
+    t.tag_at(1, "vip", ADMIN, now).await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM runs").await, 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_thousand_row_import_makes_workflow_sends_wait_for_a_person_inside_the_burst_bound() {
+async fn tags_are_read_like_typed_ones_and_only_ever_added() {
     let t = setup().await;
-    let now = highwest::now_ms();
-    connect_both_channels(&t, now).await;
-    t.live_workflow(contact_added_email_then_text()).await;
-
-    let mut csv = String::from("first_name,last_name,email,phone,company\n");
-    for i in 0..1000 {
-        csv.push_str(&format!(
-            "Imported,Person{i},import{i}@example.com,+12025{i:06},A longer company name\n"
-        ));
-    }
-    assert!(csv.len() < 1_000_000);
-    let (status, result) = import_csv(&t, &csv).await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    assert!(result.contains("1000 contacts added"), "{result}");
+    t.sql(
+        "INSERT INTO contacts (first_name, email, source, created_at, updated_at) VALUES ('Ada', 'ada@example.com', 'manual', 1, 1);
+         INSERT INTO contact_tags (contact_id, tag) VALUES (1, 'old'), (1, 'vip')",
+    )
+    .await;
+    let long = "x".repeat(51);
+    let csv = format!(
+        "first_name,email,Labels\nAda,ada@example.com,\" VIP ; New\"\nBo,bo@example.com,\"One Two, one two;;{long}, \u{200e}B \"\n"
+    );
+    let page = previewed(&t, &csv).await;
+    has(
+        &page,
+        &[
+            "Importing starts no workflows and sends nothing.",
+            "2 tags to add to new contacts",
+            "Filling updates 1 contact and adds 1 tag.",
+            &"x".repeat(40),
+            "Keep tags to 50 characters.",
+        ],
+    );
+    let (status, _) = import_csv_choice(&t, &csv, "skip").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(t.sql_text(TAGS).await, "1 old; 1 vip; 2 b; 2 one two");
+    let (_, result) = import_csv(&t, &csv).await;
+    has(&result, &["1 tag added", "1 contact updated"]);
     assert_eq!(
-        t.sql_i64("SELECT count(*) FROM contacts WHERE source = 'import'")
+        t.sql_text(TAGS).await,
+        "1 new; 1 old; 1 vip; 2 b; 2 one two"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opt_out_columns_are_known_by_plain_names_and_all_count() {
+    for (header, wanted) in [
+        ("Email opt out", "email"),
+        ("email_opt_out", "email"),
+        ("Opted out of email", "email"),
+        ("DND Email", "email"),
+        ("Unsubscribed from emails", "email"),
+        ("Text opt out", "text"),
+        ("SMS Opt-Out", "text"),
+        ("DND SMS", "text"),
+        ("Do not text", "text"),
+        ("DND", "both"),
+        ("Do not contact", "both"),
+        ("Unsubscribed", "both"),
+        ("Opted out", "both"),
+    ] {
+        let t = setup().await;
+        let csv = format!("email,phone,{header}\nada@example.com,3035550142,TRUE\n");
+        let (status, result) = import_csv(&t, &csv).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let wanted = match wanted {
+            "email" => "email ada@example.com",
+            "text" => "text +13035550142",
+            _ => "email ada@example.com; text +13035550142",
+        };
+        assert_eq!(t.sql_text(OUT_ADDRESSES).await, wanted, "{header}");
+    }
+    // Two columns for one channel: either saying stop is enough.
+    let t = setup().await;
+    import_csv(
+        &t,
+        "email,Email opt out,DND Email\nada@example.com,no,yes\n",
+    )
+    .await;
+    assert_eq!(t.sql_text(OUT_ADDRESSES).await, "email ada@example.com");
+    // One it can't read is never passed over quietly.
+    let page = previewed(&t, "email,Email opt out date\nbo@example.com,2026-01-02\n").await;
+    has(
+        &page,
+        &["Not read, but may be opt-outs: Email opt out date"],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unclear_opt_out_value_is_named_and_taken_as_opted_out() {
+    let t = setup().await;
+    let mut csv = String::from("email,Email opt out\n");
+    for (i, v) in [
+        "true",
+        "Yes",
+        "1",
+        "Y",
+        "on",
+        "X",
+        "Opted Out",
+        "unsubscribed",
+        "STOP",
+    ]
+    .iter()
+    .enumerate()
+    {
+        csv.push_str(&format!("yes{i}@example.com,{v}\n"));
+    }
+    for (i, v) in ["false", "No", "0", "OFF", "", "  "].iter().enumerate() {
+        csv.push_str(&format!("no{i}@example.com,{v}\n"));
+    }
+    csv.push_str("odd1@example.com,<maybe>\nodd2@example.com,<maybe>\nodd3@example.com,n\n");
+    let page = previewed(&t, &csv).await;
+    has(
+        &page,
+        &[
+            "18 new contacts",
+            "12 email opt-outs to record",
+            "Everyone with one is treated as opted out.",
+            "<td>Email opt out</td><td>&lt;maybe&gt;</td><td>Row 17 and 1 more</td><td>Email</td>",
+            "<td>n</td><td>Row 19</td>",
+        ],
+    );
+    assert!(!page.contains("text opt-out"), "{page}");
+    assert_eq!(t.sql_i64("SELECT count(*) FROM opt_outs").await, 0);
+    let (_, result) = import_csv(&t, &csv).await;
+    has(&result, &["12 email opt-outs recorded"]);
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM opt_outs WHERE address LIKE 'no%'")
             .await,
-        1000
+        0
+    );
+}
+
+/// Matched and skipped, archived, repeated, matching two and refused rows: each says stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opt_out_is_recorded_whatever_becomes_of_its_row() {
+    let t = setup().await;
+    t.sql(
+        "INSERT INTO contacts (first_name, email, phone, source, archived_at, created_at, updated_at) VALUES
+           ('Ada', 'ada@example.com', '+13035550101', 'manual', NULL, 1, 1),
+           ('Arch', 'arch@example.com', NULL, 'manual', 5, 1, 1),
+           ('One', 'one@example.com', NULL, 'manual', NULL, 1, 1),
+           ('Two', NULL, '+13035550102', 'manual', NULL, 1, 1),
+           ('Kept', 'kept@example.com', NULL, 'manual', NULL, 1, 1),
+           ('Back', NULL, '+13035550109', 'manual', NULL, 1, 1);
+         INSERT INTO opt_outs (channel, address, state, source, event_at, created_at, note) VALUES
+           ('email', 'kept@example.com', 'out', 'keyword', 7, 8, NULL),
+           ('text', '+13035550109', 'in', 'keyword', 7, 8, NULL)",
+    )
+    .await;
+    let csv = "first_name,email,phone,DND\n\
+        Ada,ada@example.com,,yes\n\
+        Arch,arch@example.com,,yes\n\
+        Both,one@example.com,3035550102,yes\n\
+        Kept,kept@example.com,,no\n\
+        Kept,kept@example.com,,yes\n\
+        Back,,3035550109,yes\n\
+        New,new@example.com,3035550103,no\n\
+        New again,new@example.com,,yes\n\
+        Bad,not-an-email,3035550104,yes\n\
+        Bad,fine@example.com,123,yes\n\
+        Bad,nor-this,456,yes\n";
+    let page = previewed(&t, csv).await;
+    has(
+        &page,
+        &["5 email opt-outs to record", "5 text opt-outs to record"],
+    );
+    let (_, result) = import_csv_choice(&t, csv, "skip").await;
+    has(
+        &result,
+        &["5 email opt-outs recorded", "5 text opt-outs recorded"],
+    );
+    // Ada's row has no number, but she said stop: the one Contacts holds for her counts too, as
+    // the new contact's does when a later row about them says stop.
+    let by = "out staff import:admin@example.com";
+    assert_eq!(
+        t.sql_text(OUTS).await,
+        [
+            format!("email ada@example.com {by}"),
+            format!("email arch@example.com {by}"),
+            format!("email fine@example.com {by}"),
+            "email kept@example.com out keyword -".into(),
+            format!("email new@example.com {by}"),
+            format!("email one@example.com {by}"),
+            format!("text +13035550101 {by}"),
+            format!("text +13035550102 {by}"),
+            format!("text +13035550103 {by}"),
+            format!("text +13035550104 {by}"),
+            format!("text +13035550109 {by}"),
+        ]
+        .join("; ")
     );
     assert_eq!(
         t.sql_i64(
-            "SELECT count(*) FROM contacts WHERE source = 'import' AND text_consent != 'none'"
+            "SELECT event_at * 100 + created_at FROM opt_outs WHERE address = 'kept@example.com'"
         )
         .await,
-        0,
-        "the import itself granted text consent"
-    );
-
-    // Read after the import, so its runs are due however long it took.
-    let now = highwest::now_ms();
-
-    // A person, after the import, can consent. This is what lets a text step reach its waiting
-    // decision at all; the import itself has already been proven not to write this consent.
-    t.sql(&format!(
-        "UPDATE contacts SET text_consent = 'yes', text_consent_phone = phone, text_consent_at = {now} WHERE source = 'import'"
-    ))
-    .await;
-    t.drain(now).await;
-
-    let waiting = t
-        .sql_i64(
-            "SELECT count(*) FROM messages m JOIN runs r ON r.id = m.run_id JOIN events e ON e.id = r.event_id
-             WHERE m.state = 'waiting' AND e.actor LIKE 'import:%'",
-        )
-        .await;
-    assert_eq!(
-        waiting, 30,
-        "import-caused sends did not count toward the hourly burst bound"
+        708,
+        "an opt-out already held was changed"
     );
     assert_eq!(
-        t.sql_i64("SELECT count(*) FROM messages WHERE state IN ('queued', 'sending', 'sent')")
-            .await,
-        0,
-        "an import caused a message to go out"
-    );
-    assert_eq!(
-        t.sql_i64("SELECT count(*) FROM messages WHERE state = 'waiting' AND channel = 'email'")
-            .await,
-        30
-    );
-    assert_eq!(
-        t.sql_i64(&format!(
-            "SELECT count(*) FROM run_steps WHERE result = '{}'",
-            highwest::send::FLOOD_SKIP
-        ))
-        .await,
-        940,
-        "both the email and the text down each skipped chain did not count toward the burst bound"
-    );
-    let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
-    assert!(today.contains("Caused by an import"), "{today}");
-
-    // Approve one email exactly as a person does. The next step in the same chain is a text;
-    // because the chain began at the import, that text waits too rather than going out.
-    let message = t
-        .sql_i64("SELECT min(id) FROM messages WHERE state = 'waiting' AND channel = 'email'")
-        .await;
-    let seen = t.seen(message).await;
-    t.db.call(move |c| {
-        highwest::send::approve(c, message, &seen, None, ADMIN, now + 1).map(|_| ())
-    })
-    .await
-    .unwrap();
-    t.drain(now + 1).await;
-    assert_eq!(
-        t.sql_i64("SELECT count(*) FROM messages WHERE state = 'waiting' AND channel = 'text'")
+        t.sql_i64("SELECT count(*) FROM contacts WHERE archived_at = 5")
             .await,
         1
     );
+    // A file that says no lifts nothing, and one with only opt-outs left to record can still go.
+    import_csv(&t, "email,DND\nada@example.com,no\n").await;
     assert_eq!(
-        t.sql_i64("SELECT count(*) FROM messages WHERE channel = 'text' AND state IN ('queued', 'sending', 'sent')").await,
-        0,
-        "an import-caused text went out"
+        t.sql_i64("SELECT count(*) FROM opt_outs WHERE state = 'out'")
+            .await,
+        11
     );
+    let page = previewed(&t, "email,phone,DND\nbad,3035550177,yes\n").await;
+    has(
+        &page,
+        &["1 text opt-out to record", "Import contacts</button>"],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consent_is_recorded_only_when_the_box_is_ticked() {
+    let t = setup().await;
+    let csv = "first_name,phone,Text consent\nAda,3035550101,yes\nBo,3035550102,\n";
+    let page = previewed(&t, csv).await;
+    has(
+        &page,
+        &[
+            "1 text consent to record, if you tick the box",
+            "These people agreed to get texts from this business. The consent column in this file is our record of it.",
+            "If you leave this empty, consent isn't imported.",
+        ],
+    );
+    assert!(!page.contains("name=\"consent\" value=\"yes\" checked"));
+    let (_, result) = import_csv(&t, csv).await;
+    has(
+        &result,
+        &["0 text consents recorded", "the box wasn't ticked"],
+    );
+    assert_eq!(t.sql_text(CONSENTS).await, "");
+
+    let t = setup().await;
+    let id = hidden_import(&previewed(&t, csv).await);
+    for role in ["viewer", "member"] {
+        let (status, _) = t
+            .sends(
+                "/settings/import-export/import",
+                role,
+                &[("import", id.as_str()), ("consent", "yes")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role}");
+    }
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 0);
+    let (_, result) = import_vouched(&t, csv, "skip").await;
+    has(&result, &["1 text consent recorded"]);
+    assert_eq!(t.sql_text(CONSENTS).await, "+13035550101");
+    let note = t
+        .sql_text("SELECT text_consent_note FROM contacts WHERE text_consent = 'yes'")
+        .await;
+    assert!(note.starts_with("Import by admin@example.com, "), "{note}");
+    assert!(note.contains(" 20"), "no date: {note}");
+    assert_eq!(
+        t.sql_i64("SELECT text_consent_at > 0 FROM contacts WHERE text_consent = 'yes'")
+            .await,
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consent_is_refused_for_every_number_it_is_not_clearly_for() {
+    let t = setup().await;
+    t.sql(
+        "INSERT INTO contacts (first_name, email, phone, source, archived_at, text_consent, text_consent_note, text_consent_phone, text_consent_at, created_at, updated_at) VALUES
+           ('Other', 'other@example.com', '+13035550111', 'manual', NULL, 'none', NULL, NULL, NULL, 1, 1),
+           ('Held', NULL, '+13035550112', 'manual', NULL, 'yes', 'At the counter', '+13035550112', 1000, 1, 1),
+           ('Said no', NULL, '+13035550113', 'manual', NULL, 'none', 'Rang to say no', NULL, NULL, 1, 1),
+           ('Arch', NULL, '+13035550114', 'manual', 5, 'none', NULL, NULL, NULL, 1, 1),
+           ('Plain', NULL, '+13035550115', 'manual', NULL, 'none', NULL, NULL, NULL, 1, 1),
+           ('Fills', 'fills@example.com', NULL, 'manual', NULL, 'none', NULL, NULL, NULL, 1, 1);
+         INSERT INTO opt_outs (channel, address, state, source, event_at, created_at) VALUES
+           ('text', '+13035550121', 'out', 'keyword', 1, 1)",
+    )
+    .await;
+    let csv = "first_name,email,phone,SMS opt in,Text opt out\n\
+        New,,3035550101,Yes,\n\
+        Out here,,3035550102,yes,yes\n\
+        Out unclear,,3035550103,yes,maybe\n\
+        Out before,,3035550121,yes,\n\
+        Out later,later@example.com,3035550104,yes,\n\
+        Out later,later@example.com,,,yes\n\
+        Unclear,,3035550105,perhaps,\n\
+        Stop word,,3035550106,stop,\n\
+        Disagrees,,3035550107,yes,\n\
+        Disagrees,,3035550107,no,\n\
+        Toll free,,8005550108,yes,\n\
+        Abroad,,+442079460000,yes,\n\
+        Other,other@example.com,3035550110,yes,\n\
+        Held,,3035550112,yes,\n\
+        Said no,,3035550113,yes,\n\
+        Arch,,3035550114,yes,\n\
+        Plain,,3035550115,yes,\n\
+        Fills,fills@example.com,3035550116,yes,\n";
+    let (page, result) = import_vouched(&t, csv, "update-empty").await;
+    has(
+        &page,
+        &[
+            "3 text consents to record, if you tick the box",
+            "2 of the text consents are recorded only if you fill.",
+            "2 unclear values in the consent column count as no consent.",
+        ],
+    );
+    has(&result, &["3 text consents recorded"]);
+    assert_eq!(
+        t.sql_text(CONSENTS).await,
+        "+13035550112 +13035550115 +13035550116 +13035550101"
+    );
+    assert_eq!(
+        t.sql_text("SELECT group_concat(text_consent_note, '; ') FROM contacts WHERE id IN (2, 3)")
+            .await,
+        "At the counter; Rang to say no"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wide_file_is_read_and_its_other_columns_are_listed() {
+    let t = setup().await;
+    let more =
+        |cell: &dyn Fn(usize) -> String, n: usize| (0..n).map(cell).collect::<Vec<_>>().join(",");
+    let head = more(&|i| format!("Custom {i}"), 197);
+    let row = more(&|i| format!("value {i}"), 197);
+    let csv = format!("Email,{head},Tags,Do not contact\nada@example.com,{row},vip,x\n");
+    let page = previewed(&t, &csv).await;
+    has(
+        &page,
+        &[
+            "1 new contact",
+            "Show 197 columns not imported",
+            "Custom 0, Custom 1,",
+            "Custom 196",
+        ],
+    );
+    import_csv(&t, &csv).await;
+    assert_eq!(t.sql_text(TAGS).await, "1 vip");
+    assert_eq!(t.sql_text(OUT_ADDRESSES).await, "email ada@example.com");
+    let page = previewed(&t, &format!("Extra,{csv}")).await;
+    has(&page, &["This CSV file has too many columns."]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_export_moves_tags_opt_outs_and_consent_to_another_highwest() {
+    let from = setup().await;
+    from.sql(
+        "INSERT INTO contacts (first_name, email, phone, source, text_consent, text_consent_note, text_consent_phone, text_consent_at, created_at, updated_at) VALUES
+           ('Yes', 'yes@example.com', '+13035550101', 'manual', 'yes', 'Form', '+13035550101', 1, 1, 1),
+           ('Old number', 'old@example.com', '+13035550102', 'manual', 'yes', 'Form', '+13035550199', 1, 1, 1),
+           ('Out', 'out@example.com', '+13035550103', 'manual', 'yes', 'Form', '+13035550103', 1, 1, 1),
+           ('Email out', 'mail@example.com', NULL, 'manual', 'none', NULL, NULL, NULL, 1, 1),
+           ('Back in', 'in@example.com', '+13035550104', 'manual', 'none', NULL, NULL, NULL, 1, 1);
+         INSERT INTO contact_tags (contact_id, tag) VALUES (1, '=sum'), (1, 'vip'), (4, 'big spender');
+         INSERT INTO opt_outs (channel, address, state, source, event_at, created_at) VALUES
+           ('text', '+13035550103', 'out', 'keyword', 1, 1), ('email', 'mail@example.com', 'out', 'unsubscribe', 1, 1),
+           ('text', '+13035550104', 'in', 'keyword', 1, 1)",
+    )
+    .await;
+    let csv = export_as_admin(&from).await;
+    assert!(csv.contains(",\"'=sum, vip\","), "{csv}");
+    let to = setup().await;
+    let (page, result) = import_vouched(&to, &csv, "skip").await;
+    assert!(!page.contains("unclear"), "{page}");
+    has(
+        &result,
+        &[
+            "5 contacts added",
+            "0 rows skipped",
+            "3 tags added",
+            "1 email opt-out recorded",
+            "1 text opt-out recorded",
+            "1 text consent recorded",
+        ],
+    );
+    assert_eq!(to.sql_text(TAGS).await, from.sql_text(TAGS).await);
+    assert_eq!(
+        to.sql_text(OUT_ADDRESSES).await,
+        from.sql_text(OUT_ADDRESSES).await
+    );
+    assert_eq!(to.sql_text(CONSENTS).await, "+13035550101");
+}
+
+/// The largest file, in time, memory and how long anyone else waits for the database.
+/// Release build only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn bench_import_the_largest_file() {
+    let t = setup().await;
+    let mut csv =
+        String::from("first_name,last_name,email,phone,tags,DND SMS,Text consent,Notes\n");
+    for i in 0..50_000 {
+        csv.push_str(&format!(
+            "Bench{i},Person,bench{i}@example.com,303{:07},\"bench, t{}\",{},yes,padding for a wide file 123\n",
+            2_000_000 + i,
+            i % 9,
+            if i % 7 == 0 { "yes" } else { "" }
+        ));
+    }
+    assert!(csv.len() < 5_000_000, "{} bytes", csv.len());
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probe = tokio::spawn({
+        let (db, stop) = (t.db.clone(), stop.clone());
+        async move {
+            let mut longest = std::time::Duration::ZERO;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let asked = std::time::Instant::now();
+                db.call(|_| Ok(())).await.unwrap();
+                longest = longest.max(asked.elapsed());
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            longest
+        }
+    });
+    let start = std::time::Instant::now();
+    let (_, result) = import_vouched(&t, &csv, "skip").await;
+    let elapsed = start.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let longest = probe.await.unwrap();
+    has(&result, &["50000 contacts added", "text opt-outs recorded"]);
+    println!(
+        "BENCH import 50,000 rows, {} bytes: {} ms, longest database wait {} ms, peak RSS {} bytes",
+        csv.len(),
+        elapsed.as_millis(),
+        longest.as_millis(),
+        peak_rss_bytes()
+    );
+    assert!(longest.as_millis() < 500, "{longest:?}");
 }
 
 pub(super) fn every_table_dump(

@@ -100,7 +100,6 @@ async fn only_what_an_agent_an_import_or_an_unknown_actor_causes_waits() {
         (AGENT, "waiting agent -", 0),
         ("cx", "waiting agent -", 0),
         ("voice", "waiting agent -", 0),
-        ("import:admin@example.com", "waiting - -", 0),
         ("something:new", "waiting - -", 0),
     ] {
         let n = t.sql_i64("SELECT count(*) FROM contacts").await;
@@ -118,7 +117,7 @@ async fn only_what_an_agent_an_import_or_an_unknown_actor_causes_waits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_import_is_held_down_a_chain_of_workflows_and_when_it_joins_midway() {
+async fn an_unknown_actor_is_held_down_a_chain_of_workflows_and_when_it_joins_midway() {
     let (t, _fake) = mail_setup().await;
     let now = highwest::now_ms();
     // One passes the contact on at once; the other waits for a tag first.
@@ -130,13 +129,13 @@ async fn an_import_is_held_down_a_chain_of_workflows_and_when_it_joins_midway() 
         "a": { "type": "add_tag", "tag": "go", "next": null } } }))
         .await;
     t.live_workflow(mailer("go", "Hi", "Hello")).await;
-    let import = "import:admin@example.com";
+    let unknown = "something:new";
     for (tags, wanted) in [
         (vec![("first", ADMIN)], "queued - -"),
-        (vec![("first", import)], "waiting - -"),
+        (vec![("first", unknown)], "waiting - -"),
         (vec![("later", ADMIN), ("paid", ADMIN)], "queued - -"),
-        (vec![("later", ADMIN), ("paid", import)], "waiting - -"),
-        (vec![("later", import), ("paid", ADMIN)], "waiting - -"),
+        (vec![("later", ADMIN), ("paid", unknown)], "waiting - -"),
+        (vec![("later", unknown), ("paid", ADMIN)], "waiting - -"),
         (
             vec![("later", "form:1"), ("paid", AGENT)],
             "waiting agent -",
@@ -382,7 +381,7 @@ async fn a_reply_a_stop_an_archive_or_turning_off_takes_a_finished_runs_message_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admin_is_told_messages_send_by_themselves_before_turning_a_workflow_on() {
     let (t, _fake) = mail_setup().await;
-    let told = "Once this workflow is on, its messages send by themselves, except those an agent or an import causes.";
+    let told = "Once this workflow is on, its messages send by themselves, except those an agent or a key causes.";
     let admin = t.person("admin");
     let sends = t.live_workflow(mailer("go", "Hi", "Hello")).await;
     let tags = t

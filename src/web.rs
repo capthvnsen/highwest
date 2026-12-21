@@ -2615,29 +2615,22 @@ pub async fn tag_contact(
     let tag = clean(&f.tag).to_lowercase();
     // Old tags stay removable whatever they hold.
     let adding = f.action == "add";
-    let problem = if tag.is_empty() {
-        Some((StatusCode::UNPROCESSABLE_ENTITY, "Add a tag."))
-    } else if tag.chars().count() > 100 || adding && tag.chars().count() > TAG_MAX {
-        Some((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Keep tags to 50 characters.",
-        ))
-    } else if adding && tag.contains(',') {
-        // The tag filter would show "a,b" as one tag, never as a and b.
-        Some((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Tags can't have commas. Add each tag on its own.",
-        ))
+    let problem = if adding {
+        new_tag(&f.tag).err()
+    } else if tag.is_empty() {
+        Some("Add a tag.")
+    } else if tag.chars().count() > 100 {
+        Some(LONG_TAG)
     } else {
         None
     };
-    if let Some((status, msg)) = problem {
+    if let Some(msg) = problem {
         return contact_input_problem(
             &s,
             &me,
             &h,
             id,
-            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
             ContactFeedback {
                 tag: Some((msg, &f.tag)),
                 ..Default::default()
@@ -2705,6 +2698,22 @@ pub async fn tag_contact(
 }
 
 const TAG_MAX: usize = 50;
+const LONG_TAG: &str = "Keep tags to 50 characters.";
+
+/// A tag as the app keeps it, typed or imported, or why it can't be added.
+pub(crate) fn new_tag(typed: &str) -> Result<String, &'static str> {
+    let tag = clean(typed).to_lowercase();
+    if tag.is_empty() {
+        Err("Add a tag.")
+    } else if tag.chars().count() > TAG_MAX {
+        Err(LONG_TAG)
+    } else if tag.contains(',') {
+        // The tag filter would show "a,b" as one tag, never as a and b.
+        Err("Tags can't have commas. Add each tag on its own.")
+    } else {
+        Ok(tag)
+    }
+}
 
 #[derive(Deserialize)]
 pub struct ConsentForm {

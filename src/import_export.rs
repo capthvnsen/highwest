@@ -1,22 +1,28 @@
 //! Contact import and export (H11). Import is staged in memory after a full
-//! parse, then applied in chunks of 500 rows; export is written with the csv crate and every
-//! formula-like cell is made inert.
+//! parse, then applied 500 rows at a time, each in its own turn on the database thread; export
+//! is written with the csv crate and every formula-like cell is made inert.
 
 use crate::db::{self, NewContact};
+use crate::inbox;
 use crate::web::{self, ContactForm};
+use axum::body::Bytes;
 use rusqlite::{Connection, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
-pub const MAX_FILE: usize = 1_000_000;
-pub const MAX_COLUMNS: usize = 20;
+pub const MAX_FILE: usize = 5_000_000;
+pub const MAX_COLUMNS: usize = 200;
+/// Every row is held in memory between the full parse and the last write, inside a 64 MB limit.
+pub const MAX_ROWS: usize = 50_000;
 pub const MAX_LINE: usize = 64 * 1024;
 pub const CHUNK: usize = 500;
 pub const PENDING_KEEP_MS: i64 = 60 * 60_000;
+/// Uploads held at once, over everyone; the oldest makes room.
+pub const PENDING_MOST: usize = 2;
 
-/// A parsed upload held only in this process between the preview and the second click.
+/// An upload held only in this process between the preview and the second click.
 pub struct PendingImport {
-    pub content: String,
+    pub content: Bytes,
     pub actor: String,
     pub at: i64,
 }
@@ -27,6 +33,7 @@ pub type PendingImports = Mutex<HashMap<String, PendingImport>>;
 pub enum Refusal {
     WrongType,
     TooLarge,
+    Rows,
     Encoding,
     Columns,
     LongLine,
@@ -39,7 +46,8 @@ impl Refusal {
     pub fn sentence(self) -> &'static str {
         match self {
             Refusal::WrongType => "Choose a CSV file.",
-            Refusal::TooLarge => "This file is over 1 MB. Split it into smaller CSV files.",
+            Refusal::TooLarge => "This file is over 5 MB. Split it into smaller CSV files.",
+            Refusal::Rows => "This file has over 50,000 rows. Split it into smaller CSV files.",
             Refusal::Encoding => "Use a UTF-8 CSV file.",
             Refusal::Columns => "This CSV file has too many columns.",
             Refusal::LongLine => "This CSV file has a line that's too long.",
@@ -52,10 +60,31 @@ impl Refusal {
     }
 }
 
-#[derive(Clone)]
+/// The ways of writing a person said stop to, or that a column speaks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Channels {
+    pub email: bool,
+    pub text: bool,
+}
+
+impl Channels {
+    fn add(&mut self, other: Channels) {
+        self.email |= other.email;
+        self.text |= other.text;
+    }
+
+    pub fn any(self) -> bool {
+        self.email || self.text
+    }
+}
+
 pub struct ValidRow {
     pub row: usize,
     pub contact: NewContact,
+    /// The tags cell as written; `tags_of` reads it.
+    tags: String,
+    out: Channels,
+    consent: bool,
 }
 
 #[derive(Clone)]
@@ -92,9 +121,26 @@ impl SkippedRow {
     }
 }
 
+/// An opt-out value that says neither yes nor no, taken as opted out.
+pub struct Unclear {
+    pub first_row: usize,
+    pub rows: usize,
+    pub out: Channels,
+}
+
 pub struct ParsedImport {
     pub rows: Vec<ValidRow>,
     pub skipped: Vec<SkippedRow>,
+    /// Skipped rows that say stop and hold a valid address: only their opt-outs are recorded.
+    pub stopped: Vec<ValidRow>,
+    /// Tags that can't be added, each with its row.
+    pub bad_tags: Vec<SkippedRow>,
+    /// By column and value, as written.
+    pub unclear: BTreeMap<(String, String), Unclear>,
+    pub unclear_consent: usize,
+    /// What the file's opt-out columns speak for, and whether it has a consent column.
+    pub outs: Channels,
+    pub consent: bool,
     /// Headers of columns nothing is read from, as written.
     pub not_imported: Vec<String>,
 }
@@ -111,6 +157,98 @@ fn column(headers: &csv::StringRecord, names: &[&str]) -> Option<usize> {
         let h = normalized_header(h);
         names.iter().any(|n| *n == h)
     })
+}
+
+/// What an opt-out column speaks for, by its name. One that names no channel covers both.
+fn out_column(header: &str) -> Option<Channels> {
+    const STOPS: &[&str] = &[
+        "optout",
+        "optedout",
+        "optoutof",
+        "optedoutof",
+        "unsubscribe",
+        "unsubscribed",
+        "unsubscribedfrom",
+        "dnd",
+        "donot",
+        "donotdisturb",
+        "donotcontact",
+        "donotcontactby",
+    ];
+    let h = normalized_header(header);
+    [
+        ("email", true, false),
+        ("emails", true, false),
+        ("sms", false, true),
+        ("text", false, true),
+        ("texts", false, true),
+        ("textmessages", false, true),
+        ("all", true, true),
+        ("allchannels", true, true),
+        ("", true, true),
+    ]
+    .into_iter()
+    .find(|(word, ..)| {
+        [h.strip_prefix(word), h.strip_suffix(word)]
+            .into_iter()
+            .flatten()
+            .any(|rest| STOPS.contains(&rest))
+    })
+    .map(|(_, email, text)| Channels { email, text })
+}
+
+/// Whether a column nothing is read from still sounds like an opt-out.
+pub fn sounds_like_out(header: &str) -> bool {
+    let h = normalized_header(header);
+    ["optout", "optedout", "unsub", "dnd", "donot"]
+        .iter()
+        .any(|w| h.contains(w))
+}
+
+fn consent_column(header: &str) -> bool {
+    matches!(
+        normalized_header(header).as_str(),
+        "textconsent"
+            | "smsconsent"
+            | "consenttotexts"
+            | "consenttosms"
+            | "textoptin"
+            | "smsoptin"
+            | "textoptedin"
+            | "smsoptedin"
+    )
+}
+
+/// Yes, no (or empty), or neither: never a guess.
+fn answer(value: &str) -> Option<bool> {
+    match web::clean(value).to_lowercase().as_str() {
+        "true" | "yes" | "1" | "y" | "on" | "x" => Some(true),
+        "" | "false" | "no" | "0" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn out_answer(value: &str) -> Option<bool> {
+    match web::clean(value).to_lowercase().as_str() {
+        "opted out" | "unsubscribed" | "stop" => Some(true),
+        _ => answer(value),
+    }
+}
+
+/// The tags in a cell, each as the app would keep it or with why it can't be added.
+fn tags_of(cell: &str) -> impl Iterator<Item = Result<String, (String, &'static str)>> {
+    cell.split([',', ';'])
+        .map(web::clean)
+        .filter(|t| !t.is_empty())
+        .map(|t| web::new_tag(&t).map_err(|why| (t, why)))
+}
+
+fn good_tags(cell: &str) -> HashSet<String> {
+    tags_of(cell).flatten().collect()
+}
+
+fn shortened(s: &str) -> String {
+    web::clean(s).chars().take(40).collect()
 }
 
 fn at(record: &csv::StringRecord, index: Option<usize>) -> String {
@@ -175,18 +313,44 @@ pub fn parse_file(filename: &str, bytes: &[u8]) -> Result<ParsedImport, Refusal>
     {
         return Err(Refusal::MissingHeader);
     }
-    let read = [full, first, last, email, phone, company];
+    let tags = column(&headers, &["tags", "tag", "labels", "label"]);
+    // Every opt-out and consent column counts, however many the file has.
+    let outs: Vec<(usize, Channels, String)> = headers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| Some((i, out_column(h)?, shortened(h))))
+        .collect();
+    let consents: Vec<usize> = (0..headers.len())
+        .filter(|i| consent_column(&headers[*i]))
+        .collect();
+    let mut read: HashSet<usize> = [full, first, last, email, phone, company, tags]
+        .into_iter()
+        .flatten()
+        .collect();
+    read.extend(outs.iter().map(|o| o.0));
+    read.extend(&consents);
     let mut parsed = ParsedImport {
         rows: Vec::new(),
         skipped: Vec::new(),
+        stopped: Vec::new(),
+        bad_tags: Vec::new(),
+        unclear: BTreeMap::new(),
+        unclear_consent: 0,
+        outs: Channels::default(),
+        consent: !consents.is_empty(),
         not_imported: headers
             .iter()
             .enumerate()
-            .filter(|(i, _)| !read.contains(&Some(*i)))
-            .map(|(_, h)| web::clean(h).chars().take(40).collect::<String>())
+            .filter(|(i, _)| !read.contains(i))
+            .map(|(_, h)| shortened(h))
             .filter(|h| !h.is_empty())
             .collect(),
     };
+    for (_, channels, _) in &outs {
+        parsed.outs.add(*channels);
+    }
+    // Numbers any row gives an answer other than yes for: the file does not agree they consented.
+    let mut unsure: HashSet<String> = HashSet::new();
     for (index, record) in reader.records().enumerate() {
         let record = record.map_err(csv_refusal)?;
         if record.len() > MAX_COLUMNS {
@@ -194,6 +358,9 @@ pub fn parse_file(filename: &str, bytes: &[u8]) -> Result<ParsedImport, Refusal>
         }
         if record.iter().all(|v| v.trim().is_empty()) {
             continue;
+        }
+        if parsed.rows.len() + parsed.skipped.len() >= MAX_ROWS {
+            return Err(Refusal::Rows);
         }
         let name = at(&record, full);
         let (given, family) = match name.rsplit_once(char::is_whitespace) {
@@ -217,14 +384,105 @@ pub fn parse_file(filename: &str, bytes: &[u8]) -> Result<ParsedImport, Refusal>
             owner_email: String::new(),
         };
         let row = index + 2;
-        match web::validate(&form) {
-            Ok((contact, _)) => parsed.rows.push(ValidRow { row, contact }),
-            Err((_, reason, _)) => parsed.skipped.push(SkippedRow {
-                row,
-                who: who(&form.first_name, &form.last_name, &form.email, &form.phone),
-                reason,
-            }),
+        let mut out = Channels::default();
+        for (i, channels, header) in &outs {
+            let value = at(&record, Some(*i));
+            let said = out_answer(&value);
+            if said.is_none() {
+                parsed
+                    .unclear
+                    .entry((header.clone(), shortened(&value)))
+                    .or_insert(Unclear {
+                        first_row: row,
+                        rows: 0,
+                        out: *channels,
+                    })
+                    .rows += 1;
+            }
+            if said != Some(false) {
+                out.add(*channels);
+            }
         }
+        let (mut agreed, mut other) = (false, false);
+        for i in &consents {
+            let value = at(&record, Some(*i));
+            match answer(&value) {
+                Some(true) => agreed = true,
+                Some(false) => other |= !value.is_empty(),
+                None => {
+                    other = true;
+                    // What an older export wrote for no consent.
+                    parsed.unclear_consent += usize::from(value != "none");
+                }
+            }
+        }
+        if other && let Ok(Some(phone)) = web::typed_phone(&form.phone) {
+            unsure.insert(phone);
+        }
+        match web::validate(&form) {
+            Ok((contact, _)) => {
+                let tags = at(&record, tags);
+                parsed
+                    .bad_tags
+                    .extend(tags_of(&tags).filter_map(Result::err).map(|(tag, reason)| {
+                        SkippedRow {
+                            row,
+                            who: shortened(&tag),
+                            reason,
+                        }
+                    }));
+                parsed.rows.push(ValidRow {
+                    row,
+                    contact,
+                    tags,
+                    out,
+                    consent: agreed && !other,
+                });
+            }
+            Err((_, reason, _)) => {
+                parsed.skipped.push(SkippedRow {
+                    row,
+                    who: who(&form.first_name, &form.last_name, &form.email, &form.phone),
+                    reason,
+                });
+                // The row can't be a contact, but what it says stop for still counts.
+                let address = |email: &str, phone: &str| {
+                    let form = ContactForm {
+                        first_name: String::new(),
+                        last_name: String::new(),
+                        email: email.to_owned(),
+                        phone: phone.to_owned(),
+                        company: String::new(),
+                        owner_email: String::new(),
+                    };
+                    web::validate(&form).ok().map(|(n, _)| n)
+                };
+                let email = address(&form.email, "").and_then(|n| n.email);
+                let phone = address("", &form.phone).and_then(|n| n.phone);
+                if out.any() && (email.is_some() || phone.is_some()) {
+                    parsed.stopped.push(ValidRow {
+                        row,
+                        contact: NewContact {
+                            first_name: String::new(),
+                            last_name: String::new(),
+                            email,
+                            phone,
+                            company: String::new(),
+                        },
+                        tags: String::new(),
+                        out,
+                        consent: false,
+                    });
+                }
+            }
+        }
+    }
+    for row in &mut parsed.rows {
+        row.consent &= row
+            .contact
+            .phone
+            .as_ref()
+            .is_some_and(|p| !unsure.contains(p));
     }
     if parsed.rows.is_empty() && parsed.skipped.is_empty() {
         return Err(Refusal::Empty);
@@ -232,105 +490,286 @@ pub fn parse_file(filename: &str, bytes: &[u8]) -> Result<ParsedImport, Refusal>
     Ok(parsed)
 }
 
-pub struct ImportPlan {
-    pub added: usize,
-    pub matched: usize,
-    pub skipped: Vec<SkippedRow>,
-}
+const REPEATS: &str = "This row repeats an email address or phone number earlier in the file.";
+const AMBIGUOUS: &str = "This row matches more than one contact.";
+const ARCHIVED: &str = "This contact is archived.";
 
+/// The addresses of the rows so far. Each holds the row that would add it as a new contact, if one
+/// would: the preview reads what the write would find in Contacts by then.
+#[derive(Default)]
 struct Seen {
-    emails: HashSet<String>,
-    phones: HashSet<String>,
+    emails: HashMap<String, Option<usize>>,
+    phones: HashMap<String, Option<usize>>,
 }
 
 impl Seen {
-    fn repeated(&self, n: &NewContact) -> bool {
-        n.email.as_ref().is_some_and(|v| self.emails.contains(v))
-            || n.phone.as_ref().is_some_and(|v| self.phones.contains(v))
+    fn met(&self, n: &NewContact) -> [Option<&Option<usize>>; 2] {
+        [
+            n.email.as_ref().and_then(|v| self.emails.get(v)),
+            n.phone.as_ref().and_then(|v| self.phones.get(v)),
+        ]
     }
 
-    fn add(&mut self, n: &NewContact) {
+    fn repeated(&self, n: &NewContact) -> bool {
+        self.met(n).iter().any(Option::is_some)
+    }
+
+    fn add(&mut self, n: &NewContact, new: Option<usize>) {
         if let Some(v) = &n.email {
-            self.emails.insert(v.clone());
+            self.emails.insert(v.clone(), new);
         }
         if let Some(v) = &n.phone {
-            self.phones.insert(v.clone());
+            self.phones.insert(v.clone(), new);
         }
     }
 }
 
-type ContactMatch = (i64, bool);
+struct Match {
+    id: i64,
+    archived: bool,
+    email: Option<String>,
+    phone: Option<String>,
+}
 
-fn matches(c: &Connection, n: &NewContact) -> rusqlite::Result<Vec<ContactMatch>> {
+fn matches(c: &Connection, n: &NewContact) -> rusqlite::Result<Vec<Match>> {
     let mut st = c.prepare_cached(
-        "SELECT id, archived_at IS NOT NULL FROM contacts
+        "SELECT id, archived_at IS NOT NULL, email, phone FROM contacts
          WHERE (?1 IS NOT NULL AND email = ?1) OR (?2 IS NOT NULL AND phone = ?2)",
     )?;
-    let rows = st.query_map(params![n.email.as_deref(), n.phone.as_deref()], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })?;
-    let mut out: Vec<ContactMatch> = Vec::new();
-    for row in rows {
-        let row = row?;
-        if !out.iter().any(|(id, ..)| *id == row.0) {
-            out.push(row);
-        }
-    }
-    Ok(out)
+    st.query_map(params![n.email.as_deref(), n.phone.as_deref()], |r| {
+        Ok(Match {
+            id: r.get(0)?,
+            archived: r.get(1)?,
+            email: r.get(2)?,
+            phone: r.get(3)?,
+        })
+    })?
+    .collect()
 }
 
-fn classify(
-    c: &Connection,
-    rows: &[ValidRow],
-    skipped: &[SkippedRow],
-) -> rusqlite::Result<(ImportPlan, Seen)> {
-    let mut seen = Seen {
-        emails: HashSet::new(),
-        phones: HashSet::new(),
+/// Why a row that isn't repeated is skipped all the same.
+fn unusable(found: &[Match]) -> Option<&'static str> {
+    if found.len() > 1 {
+        Some(AMBIGUOUS)
+    } else if found.first().is_some_and(|m| m.archived) {
+        Some(ARCHIVED)
+    } else {
+        None
+    }
+}
+
+/// Everything a row's opt-outs are recorded for: its own addresses, and those of the one person
+/// it matches, for they are who said stop.
+fn stops(
+    row: &ValidRow,
+    person: Option<(&Option<String>, &Option<String>)>,
+) -> HashSet<(&'static str, String)> {
+    let n = &row.contact;
+    let (email, phone) = person.unwrap_or((&None, &None));
+    [
+        ("email", row.out.email, &n.email),
+        ("email", row.out.email, email),
+        ("text", row.out.text, &n.phone),
+        ("text", row.out.text, phone),
+    ]
+    .into_iter()
+    .filter(|(_, out, _)| *out)
+    .filter_map(|(channel, _, address)| Some((channel, address.clone()?)))
+    .collect()
+}
+
+/// Whether consent for this number may be recorded: never over a decision already recorded, for
+/// a number that said stop, or for one that can't get texts. `held` is the contact, if there is one.
+fn may_consent(c: &Connection, held: Option<&db::Contact>, phone: &str) -> rusqlite::Result<bool> {
+    Ok(crate::texts::textable(phone)
+        && held.is_none_or(|k| k.text_consent != "yes" && k.text_consent_note.is_none())
+        && !inbox::opted_out(c, "text", phone)?)
+}
+
+/// The contact with its empty fields filled from the row, or none when that changes nothing.
+fn filled(old: &db::Contact, n: &NewContact) -> Option<NewContact> {
+    let text = |old: &String, new: &String| if old.is_empty() { new } else { old }.clone();
+    let merged = NewContact {
+        first_name: text(&old.first_name, &n.first_name),
+        last_name: text(&old.last_name, &n.last_name),
+        email: old.email.clone().or_else(|| n.email.clone()),
+        phone: old.phone.clone().or_else(|| n.phone.clone()),
+        company: text(&old.company, &n.company),
     };
-    let mut plan = ImportPlan {
-        added: 0,
-        matched: 0,
-        skipped: skipped.to_vec(),
-    };
-    for row in rows {
-        if seen.repeated(&row.contact) {
-            plan.skipped.push(SkippedRow::of(
-                row,
-                "This row repeats an email address or phone number earlier in the file.",
-            ));
-            continue;
+    let unchanged = merged.first_name == old.first_name
+        && merged.last_name == old.last_name
+        && merged.email == old.email
+        && merged.phone == old.phone
+        && merged.company == old.company;
+    (!unchanged).then_some(merged)
+}
+
+fn has_tag(c: &Connection, id: i64, tag: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM contact_tags WHERE contact_id = ?1 AND tag = ?2)",
+    )?
+    .query_row(params![id, tag], |r| r.get(0))
+}
+
+/// What the file would do. Tags and consents on matching contacts are apart: they happen only if
+/// the person chooses to update those.
+#[derive(Default)]
+pub struct ImportPlan {
+    pub added: usize,
+    pub matched: usize,
+    pub updates: usize,
+    pub skipped: Vec<SkippedRow>,
+    pub tags_new: usize,
+    pub tags_matched: usize,
+    pub email_outs: usize,
+    pub text_outs: usize,
+    pub consents_new: usize,
+    pub consents_matched: usize,
+}
+
+/// Counts what the file would do, 500 rows a step, without writing anything.
+pub struct Planning {
+    pub parsed: ParsedImport,
+    pub plan: ImportPlan,
+    at: usize,
+    seen: Seen,
+    outs: HashSet<(&'static str, String)>,
+    /// Numbers with consent to record, and whether each is a matching contact's.
+    consents: Vec<(String, bool)>,
+}
+
+impl Planning {
+    pub fn new(parsed: ParsedImport) -> Planning {
+        let plan = ImportPlan {
+            skipped: parsed.skipped.clone(),
+            ..Default::default()
+        };
+        Planning {
+            parsed,
+            plan,
+            at: 0,
+            seen: Seen::default(),
+            outs: HashSet::new(),
+            consents: Vec::new(),
         }
-        let found = matches(c, &row.contact)?;
-        seen.add(&row.contact);
-        if found.len() > 1 {
-            plan.skipped.push(SkippedRow::of(
-                row,
-                "This row matches more than one contact.",
-            ));
-        } else if found.first().is_some_and(|(_, archived, ..)| *archived) {
-            plan.skipped
-                .push(SkippedRow::of(row, "This contact is archived."));
-        } else if found.is_empty() {
-            plan.added += 1;
-        } else {
+    }
+
+    /// False once every row is counted.
+    pub fn step(&mut self, c: &Connection) -> rusqlite::Result<bool> {
+        let rows = self.parsed.rows.len();
+        let all = rows + self.parsed.stopped.len();
+        let end = (self.at + CHUNK).min(all);
+        for i in self.at..end {
+            if i < rows {
+                self.row(c, i)?;
+            } else {
+                let row = &self.parsed.stopped[i - rows];
+                let found = matches(c, &row.contact)?;
+                self.stop(c, i, &found)?;
+            }
+        }
+        self.at = end;
+        if end < all {
+            return Ok(true);
+        }
+        let text_outs = self.outs.iter().filter(|(ch, _)| *ch == "text").count();
+        self.plan.text_outs = text_outs;
+        self.plan.email_outs = self.outs.len() - text_outs;
+        for (phone, matched) in std::mem::take(&mut self.consents) {
+            if !self.outs.contains(&("text", phone)) {
+                if matched {
+                    self.plan.consents_matched += 1;
+                } else {
+                    self.plan.consents_new += 1;
+                }
+            }
+        }
+        self.plan.skipped.sort_by_key(|s| s.row);
+        Ok(false)
+    }
+
+    fn row(&mut self, c: &Connection, i: usize) -> rusqlite::Result<()> {
+        let row = &self.parsed.rows[i];
+        let n = &row.contact;
+        let found = matches(c, n)?;
+        let repeated = self.seen.repeated(n);
+        let plan = &mut self.plan;
+        if !repeated {
+            self.seen.add(n, found.is_empty().then_some(i));
+        }
+        if let Some(why) = repeated.then_some(REPEATS).or_else(|| unusable(&found)) {
+            plan.skipped.push(SkippedRow::of(row, why));
+        } else if let Some(m) = found.first() {
             plan.matched += 1;
+            if let Some(old) = db::contact(c, m.id)? {
+                let mut tags = 0;
+                for tag in good_tags(&row.tags) {
+                    tags += usize::from(!has_tag(c, m.id, &tag)?);
+                }
+                plan.tags_matched += tags;
+                plan.updates += usize::from(tags > 0 || filled(&old, n).is_some());
+                if let Some(phone) = n.phone.as_ref().filter(|_| row.consent)
+                    && old.phone.as_ref().is_none_or(|p| p == phone)
+                    && may_consent(c, Some(&old), phone)?
+                {
+                    self.consents.push((phone.clone(), true));
+                }
+            }
+        } else {
+            plan.added += 1;
+            plan.tags_new += good_tags(&row.tags).len();
+            if let Some(phone) = n.phone.as_ref().filter(|_| row.consent)
+                && may_consent(c, None, phone)?
+            {
+                self.consents.push((phone.clone(), false));
+            }
         }
+        self.stop(c, i, &found)
     }
-    plan.skipped.sort_by_key(|s| s.row);
-    Ok((plan, seen))
+
+    /// Counts a row's opt-outs, reading a contact an earlier row would add as if it were there.
+    fn stop(&mut self, c: &Connection, i: usize, found: &[Match]) -> rusqlite::Result<()> {
+        let rows = &self.parsed.rows;
+        let row = rows
+            .get(i)
+            .unwrap_or_else(|| &self.parsed.stopped[i - rows.len()]);
+        if !row.out.any() {
+            return Ok(());
+        }
+        let new: HashSet<usize> = self
+            .seen
+            .met(&row.contact)
+            .into_iter()
+            .flatten()
+            .filter_map(|new| *new)
+            .collect();
+        let mut people = found
+            .iter()
+            .map(|m| (&m.email, &m.phone))
+            .chain(new.iter().map(|i| {
+                let n = &rows[*i].contact;
+                (&n.email, &n.phone)
+            }));
+        let person = people.next().filter(|_| people.next().is_none());
+        for (channel, address) in stops(row, person) {
+            if !inbox::opted_out(c, channel, &address)? {
+                self.outs.insert((channel, address));
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Counts what the file would do without writing anything.
-pub fn plan(c: &Connection, parsed: &ParsedImport) -> rusqlite::Result<ImportPlan> {
-    classify(c, &parsed.rows, &parsed.skipped).map(|(plan, _)| plan)
-}
-
+#[derive(Default)]
 pub struct ImportSummary {
     pub added: usize,
     pub matched: usize,
     pub updated: usize,
     pub skipped: Vec<SkippedRow>,
+    pub tags: usize,
+    pub email_outs: usize,
+    pub text_outs: usize,
+    pub consents: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -339,143 +778,214 @@ pub enum MatchChoice {
     UpdateEmpty,
 }
 
-fn update_match(
-    c: &Connection,
-    found: &(i64, bool),
-    n: &NewContact,
-    actor: &str,
-    now: i64,
-) -> rusqlite::Result<bool> {
-    let (id, _) = found;
-    let Some(old) = db::contact(c, *id)? else {
-        return Ok(false);
-    };
-    let merged = db::NewContact {
-        first_name: if old.first_name.is_empty() {
-            n.first_name.clone()
-        } else {
-            old.first_name.clone()
-        },
-        last_name: if old.last_name.is_empty() {
-            n.last_name.clone()
-        } else {
-            old.last_name.clone()
-        },
-        email: old.email.clone().or_else(|| n.email.clone()),
-        phone: old.phone.clone().or_else(|| n.phone.clone()),
-        company: if old.company.is_empty() {
-            n.company.clone()
-        } else {
-            old.company.clone()
-        },
-    };
-    let unchanged = merged.first_name == old.first_name
-        && merged.last_name == old.last_name
-        && merged.email == old.email
-        && merged.phone == old.phone
-        && merged.company == old.company;
-    if unchanged {
-        return Ok(false);
-    }
-    match db::update_contact(c, *id, &merged, old.owner_email.as_deref(), actor, now)? {
-        db::UpdateResult::Yes => Ok(true),
-        // The match check makes another contact taking either address unreachable here; even so,
-        // a conflict is never overwritten.
-        db::UpdateResult::Missing
-        | db::UpdateResult::EmailTaken
-        | db::UpdateResult::PhoneTaken
-        | db::UpdateResult::OwnerUnknown => Ok(false),
-    }
+/// Applies an already parsed file, at most 500 rows in one transaction and one step. Matching rows
+/// are skipped or fill only empty fields and gain tags, as the person chose; no import overwrites a
+/// value, owner, recorded consent or archived state, or lifts an opt-out. Every opt-out in the file
+/// is in before the first consent is. New contacts are source `import`, and `db::event` starts no
+/// workflow for an import's actor.
+pub struct Import {
+    rows: std::vec::IntoIter<ValidRow>,
+    stopped: std::vec::IntoIter<ValidRow>,
+    /// Contacts whose row says they agreed to texts, and the row's number.
+    consents: std::vec::IntoIter<(i64, String)>,
+    agreed: Vec<(i64, String)>,
+    choice: MatchChoice,
+    /// Whether the person said the file's consent column is their record of it.
+    vouched: bool,
+    actor: String,
+    owner: String,
+    seen: Seen,
+    pub done: ImportSummary,
 }
 
-/// Applies an already parsed file, at most 500 rows in one transaction. Matching rows are skipped
-/// or fill only empty fields, as the person chose; no import overwrites a value, owner, consent or
-/// archived state. New contacts are source `import` and their events carry an import actor, so
-/// any message they cause, however many workflows later, waits for a person.
-pub fn commit_rows(
-    c: &mut Connection,
-    parsed: &ParsedImport,
-    choice: MatchChoice,
-    actor: &str,
-    owner: &str,
-    now: i64,
-) -> rusqlite::Result<ImportSummary> {
-    let mut seen = Seen {
-        emails: HashSet::new(),
-        phones: HashSet::new(),
-    };
-    let mut summary = ImportSummary {
-        added: 0,
-        matched: 0,
-        updated: 0,
-        skipped: parsed.skipped.clone(),
-    };
-    for chunk in parsed.rows.chunks(CHUNK) {
+impl Import {
+    pub fn new(parsed: ParsedImport, choice: MatchChoice, vouched: bool, owner: &str) -> Import {
+        Import {
+            rows: parsed.rows.into_iter(),
+            stopped: parsed.stopped.into_iter(),
+            consents: Vec::new().into_iter(),
+            agreed: Vec::new(),
+            choice,
+            vouched,
+            actor: format!("import:{owner}"),
+            owner: owner.to_owned(),
+            seen: Seen::default(),
+            done: ImportSummary {
+                skipped: parsed.skipped,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// False once all of it is written.
+    pub fn step(&mut self, c: &mut Connection, now: i64) -> rusqlite::Result<bool> {
         let tx = c.transaction()?;
-        for row in chunk {
-            if seen.repeated(&row.contact) {
-                summary.skipped.push(SkippedRow::of(
-                    row,
-                    "This row repeats an email address or phone number earlier in the file.",
-                ));
-                continue;
+        if self.rows.len() > 0 {
+            for row in self.rows.by_ref().take(CHUNK).collect::<Vec<_>>() {
+                self.row(&tx, &row, now)?;
             }
-            let found = matches(&tx, &row.contact)?;
-            seen.add(&row.contact);
-            if found.len() > 1 {
-                summary.skipped.push(SkippedRow::of(
-                    row,
-                    "This row matches more than one contact.",
-                ));
-            } else if found.first().is_some_and(|(_, archived, ..)| *archived) {
-                summary
-                    .skipped
-                    .push(SkippedRow::of(row, "This contact is archived."));
-            } else if let Some(found) = found.first() {
-                summary.matched += 1;
-                match choice {
-                    MatchChoice::Skip => summary.skipped.push(SkippedRow::of(
-                        row,
-                        "This row matches a contact already in Contacts.",
-                    )),
-                    MatchChoice::UpdateEmpty => {
-                        if update_match(&tx, found, &row.contact, actor, now)? {
-                            summary.updated += 1;
-                        }
-                    }
+        } else if self.stopped.len() > 0 {
+            for row in self.stopped.by_ref().take(CHUNK).collect::<Vec<_>>() {
+                let found = matches(&tx, &row.contact)?;
+                self.stop(&tx, &row, &found, now)?;
+            }
+        } else if self.consents.len() > 0 || !self.agreed.is_empty() {
+            if self.consents.len() == 0 {
+                self.consents = std::mem::take(&mut self.agreed).into_iter();
+            }
+            let zone = db::setting(&tx, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into());
+            let note = format!(
+                "Import by {}, {}",
+                self.owner,
+                crate::time::moment_label(now, &zone)
+            );
+            for (id, phone) in self.consents.by_ref().take(CHUNK) {
+                let Some(k) = db::contact(&tx, id)? else {
+                    continue;
+                };
+                if k.phone.as_ref() == Some(&phone)
+                    && k.archived_at.is_none()
+                    && may_consent(&tx, Some(&k), &phone)?
+                {
+                    db::set_consent(&tx, id, true, &note, &self.actor, now)?;
+                    self.done.consents += 1;
+                }
+            }
+        } else {
+            self.finish(&tx, now)?;
+            tx.commit()?;
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn row(&mut self, c: &Connection, row: &ValidRow, now: i64) -> rusqlite::Result<()> {
+        let n = &row.contact;
+        let found = matches(c, n)?;
+        let repeated = self.seen.repeated(n);
+        if !repeated {
+            self.seen.add(n, None);
+        }
+        let mut skip = repeated.then_some(REPEATS).or_else(|| unusable(&found));
+        let mut written = None;
+        if skip.is_none() {
+            if let Some(m) = found.first() {
+                self.done.matched += 1;
+                if self.choice == MatchChoice::UpdateEmpty {
+                    written = Some(m.id);
+                    let changed = self.fill(c, m.id, n, now)?;
+                    let tagged = self.tag(c, m.id, row, now)?;
+                    self.done.updated += usize::from(changed || tagged);
+                } else {
+                    skip = Some("This row matches a contact already in Contacts.");
                 }
             } else {
-                let by = db::Origin::of(actor);
-                match db::insert_contact(&tx, &row.contact, Some(owner), "import", &by, now)? {
-                    db::Added::Yes(_) => summary.added += 1,
+                let by = db::Origin::of(&self.actor);
+                match db::insert_contact(c, n, Some(&self.owner), "import", &by, now)? {
+                    db::Added::Yes(id) => {
+                        self.done.added += 1;
+                        written = Some(id);
+                        self.tag(c, id, row, now)?;
+                    }
                     // The one writer makes this unreachable after the match check, but a duplicate
                     // can still never become a partial overwrite.
-                    db::Added::EmailTaken | db::Added::PhoneTaken => summary.skipped.push(
-                        SkippedRow::of(row, "This row matches more than one contact."),
-                    ),
+                    db::Added::EmailTaken | db::Added::PhoneTaken => skip = Some(AMBIGUOUS),
                 }
             }
         }
-        tx.commit()?;
+        if let Some(why) = skip {
+            self.done.skipped.push(SkippedRow::of(row, why));
+        }
+        if let (Some(id), Some(phone)) = (written, &n.phone)
+            && self.vouched
+            && row.consent
+        {
+            self.agreed.push((id, phone.clone()));
+        }
+        self.stop(c, row, &found, now)
     }
-    summary.skipped.sort_by_key(|s| s.row);
-    let tx = c.transaction()?;
-    db::activity(
-        &tx,
-        actor,
-        "imported contacts",
-        "settings",
-        &format!(
+
+    fn fill(&self, c: &Connection, id: i64, n: &NewContact, now: i64) -> rusqlite::Result<bool> {
+        let Some(old) = db::contact(c, id)? else {
+            return Ok(false);
+        };
+        let Some(merged) = filled(&old, n) else {
+            return Ok(false);
+        };
+        let owner = old.owner_email.as_deref();
+        // The match check makes another contact taking either address unreachable here; even so,
+        // a conflict is never overwritten.
+        Ok(matches!(
+            db::update_contact(c, id, &merged, owner, &self.actor, now)?,
+            db::UpdateResult::Yes
+        ))
+    }
+
+    fn tag(&mut self, c: &Connection, id: i64, row: &ValidRow, now: i64) -> rusqlite::Result<bool> {
+        let by = db::Origin::of(&self.actor);
+        let before = self.done.tags;
+        for tag in good_tags(&row.tags) {
+            if !has_tag(c, id, &tag)? && db::tag_contact_in(c, id, &tag, true, &by, now)? {
+                self.done.tags += 1;
+            }
+        }
+        Ok(self.done.tags > before)
+    }
+
+    /// Records what a row says stop for, whatever else became of the row.
+    fn stop(
+        &mut self,
+        c: &Connection,
+        row: &ValidRow,
+        found: &[Match],
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let person = match found {
+            [m] => Some((&m.email, &m.phone)),
+            _ => None,
+        };
+        for (channel, address) in stops(row, person) {
+            if inbox::import_opt_out(c, channel, &address, &self.actor, now)? {
+                if channel == "email" {
+                    self.done.email_outs += 1;
+                } else {
+                    self.done.text_outs += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, c: &Connection, now: i64) -> rusqlite::Result<()> {
+        self.done.skipped.sort_by_key(|s| s.row);
+        let d = &self.done;
+        let mut detail = format!(
             "{} added, {} matched, {} updated, {} skipped",
-            summary.added,
-            summary.matched,
-            summary.updated,
-            summary.skipped.len()
-        ),
-        now,
-    )?;
-    tx.commit()?;
-    Ok(summary)
+            d.added,
+            d.matched,
+            d.updated,
+            d.skipped.len()
+        );
+        for (count, what) in [
+            (d.tags, "tags added"),
+            (d.email_outs, "email opt-outs"),
+            (d.text_outs, "text opt-outs"),
+            (d.consents, "text consents"),
+        ] {
+            if count > 0 {
+                detail.push_str(&format!(", {count} {what}"));
+            }
+        }
+        db::activity(
+            c,
+            &self.actor,
+            "imported contacts",
+            "settings",
+            &detail,
+            now,
+        )
+    }
 }
 
 /// Spreadsheets may skip leading spaces and quotes before reading a formula.
@@ -524,14 +1034,19 @@ fn csv_sql(_: csv::Error) -> rusqlite::Error {
     rusqlite::Error::InvalidQuery
 }
 
-/// Every contact as ordinary contact data only: no provider key, token, statement, session or
+/// Every contact, with the tags, text consent for the number they have now and opt-outs that import
+/// reads back, as ordinary contact data only: no provider key, token, statement, session or
 /// secret-bearing table is read. Formula-like cells are prefixed with `'`.
 pub fn export_csv(c: &Connection) -> rusqlite::Result<(Vec<u8>, usize)> {
     let mut st = c.prepare(
         "SELECT c.id, c.first_name, c.last_name, coalesce(c.email, ''), coalesce(c.phone, ''),
                 c.company, coalesce(c.owner_email, ''),
                 coalesce((SELECT group_concat(t.tag, ', ') FROM contact_tags t WHERE t.contact_id = c.id), ''),
-                c.source, c.text_consent, c.created_at, c.updated_at, c.archived_at
+                c.source,
+                iif(c.text_consent = 'yes' AND c.text_consent_phone = c.phone AND c.text_consent_at IS NOT NULL, 'yes', 'no'),
+                iif(EXISTS (SELECT 1 FROM opt_outs o WHERE o.channel = 'email' AND o.address = c.email AND o.state = 'out'), 'yes', 'no'),
+                iif(EXISTS (SELECT 1 FROM opt_outs o WHERE o.channel = 'text' AND o.address = c.phone AND o.state = 'out'), 'yes', 'no'),
+                c.created_at, c.updated_at, c.archived_at
          FROM contacts c ORDER BY c.id",
     )?;
     let rows = st.query_map([], |r| {
@@ -546,9 +1061,11 @@ pub fn export_csv(c: &Connection) -> rusqlite::Result<(Vec<u8>, usize)> {
             r.get::<_, String>(7)?,
             r.get::<_, String>(8)?,
             r.get::<_, String>(9)?,
-            r.get::<_, i64>(10)?,
-            r.get::<_, i64>(11)?,
-            r.get::<_, Option<i64>>(12)?,
+            r.get::<_, String>(10)?,
+            r.get::<_, String>(11)?,
+            r.get::<_, i64>(12)?,
+            r.get::<_, i64>(13)?,
+            r.get::<_, Option<i64>>(14)?,
         ))
     })?;
     let mut out = csv::Writer::from_writer(Vec::new());
@@ -563,6 +1080,8 @@ pub fn export_csv(c: &Connection) -> rusqlite::Result<(Vec<u8>, usize)> {
         "tags",
         "source",
         "text_consent",
+        "email_opt_out",
+        "text_opt_out",
         "created_at",
         "updated_at",
         "archived_at",
@@ -582,9 +1101,11 @@ pub fn export_csv(c: &Connection) -> rusqlite::Result<(Vec<u8>, usize)> {
             inert(r.7),
             inert(r.8),
             inert(r.9),
-            inert(stamp(Some(r.10))),
-            inert(stamp(Some(r.11))),
-            inert(stamp(r.12)),
+            inert(r.10),
+            inert(r.11),
+            inert(stamp(Some(r.12))),
+            inert(stamp(Some(r.13))),
+            inert(stamp(r.14)),
         ])
         .map_err(csv_sql)?;
         count += 1;

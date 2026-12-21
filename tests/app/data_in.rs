@@ -12,7 +12,12 @@ impl T {
         page
     }
 
-    async fn sends(&self, path: &str, role: &str, pairs: &[(&str, &str)]) -> (StatusCode, String) {
+    pub(super) async fn sends(
+        &self,
+        path: &str,
+        role: &str,
+        pairs: &[(&str, &str)],
+    ) -> (StatusCode, String) {
         let body: Vec<String> = pairs
             .iter()
             .map(|(k, v)| format!("{k}={}", fe(v)))
