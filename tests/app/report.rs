@@ -75,7 +75,8 @@ async fn weeks_start_on_monday_in_the_business_time_zone() {
 async fn the_five_numbers_count_what_the_owner_means() {
     let t = setup().await;
     t.zone_is("UTC").await;
-    let monday = at("2026-12-14T00:00:00Z");
+    // This real week's Monday, for the page below reads the clock. Day 4 of 1970 was a Monday.
+    let monday = ((highwest::now_ms() / DAY_MS - 4) / 7 * 7 + 4) * DAY_MS;
     let now = monday + 2 * DAY_MS;
     let last = monday - 3 * DAY_MS;
     for n in 1..=4 {

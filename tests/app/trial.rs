@@ -490,10 +490,11 @@ async fn a_test_is_picked_and_the_other_path_shown_with_links_and_forms_alone() 
     assert!(!panel(&page).contains("Still there?"), "{page}");
     let page = open(&link(&page, "Show the other path")).await;
     assert!(panel(&page).contains("Shown: time runs out."), "{page}");
-    // Started by a form instead, the same email waits on Today.
+    // Started by a form instead, the same email sends by itself too.
     let page = open(&link(&page, "Form submitted")).await;
     assert!(
-        panel(&page).contains("Would wait on Today: From a form."),
+        panel(&page).contains("Would email ada@example.com")
+            && !panel(&page).contains("Would wait on Today"),
         "{page}"
     );
     let page = open(&link(&page, "Change")).await;

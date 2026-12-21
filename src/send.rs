@@ -50,7 +50,13 @@ pub const MAX_DAILY: i64 = 2_000;
 pub const DEFAULT_TEXTS_DAILY: i64 = 100;
 pub const MAX_TEXTS_DAILY: i64 = 500;
 pub const CHANNELS: [&str; 2] = ["email", "text"];
-/// Form-caused messages that may start waiting on Today in an hour, and in all.
+/// Workflow messages strangers may set off that send by themselves in an hour, in the whole app;
+/// more wait on Today.
+pub const STRANGER_HOUR: i64 = 60;
+/// How long a workflow's message is put off at a daily limit before a person decides.
+const LIMIT_WAIT: i64 = 3 * DAY;
+/// Messages held for another reason that forms may start waiting on Today in an hour, and
+/// messages waiting there in all.
 pub const FORM_WAITING_HOUR: i64 = 30;
 pub const WAITING_MAX: i64 = 200;
 pub const FLOOD_SKIP: &str = "Skipped: too many form follow-ups at once";
@@ -596,7 +602,9 @@ pub fn reach(
     Ok(
         match typed_refusal(c, channel, contact.id, to, None, now)? {
             Some(r @ (Refusal::DailyLimit | Refusal::ContactLimit)) => {
-                let at = lifts_at(c, channel, contact.id, now)?;
+                // A person owed an answer waits only for the app's own limit.
+                let owed = wrote_since(c, channel, contact.id, None)?;
+                let at = lifts_at(c, channel, contact.id, owed, now)?;
                 let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into());
                 Reach::Limited(format!(
                     "{}. You can {} again from {}.",
@@ -619,11 +627,17 @@ pub fn said_once(email: &str, text: &str) -> Option<String> {
 }
 
 /// The first whole minute at which neither daily limit stops this contact on this channel:
-/// each counts what was sent in the 24 hours before.
-fn lifts_at(c: &Connection, channel: &str, contact_id: i64, now: i64) -> rusqlite::Result<i64> {
-    // The send that has to age out is the limit-th newest. A person owed an answer waits only
-    // for the app's own limit.
-    let theirs: Option<i64> = if wrote_since(c, channel, contact_id, None)? {
+/// each counts what was sent in the 24 hours before. The contact's own is passed over for an
+/// `owed` answer.
+fn lifts_at(
+    c: &Connection,
+    channel: &str,
+    contact_id: i64,
+    owed: bool,
+    now: i64,
+) -> rusqlite::Result<i64> {
+    // The send that has to age out is the limit-th newest.
+    let theirs: Option<i64> = if owed {
         None
     } else {
         c.query_row(
@@ -749,9 +763,11 @@ pub enum StepOutcome {
     Waiting,
 }
 
-/// The workflow's "Send email" and "Send text" steps. A run a person caused queues it;
-/// anything else (an agent, a form, a reply, a missed call) waits for a person on Today, and so
-/// does a step more than a day late. A text with no consent for the number is skipped at once.
+/// The workflow's "Send email" and "Send text" steps. An admin published the workflow and has it
+/// on, so its message is queued to send by itself. It waits for a person on Today when an agent
+/// or an import is behind the run, when it is more than a day late or from before a restore, when
+/// nobody has checked the address, and past `STRANGER_HOUR`. A text with no consent for the
+/// number is skipped at once.
 #[allow(clippy::too_many_arguments)]
 pub fn step_message(
     c: &Connection,
@@ -826,6 +842,12 @@ pub fn step_message(
     let restored = db::setting(c, crate::engine::RESTORED_AT)?
         .and_then(|v| v.parse::<i64>().ok())
         .is_some_and(|at| due_at <= at);
+    let (held, public): (bool, bool) = c.query_row(
+        "SELECT r.held IS 1, EXISTS (SELECT 1 FROM bookings b WHERE b.id = r.booking_id AND b.source = 'public')
+         FROM runs r WHERE r.id = ?1",
+        [run_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     let reason = match cause {
         _ if late => Some("late"),
         _ if restored => Some("restore"),
@@ -833,13 +855,23 @@ pub fn step_message(
         "person" => None,
         "agent" => Some("agent"),
         "form" => Some("form"),
-        // Any other cause still waits, under a plain "Waiting for you".
+        // Any other cause that waits does so under a plain "Waiting for you".
         _ => None,
     };
-    let waits = late || restored || cause != "person" || agent_address || typed_only;
+    let looked_at = late || restored || held || cause == "agent" || agent_address || typed_only;
+    // The end of a visitor's booking comes from the schedule.
+    let stranger = matches!(cause, "form" | "inbound") || cause == "system" && public;
+    let over = !looked_at
+        && stranger
+        && c.query_row(
+            "SELECT count(*) FROM messages WHERE by_stranger = 1 AND created_at > ?1",
+            [now - 60 * MINUTE],
+            |r| r.get::<_, i64>(0),
+        )? >= STRANGER_HOUR;
+    let waits = looked_at || over;
     // Every cause but a person or an agent counts toward the burst bound.
     if waits && !matches!(cause, "person" | "agent") {
-        // A burst of form posts cannot pile up messages for a person to wade through.
+        // A burst of form posts, or an import, cannot pile up messages for a person to wade through.
         let (hour, all): (i64, i64) = c.query_row(
             "SELECT count(*) FILTER (WHERE (m.waiting_reason = 'form' OR EXISTS (
                SELECT 1 FROM runs r JOIN events e ON e.id = r.event_id
@@ -849,7 +881,8 @@ pub fn step_message(
             [now - 60 * MINUTE],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        if hour >= FORM_WAITING_HOUR || all >= WAITING_MAX {
+        // One past the hour's own sends waits however many do, up to the bound on all.
+        if !over && hour >= FORM_WAITING_HOUR || all >= WAITING_MAX {
             return Ok(StepOutcome::Skipped(FLOOD_SKIP));
         }
     }
@@ -876,7 +909,7 @@ pub fn step_message(
         return Ok(StepOutcome::Skipped("Text is too long"));
     }
     let author = format!("workflow:{workflow_id}");
-    insert(
+    let id = insert(
         c,
         &NewMessage {
             channel,
@@ -886,13 +919,16 @@ pub fn step_message(
             subject: (!text).then_some(subject.as_str()),
             body: &body,
             state: if waits { "waiting" } else { "queued" },
-            reason,
+            reason: reason.filter(|_| waits),
             author: &author,
             run_id: Some(run_id),
             node_id: Some(node_id),
         },
         now,
     )?;
+    if stranger && !waits {
+        c.execute("UPDATE messages SET by_stranger = 1 WHERE id = ?1", [id])?;
+    }
     Ok(if waits {
         StepOutcome::Waiting
     } else {
@@ -1327,7 +1363,8 @@ fn answered(c: &Connection, id: i64) -> rusqlite::Result<Option<email::Thread>> 
 /// transaction. Staff booking notices are email like any other. Every check is here, in this order: a connection, the provider
 /// catch-up, a restore pause, lateness, sending hours, the address, an opt-out, consent, the
 /// limits. Cx Agent's own are held to lateness and sending hours like a workflow's, after
-/// `cx::still_goes` where nobody has approved them.
+/// `cx::still_goes` where nobody has approved them. A workflow's message a daily limit stops is
+/// put off until the limit lifts, not failed.
 pub fn take(
     c: &Connection,
     channel: &str,
@@ -1382,7 +1419,8 @@ pub fn take(
     )> = {
         let mut st = tx.prepare_cached(&format!(
             "SELECT m.id, m.contact_id, m.run_id, m.to_addr, coalesce(m.subject, ''), m.body, m.due_at, m.our_id,
-                    k.archived_at IS NOT NULL OR coalesce(w.state = 'off', 0), {TYPED},
+                    k.archived_at IS NOT NULL OR coalesce(w.state = 'off', 0)
+                      OR coalesce(r.state = 'stopped', 0) AND m.approved_by IS NULL, {TYPED},
                     m.run_id IS NOT NULL AND m.booking_at <= ?1, b.token,
                     coalesce(m.author, ''), m.approved_by IS NOT NULL, 0, m.booking_mail IS NOT NULL
              FROM messages m JOIN contacts k ON k.id = m.contact_id
@@ -1438,8 +1476,9 @@ pub fn take(
         booking,
     ) in rows
     {
-        // An archived contact, a workflow turned off since the message was queued, or a message
-        // meant for before a booking that has begun (the engine may not have looked yet).
+        // An archived contact, a workflow turned off or a run stopped since the message was queued
+        // (a try under way then may have come back to be tried again), or a message meant for
+        // before a booking that has begun (the engine may not have looked yet).
         if gone || begun {
             tx.execute(
                 &format!(
@@ -1484,6 +1523,22 @@ pub fn take(
         };
         if stops.is_none() && visitor && booking_mail::visitor_over(&tx, id, &to, now)? {
             stops = Some(Refusal::ContactLimit);
+        }
+        if let (Some(Refusal::DailyLimit | Refusal::ContactLimit), Some(_), Some(contact)) =
+            (stops, run_id, contact_id)
+        {
+            // Always later than now, so the queue moves on to the next message.
+            let lifts = lifts_at(&tx, channel, contact, false, now)?.max(now + MINUTE);
+            tx.execute(
+                "UPDATE messages SET due_at = ?1 WHERE id = ?2",
+                params![lifts, id],
+            )?;
+            tx.execute(
+                "UPDATE messages SET state = 'waiting', waiting_reason = 'late'
+                 WHERE id = ?1 AND state = 'queued' AND due_at > created_at + ?2",
+                params![id, LIMIT_WAIT],
+            )?;
+            continue;
         }
         if let Some(r) = stops {
             fail(&tx, notice, id, r.code())?;

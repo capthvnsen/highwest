@@ -55,6 +55,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0056_missed_calls.sql"),
     include_str!("../migrations/0057_built_in_sign_in.sql"),
     include_str!("../migrations/0058_ai_receptionist.sql"),
+    include_str!("../migrations/0059_workflows_send.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;
@@ -1867,6 +1868,12 @@ pub fn archive_contact(c: &Connection, id: i64, actor: &str, now: i64) -> rusqli
             "UPDATE contacts SET archived_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![now, id],
         )?;
+        // Restored before it was due, the contact must not get it after all.
+        tx.execute(
+            "UPDATE messages SET state = 'discarded'
+             WHERE contact_id = ?1 AND state = 'queued' AND run_id IS NOT NULL",
+            [id],
+        )?;
         activity(
             &tx,
             actor,
@@ -2182,16 +2189,15 @@ fn cause_of(actor: &str) -> &'static str {
         .iter()
         .any(|p| actor.starts_with(p))
     {
-        // A stranger on a form, a booking page or a webhook: whatever it sets off waits for a
-        // person.
+        // A stranger on a form, a booking page or a webhook.
         "form"
     } else if actor == "provider" {
         "inbound"
     } else if actor.starts_with("person:") {
         "person"
     } else {
-        // The system, a workflow, or an actor this build doesn't know: never a person, so any
-        // message it causes waits for one (H8 review).
+        // The schedule, a workflow, an import, or an actor this build doesn't know: never a
+        // person. `engine::start_runs` holds the messages of the last two for one.
         "system"
     }
 }

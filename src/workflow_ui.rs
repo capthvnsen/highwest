@@ -2534,6 +2534,7 @@ fn editor(
                     }
                 }
             }
+            @if is_admin && has_live && !on { (sends_itself(&view["live"]["definition"])) }
             @if parts.form_gone {
                 div.notice.notice-danger role="status" {
                     (icon(ALERT))
@@ -3330,7 +3331,7 @@ fn would_send(step: &trial::Step, zone: &str) -> Would {
             "would",
             format!("Would {verb} {}", m.to),
             format!(
-                "Would {verb} {} on {}, when sending hours open.",
+                "Would {verb} {} on {}, when sending hours and daily limits allow.",
                 m.to,
                 time::moment_label(sent, zone)
             ),
@@ -3348,6 +3349,22 @@ fn would_send(step: &trial::Step, zone: &str) -> Would {
                 format!("Would not {verb} {}: {why}.", m.to),
             )
         }
+        ("discarded", _) => (
+            "skipped",
+            "Would not send".to_owned(),
+            format!(
+                "Would not {verb} {}: they reply, or the booking starts, before it can go.",
+                m.to
+            ),
+        ),
+        ("waiting", _) => (
+            "waits",
+            "Waits on Today".to_owned(),
+            format!(
+                "Would wait on Today: daily limits hold this {verb} to {} for more than 3 days.",
+                m.to
+            ),
+        ),
         _ => (
             "waits",
             "Would be held".to_owned(),
@@ -4677,6 +4694,18 @@ fn ai_replies_section(draft: &Value) -> Markup {
     }
 }
 
+/// What turning a workflow on lets happen, where one of its steps sends.
+fn sends_itself(def: &Value) -> Markup {
+    let sends = def["nodes"].as_object().is_some_and(|nodes| {
+        nodes
+            .values()
+            .any(|n| n["type"] == "send_email" || n["type"] == "send_text")
+    });
+    html! {
+        @if sends { p { "Once this workflow is on, its messages send by themselves, except those an agent or an import causes." } }
+    }
+}
+
 fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
     let (view, staff) = (&parts.view, &parts.staff);
     let draft = &view["draft"];
@@ -4729,10 +4758,11 @@ fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
                 }
             }
         }
+        (sends_itself(draft))
         @if flowhook::trigger(draft).is_some() {
             section.builder-section {
                 h2.t-section { "Webhook" }
-                p { "Anyone with the webhook's address can start this workflow. Every message a webhook leads to waits for approval on Today." }
+                p { "Anyone with the webhook's address can start this workflow." }
             }
         }
         (web_requests_section(draft))
@@ -5334,7 +5364,12 @@ pub async fn run_page(
         serde_json::from_str(run["definition"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
     let workflow_id = run["workflowId"].as_i64().unwrap_or(0);
     let state = txt(&run, "state");
-    let can_stop = me.role.can_write() && matches!(state.as_str(), "running" | "waiting");
+    // A finished run can still have a message to go, held for sending hours or a limit.
+    let unsent = run["steps"]
+        .as_array()
+        .is_some_and(|steps| steps.iter().any(|s| s["message"]["state"] == "queued"));
+    let can_stop =
+        me.role.can_write() && (matches!(state.as_str(), "running" | "waiting") || unsent);
     let started = run["startedAt"].as_i64().unwrap_or(0);
     let at = At::of(&q);
     let panel = Panel::of(&q);

@@ -915,19 +915,19 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
     for row in after.get_mut("forms").unwrap() {
         assert_eq!(row.pop().as_deref(), Some("Null"));
     }
-    // 0016 appends four columns to messages, 0018 three, 0023 one, 0037 four, 0041 one, 0047 one
-    // and 0048 one, empty on every old row.
+    // 0016 appends four columns to messages, 0018 three, 0023 one, 0037 four, 0041 one, 0047 one,
+    // 0048 one and 0059 one, empty on every old row.
     for row in after.get_mut("messages").unwrap() {
-        let added = row.split_off(row.len() - 15);
+        let added = row.split_off(row.len() - 16);
         assert!(added.iter().all(|v| v == "Null"), "{added:?}");
     }
     // 0045 appends a count of hard changes to agent calls, none on an old one.
     for row in after.get_mut("agent_calls").unwrap() {
         assert_eq!(row.pop().as_deref(), Some("Integer(0)"));
     }
-    // 0037 appends two booking columns to runs and 0044 one.
+    // 0037 appends two booking columns to runs, 0044 one and 0059 one.
     for row in after.get_mut("runs").unwrap() {
-        let added = row.split_off(row.len() - 3);
+        let added = row.split_off(row.len() - 4);
         assert!(added.iter().all(|v| v == "Null"), "{added:?}");
     }
     // 0054 adds the missed-call starter after the review request.

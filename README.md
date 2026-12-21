@@ -110,9 +110,15 @@ The forms, booking pages, unsubscribe links and provider webhooks are open to an
 
 Each booking type has a public page at `/b/<key>`, shown on its page under Calendar, Booking types, and every booking made there gets a private link to move or cancel it. HighWest limits how many bookings strangers can make; staff are not limited. With email connected, the customer is emailed when a booking is made, moved or cancelled, and so is the person it is with; those emails hold nothing the visitor typed, and strangers' bookings can cause at most 30 an hour and 100 a day. A booking an agent makes emails nobody by itself: the customer's email waits on Today for a person. Without it, the page asks the visitor to save the link. A draft workflow, Booking reminder, sends a reminder a day before once someone publishes it.
 
-A workflow with a Webhook received trigger has a secret address, `/h/<key>`, that admins see on the trigger. Anyone who has it can start the workflow, within limits per address and in all, and every message a post leads to waits for a person on Today. A post sent while HighWest is not running is lost unless the sender tries again. A restored backup brings back the address it held, so if you had replaced that address, make a new one again.
+A workflow with a Webhook received trigger has a secret address, `/h/<key>`, that admins see on the trigger. Anyone who has it can start the workflow, within limits per address and in all, and the messages it leads to send by themselves. A post sent while HighWest is not running is lost unless the sender tries again. A restored backup brings back the address it held, so if you had replaced that address, make a new one again.
 
 The connection caps stop one address from taking HighWest down, not many. About 12 addresses holding 64 connections each fill the 768, and until some close, every new connection is closed at once: signed-in people, unsubscribes and provider posts among them. Only something in front of HighWest that limits connections covers that.
+
+## What workflows send
+
+Only an admin can publish a workflow or turn it on, and that is the permission to send: once it is on, its emails and texts go by themselves. Every message still keeps to consent, opt-outs, sending hours and the daily limits. One that meets a daily limit goes when the limit lifts, or waits on Today if that is more than 3 days after it was written.
+
+These wait on Today for a person instead: anything an agent, a key or an imported list caused, anything more than a day late or from before a restore, and an email to an address nobody has checked. Messages set off by strangers (forms, webhooks, online bookings, replies and missed calls) send by themselves up to 60 an hour; past that they wait on Today, and once 200 messages wait there, more are skipped and Today says so.
 
 ## Google Calendar
 

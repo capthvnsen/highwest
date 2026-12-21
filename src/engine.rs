@@ -3,7 +3,7 @@
 //! down a chain, and a scheduler that runs internal steps. All state is in SQLite.
 //!
 //! Nothing here sends a message. A "Send email" or "Send text" step puts one in the outbox
-//! (`send.rs`), or on Today when anything but a person caused the run; the sender does the rest.
+//! (`send.rs`), or on Today when an agent or an import is behind the run; the sender does the rest.
 
 use crate::db::{self, DbError, Origin};
 use crate::{now_ms, time, webstep};
@@ -818,7 +818,16 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
         return Ok(());
     };
     let data: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-    let released = release_waits(c, contact_id, &kind, &data, &cause, now)?;
+    // An import never messages the list it brought in, nor does an actor this build doesn't
+    // know, however many workflows later.
+    let held = cause == "system" && actor != "schedule" && !actor.starts_with("workflow:")
+        || c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.cause_run_id
+             WHERE e.id = ?1 AND r.held = 1)",
+            [event_id],
+            |r| r.get(0),
+        )?;
+    let released = release_waits(c, contact_id, &kind, &data, &cause, held, now)?;
     let live: Vec<(i64, i64, String, String)> = {
         let mut st = c.prepare_cached(
             "SELECT w.id, v.id, v.definition, w.settings FROM workflows w
@@ -876,10 +885,10 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
         };
         match refused {
             None => c.prepare_cached(
-                "INSERT OR IGNORE INTO runs (workflow_id, version_id, contact_id, event_id, cause, state, node_id, due_at, started_at, booking_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?7, ?8)",
+                "INSERT OR IGNORE INTO runs (workflow_id, version_id, contact_id, event_id, cause, state, node_id, due_at, started_at, booking_id, held)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?7, ?8, ?9)",
             )?
-            .execute(params![workflow_id, version_id, contact_id, event_id, cause, start, now, data["bookingId"].as_i64()])?,
+            .execute(params![workflow_id, version_id, contact_id, event_id, cause, start, now, data["bookingId"].as_i64(), held])?,
             Some(why) => c.prepare_cached(
                 "INSERT OR IGNORE INTO runs (workflow_id, version_id, contact_id, event_id, cause, state, node_id, started_at, ended_at, end_reason)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'refused', ?6, ?7, ?7, ?8)",
@@ -890,20 +899,21 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
     Ok(())
 }
 
-/// A higher number is held more tightly by the sender.
+/// A higher number is held more tightly by the sender: an agent's messages wait for a person, a
+/// stranger's are counted.
 fn strictness(cause: &str) -> u8 {
     match cause {
         "person" => 0,
-        "agent" => 1,
-        "form" => 3,
-        _ => 2,
+        "agent" => 3,
+        "form" => 2,
+        _ => 1,
     }
 }
 
 /// Moves on every wait of this contact's that the event answers, before it starts anything,
 /// and says which workflows those runs are of.
-/// The event's cause carries over when it is the stricter one, so a form or an agent can
-/// never release a person's run into sending unapproved. A wait past its limit has run out,
+/// The event's cause carries over when it is the stricter one, and so does being held, so an agent
+/// or an import can never release a run into sending by itself. A wait past its limit has run out,
 /// whether or not the scheduler has got to it.
 fn release_waits(
     c: &Connection,
@@ -911,6 +921,7 @@ fn release_waits(
     kind: &str,
     data: &Value,
     cause: &str,
+    held: bool,
     now: i64,
 ) -> rusqlite::Result<HashSet<i64>> {
     let mut released = HashSet::new();
@@ -961,6 +972,9 @@ fn release_waits(
                 "UPDATE runs SET cause = ?1 WHERE id = ?2",
                 params![cause, id],
             )?;
+        }
+        if held {
+            c.execute("UPDATE runs SET held = 1 WHERE id = ?1", [id])?;
         }
         // Whatever the run's own cause, an AI reply after this is never sent by itself.
         if !matches!(cause, "person" | "inbound") {
@@ -1806,6 +1820,20 @@ pub fn replied(c: &Connection, contact_id: i64, now: i64) -> rusqlite::Result<()
             end(c, id, "stopped", "they replied", now)?;
         }
     }
+    // A run that has finished, or goes on now they replied, may have left a message still to go.
+    let queued: Vec<(i64, String)> = c
+        .prepare_cached(
+            "SELECT m.id, w.settings FROM messages m JOIN runs r ON r.id = m.run_id
+             JOIN workflows w ON w.id = r.workflow_id WHERE m.contact_id = ?1 AND m.state = 'queued'",
+        )?
+        .query_map([contact_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, _) in queued.iter().filter(|(_, s)| stops_on_reply(s)) {
+        c.execute(
+            "UPDATE messages SET state = 'discarded' WHERE id = ?1",
+            [id],
+        )?;
+    }
     Ok(())
 }
 
@@ -1931,15 +1959,18 @@ fn fire_booking_ends(c: &Connection, now: i64) -> rusqlite::Result<()> {
             params![id, end_at, now],
         )?;
         let data = json!({ "typeId": kind, "bookingId": id }).to_string();
-        db::event(
-            c,
-            "booking_ended",
-            contact,
-            None,
-            data,
-            &Origin::of("schedule"),
-            now,
+        // The end of a booking an agent made or moved is the agent's doing too.
+        let agents: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE contact_id = ?1 AND cause = 'agent'
+               AND type IN ('booking_made', 'booking_moved') AND json_extract(data, '$.bookingId') = ?2)",
+            [contact, id],
+            |r| r.get(0),
         )?;
+        let mut by = Origin::of("schedule");
+        if agents {
+            by.cause = "agent";
+        }
+        db::event(c, "booking_ended", contact, None, data, &by, now)?;
     }
     Ok(())
 }
@@ -2398,6 +2429,12 @@ pub fn switch(
              WHERE workflow_id = ?2 AND state IN ('running', 'waiting')",
             params![now, id],
         )?;
+        // Nor does a finished run's message go once the workflow is on again.
+        tx.execute(
+            "UPDATE messages SET state = 'discarded' WHERE state IN ('waiting', 'queued')
+               AND run_id IN (SELECT id FROM runs WHERE workflow_id = ?1)",
+            [id],
+        )?;
     }
     db::activity(
         &tx,
@@ -2489,8 +2526,8 @@ pub enum RunStopped {
     AlreadyEnded,
 }
 
-/// A person stops an active run. The step it waits on is never applied afterwards; its
-/// recorded steps stay as history.
+/// A person stops an active run, or a finished one whose message is still to go. The step it
+/// waits on is never applied afterwards; its recorded steps stay as history.
 pub fn stop_run(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Result<RunStopped> {
     let tx = db::unit(c)?;
     let Some((state, workflow_id)) = tx
@@ -2504,12 +2541,19 @@ pub fn stop_run(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Res
         return Ok(RunStopped::Missing);
     };
     if state != "running" && state != "waiting" {
-        return Ok(RunStopped::AlreadyEnded);
+        let unsent = tx.execute(
+            "UPDATE messages SET state = 'discarded' WHERE run_id = ?1 AND state = 'queued'",
+            [id],
+        )?;
+        if unsent == 0 {
+            return Ok(RunStopped::AlreadyEnded);
+        }
     }
     crate::cx::hold_replies(&tx, id, 0)?;
+    // One that had finished keeps how it ended.
     tx.execute(
         "UPDATE runs SET state = 'stopped', end_reason = ?1, ended_at = ?2, due_at = NULL, waiting_for = NULL
-         WHERE id = ?3",
+         WHERE id = ?3 AND state IN ('running', 'waiting')",
         params![format!("stopped by {actor}"), now, id],
     )?;
     db::activity(

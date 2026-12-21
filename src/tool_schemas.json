@@ -260,7 +260,7 @@
                   "replied": { "type": ["string", "null"], "description": "For a wait with reply: the step when they do reply." },
                   "event": {
                     "type": "object",
-                    "description": "For wait (version 2), instead of for, until or reply: until this happens to the contact. Only what happens after the run reaches the step counts. If a form or an agent causes it, later messages wait for a person.",
+                    "description": "For wait (version 2), instead of for, until or reply: until this happens to the contact. Only what happens after the run reaches the step counts. If an agent causes it, later messages wait for a person.",
                     "properties": {
                       "type": { "enum": ["tag_added", "deal_moved", "form_submitted", "booking_made"] },
                       "tag": { "type": "string", "description": "For tag_added." },

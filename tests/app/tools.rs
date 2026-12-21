@@ -1218,11 +1218,17 @@ async fn send_refuses_what_changed_after_the_page_was_shown() {
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(t.pass(highwest::now_ms()).await, 1);
     assert_eq!(fake.sends()[0]["msg"]["to"], "ada.new@example.com");
-    // A form-caused message, edited by a person from a stale page: refused, shown again.
+    // An agent-caused message, edited by a person from a stale page: refused, shown again.
     t.live_workflow(mailer("form", "Thanks", "We got your message."))
         .await;
     let bo = t.named("bo@example.com", "Bo", highwest::now_ms()).await;
-    t.tag_at(bo, "form", "form:1", highwest::now_ms()).await;
+    t.tag_at(
+        bo,
+        "form",
+        "agent:a1:member@example.com",
+        highwest::now_ms(),
+    )
+    .await;
     t.drain(highwest::now_ms() + 1_000).await;
     let waiting = t
         .sql_i64("SELECT max(id) FROM messages WHERE state = 'waiting'")

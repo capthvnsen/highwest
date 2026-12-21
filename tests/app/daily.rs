@@ -251,3 +251,20 @@ async fn a_wait_for_a_reply_goes_on_when_silent_and_takes_its_other_line_when_th
     assert_eq!(t.tags(quiet).await, ["silent"]);
     assert_eq!(t.tags(chatty).await, ["answered"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daily_starts_message_sends_by_itself() {
+    let t = setup().await;
+    t.sql(
+        "INSERT INTO connections (channel, provider, key, settings, secret_sealed, state, created_by, created_at, updated_at)
+         VALUES ('email', 'mailgun', 'AAAAAAAAAAAAAAAAAAAAAA', '{}', x'00', 'connected', 'x', 1, 1)",
+    )
+    .await;
+    let mut def = daily("09:00", None, lead());
+    def["nodes"]["a"] =
+        json!({ "type": "send_email", "subject": "Hi", "body": "Hello", "next": null });
+    live_at(&t, def, FRI_9 - DAY_MS).await;
+    lead_contact(&t, "yes@example.com", FRI_9 - DAY_MS).await;
+    t.drain(FRI_9).await;
+    assert_eq!(t.outbox().await, ["queued - -"]);
+}

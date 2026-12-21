@@ -854,7 +854,7 @@ both!(
     a_text_from_a_stranger_is_shown_safely_and_starts_nothing,
     a_reply_moves_wait_until_they_reply_stops_other_runs_and_starts_contact_replied,
     a_plain_language_stop_waits_for_a_person_with_one_click,
-    agent_and_form_caused_texts_wait_and_approval_never_gets_around_the_checks,
+    agent_caused_texts_wait_and_approval_never_gets_around_the_checks,
     a_number_that_looks_like_a_short_code_premium_or_emergency_is_never_texted,
     texts_have_their_own_daily_limit_shown_on_today,
     a_merge_value_cannot_put_a_link_the_filter_dropped_into_a_text,
@@ -2032,11 +2032,10 @@ async fn a_missed_call_text_respects_consent_and_sends_without_waiting_when_cons
             "SELECT state FROM messages WHERE contact_id = {ada}"
         ))
         .await,
-        "waiting",
-        "the missed-call text waits for a person, like every other text nobody typed"
+        "queued"
     );
-    t.pass(highwest::now_ms() + 1_000).await;
-    assert!(fake.sends().is_empty());
+    assert_eq!(t.pass(highwest::now_ms() + 1_000).await, 1);
+    assert_eq!(fake.sends().len(), 1, "nobody had to click");
     assert_eq!(
         t.sql_text(&format!(
             "SELECT body FROM messages WHERE contact_id = {ada}"
@@ -3033,7 +3032,7 @@ async fn a_reply_moves_wait_until_they_reply_stops_other_runs_and_starts_contact
     assert_eq!(t.run_state(ada, stops).await, "stopped w they replied");
     assert_eq!(t.run_state(ada, keeps).await, "waiting w -");
     assert_eq!(t.tags(ada).await, ["go", "replied"]);
-    // "Contact replied" started, caused by the reply: its text waits for a person.
+    // "Contact replied" started, caused by the reply: its text sends by itself.
     assert_eq!(
         t.sql_text(&format!(
             "SELECT cause FROM runs WHERE workflow_id = {answered}"
@@ -3041,13 +3040,14 @@ async fn a_reply_moves_wait_until_they_reply_stops_other_runs_and_starts_contact
         .await,
         "inbound"
     );
-    assert_eq!(t.outbox().await, ["waiting - -"]);
-    assert!(fake.sends().is_empty());
+    assert_eq!(t.outbox().await, ["queued - -"]);
     let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
     assert!(
-        today.contains(">Yes<") && today.contains("Thanks Ada, we got it."),
+        today.contains(">Yes<") && !today.contains("Thanks Ada, we got it."),
         "{today}"
     );
+    assert_eq!(t.pass(highwest::now_ms() + 1_000).await, 1);
+    assert_eq!(fake.sends().len(), 1);
     // Bo never replied: after a day the wait gives up and takes the other path.
     t.drain(now + DAY_MS + 60_000).await;
     assert_eq!(t.run_state(bo, waiter).await, "done n finished");
@@ -3226,9 +3226,7 @@ async fn a_telnyx_send_with_an_unknown_outcome_waits_for_a_person_and_is_never_r
     );
 }
 
-async fn agent_and_form_caused_texts_wait_and_approval_never_gets_around_the_checks(
-    provider: &str,
-) {
+async fn agent_caused_texts_wait_and_approval_never_gets_around_the_checks(provider: &str) {
     let (t, fake) = text_setup(provider).await;
     let now = highwest::now_ms();
     let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
@@ -3236,15 +3234,15 @@ async fn agent_and_form_caused_texts_wait_and_approval_never_gets_around_the_che
     t.live_workflow(texter_flow("go", "Hi {first_name}, thanks!"))
         .await;
     t.tag_at(ada, "go", "agent:a1:max@example.com", now).await;
-    t.tag_at(bo, "go", "form:1", now).await;
+    t.tag_at(bo, "go", "agent:a1:max@example.com", now).await;
     t.drain(now).await;
-    assert_eq!(t.outbox().await, ["waiting agent -", "waiting form -"]);
+    assert_eq!(t.outbox().await, ["waiting agent -", "waiting agent -"]);
     assert_eq!(t.pass(highwest::now_ms()).await, 0);
     let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
     assert!(
         today.contains(ADA_PHONE)
+            && today.contains(BO_PHONE)
             && today.contains("From an agent for")
-            && today.contains("From a form")
     );
     let (a, b) = (
         t.sql_i64(&format!("SELECT id FROM messages WHERE contact_id = {ada}"))
@@ -3280,7 +3278,7 @@ async fn agent_and_form_caused_texts_wait_and_approval_never_gets_around_the_che
     assert_eq!(t.pass(highwest::now_ms()).await, 0);
     assert_eq!(
         t.outbox().await,
-        ["failed agent no_consent", "waiting form -"]
+        ["failed agent no_consent", "waiting agent -"]
     );
     // Outside sending hours a workflow text waits for them, approved or not.
     t.sql("UPDATE settings SET value = '00:00-00:01' WHERE key = 'sending_hours'")
@@ -3294,7 +3292,7 @@ async fn agent_and_form_caused_texts_wait_and_approval_never_gets_around_the_che
     assert_eq!(t.pass(highwest::now_ms()).await, 0);
     assert_eq!(
         t.outbox().await,
-        ["failed agent no_consent", "queued form -"]
+        ["failed agent no_consent", "queued agent -"]
     );
     assert!(fake.sends().is_empty());
 }
