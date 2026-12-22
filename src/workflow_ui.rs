@@ -2600,10 +2600,18 @@ fn webhook_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
         // Drawn again after a save, so a value just named gets its box.
         div data-live="links" {
             @let links = webstep::team_links(&parts.view["draft"]);
-            @for (name, _) in webstep::saves(t) {
-                (switch_field(&format!("link.{name}"), &format!("{{{name}}}: This is a link, shown to your team only"), links.contains(&name), can_write))
+            // Only for a value that is ticked, looks like a link, or has no example to go by.
+            @let asked: Vec<&str> = webstep::saves(t)
+                .filter(|(name, path)| links.contains(name)
+                    || rows.iter().find(|(at, _)| at == path).is_none_or(|(_, held)| {
+                        held.trim_start().get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                    }))
+                .map(|(name, _)| name)
+                .collect();
+            @for name in &asked {
+                (switch_field(&format!("link.{name}"), &format!("{{{name}}}: This is a link, shown to your team only"), links.contains(name), can_write))
             }
-            @if webstep::saves(t).next().is_some() {
+            @if !asked.is_empty() {
                 p.t-meta { "Links are left out unless you tick this. A ticked one, a single https address, shows in team alerts and tasks, never in a message to the contact or a contact field." }
             }
         }
@@ -5718,6 +5726,27 @@ fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
         .map(|_| &view["live"]["definition"]);
     let lines = diff_lines(draft, live, parts);
     let problem_map = problems(view);
+    let positions = position_labels(draft);
+    // The trigger first, then the steps in the order they read.
+    let mut listed: Vec<_> = problem_map
+        .iter()
+        .map(|(node, messages)| {
+            let at = positions.get(node).copied().unwrap_or(0);
+            let (name, to) = match (node.as_str(), at) {
+                ("trigger", _) => ("Trigger".to_owned(), "?trigger=0".to_owned()),
+                (_, 0) => ("Workflow".to_owned(), String::new()),
+                (step, at) => {
+                    let kind = step_label(draft["nodes"][step]["type"].as_str().unwrap_or(""));
+                    (
+                        format!("Step {at}, {kind}"),
+                        format!("?step={}", url_encode(step)),
+                    )
+                }
+            };
+            (at, name, format!("/workflows/{id}{to}"), messages)
+        })
+        .collect();
+    listed.sort();
     let changed = changed_by(view, me, staff);
     // Every link in the draft, whoever last saved it: a person's save must not hide a link an
     // agent wrote earlier.
@@ -5735,12 +5764,11 @@ fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
         (tabs(id, "publish"))
         @if !problem_map.is_empty() {
             div.notice.notice-bad {
-                "This draft can't be published yet."
-                // A step that has not changed has no row below, so its problem is said here.
-                @for (node, messages) in problem_map.iter().collect::<BTreeMap<_, _>>() {
-                    @if !lines.iter().any(|line| !node.is_empty() && line.key == *node) {
+                div {
+                    p { "This draft can't be published yet." }
+                    @for (_, name, to, messages) in listed {
                         @for message in messages {
-                            p { (publish_problem(id, node, message)) }
+                            p { a href=(to) { (name) } ": " (problem_words(message, true)) }
                         }
                     }
                 }

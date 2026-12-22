@@ -252,6 +252,25 @@ async fn a_team_link_is_no_address_in_an_email_and_is_marked_by_its_own_box() {
         step.contains("A link in {chat} {code} is left out here."),
         "{step}"
     );
+    // With an example to go by, only a value that holds a link, or is ticked already, is asked about.
+    let asked = |panel: &str, name: &str| panel.contains(&format!("{{{name}}}: This is a link"));
+    for (chat, code, want) in [
+        (" HTTPS://chat.example/1", "https://a.example", [true, true]),
+        ("plain", "42", [true, false]),
+    ] {
+        t.sql(&format!(
+            "UPDATE workflow_hooks SET example = '{}', example_at = {}",
+            json!([["/chat", chat], ["/code", code]]),
+            highwest::now_ms()
+        ))
+        .await;
+        let panel = t.page_of_admin(&format!("/workflows/{id}?trigger=0")).await;
+        assert_eq!(
+            [asked(&panel, "chat"), asked(&panel, "code")],
+            want,
+            "{panel}"
+        );
+    }
     // Unticked, it is as it was.
     let mut fields = browser_fields(
         &t.page_of_admin(&format!("/workflows/{id}?trigger=0")).await,

@@ -277,6 +277,27 @@ async fn each_publish_problem_leads_to_its_step_and_an_empty_name_is_refused() {
         publish.contains(&format!("<a href=\"/workflows/{id}?step=a\">")),
         "{publish}"
     );
+    // The top lists every problem in order, each with its step, and the settings that fix one.
+    let two = json!({ "v": 2, "triggers": [], "start": "b", "nodes": {
+        "b": { "type": "send_email", "subject": "Hi", "body": "Hi", "purpose": "service", "next": "a" },
+        "a": { "type": "add_task", "title": "", "next": null } } });
+    let other =
+        t.db.call(move |c| Ok(engine::create(c, "Two", &two, ADMIN, T0)?.0))
+            .await
+            .unwrap();
+    let publish = ok(&t, "admin", &format!("/workflows/{other}/publish")).await;
+    let top = publish.split("What changes").next().unwrap();
+    let said: Vec<&str> = [
+        format!("<p><a href=\"/workflows/{other}?trigger=0\">Trigger</a>: Pick a trigger.</p>"),
+        format!("<p><a href=\"/workflows/{other}?step=b\">Step 1, Send email</a>: <a href=\"/settings/email\">Connect email first.</a></p>"),
+        format!("<p><a href=\"/workflows/{other}?step=a\">Step 2, Add a task</a>: "),
+    ]
+    .iter()
+    .map(|line| top.split_once(line).unwrap_or_else(|| panic!("{line}: {top}")).0)
+    .collect();
+    assert!(said.is_sorted_by_key(|before| before.len()), "{top}");
+    // Each step still says its own below.
+    assert_eq!(publish.matches("class=\"step-problem\"").count(), 2);
     let editor = ok(&t, "admin", &format!("/workflows/{id}")).await;
     let mut fields = browser_fields(&editor, "aria-label=\"Name\"");
     fields.retain(|(name, _)| name != "name");

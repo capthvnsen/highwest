@@ -56,6 +56,8 @@ const OPEN_MOST: usize = 768;
 const IN_FLIGHT: usize = 50;
 /// How long a body may take to arrive.
 const BODY_WITHIN: Duration = Duration::from_secs(10);
+/// How long a post to a workflow's address waits for one of its places.
+const PLACE_WITHIN: Duration = Duration::from_secs(5);
 /// The most visitors counted in one minute, so counting them cannot grow memory without end.
 const VISITORS_MOST: usize = 100_000;
 /// The only headers a check reads. Cookies and identity headers go no further than here.
@@ -843,7 +845,10 @@ impl Gate {
             self.turned_away(key).await;
             return refuse(class, StatusCode::TOO_MANY_REQUESTS, AGAIN);
         }
-        let Ok(_place) = self.flow_places.try_acquire() else {
+        // A burst waits its turn: many senders never try a refused post again.
+        let place = tokio::time::timeout(PLACE_WITHIN, self.flow_places.acquire());
+        let Ok(Ok(_place)) = place.await else {
+            self.turned_away(key).await;
             return refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN);
         };
         let item = match self.read(class, key, req).await {
