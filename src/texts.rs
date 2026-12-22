@@ -222,6 +222,11 @@ pub fn receptionist(settings: &Value) -> Option<Receptionist> {
     Some(Receptionist { booking_type })
 }
 
+/// Whether the AI receptionist answers, which is the only voicemail HighWest hears of.
+pub(crate) fn takes_messages(c: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    Ok(crate::email::active(c, "text")?.is_some_and(|x| receptionist(&x.settings).is_some()))
+}
+
 /// Whether either answering mode is on, for switching between them without reading the
 /// number's routing again or overwriting the one saved copy.
 pub fn calls_answered(settings: &Value) -> bool {
@@ -877,6 +882,13 @@ impl TextProvider for Twilio {
         }
         let sid = get("CallSid");
         let at = held.received_at;
+        let ended = || {
+            vec![Incoming::CallEnded {
+                from: get("From").to_owned(),
+                to: get("To").to_owned(),
+                provider_id: sid.to_owned(),
+            }]
+        };
         if dial_result {
             let missed =
                 matches!(get("DialCallStatus"), "no-answer" | "busy" | "failed") && !sid.is_empty();
@@ -890,7 +902,7 @@ impl TextProvider for Twilio {
                         at,
                     }]
                 } else {
-                    Vec::new()
+                    ended()
                 },
                 answer: CallAnswer::DialResult,
                 reject: None,
@@ -940,6 +952,8 @@ impl TextProvider for Twilio {
                     provider_id: Some(sid.to_owned()),
                     at,
                 }]
+            } else if inbound && status_callback {
+                ended()
             } else {
                 Vec::new()
             },

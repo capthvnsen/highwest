@@ -1961,3 +1961,125 @@ async fn every_booking_event_sends_by_itself_unless_an_agent_made_or_moved_the_b
         );
     }
 }
+
+/// Case D: a follow-up that waits for a weekday and a window, and stops once they book.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_ups_wait_for_their_day_and_stop_once_the_contact_books() {
+    let (t, fake, kind) = ready().await;
+    // Monday noon: Tuesday 09:00, then Thursday 08:00.
+    let (tuesday, thursday) = (NOON + 21 * HOUR_MS, NOON + 68 * HOUR_MS);
+    let def = json!({ "v": 2, "triggers": [{ "type": "tag_added", "tag": "lead" }], "start": "a", "nodes": {
+        "a": { "type": "wait", "until": "09:00", "days": ["tue"], "next": "b" },
+        "b": { "type": "send_email", "subject": "One", "body": "Hi {first_name}", "next": "c" },
+        "c": { "type": "wait", "until": "08:00", "days": ["thu"], "windowEnd": "09:00", "next": "d" },
+        "d": { "type": "send_email", "subject": "Two", "body": "Still there?", "next": null } } });
+    let flow = t.live_workflow(def.clone()).await;
+    let steady = t.live_workflow(def).await;
+    // Off until someone turns it on, and only with the switch itself.
+    t.run(move |c| {
+        let s: String = c
+            .query_row(
+                "SELECT settings FROM workflows WHERE id = ?1",
+                [flow],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!engine::stops_on_booking(&s));
+        engine::set_switch(c, flow, "stopOnBooking", true, ADMIN, NOON).unwrap();
+    })
+    .await;
+    let ada = t.named("ada@example.com", "Ada", NOON).await;
+    let bea = t.named("bea@example.com", "Bea", NOON).await;
+    for id in [ada, bea] {
+        t.tag_at(id, "lead", ADMIN, NOON).await;
+    }
+    t.drain(NOON).await;
+    t.drain(tuesday - MIN_MS).await;
+    assert!(t.outbox().await.is_empty());
+    t.drain(tuesday).await;
+    while t.pass(tuesday).await > 0 {}
+    assert_eq!(fake.sends().len(), 4, "each contact from each workflow");
+    let ended = "SELECT group_concat(contact_id || ' ' || state || ' ' || coalesce(end_reason, '-'), '; ' ORDER BY workflow_id, contact_id) FROM runs";
+    let visit = ask(
+        kind,
+        SAM,
+        thursday + 48 * HOUR_MS,
+        Customer::Existing(ada),
+        true,
+    );
+    t.make(visit, ADMIN, tuesday + HOUR_MS).await;
+    assert_eq!(
+        t.sql_text(ended).await,
+        format!("{ada} stopped they booked; {bea} waiting -; {ada} waiting -; {bea} waiting -")
+    );
+    t.drain(thursday).await;
+    while t.pass(thursday).await > 0 {}
+    let two = |s: &[Value]| {
+        s.iter()
+            .filter(|m| m["msg"]["subject"] == "Two")
+            .map(|m| m["msg"]["to"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut to = two(&fake.sends());
+    to.sort();
+    assert_eq!(
+        to,
+        ["ada@example.com", "bea@example.com", "bea@example.com"]
+    );
+    let _ = steady;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_booking_email_step_carries_its_own_contacts_link_and_keeps_it_nowhere() {
+    let (t, fake, kind) = ready().await;
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "booking_made" }], "start": "a", "nodes": {
+        "a": { "type": "send_email", "subject": "Booked for {booking_date}",
+               "body": "At {booking_place}. Change it: {booking_link}", "next": null } } }),
+    )
+    .await;
+    let start = NOON + 48 * HOUR_MS;
+    let mut made = Vec::new();
+    for (n, email) in ["ada@example.com", "bea@example.com"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = t
+            .public_booking(kind, email, start + n as i64 * HOUR_MS, NOON)
+            .await;
+        let token = t
+            .sql_text(&format!("SELECT token FROM bookings WHERE id = {id}"))
+            .await;
+        made.push((email, format!("{ISS}/b/m/{token}"), token));
+    }
+    assert_ne!(made[0].2, made[1].2);
+    // One staff made has no page of its own.
+    t.staff_booking(kind, "cy@example.com", start + 2 * HOUR_MS, NOON)
+        .await;
+    made.push(("cy@example.com", "reply to this message".into(), "-".into()));
+    t.drain(NOON).await;
+    while t.pass(NOON).await > 0 {}
+    let sends = fake.sends();
+    for (email, way, token) in &made {
+        let m = sends
+            .iter()
+            .map(|s| &s["msg"])
+            .find(|m| m["to"] == *email && m["subject"].as_str().unwrap().starts_with("Booked for"))
+            .unwrap();
+        assert_eq!(m["subject"], "Booked for Wed 20 Mar 2030");
+        let text = m["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(&format!("At 12 Main Street. Change it: {way}")),
+            "{text}"
+        );
+        if token != "-" {
+            assert_eq!(
+                t.sql_i64(&format!(
+                    "SELECT count(*) FROM messages WHERE body LIKE '%{token}%'"
+                ))
+                .await,
+                0
+            );
+        }
+    }
+}

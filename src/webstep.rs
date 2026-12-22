@@ -544,25 +544,39 @@ pub fn with_values<'a>(
         Some("send_email" | "alert_team") => &[("subject", 10_000), ("body", 20_000)],
         Some("send_text") => &[("body", 20_000)],
         Some("add_note") => &[("body", 10_000)],
-        Some("add_task" | "create_deal") => &[("title", 200)],
+        Some("add_task") => &[("title", 200), ("body", crate::db::TASK_BODY)],
+        Some("create_deal") => &[("title", 200)],
         Some("update_field") => &[("value", crate::fields::LONG + 1)],
         _ => return Ok(Cow::Borrowed(n)),
     };
     let names = all_names(def);
     let kind = n["type"].as_str().unwrap_or("");
+    let contact = || {
+        c.query_row("SELECT contact_id FROM runs WHERE id = ?1", [run_id], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
     let fields = if matches!(kind, "add_note" | "add_task" | "create_deal")
         && keys
             .iter()
-            .any(|(key, _)| n[*key].as_str().is_some_and(|t| t.contains("{field.")))
+            .any(|(key, _)| n[*key].as_str().is_some_and(crate::fields::names_any))
     {
-        let contact = c.query_row("SELECT contact_id FROM runs WHERE id = ?1", [run_id], |r| {
-            r.get(0)
-        })?;
-        crate::fields::merged(c, contact)?
+        crate::fields::merged(c, contact()?)?
     } else {
         Vec::new()
     };
-    if names.is_empty() && fields.is_empty() {
+    // Only staff read a task, so it may say whose it is as an alert does.
+    let theirs = if kind == "add_task"
+        && keys
+            .iter()
+            .any(|(key, _)| n[*key].as_str().is_some_and(|t| t.contains('{')))
+        && let Some(contact) = crate::db::contact(c, contact()?)?
+    {
+        crate::alerts::values(c, run_id, &contact)?
+    } else {
+        Vec::new()
+    };
+    if names.is_empty() && fields.is_empty() && theirs.is_empty() {
         return Ok(Cow::Borrowed(n));
     }
     let saved = run_values(c, run_id)?;
@@ -592,6 +606,8 @@ pub fn with_values<'a>(
             };
             (name.as_str(), value)
         }))
+        // A value the workflow saved goes before a contact's own of the same name.
+        .chain(theirs)
         .collect();
     let mut out = n.clone();
     for (key, most) in keys {

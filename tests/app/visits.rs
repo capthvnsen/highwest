@@ -332,3 +332,100 @@ async fn the_trigger_shows_the_line_to_paste_and_the_script_is_open_to_any_site(
     assert_eq!(script, include_str!("../../assets/visit.js"));
     assert!(script.len() < 2048, "{}", script.len());
 }
+
+/// A new contact with a token, back on the website at `now`.
+async fn returning(t: &T, n: u8, now: i64) -> i64 {
+    let id = t.named(&format!("v{n}@example.com"), "V", now).await;
+    known(t, &token(n), id, now - HOUR_MS).await;
+    assert!(visited(t, &token(n), now).await);
+    t.drain(now).await;
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alert_a_visit_sets_off_counts_as_an_outsiders() {
+    let (t, _fake) = mail_setup().await;
+    t.sql(
+        "DELETE FROM staff;
+         INSERT INTO staff (email, name, last_seen_at) VALUES ('sam@example.com', 'Sam', 1)",
+    )
+    .await;
+    t.live_workflow(json!({ "v": 2, "start": "a",
+        "triggers": [{ "type": "website_visited" }, { "type": "tag_added", "tag": "go" }],
+        "nodes": { "a": { "type": "alert_team", "channel": "email", "people": [1], "toOwner": false,
+            "subject": "Back on the site", "body": "{full_name}", "next": null } } }))
+        .await;
+    let now = highwest::now_ms();
+    let last = "SELECT cause || ' ' || state || ' ' || coalesce(error_code, '-') FROM team_alerts ORDER BY id DESC LIMIT 1";
+    let most = highwest::alerts::FROM_OUTSIDE.0 as u8;
+    for n in 1..=most {
+        returning(&t, n, now).await;
+    }
+    assert_eq!(t.sql_text(last).await, "outside queued -");
+    let over = returning(&t, most + 1, now).await;
+    assert_eq!(t.sql_text(last).await, "outside failed too_many");
+    // Only the outsiders' share is used up.
+    t.tag_at(over, "go", ADMIN, now).await;
+    t.drain(now).await;
+    assert_eq!(t.sql_text(last).await, "team queued -");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_email_a_visit_sets_off_keeps_to_the_strangers_hour() {
+    let (t, _fake) = mail_setup().await;
+    t.live_workflow(returns(
+        json!({ "type": "send_email", "subject": "Hi", "body": "Welcome back", "next": null }),
+    ))
+    .await;
+    let now = highwest::now_ms();
+    let most = highwest::send::STRANGER_HOUR as u8;
+    for n in 1..=most {
+        returning(&t, n, now).await;
+    }
+    assert_eq!(t.outbox().await, vec!["queued - -"; most.into()]);
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM messages WHERE by_stranger = 1")
+            .await,
+        i64::from(most)
+    );
+    returning(&t, most + 1, now).await;
+    assert_eq!(t.outbox().await.last().unwrap(), "waiting form -");
+    let (_, _, today) = t.get("/today", Some(&t.person("admin"))).await;
+    assert!(today.contains("From a website visit"), "{today}");
+    returning(&t, most + 2, now + HOUR_MS).await;
+    assert_eq!(t.outbox().await.last().unwrap(), "queued - -");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_tells_a_visit_from_the_other_triggers() {
+    let t = setup().await;
+    let flow = t
+        .live_workflow(json!({ "v": 2, "start": "a",
+            "triggers": [{ "type": "website_visited" }, { "type": "tag_added", "tag": "go" }],
+            "nodes": {
+                "a": { "type": "if", "when": { "all": [{ "field": "trigger", "op": "is", "value": "website_visited" }] }, "yes": "b", "no": "c" },
+                "b": { "type": "add_tag", "tag": "visited", "next": null },
+                "c": { "type": "add_tag", "tag": "tagged", "next": null } } }))
+        .await;
+    let now = highwest::now_ms();
+    let ada = returning(&t, 1, now).await;
+    assert_eq!(t.tags(ada).await, ["visited"]);
+    let bob = t.contact_at("bob@example.com", ADMIN, now).await;
+    t.tag_at(bob, "go", ADMIN, now).await;
+    t.drain(now).await;
+    assert_eq!(t.tags(bob).await, ["go", "tagged"]);
+    let (_, _, page) = t
+        .get(
+            &format!("/workflows/{flow}?step=a"),
+            Some(&t.person("admin")),
+        )
+        .await;
+    assert!(
+        page.contains("<option value=\"website_visited\" selected>Visits the website</option>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("started by \u{201c}Visits the website\u{201d}"),
+        "{page}"
+    );
+}

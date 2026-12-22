@@ -1155,6 +1155,8 @@ pub fn book(c: &Connection, r: &Request, actor: &str, now: i64, google: &Seen) -
     assigned(&tx, &person, now)?;
     let detail = described(&tx, &kind.fields.name, want.start, &person, &tz)?;
     history(&tx, contact, "booked", &detail, actor, now)?;
+    let data = serde_json::json!({ "typeId": kind.id, "bookingId": id });
+    crate::engine::booked(&tx, contact, &data, now)?;
     happened(&tx, "booking_made", contact, kind.id, id, &by, now)?;
     booking_mail::changed(&tx, id, Change::Made, r.email_customer, &by, now)?;
     tx.commit()?;

@@ -58,6 +58,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0059_workflows_send.sql"),
     include_str!("../migrations/0060_custom_fields.sql"),
     include_str!("../migrations/0061_team_alerts.sql"),
+    include_str!("../migrations/0062_task_description.sql"),
     include_str!("../migrations/0063_visit_tokens.sql"),
 ];
 
@@ -1089,10 +1090,12 @@ pub fn failed_message(
 ) -> rusqlite::Result<Option<FailedMessage>> {
     c.query_row(
         &format!(
-            "SELECT channel, coalesce(subject, ''), body, booking_id FROM messages m
+            // One that holds a private link's place is answered from its booking.
+            "SELECT channel, coalesce(subject, ''), body, coalesce(booking_id, CASE WHEN instr(body, ?3)
+               THEN (SELECT r.booking_id FROM runs r WHERE r.id = m.run_id) END) FROM messages m
              WHERE id = ?1 AND contact_id = ?2 AND direction = 'out' AND state = 'failed' AND NOT {RESENT}"
         ),
-        params![message_id, contact_id],
+        params![message_id, contact_id, crate::booking_mail::MANAGE],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )
     .optional()
@@ -2645,6 +2648,7 @@ pub struct Task {
     pub contact_email: Option<String>,
     pub contact_phone: Option<String>,
     pub deal_title: Option<String>,
+    pub body: String,
 }
 
 fn task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
@@ -2663,13 +2667,14 @@ fn task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         contact_email: r.get(11)?,
         contact_phone: r.get(12)?,
         deal_title: r.get(13)?,
+        body: r.get(14)?,
     })
 }
 
 const TASK_SELECT: &str =
     "SELECT t.id, t.contact_id, t.deal_id, t.title, t.due_date, t.owner_email,
        t.done_at, t.created_by, t.created_at,
-       c.first_name, c.last_name, c.email, c.phone, d.title
+       c.first_name, c.last_name, c.email, c.phone, d.title, t.body
        FROM tasks t
        LEFT JOIN contacts c ON c.id = t.contact_id
        LEFT JOIN deals d ON d.id = t.deal_id";
@@ -2856,7 +2861,12 @@ pub struct NewTask {
     pub title: String,
     pub due_date: Option<String>,
     pub owner_email: Option<String>,
+    /// More about it, from a workflow; empty for one a person or an agent adds.
+    pub body: String,
 }
+
+/// The longest task description, in characters.
+pub const TASK_BODY: usize = 2_000;
 
 pub enum TaskWrite {
     Yes(i64),
@@ -2873,9 +2883,9 @@ pub(crate) fn add_task_inner(
     now: i64,
 ) -> rusqlite::Result<i64> {
     c.execute(
-        "INSERT INTO tasks (contact_id, deal_id, title, due_date, owner_email, created_by, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![contact_id, deal_id, n.title, n.due_date, n.owner_email, actor, now],
+        "INSERT INTO tasks (contact_id, deal_id, title, due_date, owner_email, created_by, created_at, body)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![contact_id, deal_id, n.title, n.due_date, n.owner_email, actor, now, n.body],
     )?;
     let id = c.last_insert_rowid();
     c.execute(

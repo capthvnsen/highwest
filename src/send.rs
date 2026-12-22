@@ -29,6 +29,17 @@ pub const MERGE_FIELDS: [&str; 7] = [
     "booking_time",
     "review_link",
 ];
+/// What else a message to a customer may use. `booking_link` is their own booking's private link.
+pub const CUSTOMER_FIELDS: [&str; 6] = [
+    "full_name",
+    "phone",
+    "email",
+    "booking_date",
+    "booking_place",
+    "booking_link",
+];
+/// What a customer reads when their booking has no page of its own to change it on.
+const NO_BOOKING_LINK: &str = "reply to this message";
 const REVIEW_LINK_MAX: usize = 300;
 /// The longest email a step writes once its fields are filled in, in characters.
 pub(crate) const BODY_MAX: usize = 50_000;
@@ -42,6 +53,43 @@ pub fn review_link_ok(v: &str) -> bool {
         && !v.contains(['#', '{', '}'])
         && !v.chars().any(|c| c.is_whitespace() || c.is_control())
         && host.is_some_and(|h| h.contains('.') && !h.starts_with('.') && !h.contains('@'))
+}
+/// How many values a business saves in Settings, and the longest one.
+pub const BUSINESS_VALUES: usize = 10;
+const BUSINESS_VALUE_MAX: usize = 300;
+
+/// The business's own saved values, such as a meeting link: name and value. An admin wrote them.
+pub fn business_values(c: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    Ok(db::setting(c, "business_values")?
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default())
+}
+
+/// What is wrong with a list of business values, if anything.
+pub fn business_problem(values: &[(String, String)]) -> Option<&'static str> {
+    let name_ok = |n: &str| {
+        (1..=30).contains(&n.len())
+            && n.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    if values.len() > BUSINESS_VALUES {
+        Some("Saved values: keep 10 at most.")
+    } else if values.iter().any(|(n, _)| !name_ok(n)) {
+        Some("Saved values: name each with small letters, numbers or _, like meeting_link.")
+    } else if values
+        .iter()
+        .enumerate()
+        .any(|(i, (n, _))| values[..i].iter().any(|(other, _)| other == n))
+    {
+        Some("Saved values: give each a name of its own.")
+    } else {
+        values
+            .iter()
+            .any(|(_, v)| {
+                v.is_empty() || v.chars().count() > BUSINESS_VALUE_MAX || v.contains(['{', '}'])
+            })
+            .then_some("Saved values: give each a value of up to 300 characters, without { or }.")
+    }
 }
 /// Messages one contact gets in a day, across both channels.
 pub const PER_CONTACT_DAY: i64 = 3;
@@ -792,12 +840,15 @@ pub fn step_message(
 ) -> rusqlite::Result<StepOutcome> {
     let text = channel == "text";
     // The booking a run is about: the address typed on it, its time, and the zone it was picked in.
-    let booked: Option<(Option<String>, i64, Option<String>)> = c
+    #[allow(clippy::type_complexity)]
+    let booked: Option<(Option<String>, i64, Option<String>, String, bool)> = c
         .query_row(
-            "SELECT b.email, b.start_at, b.visitor_zone FROM runs r JOIN bookings b ON b.id = r.booking_id
-             WHERE r.id = ?1",
+            "SELECT b.email, b.start_at, b.visitor_zone, coalesce(t.place, ''),
+                    b.token IS NOT NULL AND b.contact_id = r.contact_id
+             FROM runs r JOIN bookings b ON b.id = r.booking_id
+             LEFT JOIN booking_types t ON t.id = b.type_id WHERE r.id = ?1",
             [run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
     // An email about a booking goes to the address typed on it. A text goes to the contact's
@@ -896,12 +947,32 @@ pub fn step_message(
         }
     }
     let mut values: Vec<(&str, String)> = values_for(c, contact)?;
-    if let Some((_, start, zone)) = &booked {
-        let when = calendar::moment(*start, &booking_mail::zone_of(c, zone.as_deref())?);
+    let [mut date, mut place, mut link] = <[String; 3]>::default();
+    if let Some((_, start, zone, at, has_link)) = &booked {
+        let zone = booking_mail::zone_of(c, zone.as_deref())?;
+        let when = calendar::moment(*start, &zone);
         for value in values.iter_mut().filter(|v| v.0 == "booking_time") {
             value.1.clone_from(&when);
         }
+        date = calendar::zoned(*start, &zone)
+            .strftime("%a %-d %b %Y")
+            .to_string();
+        // An admin's own words, so a place may be a link.
+        place = one_line(at, 200);
+        // The link itself is written only into what goes out (`take`), never kept.
+        link = if *has_link {
+            booking_mail::MANAGE
+        } else {
+            NO_BOOKING_LINK
+        }
+        .to_owned();
     }
+    let [name, phone, email] = alerts::who(contact);
+    values.extend(
+        CUSTOMER_FIELDS
+            .into_iter()
+            .zip([name, phone, email, date, place, link]),
+    );
     let uses_link = ["subject", "body"]
         .iter()
         .any(|k| n[*k].as_str().is_some_and(|t| t.contains("{review_link}")));
@@ -914,6 +985,14 @@ pub fn step_message(
     }
     let fields = crate::fields::merged(c, contact.id)?;
     values.extend(fields.iter().map(|(k, v)| (k.as_str(), v.clone())));
+    // Taken out of Settings since: its braces are not for a customer to read.
+    let gone = ["subject", "body"].iter().any(|k| {
+        let names = fields.iter().map(|(name, _)| name.as_str());
+        crate::webstep::filled(n[*k].as_str().unwrap_or(""), names).contains("{business.")
+    });
+    if gone {
+        return Ok(StepOutcome::Skipped("A business value isn't in Settings"));
+    }
     let subject = one_line(&render(n["subject"].as_str().unwrap_or(""), &values), 200);
     let body = clean_note(&render(n["body"].as_str().unwrap_or(""), &values));
     // Long fields, or one named over and over, can outgrow what a message holds.
@@ -1468,7 +1547,9 @@ pub fn take(
             "SELECT m.id, m.contact_id, m.run_id, m.to_addr, coalesce(m.subject, ''), m.body, m.due_at, m.our_id,
                     k.archived_at IS NOT NULL OR coalesce(w.state = 'off', 0)
                       OR coalesce(r.state = 'stopped', 0) AND m.approved_by IS NULL, {TYPED},
-                    m.run_id IS NOT NULL AND m.booking_at <= ?1, b.token,
+                    m.run_id IS NOT NULL AND m.booking_at <= ?1,
+                    coalesce(b.token, (SELECT own.token FROM bookings own
+                      WHERE own.id = r.booking_id AND own.contact_id = m.contact_id)),
                     coalesce(m.author, ''), m.approved_by IS NOT NULL, 0, m.booking_mail IS NOT NULL
              FROM messages m JOIN contacts k ON k.id = m.contact_id
              LEFT JOIN runs r ON r.id = m.run_id LEFT JOIN workflows w ON w.id = r.workflow_id
@@ -1563,6 +1644,14 @@ pub fn take(
             )?;
             continue;
         }
+        // The booking's private link is written only into what goes to the customer, never kept.
+        let body = match token {
+            Some(token) => body.replace(
+                crate::booking_mail::MANAGE,
+                &format!("{origin}/b/m/{token}"),
+            ),
+            None => body,
+        };
         if channel == "text" && texts::segments(&body).1 > texts::MAX_SEGMENTS {
             fail(&tx, queue, id, "too_long")?;
             continue;
@@ -1603,14 +1692,6 @@ pub fn take(
             ),
             params![now, id],
         )?;
-        // The booking's private link is written only into what goes to the customer, never kept.
-        let body = match token {
-            Some(token) => body.replace(
-                crate::booking_mail::MANAGE,
-                &format!("{origin}/b/m/{token}"),
-            ),
-            None => body,
-        };
         let (text, unsubscribe_url) = if channel == "text" {
             // Texts carry no link: the provider answers STOP itself.
             (body, String::new())

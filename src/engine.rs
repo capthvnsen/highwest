@@ -39,6 +39,10 @@ const PAUSED: &str = "paused_after_restore";
 pub const REPLIED: &str = "They replied";
 /// The result of a wait that the awaited event ended.
 pub const HAPPENED: &str = "It happened";
+/// The result of a wait for a tag the contact already had.
+pub const HAD_TAG: &str = "They already had the tag";
+/// The result of a wait whose window was open.
+pub const OPEN_NOW: &str = "It was already time";
 /// How the result of an "AI reply" step begins when no reply was made.
 pub const HANDED: &str = "Handed to you";
 pub const GOAL_MAX: usize = 300;
@@ -57,6 +61,7 @@ pub(crate) fn connected(c: &Connection, channel: &str) -> rusqlite::Result<bool>
 /// The merge fields and saved values a message step may use, or the sentence saying so.
 fn merge_problem(
     c: &Connection,
+    def: &Value,
     texts: &[Option<&str>],
     here: &HashSet<&str>,
 ) -> rusqlite::Result<Option<&'static str>> {
@@ -65,17 +70,26 @@ fn merge_problem(
     let known = || {
         here.iter()
             .copied()
+            .chain(crate::send::CUSTOMER_FIELDS)
             .chain(fields.iter().map(String::as_str))
     };
+    let named = |f: &&str| {
+        !here.contains(*f)
+            && f.starts_with("booking_")
+            && texts.iter().any(|t| t.contains(&format!("{{{f}}}")))
+    };
+    if !crate::alerts::booked(def) && crate::send::CUSTOMER_FIELDS.iter().any(named) {
+        return Ok(Some("The booking values need a booking trigger."));
+    }
     Ok(texts
         .iter()
         .any(|t| crate::send::unknown_fields(&webstep::filled(t, known())))
         .then_some(
-            "Use only {first_name}, {last_name}, {company}, {owner_name}, {business_name}, {review_link} or a custom field, like {field.size}.",
+            "Use only {first_name}, {last_name}, {full_name}, {phone}, {email}, {company}, {owner_name}, {business_name}, {review_link}, a saved business value, like {business.meeting}, or a custom field, like {field.size}.",
         ))
 }
 
-const NO_FIELD: &str = "This names a custom field that isn't in use.";
+const NO_FIELD: &str = "This names a custom field or a business value that isn't in use.";
 
 /// What is wrong with an "Update field" step. A value with saved values in it is checked when
 /// it is known.
@@ -100,7 +114,7 @@ fn field_problem(
     } else if webstep::uses_saved(def, value) {
         None
     } else {
-        field.read(value).err()
+        field.read(fields::day_of(&field, value)).err()
     })
 }
 
@@ -162,13 +176,22 @@ pub fn needs_version_2(n: &Value) -> bool {
     match n["type"].as_str() {
         Some(
             "assign_owner" | "create_deal" | "web_request" | "ai_reply" | "alert_team"
-            | "update_field",
+            | "update_field" | "opt_out" | "stop_workflow",
         ) => true,
-        Some("wait") => !n["event"].is_null() || !n["before"].is_null(),
+        Some("add_task") => ["owner", "fallback", "body"]
+            .iter()
+            .any(|k| !n[*k].is_null()),
+        Some("wait") => ["event", "before", "days", "windowEnd"]
+            .iter()
+            .any(|k| !n[*k].is_null()),
         Some("if") => ["all", "any"].iter().any(|k| {
             n["when"][k].as_array().is_some_and(|c| {
-                c.iter()
-                    .any(|c| c["field"] == "value" || c["field"] == "custom")
+                c.iter().any(|c| {
+                    matches!(
+                        c["field"].as_str(),
+                        Some("value" | "custom" | "opted_out" | "trigger")
+                    ) || c["field"] == "owner" && c["op"] != "is"
+                })
             })
         }),
         _ => false,
@@ -204,6 +227,50 @@ fn stage_exists(c: &Connection, v: &Value) -> rusqlite::Result<bool> {
     }
 }
 
+fn workflow_exists(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM workflows WHERE id = ?1)",
+        [id],
+        |r| r.get(0),
+    )
+}
+
+/// The longest word or phrase a "Contact replied" trigger looks for.
+pub const WORD: usize = 60;
+
+/// Whether a message holds a word or phrase, whole and in any case.
+fn holds_word(message: &str, word: &str) -> bool {
+    let plain = |s: &str| {
+        let s = s.to_lowercase().replace(['\u{2019}', '\''], "");
+        let words: Vec<&str> = s
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        format!(" {} ", words.join(" "))
+    };
+    let word = plain(word);
+    !word.trim().is_empty() && plain(message).contains(&word)
+}
+
+/// The words live workflows look for that this reply holds. The event keeps these, never the
+/// message.
+pub(crate) fn words_in(c: &Connection, message: &str) -> rusqlite::Result<Vec<String>> {
+    let mut st = c.prepare_cached(
+        "SELECT DISTINCT json_extract(t.value, '$.word') FROM workflows w
+         JOIN workflow_versions v ON v.id = w.live_version_id, json_each(v.definition, '$.triggers') t
+         WHERE w.state = 'on' AND v.definition LIKE '%\"word\"%'
+           AND json_extract(t.value, '$.type') = 'contact_replied'
+           AND json_type(t.value, '$.word') = 'text'",
+    )?;
+    let words: Vec<String> = st
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(words
+        .into_iter()
+        .filter(|w| holds_word(message, w))
+        .collect())
+}
+
 fn condition_ok(c: &Connection, cond: &Value, here: &HashSet<&str>) -> rusqlite::Result<bool> {
     let op = cond["op"].as_str().unwrap_or("");
     Ok(match cond["field"].as_str().unwrap_or("") {
@@ -221,7 +288,14 @@ fn condition_ok(c: &Connection, cond: &Value, here: &HashSet<&str>) -> rusqlite:
         }
         "tag" => matches!(op, "has" | "lacks") && tag_of(&cond["value"]).is_some(),
         "email" | "phone" => matches!(op, "set" | "unset"),
-        "owner" => op == "is" && cond["value"].is_string(),
+        "owner" => op == "is" && cond["value"].is_string() || matches!(op, "set" | "unset"),
+        "opted_out" => matches!(op, "any" | "email" | "text" | "none"),
+        "trigger" => {
+            matches!(op, "is" | "not")
+                && crate::workflow_edit::TRIGGERS
+                    .iter()
+                    .any(|(kind, _)| cond["value"] == *kind)
+        }
         "deal_stage" => op == "is" && stage_exists(c, &cond["value"])?,
         "text_consent" => matches!(op, "yes" | "no"),
         "reply" => {
@@ -236,31 +310,41 @@ fn condition_ok(c: &Connection, cond: &Value, here: &HashSet<&str>) -> rusqlite:
 
 pub const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 
-/// A daily trigger's contacts are picked by what the contact itself says, not by a run's deal or saved values.
-fn daily_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'static str>> {
-    if time_of_day(&t["at"]).is_none() {
-        return Ok(Some("Use a time like 09:00."));
-    }
-    let days = &t["days"];
+/// Whether a list of days can't be used. No list is every day.
+fn days_bad(days: &Value) -> bool {
     let picked = days
         .as_array()
         .map(|d| d.iter().filter_map(Value::as_str).collect::<HashSet<_>>());
-    if !days.is_null()
+    !days.is_null()
         && !picked.is_some_and(|p| {
             (1..=7).contains(&p.len())
                 && p.iter().all(|d| DAYS.contains(d))
                 && p.len() == days.as_array().map_or(0, Vec::len)
         })
-    {
+}
+
+fn on_day(days: &Value, day: &str) -> bool {
+    days.as_array()
+        .is_none_or(|days| days.iter().any(|d| d == day))
+}
+
+/// A daily trigger's contacts are picked by what the contact itself says, not by a run's deal or saved values.
+fn daily_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'static str>> {
+    if time_of_day(&t["at"]).is_none() {
+        return Ok(Some("Use a time like 09:00."));
+    }
+    if days_bad(&t["days"]) {
         return Ok(Some("Pick the days."));
     }
     let conds = t["when"]["all"].as_array().or(t["when"]["any"].as_array());
     let mut ok = conds.is_some_and(|c| (1..=10).contains(&c.len()))
         && (t["when"]["all"].is_null() || t["when"]["any"].is_null());
     for cond in conds.into_iter().flatten() {
-        ok = ok
-            && !matches!(cond["field"].as_str(), Some("deal_stage" | "value"))
-            && condition_ok(c, cond, &HashSet::new())?;
+        ok =
+            ok && !matches!(
+                cond["field"].as_str(),
+                Some("deal_stage" | "value" | "trigger")
+            ) && condition_ok(c, cond, &HashSet::new())?;
     }
     Ok((!ok).then_some("Say who it starts for."))
 }
@@ -270,6 +354,17 @@ pub fn trigger_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'s
     Ok(match t["type"].as_str() {
         Some("contact_added" | "started_by_hand" | "website_visited") => None,
         Some("call_missed") => (!connected(c, "text")?).then_some("Connect texts first."),
+        Some("call_ended") => {
+            if !connected(c, "text")? {
+                Some("Connect texts first.")
+            } else if !t["voicemail"].is_null() && !t["voicemail"].is_boolean() {
+                Some("Say voicemail as true or false.")
+            } else if t["voicemail"] == true && !crate::texts::takes_messages(c)? {
+                Some("Turn on the AI receptionist first: it is what takes a message.")
+            } else {
+                None
+            }
+        }
         Some("tag_added") => tag_of(&t["tag"]).is_none().then_some("Name the tag."),
         Some("deal_moved") => (!stage_exists(c, &t["stageId"])?).then_some("Pick a stage."),
         Some("form_submitted") => match &t["formId"] {
@@ -279,6 +374,12 @@ pub fn trigger_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'s
                 _ => Some("That form doesn't exist."),
             },
         },
+        Some("contact_replied")
+            if !t["word"].is_null()
+                && !text(&t["word"], WORD).is_some_and(|w| w.contains(char::is_alphanumeric)) =>
+        {
+            Some("Type the word to look for, up to 60 characters.")
+        }
         Some("contact_replied") => match t["channel"].as_str().unwrap_or("any") {
             ch @ ("email" | "text" | "any") if connected(c, ch)? => None,
             "email" => Some("Connect email first."),
@@ -304,6 +405,9 @@ pub fn trigger_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'s
 /// What is wrong with a webhook trigger's own settings: which fields of a post to read.
 fn webhook_problem(t: &Value) -> Option<&'static str> {
     const POINTER: &str = "A field of the post starts with /.";
+    if !t["existingOnly"].is_null() && !t["existingOnly"].is_boolean() {
+        return Some("Say existingOnly as true or false.");
+    }
     let pointer = |v: &Value| {
         v.as_str()
             .is_some_and(|p| p.starts_with('/') && p.len() <= 200)
@@ -414,6 +518,9 @@ fn unasked<'a>(def: &Value, nodes: &'a Map<String, Value>, start: &'a str) -> Ha
 /// What is wrong with the thing a wait waits for. Three of them are triggers too.
 fn awaited_problem(c: &Connection, e: &Value) -> rusqlite::Result<Option<&'static str>> {
     Ok(match e["type"].as_str() {
+        Some("tag_added") if !e["already"].is_null() && !e["already"].is_boolean() => {
+            Some("Say already as true or false.")
+        }
         Some("tag_added" | "deal_moved" | "form_submitted" | "booking_made") => {
             trigger_problem(c, e)?
         }
@@ -428,6 +535,17 @@ fn title_problem(v: &Value) -> Option<&'static str> {
     } else {
         "Keep the title under 200 characters."
     })
+}
+
+/// What is wrong with who a new task or deal is for.
+fn assignee_problem(c: &Connection, n: &Value) -> rusqlite::Result<Option<&'static str>> {
+    for key in ["owner", "fallback"] {
+        let who = &n[key];
+        if !who.is_null() && !db::owner_known(c, Some(who.as_str().unwrap_or("")))? {
+            return Ok(Some("Pick who it is for."));
+        }
+    }
+    Ok(None)
 }
 
 /// Checks a definition that belongs to no stored workflow yet, so it can name no sealed value.
@@ -534,7 +652,10 @@ pub fn validate_for(
                 }
             }
             "wait" => {
-                if !n["reply"].is_null() {
+                let timed = !n["days"].is_null() || !n["windowEnd"].is_null();
+                if timed && (n["until"].is_null() || !n["reply"].is_null() || !n["for"].is_null()) {
+                    Some("Days and an end time go with a time of day.")
+                } else if !n["reply"].is_null() {
                     let ok = duration_ms(&n["reply"])
                         .is_some_and(|ms| (MINUTE..=365 * DAY).contains(&ms));
                     if !connected(c, "any")? {
@@ -547,9 +668,14 @@ pub fn validate_for(
                         duration_ms(&n["for"]).is_some_and(|ms| (MINUTE..=365 * DAY).contains(&ms));
                     (!ok).then_some("Wait between a minute and a year.")
                 } else if !n["until"].is_null() {
-                    time_of_day(&n["until"])
-                        .is_none()
-                        .then_some("Use a time like 09:00.")
+                    let (from, to) = (time_of_day(&n["until"]), time_of_day(&n["windowEnd"]));
+                    if from.is_none() || to.is_none() && !n["windowEnd"].is_null() {
+                        Some("Use a time like 09:00.")
+                    } else if days_bad(&n["days"]) {
+                        Some("Pick the days.")
+                    } else {
+                        (to.is_some() && to <= from).then_some("End later than it starts.")
+                    }
                 } else {
                     Some("Say how long to wait.")
                 }
@@ -580,7 +706,14 @@ pub fn validate_for(
                     || n["dueInDays"]
                         .as_i64()
                         .is_some_and(|d| (0..=365).contains(&d));
-                title_problem(&n["title"]).or((!due_ok).then_some("Due within a year."))
+                let long = !n["body"].is_null()
+                    && n["body"]
+                        .as_str()
+                        .is_none_or(|b| b.chars().count() > db::TASK_BODY);
+                title_problem(&n["title"])
+                    .or((!due_ok).then_some("Due within a year."))
+                    .or(long.then_some("Keep the description under 2,000 characters."))
+                    .or(assignee_problem(c, n)?)
             }
             "add_note" => text(&n["body"], 10_000)
                 .is_none()
@@ -601,10 +734,19 @@ pub fn validate_for(
                     Some("Type a smaller value, or leave it empty.")
                 } else if !currency.is_null() && currency != "USD" {
                     Some("Deals are in US dollars. Save this step.")
+                } else if !stage_exists(c, &n["stageId"])? {
+                    Some("Pick a stage.")
                 } else {
-                    (!stage_exists(c, &n["stageId"])?).then_some("Pick a stage.")
+                    assignee_problem(c, n)?
                 }
             }
+            "opt_out" => (!matches!(n["channel"].as_str(), Some("email" | "text" | "both")))
+                .then_some("Pick email, texts or both."),
+            "stop_workflow" => match n["workflowId"].as_i64() {
+                None => Some("Pick a workflow to stop."),
+                id if id == workflow => Some("A workflow can't stop itself. Add a Stop step."),
+                Some(id) => (!workflow_exists(c, id)?).then_some("That workflow doesn't exist."),
+            },
             "send_email" => {
                 let connected: bool = c.query_row(
                     "SELECT EXISTS (SELECT 1 FROM connections WHERE channel = 'email' AND state != 'removed')",
@@ -621,7 +763,7 @@ pub fn validate_for(
                 } else if body.is_none() {
                     Some("Write the message.")
                 } else {
-                    merge_problem(c, &[subject, body], here)?
+                    merge_problem(c, def, &[subject, body], here)?
                 }
             }
             "send_text" => {
@@ -637,7 +779,7 @@ pub fn validate_for(
                 {
                     Some("Keep the text to 10 texts or fewer.")
                 } else {
-                    merge_problem(c, &[body], here)?
+                    merge_problem(c, def, &[body], here)?
                 }
             }
             _ => Some("This step isn't available yet."),
@@ -816,6 +958,9 @@ fn matches(t: &Value, workflow_id: i64, kind: &str, data: &Value) -> bool {
         }
         "call_missed" => kind == "call_missed",
         "website_visited" => kind == "website_visited",
+        "call_ended" => {
+            kind == "call_ended" && (t["voicemail"] != true || data["voicemail"] == true)
+        }
         "tag_added" => {
             kind == "tag_added" && tag_of(&t["tag"]).is_some_and(|tag| data["tag"] == tag)
         }
@@ -830,6 +975,10 @@ fn matches(t: &Value, workflow_id: i64, kind: &str, data: &Value) -> bool {
         "webhook" => kind == "webhook" && data["workflowId"] == workflow_id,
         "contact_replied" => {
             kind == "contact_replied"
+                && (t["word"].is_null()
+                    || data["words"]
+                        .as_array()
+                        .is_some_and(|w| w.contains(&t["word"])))
                 && match t["channel"].as_str().unwrap_or("any") {
                     "any" => true,
                     ch => data["channel"] == ch,
@@ -912,6 +1061,17 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
         let Some(start) = def["start"].as_str() else {
             continue;
         };
+        // A missed call is a finished one too: one call starts a workflow once.
+        if let Some(call) = data["call"].as_str()
+            && c.prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM runs r JOIN events e ON e.id = r.event_id
+                 WHERE r.workflow_id = ?1 AND r.contact_id = ?2 AND e.type IN ('call_missed', 'call_ended')
+                   AND json_extract(e.data, '$.call') = ?3)",
+            )?
+            .query_row(params![workflow_id, contact_id, call], |r| r.get::<_, bool>(0))?
+        {
+            continue;
+        }
         let reentry = serde_json::from_str::<Value>(&settings).is_ok_and(|s| s["reentry"] == true);
         // A run this very event moved on was still going when it happened, even if that ended it.
         let active: bool = released.contains(&workflow_id)
@@ -1115,7 +1275,7 @@ pub fn followed(kind: &str, state: &str, result: &str) -> Option<&'static str> {
         "yes" => "yes",
         "no" => "no",
         REPLIED => "replied",
-        HAPPENED => "happened",
+        HAPPENED | HAD_TAG => "happened",
         _ => "next",
     })
 }
@@ -1180,6 +1340,54 @@ pub fn booking_changed(
            AND (SELECT booking_id FROM runs WHERE id = messages.run_id) = ?1",
         [booking],
     )?;
+    Ok(())
+}
+
+/// Whether the contact booking ends this workflow's runs: off unless a person turned it on.
+pub fn stops_on_booking(settings: &str) -> bool {
+    serde_json::from_str::<Value>(settings).is_ok_and(|s| s["stopOnBooking"] == true)
+}
+
+/// A contact booked: ends their runs of every workflow set to stop then, and drops what those
+/// had still to send. Called before the booking's own event, so it never ends a run that starts;
+/// a run waiting for just this booking goes on by its own line.
+pub fn booked(c: &Connection, contact: i64, data: &Value, now: i64) -> rusqlite::Result<()> {
+    let runs: Vec<(i64, i64, bool, String, String, String)> = c
+        .prepare_cached(
+            "SELECT r.id, r.workflow_id, r.state IN ('running', 'waiting'), coalesce(r.node_id, ''),
+                    v.definition, w.settings
+             FROM runs r JOIN workflows w ON w.id = r.workflow_id
+             JOIN workflow_versions v ON v.id = r.version_id
+             WHERE r.contact_id = ?1 AND w.settings LIKE '%stopOnBooking%'
+               AND (r.state IN ('running', 'waiting')
+                 OR EXISTS (SELECT 1 FROM messages m WHERE m.run_id = r.id AND m.state = 'queued'))",
+        )?
+        .query_map([contact], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, workflow, active, node, definition, settings) in runs {
+        if !stops_on_booking(&settings) {
+            continue;
+        }
+        if active {
+            let def: Value = serde_json::from_str(&definition).unwrap_or(Value::Null);
+            if matches(
+                &def["nodes"][&node]["event"],
+                workflow,
+                "booking_made",
+                data,
+            ) {
+                continue;
+            }
+            crate::cx::hold_replies(c, id, 0)?;
+            end(c, id, "stopped", "they booked", now)?;
+        }
+        c.execute(
+            "UPDATE messages SET state = 'discarded' WHERE run_id = ?1 AND state IN ('waiting', 'queued')",
+            [id],
+        )?;
+    }
     Ok(())
 }
 
@@ -1311,6 +1519,31 @@ fn holds(
         }
         "email" => contact.email.is_some() == (op == "set"),
         "phone" => contact.phone.is_some() == (op == "set"),
+        "owner" if op != "is" => contact.owner_email.is_some() == (op == "set"),
+        "opted_out" => {
+            let out = |channel: &str, address: &Option<String>| match address {
+                Some(a) => crate::inbox::opted_out(c, channel, a),
+                None => Ok(false),
+            };
+            match op {
+                "email" => out("email", &contact.email)?,
+                "text" => out("text", &contact.phone)?,
+                _ => {
+                    (out("email", &contact.email)? || out("text", &contact.phone)?) == (op == "any")
+                }
+            }
+        }
+        "trigger" => match run {
+            Some(run) => {
+                let kind: String = c.query_row(
+                    "SELECT e.type FROM runs r JOIN events e ON e.id = r.event_id WHERE r.id = ?1",
+                    [run.id],
+                    |r| r.get(0),
+                )?;
+                (cond["value"] == kind) == (op == "is")
+            }
+            None => false,
+        },
         "owner" => {
             let owner = contact.owner_email.as_deref().unwrap_or("");
             owner.eq_ignore_ascii_case(cond["value"].as_str().unwrap_or(""))
@@ -1391,6 +1624,16 @@ fn step(outer: &mut rusqlite::Transaction<'_>, run_id: i64, now: i64) -> rusqlit
                     params![start, run.id],
                 )?;
             }
+            // Woken after its window closed: it waits for the next one.
+            if !n["windowEnd"].is_null()
+                && let Some(next) = wait_until(n, &zone_of(&tx)?, now).filter(|at| *at > now)
+            {
+                tx.execute(
+                    "UPDATE runs SET due_at = ?1 WHERE id = ?2",
+                    params![next, run.id],
+                )?;
+                return tx.commit();
+            }
             tx.execute(
                 "UPDATE run_steps SET state = 'done', ended_at = ?1, late_ms = ?2, took = 'next'
                  WHERE run_id = ?3 AND node_id = ?4",
@@ -1407,6 +1650,84 @@ fn step(outer: &mut rusqlite::Transaction<'_>, run_id: i64, now: i64) -> rusqlit
     tx.commit()
 }
 
+fn zone_of(c: &Connection) -> rusqlite::Result<String> {
+    Ok(db::setting(c, "time_zone")?.unwrap_or_else(|| time::UNCHOSEN_ZONE.into()))
+}
+
+/// When a wait for a time of day ends, on the business clock.
+fn wait_until(n: &Value, zone: &str, now: i64) -> Option<i64> {
+    let from = time_of_day(&n["until"])?;
+    let days = DAYS.map(|d| on_day(&n["days"], d));
+    time::next_window_ms(now, zone, days, from, time_of_day(&n["windowEnd"]))
+}
+
+/// Who a new task or deal is for: the person the step names or the contact's owner, else its
+/// fallback, else nobody.
+fn assignee(c: &Connection, contact: &db::Contact, n: &Value) -> rusqlite::Result<Option<String>> {
+    let first = n["owner"].as_str().or(contact.owner_email.as_deref());
+    for who in [first, n["fallback"].as_str()].into_iter().flatten() {
+        if db::owner_known(c, Some(who))? {
+            return Ok(Some(who.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Adds the contact's opt-outs a step asks for, or says why it did nothing. It lifts none.
+fn opt_out(
+    c: &Connection,
+    contact: &db::Contact,
+    channel: &str,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<&'static str> {
+    let (mut had, mut added) = (false, false);
+    for (one, address) in [("email", &contact.email), ("text", &contact.phone)] {
+        if let Some(address) = address
+            && (channel == one || channel == "both")
+        {
+            had = true;
+            added |= crate::inbox::add_opt_out(c, Some(contact.id), one, address, actor, now)?;
+        }
+    }
+    Ok(match (had, added) {
+        (_, true) => "",
+        (true, false) => "Already opted out",
+        (false, false) => "No address to opt out",
+    })
+}
+
+/// Stops the contact's runs of another workflow as a person would, and says when there were none.
+fn stop_others(
+    c: &Connection,
+    contact: i64,
+    workflow: i64,
+    own: i64,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<&'static str> {
+    if workflow == own {
+        return Ok("A workflow can't stop itself");
+    }
+    let runs: Vec<i64> = c
+        .prepare_cached(
+            "SELECT id FROM runs r WHERE contact_id = ?1 AND workflow_id = ?2
+               AND (state IN ('running', 'waiting')
+                 OR EXISTS (SELECT 1 FROM messages m WHERE m.run_id = r.id AND m.state = 'queued')
+                 OR EXISTS (SELECT 1 FROM team_alerts a WHERE a.run_id = r.id AND a.state = 'queued'))",
+        )?
+        .query_map([contact, workflow], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in &runs {
+        stop_run(c, *id, actor, now)?;
+    }
+    Ok(if runs.is_empty() {
+        "It wasn't running for them"
+    } else {
+        ""
+    })
+}
+
 fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<()> {
     let Some(contact) = db::contact(c, run.contact_id)? else {
         return end(c, run.id, "stopped", "contact deleted", now);
@@ -1418,7 +1739,7 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
         run_id: Some(run.id),
         depth: run.depth + 1,
     };
-    let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into());
+    let zone = zone_of(c)?;
     let def: Value = serde_json::from_str(&run.definition).unwrap_or(Value::Null);
     let filled = webstep::with_values(c, run.id, &def, n)?;
     let n: &Value = &filled;
@@ -1446,18 +1767,28 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
             Ok(())
         }
         "wait" => {
+            if n["event"]["type"] == "tag_added" && n["event"]["already"] == true {
+                let tag = json!({ "field": "tag", "op": "has", "value": n["event"]["tag"] });
+                if holds(c, Some(run), &contact, &tag, now)? {
+                    record(c, run, n, "done", HAD_TAG, now)?;
+                    return advance(c, run, &n["happened"], now);
+                }
+            }
             let reply = duration_ms(&n["reply"]);
             // A wait for something to happen gives up at its limit.
             let length = duration_ms(&n["for"]).or_else(|| duration_ms(&n["limit"]));
-            let until = match (reply, length, time_of_day(&n["until"])) {
-                (Some(ms), _, _) | (None, Some(ms), _) => Some(now + ms),
-                (None, None, Some((h, m))) => time::next_time_of_day_ms(now, &zone, h, m),
-                _ => None,
+            let until = match reply.or(length) {
+                Some(ms) => Some(now + ms),
+                None => wait_until(n, &zone, now),
             };
             let Some(until) = until else {
                 record(c, run, n, "failed", "This wait can't be read", now)?;
                 return end(c, run.id, "failed", "bad step", now);
             };
+            if until <= now {
+                record(c, run, n, "done", OPEN_NOW, now)?;
+                return advance(c, run, &n["next"], now);
+            }
             record(c, run, n, "waiting", "", now)?;
             // Until they reply or something happens: that moves the run on (see `replied` and
             // `release_waits`); at `until` it gives up.
@@ -1503,7 +1834,8 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
             let task = db::NewTask {
                 title: n["title"].as_str().unwrap_or("").trim().to_owned(),
                 due_date: Some(due),
-                owner_email: contact.owner_email.clone(),
+                owner_email: assignee(c, &contact, n)?,
+                body: n["body"].as_str().unwrap_or("").trim().to_owned(),
             };
             db::add_task_inner(c, contact.id, None, &task, &actor, now)?;
             record(c, run, n, "done", "", now)?;
@@ -1550,7 +1882,7 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
         "update_field" => {
             let field = fields::by_key(c, n["field"].as_str().unwrap_or(""))?;
             let value = n["value"].as_str().unwrap_or("");
-            let result = match field.map(|f| (f.read(value), f)) {
+            let result = match field.map(|f| (f.read(fields::day_of(&f, value)), f)) {
                 None => "The field is archived",
                 Some((Err(_), _)) => "The field can't hold this value",
                 Some((Ok(v), _)) if v.is_empty() => "The value came out empty",
@@ -1567,8 +1899,6 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
             outcome(c, run, n, result, now)
         }
         "create_deal" => {
-            let owner = contact.owner_email.clone();
-            let known = db::owner_known(c, owner.as_deref())?;
             // A step published in another currency keeps making its deals as stored; only saving
             // it again turns it to dollars.
             let deal = db::NewDeal {
@@ -1577,13 +1907,23 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
                 value_cents: n["valueCents"].as_i64().unwrap_or(0),
                 currency: n["currency"].as_str().unwrap_or("USD").to_owned(),
                 stage_id: n["stageId"].as_i64().unwrap_or(0),
-                owner_email: owner.filter(|_| known),
+                owner_email: assignee(c, &contact, n)?,
             };
             let result = match db::add_deal_in(c, &deal, &by, now)? {
                 db::DealWrite::Yes(_) => "",
                 db::DealWrite::StageMissing => "The stage is gone",
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
+            outcome(c, run, n, result, now)
+        }
+        "opt_out" => {
+            let channel = n["channel"].as_str().unwrap_or("");
+            let result = opt_out(c, &contact, channel, &actor, now)?;
+            outcome(c, run, n, result, now)
+        }
+        "stop_workflow" => {
+            let other = n["workflowId"].as_i64().unwrap_or(0);
+            let result = stop_others(c, contact.id, other, run.workflow_id, &actor, now)?;
             outcome(c, run, n, result, now)
         }
         "alert_team" => {
@@ -1969,7 +2309,7 @@ fn live_dailies(c: &Connection) -> rusqlite::Result<Vec<(i64, i64, usize, Value)
 /// restart or another pass finds it and starts nothing twice. A start missed while HighWest was
 /// off is made up the same day; a workflow that went live after today's time waits for tomorrow.
 fn fire_daily(c: &Connection, now: i64) -> rusqlite::Result<()> {
-    let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| time::UNCHOSEN_ZONE.into());
+    let zone = zone_of(c)?;
     let Ok(date) = time::date_at_ms(now, &zone) else {
         return Ok(());
     };
@@ -1982,10 +2322,7 @@ fn fire_daily(c: &Connection, now: i64) -> rusqlite::Result<()> {
         let Some(at) = time::time_on_ms(date, &zone, h, m) else {
             continue;
         };
-        let on_day = t["days"]
-            .as_array()
-            .is_none_or(|days| days.iter().any(|d| d == weekday));
-        if now < at || live_at > at || !on_day {
+        if now < at || live_at > at || !on_day(&t["days"], weekday) {
             continue;
         }
         let fresh = c.execute(
@@ -2563,7 +2900,7 @@ pub enum SettingSaved {
     Missing,
 }
 
-/// Re-entry and stop on reply are workflow settings, not the immutable published definition.
+/// Re-entry, stop on reply and stop on booking are workflow settings, not the immutable published definition.
 /// Only the named setting changes; every other key in the stored settings is kept.
 pub fn set_reentry(
     c: &Connection,
@@ -2596,10 +2933,9 @@ pub fn set_switch(
     if !settings.is_object() {
         settings = json!({});
     }
-    let key = if key == "stopOnReply" {
-        "stopOnReply"
-    } else {
-        "reentry"
+    let key = match key {
+        "stopOnReply" | "stopOnBooking" => key,
+        _ => "reentry",
     };
     if settings[key] == on {
         return Ok(SettingSaved::Yes);
@@ -2615,6 +2951,8 @@ pub fn set_switch(
         match (key, on) {
             ("reentry", true) => "let people re-enter workflow",
             ("reentry", false) => "stopped people re-entering workflow",
+            ("stopOnBooking", true) => "set workflow to stop when they book",
+            ("stopOnBooking", false) => "set workflow to keep going when they book",
             (_, true) => "set workflow to stop when they reply",
             (_, false) => "set workflow to keep going when they reply",
         },
@@ -3231,6 +3569,24 @@ mod tests {
             plan.iter().any(|line| line.starts_with("SEARCH m ")),
             "{plan:?}"
         );
+    }
+
+    #[test]
+    fn a_reply_holds_a_word_whole_and_in_any_case() {
+        for (message, word) in [
+            ("YES please", "yes"),
+            ("ok, call me back!", "Call me"),
+            ("I don\u{2019}t know", "don't"),
+        ] {
+            assert!(holds_word(message, word), "{message}");
+        }
+        for (message, word) in [
+            ("yesterday", "yes"),
+            ("call. Not me", "call me"),
+            ("hi", "?"),
+        ] {
+            assert!(!holds_word(message, word), "{message}");
+        }
     }
 
     #[test]

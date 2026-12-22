@@ -154,14 +154,11 @@ async fn a_step_names_only_known_people_and_only_alerts_use_the_extra_fields() {
     let mut booked = alert("email", json!([1]), false, "{booking_notes}");
     booked["triggers"] = json!([{ "type": "booking_made" }]);
     assert_eq!(t.wrong(booked).await, "");
-    for field in ["full_name", "phone", "email", "booking_notes"] {
-        assert!(
-            t.wrong(mailer("go", "Hi", &format!("{{{field}}}")))
-                .await
-                .starts_with("Use only {first_name}"),
-            "{field}"
-        );
-    }
+    assert!(
+        t.wrong(mailer("go", "Hi", "{booking_notes}"))
+            .await
+            .starts_with("Use only {first_name}")
+    );
     // Someone removed from the business's people can't be told, nor stay in a published draft.
     t.sql(
         "INSERT INTO people (email, role, added_by, added_at, removed_at)
@@ -660,8 +657,8 @@ async fn a_hand_made_keys_own_words_reach_the_team_whole_and_a_strangers_do_not(
     );
     assert_eq!(
         t.sql_text("SELECT cause FROM team_alerts").await,
-        "agent",
-        "a key keeps to the agents' share"
+        "outside",
+        "a key an admin made by hand has the outsiders' share, not the agents'"
     );
     assert_eq!(t.sql_i64("SELECT count(*) FROM messages").await, 0);
 

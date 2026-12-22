@@ -750,7 +750,7 @@ async fn the_new_steps_and_a_join_are_built_and_read_with_links_and_forms_alone(
     );
     let panel = page(&t, "member", &format!("/workflows/{id}?step={wait}")).await;
     for says in [
-        "Only what happens after someone reaches this step counts.",
+        "Go straight on if they already have it",
         "If it happens",
         "If time runs out",
         "Name the tag.",
@@ -818,7 +818,7 @@ async fn the_new_steps_and_a_join_are_built_and_read_with_links_and_forms_alone(
     for says in [
         "Assign owner: Kim Roe",
         "Create deal: Website",
-        "Wait for tag paid, at most 2 days",
+        "Wait for tag paid, now or later, at most 2 days",
         "It happened: goes to step 5",
         "Time ran out: goes to step 5",
         "Add a tag: won",
@@ -827,7 +827,7 @@ async fn the_new_steps_and_a_join_are_built_and_read_with_links_and_forms_alone(
     }
     let changes = page(&t, "admin", &format!("/workflows/{id}/publish")).await;
     assert!(
-        changes.contains("Wait for tag paid, at most 2 days"),
+        changes.contains("Wait for tag paid, now or later, at most 2 days"),
         "{changes}"
     );
     let fields = browser_fields(&changes, "name=\"seen\"");
@@ -858,7 +858,7 @@ async fn the_new_steps_and_a_join_are_built_and_read_with_links_and_forms_alone(
     let changes = page(&t, "admin", &format!("/workflows/{id}/publish")).await;
     for says in [
         "Value changed from USD 1,250.50 to USD 10.00",
-        "Waits for changed from tag paid to any booking",
+        "Waits for changed from tag paid, now or later to any booking",
     ] {
         assert!(changes.contains(says), "{says}: {changes}");
     }

@@ -928,6 +928,7 @@ fn hand_off(c: &Connection, call: &mut CallRow, now: i64) -> rusqlite::Result<()
         }
     };
     let Some(contact) = contact else {
+        tell_workflows(c, call, None, now)?;
         c.execute(
             "UPDATE voice_calls SET handed_off_at = ?1 WHERE id = ?2",
             params![now, call.id],
@@ -969,16 +970,34 @@ fn hand_off(c: &Connection, call: &mut CallRow, now: i64) -> rusqlite::Result<()
             title: format!("Call from {caller}: {outcome}"),
             due_date: None,
             owner_email: None,
+            body: String::new(),
         },
         ACTOR,
         now,
     )?;
+    tell_workflows(c, call, Some(contact), now)?;
     c.execute(
         "UPDATE voice_calls SET handed_off_at = ?1 WHERE id = ?2",
         params![now, call.id],
     )?;
     call.handed_off_at = Some(now);
     Ok(())
+}
+
+/// Workflows hear of the call as the provider's news: who called is no guess of the model's.
+fn tell_workflows(
+    c: &Connection,
+    call: &CallRow,
+    contact: Option<i64>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let (connection, sid, caller): (i64, String, String) = c.query_row(
+        "SELECT connection_id, provider_sid, caller FROM voice_calls WHERE id = ?1",
+        [call.id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let message = call.outcome == "message";
+    crate::inbox::call_ended(c, connection, &sid, &caller, contact, false, message, now)
 }
 
 fn call_caller(c: &Connection, id: i64) -> rusqlite::Result<String> {

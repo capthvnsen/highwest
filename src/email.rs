@@ -196,6 +196,12 @@ pub enum Incoming {
         provider_id: Option<String>,
         at: i64,
     },
+    /// An incoming call that was answered, or given up on, and is over.
+    CallEnded {
+        from: String,
+        to: String,
+        provider_id: String,
+    },
 }
 
 /// One page of a provider's list for the start-up backstop, and where the next one is.

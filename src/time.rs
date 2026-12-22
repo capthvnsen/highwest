@@ -112,6 +112,34 @@ pub fn time_on_ms(date: Date, zone: &str, h: i8, m: i8) -> Option<i64> {
     )
 }
 
+/// When a wait for a time on some weekdays ends. `days` starts on Monday. With `to` it is a window:
+/// `now` when that is inside one, else the next one's start. Without, the next such moment after `now`.
+pub fn next_window_ms(
+    now: i64,
+    zone: &str,
+    days: [bool; 7],
+    from: (i8, i8),
+    to: Option<(i8, i8)>,
+) -> Option<i64> {
+    let mut date = date_at_ms(now, zone).ok()?;
+    // A week on, today's own weekday comes round again.
+    for _ in 0..=7 {
+        if days[date.weekday().to_monday_zero_offset() as usize] {
+            let start = time_on_ms(date, zone, from.0, from.1)?;
+            // A window that begins in a spring-forward's missing hour still lasts a minute.
+            let end = match to {
+                Some((h, m)) => time_on_ms(date, zone, h, m)?.max(start + 60_000),
+                None => start,
+            };
+            if now < end {
+                return Some(now.max(start));
+            }
+        }
+        date = date.tomorrow().ok()?;
+    }
+    None
+}
+
 pub fn date_at_ms(at: i64, zone: &str) -> Result<Date, TimeError> {
     let stamp = Timestamp::from_millisecond(at).map_err(|_| TimeError)?;
     Ok(stamp.in_tz(zone).map_err(|_| TimeError)?.date())
@@ -241,6 +269,60 @@ mod tests {
             next_time_of_day_ms(nine, "America/New_York", 9, 0),
             Some(nine + 23 * 3_600_000)
         );
+    }
+
+    #[test]
+    fn a_weekday_window_is_kept_on_the_business_clock_through_both_clock_changes() {
+        const NY: &str = "America/New_York";
+        let at = |s: &str| s.parse::<Timestamp>().unwrap().as_millisecond();
+        let only = |day: usize| std::array::from_fn(|i| i == day);
+        let next = |now: &str, day, from, to| next_window_ms(at(now), NY, only(day), from, to);
+        let (eight, nine) = ((8, 0), (9, 0));
+        // 2030-03-05 is a Tuesday. A bare time is always the next one, so two in a row are a week apart.
+        assert_eq!(
+            next("2030-03-05T13:59:00Z", 1, nine, None),
+            Some(at("2030-03-05T14:00:00Z"))
+        );
+        // The next Tuesday is after the clocks went forward: 9:00 is an hour earlier in universal time.
+        assert_eq!(
+            next("2030-03-05T14:00:00Z", 1, nine, None),
+            Some(at("2030-03-12T13:00:00Z"))
+        );
+        // Thursday 8 to 9: before, at the start, inside, at the last instant, and at the end.
+        for (now, then) in [
+            ("2030-03-06T20:00:00Z", "2030-03-07T13:00:00Z"),
+            ("2030-03-07T13:00:00Z", "2030-03-07T13:00:00Z"),
+            ("2030-03-07T13:30:00Z", "2030-03-07T13:30:00Z"),
+            ("2030-03-07T13:59:59.999Z", "2030-03-07T13:59:59.999Z"),
+            ("2030-03-07T14:00:00Z", "2030-03-14T12:00:00Z"),
+        ] {
+            assert_eq!(next(now, 3, eight, Some(nine)), Some(at(then)), "{now}");
+        }
+        // Sunday 10 March has no 2:30: the window opens at 3:30 and closes a minute later.
+        let gap = |now| next(now, 6, (2, 30), Some((3, 0)));
+        assert_eq!(
+            gap("2030-03-10T06:59:00Z"),
+            Some(at("2030-03-10T07:30:00Z"))
+        );
+        assert_eq!(
+            gap("2030-03-10T07:31:00Z"),
+            Some(at("2030-03-17T06:30:00Z"))
+        );
+        // Sunday 3 November has 1:00 twice: the window opens at the first and closes at 2:00.
+        let fold = |now| next(now, 6, (1, 0), Some((2, 0)));
+        assert_eq!(
+            fold("2030-11-03T04:00:00Z"),
+            Some(at("2030-11-03T05:00:00Z"))
+        );
+        assert_eq!(
+            fold("2030-11-03T06:59:00Z"),
+            Some(at("2030-11-03T06:59:00Z"))
+        );
+        assert_eq!(
+            fold("2030-11-03T07:00:00Z"),
+            Some(at("2030-11-10T06:00:00Z"))
+        );
+        assert_eq!(next_window_ms(0, NY, [false; 7], nine, None), None);
     }
 
     #[test]
