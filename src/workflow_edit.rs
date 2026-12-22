@@ -31,7 +31,7 @@ const LINES: [&str; 7] = [
     "next", "yes", "no", "replied", "happened", "failed", "handoff",
 ];
 
-pub const TRIGGERS: [(&str, &str); 14] = [
+pub const TRIGGERS: [(&str, &str); 15] = [
     ("contact_added", "Contact added"),
     ("started_by_hand", "Started by hand"),
     ("tag_added", "Tag added"),
@@ -39,6 +39,7 @@ pub const TRIGGERS: [(&str, &str); 14] = [
     ("form_submitted", "Form submitted"),
     ("contact_replied", "Contact replied"),
     ("call_missed", "Missed call"),
+    ("website_visited", "Visits the website"),
     ("call_ended", "Incoming call ended"),
     ("webhook", "Webhook received"),
     ("daily", "Every day"),

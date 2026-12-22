@@ -195,7 +195,7 @@ fn condition_words(cond: &Value, parts: &Parts) -> String {
         ("opted_out", "text") => "opted out of texts".into(),
         ("opted_out", "none") => "not opted out".into(),
         ("trigger", op @ ("is" | "not")) => format!(
-            "started {}by {}",
+            "started {}by \u{201c}{}\u{201d}",
             if op == "is" { "" } else { "other than " },
             trigger_label(&json!({ "type": value }))
         ),
@@ -611,6 +611,9 @@ fn start_text(run: &Value, staff: &[StaffRow]) -> String {
     }
     if txt(run, "eventType") == "call_missed" {
         return "Started when a call was missed".into();
+    }
+    if txt(run, "eventType") == "website_visited" {
+        return "Started when they visited the website".into();
     }
     if txt(run, "eventType") == "call_ended" {
         return "Started when a call ended".into();
@@ -1234,6 +1237,7 @@ fn trigger_line(t: &Value, parts: &Parts) -> String {
                 .map_or("A form that is gone".into(), |(_, name)| name.clone()),
         },
         "call_missed" => "A call is missed".into(),
+        "website_visited" => "Known contacts only".into(),
         "call_ended" if t["voicemail"] == true => "They left a message".into(),
         "call_ended" => "Answered or missed".into(),
         "contact_replied" => {
@@ -2279,6 +2283,17 @@ fn address_fields(id: i64, index: usize, parts: &Parts, at: At, is_admin: bool) 
     }
 }
 
+/// The line a business puts on its website, and who it counts.
+fn visit_fields(origin: &str) -> Markup {
+    let src = format!("{origin}{}", crate::public::VISIT_SCRIPT);
+    let code = html! { script src=(src) defer {} }.into_string();
+    html! {
+        (crate::email_ui::copied("visit-code", "Paste this into every page of your website", &code))
+        p.t-meta { "Starts when someone who sent a HighWest form on your website comes back, 30 minutes or more later. At most once a day for each contact." }
+        p.t-meta { "Say in your privacy or cookie notice that your website recognises people who sent a form." }
+    }
+}
+
 /// Which fields of a post are the contact's, and which to save.
 fn webhook_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
     let rows = &parts.hook.rows;
@@ -2586,6 +2601,7 @@ fn side_panel(
                     }
                     @if kind == "call_ended" { (call_fields(t, parts, can_write)) }
                     @if kind == "daily" { (daily_fields(t, parts, can_write)) }
+                    @if kind == "website_visited" { (visit_fields(&parts.origin)) }
                     @if hook {
                         (address_fields(id, *index, parts, at, is_admin))
                         (webhook_fields(t, parts, can_write))

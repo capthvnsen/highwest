@@ -1316,6 +1316,7 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         "team_alerts",
         "sign_in_links",
         "sessions",
+        "visit_tokens",
     ] {
         assert_eq!(after.remove(table), Some(Vec::new()), "{table}");
     }

@@ -1,7 +1,7 @@
 //! dev-signer: a test-only stand-in for BlueWest's edge, for running HighWest on this machine.
 //! It serves a throwaway key set, lets you pick one of three made-up people, and proxies to
-//! HighWest with a signed person statement. On the public paths (`/f/`, `/u/`, `/h/`, `/c/`, `/b/` and
-//! OAuth's public endpoints) it needs nobody signed in and signs a visitor statement instead, as
+//! HighWest with a signed person statement. On the public paths (`/f/`, `/u/`, `/h/`, `/c/`, `/b/`,
+//! `/visit`, `/visit.js` and OAuth's public endpoints) it needs nobody signed in and signs a visitor statement instead, as
 //! a host does. `/api/v1` and `/mcp` it forwards without sign-in. It is never in the release
 //! image.
 
@@ -107,7 +107,9 @@ fn open_path(path: &str) -> bool {
         .any(|p| path.starts_with(p))
         || matches!(
             path,
-            "/.well-known/oauth-protected-resource"
+            "/visit"
+                | "/visit.js"
+                | "/.well-known/oauth-protected-resource"
                 | "/.well-known/oauth-authorization-server"
                 | "/oauth/register"
                 | "/oauth/token"
@@ -331,6 +333,8 @@ mod tests {
             "/c/abc",
             "/b/abc",
             "/b/m/abc",
+            "/visit",
+            "/visit.js",
             "/.well-known/oauth-protected-resource",
             "/.well-known/oauth-authorization-server",
             "/oauth/register",
@@ -349,6 +353,7 @@ mod tests {
             "/cx/abc",
             "/b",
             "/bx/abc",
+            "/visits",
             "/oauth/authorize",
             "/oauth/register/",
             "/.well-known/oauth-protected-resource/mcp",

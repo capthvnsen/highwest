@@ -344,6 +344,7 @@ fn scratch(taken: Taken, ask: &Ask, seal: &SealKey) -> rusqlite::Result<(Connect
         "form_submitted" => "form:0",
         "contact_replied" | "call_ended" => "provider",
         "webhook" => "hook:0",
+        "website_visited" => "visit",
         "daily" | "booking_ended" => "schedule",
         // A booking a stranger made is the stricter way: their messages are counted.
         "booking_made" | "booking_moved" | "booking_cancelled" => "booking:0",

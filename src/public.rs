@@ -1,5 +1,5 @@
 //! The paths strangers and providers reach without signing in: website forms (`/f/<key>`),
-//! unsubscribe links (`/u/<token>`), provider and workflow webhooks (`/h/<key>`), call posts (`/c/<key>`) and the booking pages
+//! unsubscribe links (`/u/<token>`), website visits (`/visit`), provider and workflow webhooks (`/h/<key>`), call posts (`/c/<key>`) and the booking pages
 //! (`/b/<key>`, `/b/m/<token>`, drawn by `booking_ui`), safe with nothing in front of HighWest (contract/platform-calls.md). Nothing here reads a cookie or a person's
 //! statement, and the secret in a path never reaches a log or a page. What a request does is
 //! `inbox::apply`.
@@ -398,8 +398,15 @@ pub fn matched(path: &str) -> Option<(Class, &str)> {
     inbox::token_ok(key).then_some((class, key))
 }
 
+/// The script a business puts on its website, and where that script says a browser is back.
+pub(crate) const VISIT_SCRIPT: &str = "/visit.js";
+const VISIT: &str = "/visit";
+
 /// What a log line names in place of the path.
 pub fn route(path: &str) -> Option<&'static str> {
+    if let Some(fixed) = [VISIT_SCRIPT, VISIT].into_iter().find(|p| *p == path) {
+        return Some(fixed);
+    }
     Some(match matched(path)?.0 {
         Class::Form => "/f/{key}",
         Class::Unsubscribe => "/u/{token}",
@@ -407,6 +414,7 @@ pub fn route(path: &str) -> Option<&'static str> {
         Class::Call => "/c/{key}",
         Class::Booking => "/b/{key}",
         Class::Manage => "/b/m/{token}",
+        Class::Visit => VISIT,
     })
 }
 
@@ -472,6 +480,11 @@ pub async fn serve(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> R
         drop(place);
         return res;
     }
+    match req.uri().path() {
+        VISIT_SCRIPT => return visit_script(req.method()),
+        VISIT => return gate.visit(req).await,
+        _ => {}
+    }
     let Some((class, key)) = matched(req.uri().path()) else {
         return next.run(req).await;
     };
@@ -482,7 +495,22 @@ pub async fn serve(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> R
         Class::Hook | Class::Flow => gate.hook(key, req).await,
         Class::Call => gate.call(key, req).await,
         Class::Booking | Class::Manage => gate.booking(class, key, req).await,
+        Class::Visit => gate.visit(req).await,
     }
+}
+
+fn visit_script(method: &Method) -> Response {
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return refuse(Class::Visit, StatusCode::METHOD_NOT_ALLOWED, UNREAD);
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        include_str!("../assets/visit.js"),
+    )
+        .into_response()
 }
 
 const BUSY_FORM: &str = "This form is busy. Please try again in a few minutes.";
@@ -560,6 +588,35 @@ impl Gate {
             ),
             Err(res) => res,
         }
+    }
+
+    /// A browser back on the business's website, on any page of any site. The answer never tells
+    /// whether its token is known.
+    async fn visit(&self, req: Request) -> Response {
+        let class = Class::Visit;
+        if req.method() != Method::POST {
+            return refuse(class, StatusCode::METHOD_NOT_ALLOWED, UNREAD);
+        }
+        let who = self.visitor(&req).await;
+        if !self.visitors.take(format!("v {who}"), LINK_VISITOR)
+            || !self.targets.take("v".into(), FORM_EACH)
+        {
+            return refuse(class, StatusCode::TOO_MANY_REQUESTS, AGAIN);
+        }
+        let item = match self.read(class, String::new(), req).await {
+            Ok(item) => item,
+            Err(res) => return res,
+        };
+        let started = self
+            .job(class, false, move |c| {
+                let token = std::str::from_utf8(&item.body).unwrap_or("");
+                crate::visits::visited(c, token, item.received_at)
+            })
+            .await;
+        if matches!(started, Ok(true)) {
+            self.nudge();
+        }
+        StatusCode::NO_CONTENT.into_response()
     }
 
     async fn unsubscribe(&self, token: String, req: Request) -> Response {
@@ -1344,7 +1401,7 @@ fn refill(
 /// A person gets a sentence; a provider only reads the status.
 fn refuse(class: Class, status: StatusCode, sentence: &str) -> Response {
     let mut res = match class {
-        Class::Hook | Class::Call | Class::Flow => status.into_response(),
+        Class::Hook | Class::Call | Class::Flow | Class::Visit => status.into_response(),
         _ => said(status, sentence),
     };
     if matches!(

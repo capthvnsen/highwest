@@ -43,6 +43,7 @@ mod texts_ui;
 pub mod time;
 pub mod tools;
 mod trial;
+pub mod visits;
 mod web;
 pub mod webhooks;
 mod webhooks_ui;

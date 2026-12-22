@@ -352,7 +352,7 @@ fn daily_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'static 
 /// What is wrong with one trigger, if anything.
 pub fn trigger_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'static str>> {
     Ok(match t["type"].as_str() {
-        Some("contact_added" | "started_by_hand") => None,
+        Some("contact_added" | "started_by_hand" | "website_visited") => None,
         Some("call_missed") => (!connected(c, "text")?).then_some("Connect texts first."),
         Some("call_ended") => {
             if !connected(c, "text")? {
@@ -957,6 +957,7 @@ fn matches(t: &Value, workflow_id: i64, kind: &str, data: &Value) -> bool {
             kind == "contact_added" && !matches!(data["source"].as_str(), Some("inbound" | "call"))
         }
         "call_missed" => kind == "call_missed",
+        "website_visited" => kind == "website_visited",
         "call_ended" => {
             kind == "call_ended" && (t["voicemail"] != true || data["voicemail"] == true)
         }
