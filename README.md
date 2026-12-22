@@ -4,7 +4,7 @@ A small, fast CRM. Sister app to BlueWest.
 
 ## Run it
 
-Each release publishes the image `ghcr.io/capthvnsen/highwest:<version>`, such as `:v0.1.0`, for amd64 and arm64.
+Each release publishes the image `ghcr.io/capthvnsen/highwest:<version>`, such as `:v0.2.0`, for amd64 and arm64.
 
 **Choose how people sign in.** HighWest has no passwords. Either it signs people in itself with emailed links ([Run it on your own](#run-it-on-your-own)), or it trusts a separate service that sits in front of it, signs people in, and adds a freshly signed statement of who is asking (email, name, and role: viewer, member or admin) to each request it forwards. It also publishes the public keys that HighWest checks those statements with. [contract/statements.md](contract/statements.md) says exactly what to sign. The public paths must get through without sign-in ([contract/platform-calls.md](contract/platform-calls.md)), as must `/api/v1` and `/mcp` if you turn on [keys](#keys-and-the-api). The command below is for a sign-in service.
 
@@ -17,7 +17,7 @@ docker run -d --name highwest --restart unless-stopped \
   -e HW_INSTALL_ID=my-highwest \
   -e HW_IDENTITY_URL=https://signin.example.com/keys \
   -e HW_SECRET \
-  ghcr.io/capthvnsen/highwest:v0.1.0
+  ghcr.io/capthvnsen/highwest:v0.2.0
 ```
 
 With a sign-in service, HighWest does not start without these four. It stops with, for example, `HW_ISSUER is not set` (see `docker logs highwest`).
@@ -74,7 +74,7 @@ Every cargo step runs inside the pinned Rust build image, never on the host.
 
 ## Cutting a release
 
-Push a tag such as `v0.1.0`. `.github/workflows/release.yml` then runs `scripts/release-check.sh` on an amd64 and an arm64 machine, publishes both images and one multi-arch index to this repository's container registry, and drafts a release holding the index digest; publish the draft by hand. Starting the workflow by hand checks and builds only, unless "publish" is ticked.
+Push a tag such as `v0.2.0`. `.github/workflows/release.yml` then runs `scripts/release-check.sh` on an amd64 and an arm64 machine, publishes both images and one multi-arch index to this repository's container registry, and drafts a release holding the index digest; publish the draft by hand. Starting the workflow by hand checks and builds only, unless "publish" is ticked.
 
 ## Behind a proxy
 
@@ -94,7 +94,7 @@ docker run -d --name highwest --restart unless-stopped \
   -e HW_SIGN_IN=built-in \
   -e HW_ADMIN_EMAIL=you@example.com \
   -e HW_SECRET \
-  ghcr.io/capthvnsen/highwest:v0.1.0
+  ghcr.io/capthvnsen/highwest:v0.2.0
 ```
 
 1. Start it and run `docker logs highwest`. The first time, with nobody in its list yet, HighWest makes `HW_ADMIN_EMAIL` an admin and prints one line starting `SETUP LINK`. Open that link and press Sign in. It works once, for 24 hours; restart HighWest for a new one if it runs out. Once it has been used, HighWest prints another only after a backup is restored: a restore signs everyone out, and the next start prints one setup link for the first admin. `HW_ADMIN_EMAIL` is not read again.

@@ -470,7 +470,7 @@ async fn a_look_alike_email_alone_waits_and_an_old_wait_is_gone() {
     let workflow = t.sql_i64("SELECT workflow_id FROM workflow_hooks").await;
     t.sql("UPDATE workflow_hooks SET dropped = 50, dropped_at = 1")
         .await;
-    taken(&t, workflow, 200, T0).await;
+    taken(&t, workflow, 1000, T0).await;
     deliver(&t, &key, json!({ "email": "b@example.com" }), T0).await;
     assert_eq!(t.sql_i64("SELECT dropped FROM workflow_hooks").await, 1);
 }
@@ -766,11 +766,11 @@ async fn a_post_that_is_too_big_too_deep_too_wide_or_unreadable_is_refused() {
 async fn one_address_and_the_app_take_only_so_many_posts_a_minute() {
     let t = setup().await;
     let mut keys = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..3 {
         keys.push(running(&t, noting()).await.1);
     }
-    for (n, key) in keys.iter().take(4).enumerate() {
-        for i in 0..30 {
+    for (n, key) in keys.iter().take(2).enumerate() {
+        for i in 0..120 {
             let body = format!("{{\"order\":\"{n}-{i}\"}}");
             assert_eq!(code(&t, key, JSON, &body).await, StatusCode::OK, "{n} {i}");
         }
@@ -778,18 +778,36 @@ async fn one_address_and_the_app_take_only_so_many_posts_a_minute() {
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{n}");
         assert_eq!(h[header::RETRY_AFTER], "60");
     }
-    // 120 taken in all: a fifth address has had none and is still refused.
+    // 240 taken in all: a third address has had none and is still refused.
     assert_eq!(
-        code(&t, &keys[4], JSON, "{}").await,
+        code(&t, &keys[2], JSON, "{}").await,
         StatusCode::TOO_MANY_REQUESTS
     );
-    assert_eq!(count(&t, "hook_posts").await, 120);
+    assert_eq!(count(&t, "hook_posts").await, 240);
     // What the minute turned away is counted for Today.
     assert!(
         t.sql_i64("SELECT dropped FROM workflow_hooks ORDER BY workflow_id LIMIT 1")
             .await
             >= 1
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_hour_of_posts_still_sends_only_sixty_messages() {
+    let (t, _fake) = super::mail_setup().await;
+    let mut def = super::mailer("go", "Hi", "Hello");
+    def["v"] = 2.into();
+    def["triggers"] = json!([{ "type": "webhook", "email": "/email" }]);
+    let (_, key) = running(&t, def).await;
+    let now = highwest::now_ms();
+    for i in 0..270 {
+        let body = json!({ "email": format!("p{i}@example.com") });
+        assert!(matches!(deliver(&t, &key, body, now).await, Got::Taken));
+    }
+    t.drain(now).await;
+    assert_eq!(count(&t, "messages WHERE state = 'queued'").await, 60);
+    assert_eq!(count(&t, "messages WHERE state = 'waiting'").await, 200);
+    assert_eq!(count(&t, "messages").await, 260);
 }
 
 /// `n` posts already taken by `workflow`, `at` a given time.
@@ -806,16 +824,16 @@ async fn past_the_hour_or_day_limits_posts_are_dropped_counted_and_shown_on_toda
     let now = highwest::now_ms();
     // (this workflow's posts, another's, how long ago, whether one more is taken)
     for (own, other, ago, over) in [
-        (199, 0, HOUR - 1, false),
-        (200, 0, HOUR - 1, true),
-        (200, 0, HOUR, false),
-        (0, 999, 1, false),
-        (0, 1000, 1, true),
-        (999, 0, 2 * HOUR, false),
-        (1000, 0, 2 * HOUR, true),
-        (1000, 0, DAY, false),
-        (0, 2999, 2 * HOUR, false),
-        (0, 3000, 2 * HOUR, true),
+        (999, 0, HOUR - 1, false),
+        (1000, 0, HOUR - 1, true),
+        (1000, 0, HOUR, false),
+        (0, 1999, 1, false),
+        (0, 2000, 1, true),
+        (4999, 0, 2 * HOUR, false),
+        (5000, 0, 2 * HOUR, true),
+        (5000, 0, DAY, false),
+        (0, 9999, 2 * HOUR, false),
+        (0, 10_000, 2 * HOUR, true),
     ] {
         let t = setup().await;
         let (id, key) = running(&t, noting()).await;
@@ -886,11 +904,11 @@ async fn a_flood_fills_neither_the_contact_list_nor_the_run_table() {
             "{status}"
         );
     }
-    // Of the 270 turned away only the first is written at once; the rest wait to go with one write.
+    // Of the 180 turned away only the first is written at once; the rest wait to go with one write.
     assert_eq!(t.sql_i64("SELECT dropped FROM workflow_hooks").await, 1);
-    assert_eq!(count(&t, "contacts").await, 30);
-    assert_eq!(count(&t, "events WHERE type = 'webhook'").await, 30);
-    assert_eq!(count(&t, "hook_posts").await, 30);
+    assert_eq!(count(&t, "contacts").await, 120);
+    assert_eq!(count(&t, "events WHERE type = 'webhook'").await, 120);
+    assert_eq!(count(&t, "hook_posts").await, 120);
     // Posts nobody can place wait on Today, and only so many.
     let ada = person(&t, "Ada", Some("ada@example.com"), None).await;
     t.sql(&format!(
@@ -1627,4 +1645,43 @@ async fn the_restore_notice_says_replaced_addresses_work_again() {
     assert!(!page(&t, "admin", "/today").await.contains(line));
     running(&t, noting()).await;
     assert!(page(&t, "admin", "/today").await.contains(line));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn posts_that_fail_only_when_use_up_no_limit_and_full_hours_still_run() {
+    let t = setup().await;
+    let mut def = noting();
+    def["triggers"][0]["when"] = json!({ "all": [{ "field": "post", "name": "/event", "op": "is", "value": "interested" }] });
+    let (id, key) = running(&t, def).await;
+    let now = highwest::now_ms();
+    for i in 0..3 {
+        deliver(&t, &key, json!({ "event": "opened", "n": i }), now).await;
+    }
+    assert_eq!(count(&t, "hook_posts").await, 0);
+    // The workflow has had more runs this hour than any other trigger may start.
+    let ada = person(&t, "Ada", Some("ada@example.com"), None).await;
+    let many = engine::RUNS_PER_HOUR + 1;
+    t.sql(&format!(
+        "INSERT INTO events (type, contact_id, data, actor, cause, created_at)
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {many})
+         SELECT 'filler', {ada}, '{{}}', 'hook:{id}', 'form', {now} FROM n;
+         INSERT INTO runs (workflow_id, version_id, contact_id, event_id, cause, state, node_id, started_at, ended_at, end_reason)
+         SELECT {id}, (SELECT live_version_id FROM workflows WHERE id = {id}), {ada}, id, 'form', 'done', 'a', {now}, {now}, 'finished'
+         FROM events WHERE type = 'filler'"
+    ))
+    .await;
+    let good = |n: i64| json!({ "event": "interested", "email": "ada@example.com", "order": n });
+    arrive(&t, &key, good(1), now).await;
+    assert_eq!(count(&t, "runs WHERE state = 'refused'").await, 0);
+    assert_eq!(notes(&t).await, "Order 1");
+    // A full hour turns away what would start a run, and still takes in what would not.
+    taken(&t, id, 999, now).await;
+    assert!(matches!(
+        deliver(&t, &key, good(2), now).await,
+        Got::Limited
+    ));
+    let opened = json!({ "event": "opened", "n": 9 });
+    assert!(matches!(deliver(&t, &key, opened, now).await, Got::Taken));
+    assert_eq!(t.sql_i64("SELECT dropped FROM workflow_hooks").await, 1);
+    assert_eq!(t.sql_i64("SELECT unmatched FROM workflow_hooks").await, 4);
 }

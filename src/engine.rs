@@ -1192,6 +1192,11 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
             continue;
         }
         // Each workflow has its own hourly cap, so one noisy workflow cannot starve the others.
+        // A post taken in is under its own hourly limit already, and must not be lost here.
+        let most = match kind.as_str() {
+            "webhook" => crate::flowhook::PER_HOUR,
+            _ => RUNS_PER_HOUR,
+        };
         let last_hour: i64 = c
             .prepare_cached(
                 "SELECT count(*) FROM runs WHERE workflow_id = ?1 AND started_at > ?2 AND state != 'refused'",
@@ -1203,7 +1208,7 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
         // A refused start is kept as a run that never ran, so run history and Today can show it.
         let refused = if depth > MAX_DEPTH {
             Some("too many workflows in a row")
-        } else if last_hour >= RUNS_PER_HOUR {
+        } else if last_hour >= most {
             Some(REFUSED_HOURLY)
         } else if running >= MAX_ACTIVE {
             Some("too many runs active")
@@ -2607,7 +2612,7 @@ pub fn paused(c: &Connection) -> rusqlite::Result<bool> {
     Ok(db::setting(c, PAUSED)?.is_some())
 }
 
-/// One scheduler pass: up to `BATCH` due runs, oldest first, one node each, committed once
+/// One scheduler pass: up to `BATCH` steps of due runs, oldest first, committed once
 /// (one disk sync a pass, not one a step), and no longer than about `PASS_BUDGET` so pages
 /// never queue long behind it. Returns how many steps it ran.
 pub fn tick(c: &mut Connection, now: i64) -> rusqlite::Result<usize> {
@@ -2636,12 +2641,15 @@ fn tick_within(
     };
     let started = clock();
     let mut ran_steps = 0;
-    for &id in &due {
+    for &due_id in &due {
         // Always at least one: a busy machine must not turn a pass with due runs into "nothing due".
         // `>=`: with no budget it stops here even if the clock has not moved since the pass began.
         if ran_steps > 0 && clock() - started >= budget {
             break;
         }
+        let Some(id) = first_in_line(&tx, due_id, now)? else {
+            continue;
+        };
         ran_steps += 1;
         // A panicking step fails like an erroring one (its savepoint rolls back as it unwinds),
         // instead of taking the pass and the scheduler task down with it.
@@ -2652,6 +2660,22 @@ fn tick_within(
     }
     tx.commit()?;
     Ok(ran_steps)
+}
+
+/// The run whose turn it is when `run` is due: the earliest one due now of the same workflow and
+/// contact, so events act in the order they arrived. One that waits is not due, and holds nobody.
+/// None when `run` itself is no longer due, moved on by an earlier step of the same pass.
+/// shortcut: reads every open run this contact has in the workflow, index by `due_at` too once
+/// one contact has thousands.
+fn first_in_line(c: &Connection, run: i64, now: i64) -> rusqlite::Result<Option<i64>> {
+    c.prepare_cached(
+        "SELECT e.id FROM runs r JOIN runs e INDEXED BY runs_active
+           ON e.workflow_id = r.workflow_id AND e.contact_id = r.contact_id
+         WHERE r.id = ?1 AND r.due_at <= ?2 AND e.state IN ('running', 'waiting') AND e.due_at <= ?2
+         ORDER BY e.id LIMIT 1",
+    )?
+    .query_row(params![run, now], |r| r.get(0))
+    .optional()
 }
 
 /// When the platform should wake HighWest: the earliest due run, message,
@@ -3756,6 +3780,118 @@ mod tests {
             tick_within(&mut c, 1, Duration::ZERO, || stopped).unwrap(),
             1
         );
+    }
+
+    /// A running webhook workflow people may be in twice. The first time through it tags and adds
+    /// a task; then an "interested" post goes to step e and any other to f.
+    fn first_time(e: Value, f: Value) -> (Connection, String) {
+        let mut c = Connection::open_in_memory().unwrap();
+        db::migrate(&mut c, Path::new(":memory:"), db::MIGRATIONS).unwrap();
+        let by = "person:a@example.com";
+        let mut def = json!({ "v": 2, "start": "a",
+            "triggers": [{ "type": "webhook", "email": "/email", "save": [{ "name": "event", "path": "/event" }] }],
+            "nodes": {
+                "a": { "type": "if", "when": { "all": [{ "field": "tag", "op": "has", "value": "lead" }] }, "yes": "d", "no": "b" },
+                "b": { "type": "add_tag", "tag": "lead", "next": "c" },
+                "c": { "type": "add_task", "title": "Call them", "next": "d" },
+                "d": { "type": "if", "when": { "all": [{ "field": "value", "name": "event", "op": "is", "value": "interested" }] }, "yes": "e", "no": "f" },
+                "e": e, "f": f,
+            } });
+        if def["nodes"]["e"]["type"] == "wait" {
+            def["nodes"]["g"] = json!({ "type": "add_note", "body": "later", "next": null });
+        }
+        let (id, problems) = create(&c, "Test", &def, by, 1).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        publish(&c, id, by, 1).unwrap();
+        switch(&c, id, true, by, 1).unwrap();
+        set_reentry(&c, id, true, by, 1).unwrap();
+        let key = c
+            .query_row("SELECT key FROM workflow_hooks", [], |r| r.get(0))
+            .unwrap();
+        (c, key)
+    }
+
+    fn post(c: &Connection, key: &str, who: usize, event: &str, now: i64) {
+        let body = json!({ "email": format!("p{who}@example.com"), "event": event });
+        crate::flowhook::receive(c, key, body.to_string().as_bytes(), &body, 0, now).unwrap();
+    }
+
+    fn number(c: &Connection, from: &str) -> i64 {
+        c.query_row(&format!("SELECT count(*) FROM {from}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Passes until nothing is due, with time for a full batch in each or for one step only.
+    fn drain(c: &mut Connection, now: i64, budget: Duration) {
+        let mut passes = 0;
+        while tick_within(c, now, budget, std::time::Instant::now).unwrap() > 0 {
+            passes += 1;
+            assert!(passes < 500, "the passes never end");
+        }
+    }
+
+    #[test]
+    fn two_events_at_once_act_in_the_order_they_arrived() {
+        let now = 1_700_000_000_000;
+        for budget in [Duration::from_secs(60), Duration::ZERO] {
+            for order in [
+                ["interested", "meeting_request"],
+                ["meeting_request", "interested"],
+            ] {
+                let to = |stage: i64| json!({ "type": "create_deal", "title": "Lead", "stageId": stage, "ifOpen": "move", "next": null });
+                let (mut c, key) = first_time(to(1), to(2));
+                // More people than one pass takes, and both of each one's posts in before any step.
+                for event in order {
+                    for who in 0..BATCH + 5 {
+                        post(&c, &key, who, event, now);
+                    }
+                }
+                let people = (BATCH + 5) as i64;
+                drain(&mut c, now, budget);
+                assert_eq!(
+                    number(&c, "runs WHERE state = 'done'"),
+                    2 * people,
+                    "{order:?}"
+                );
+                assert_eq!(number(&c, "tasks"), people, "{order:?}");
+                assert_eq!(number(&c, "deals"), people, "{order:?}");
+                let last = if order[1] == "interested" { 1 } else { 2 };
+                assert_eq!(
+                    number(&c, &format!("deals WHERE stage_id = {last}")),
+                    people,
+                    "{order:?}"
+                );
+                assert_eq!(number(&c, "runs WHERE due_at IS NOT NULL"), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_in_a_real_wait_holds_nobody_back() {
+        let now = 1_700_000_000_000;
+        let note = json!({ "type": "add_note", "body": "meeting", "next": null });
+        let wait = json!({ "type": "wait", "for": { "days": 1 }, "next": "g" });
+        let (mut c, key) = first_time(wait, note);
+        post(&c, &key, 1, "interested", now);
+        post(&c, &key, 1, "meeting_request", now);
+        drain(&mut c, now, Duration::from_secs(60));
+        assert_eq!(number(&c, "notes WHERE body = 'meeting'"), 1);
+        assert_eq!(number(&c, "tasks"), 1);
+        // Only the wait is left, and it is what HighWest is woken for: no pass runs before it.
+        assert_eq!(next_wake(&c, now).unwrap(), Some(now + DAY));
+        drain(&mut c, now + DAY, Duration::from_secs(60));
+        assert_eq!(number(&c, "notes WHERE body = 'later'"), 1);
+        assert_eq!(number(&c, "runs WHERE state = 'done'"), 2);
+        // Nor does one with no time to wake at: here, a run a person has to move on.
+        post(&c, &key, 2, "interested", now + DAY);
+        c.execute(
+            "UPDATE runs SET state = 'waiting', due_at = NULL WHERE state = 'running'",
+            [],
+        )
+        .unwrap();
+        post(&c, &key, 2, "meeting_request", now + DAY);
+        drain(&mut c, now + DAY, Duration::from_secs(60));
+        assert_eq!(number(&c, "notes WHERE body = 'meeting'"), 2);
     }
 
     #[test]

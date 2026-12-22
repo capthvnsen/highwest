@@ -329,7 +329,8 @@ async fn a_message_step_links_to_where_it_is_connected_and_publish_waits() {
         "{publish}"
     );
     assert!(publish.contains("Add a task: Call them back"), "{publish}");
-    assert_eq!(publish.matches(link).count(), 1, "{publish}");
+    // At the top, and on the step's own row.
+    assert_eq!(publish.matches(link).count(), 2, "{publish}");
 
     assert_eq!(
         t.email_post("/settings/email", "admin", MAILGUN_FORM)

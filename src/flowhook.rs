@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 
 pub const BODY_CAP: usize = 16 * 1024;
 /// Posts a minute one address takes, and all of them together. Counted before anything is read.
-pub const PER_MINUTE: u32 = 30;
-pub const APP_MINUTE: u32 = 120;
+pub const PER_MINUTE: u32 = 120;
+pub const APP_MINUTE: u32 = 240;
 /// Posts being read or applied at once, apart from provider webhooks so none of them wait.
 pub const IN_FLIGHT: usize = 8;
 
@@ -25,10 +25,10 @@ const DEPTH: usize = 5;
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
-const PER_HOUR: i64 = 200;
-const APP_HOUR: i64 = 1_000;
-const PER_DAY: i64 = 1_000;
-const APP_DAY: i64 = 3_000;
+pub const PER_HOUR: i64 = 1_000;
+const APP_HOUR: i64 = 2_000;
+const PER_DAY: i64 = 5_000;
+const APP_DAY: i64 = 10_000;
 /// The same bytes to the same address within this are one post.
 const REPEAT: i64 = 10 * MINUTE;
 const EXAMPLE_KEPT: i64 = 7 * DAY;
@@ -321,6 +321,13 @@ pub fn receive(
         tx.commit()?;
         return Ok(Got::Taken);
     };
+    // Before the limits: a post nothing happens with uses none of them up.
+    if !webstep::passes(&trigger, post) {
+        keep(&tx, workflow, key, post, now)?;
+        unmatched(&tx, workflow)?;
+        tx.commit()?;
+        return Ok(Got::Taken);
+    }
     let digest = Sha256::digest(body);
     let repeat: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM hook_posts WHERE workflow_id = ?1 AND at > ?2 AND digest = ?3)",
@@ -364,9 +371,6 @@ fn apply(
     post: &Value,
     now: i64,
 ) -> rusqlite::Result<()> {
-    if !webstep::passes(trigger, post) {
-        return unmatched(c, workflow);
-    }
     let secrets = [key.to_owned()];
     let said: Map<String, Value> = ["name", "email", "phone", "lastName", "company"]
         .into_iter()
