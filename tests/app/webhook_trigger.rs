@@ -923,6 +923,27 @@ async fn a_flood_fills_neither_the_contact_list_nor_the_run_table() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_past_the_places_waits_for_one() {
+    let t = setup().await;
+    let (_, key) = running(&t, noting()).await;
+    let at = served(&t).await;
+    let path = format!("/h/{key}");
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(raw(at, "127.0.0.2", &path, "", 100, "").await);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let body = "email=late%40example.com";
+    let late = raw(at, "127.0.0.3", &path, "", body.len(), body).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(count(&t, "contacts").await, 0);
+    drop(held);
+    let late = answer(late).await;
+    assert!(late.contains("200"), "{late}");
+    assert_eq!(count(&t, "contacts").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn posts_whose_bodies_never_come_leave_stop_texts_and_unsubscribes_alone() {
     let (t, _fake) = text_setup("twilio").await;
     t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
@@ -937,6 +958,8 @@ async fn posts_whose_bodies_never_come_leave_stop_texts_and_unsubscribes_alone()
     tokio::time::sleep(Duration::from_millis(500)).await;
     let ninth = answer(raw(at, "127.0.0.3", &path, "", 100, "").await).await;
     assert!(ninth.contains("503"), "{ninth}");
+    // Today hears of it.
+    assert_eq!(t.sql_i64("SELECT dropped FROM workflow_hooks").await, 1);
     let hook = t.text_key().await;
     let mut w = Strangers::new();
     let stop = twilio_in(ADA_PHONE, "STOP", "SMflood");
