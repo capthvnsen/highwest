@@ -395,7 +395,7 @@ fieldset:not(:has(input[name="booking"]:checked)) > .booking-types { display: no
   .day + .day { border-left: 1px solid var(--border); }
 }
 
-.page-form .field > .input:is([type="time"], [type="number"]) { max-width: 200px; }
+.page-form .field > .input:is([type="time"], [type="number"], [type="color"]) { max-width: 200px; }
 
 /* One hover, one press, one focus ring: colour and opacity only. */
 .btn, a.row, .row, .menu-item, .nav a, .tabs a, .seg a, .seg button, .seg label span, .event, .deal-card, .input, .select, .textarea, .tag-remove, .task-check, .ws, .link, .link-quiet, .crumbs a { transition: background-color var(--quick), border-color var(--quick), color var(--quick), opacity var(--quick); }

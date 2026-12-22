@@ -540,6 +540,22 @@ pub fn with_values<'a>(
     def: &Value,
     n: &'a Value,
 ) -> rusqlite::Result<Cow<'a, Value>> {
+    if n["type"] == "send_email" && crate::design::is(n) {
+        // Its markup is read before anything is filled in, so its values go beside it.
+        let (mut plain, mut out) = (n.clone(), n.clone());
+        plain["layout"] = Value::Null;
+        out["subject"] = with_values(c, run_id, def, &plain)?["subject"].clone();
+        let saved = run_values(c, run_id)?;
+        out["saved"] = all_names(def)
+            .into_iter()
+            .map(|name| {
+                let raw = saved.get(name).map_or("", String::as_str);
+                (name.to_owned(), Value::from(message_value(raw, 60)))
+            })
+            .collect::<Map<_, _>>()
+            .into();
+        return Ok(Cow::Owned(out));
+    }
     let keys: &[(&str, usize)] = match n["type"].as_str() {
         Some("send_email" | "alert_team") => &[("subject", 10_000), ("body", 20_000)],
         Some("send_text") => &[("body", 20_000)],

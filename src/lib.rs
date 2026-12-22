@@ -12,6 +12,7 @@ mod conversations;
 pub mod cx;
 mod cx_ui;
 pub mod db;
+pub mod design;
 pub mod email;
 mod email_ui;
 pub use email_ui::{recheck_replies, spawn_reply_checks};
@@ -483,6 +484,14 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/workflows/{id}", get(workflow_ui::workflow_page))
         .route("/workflows/{id}/step", post(workflow_ui::save_step_page))
+        .route(
+            "/workflows/{id}/email/{node}",
+            get(workflow_ui::email_preview_page),
+        )
+        .route(
+            "/workflows/{id}/email/{node}/frame",
+            get(workflow_ui::email_preview_frame),
+        )
         .route(
             "/workflows/{id}/try-request",
             post(workflow_ui::try_request_page),

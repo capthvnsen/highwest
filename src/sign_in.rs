@@ -377,6 +377,7 @@ async fn mail(opened: send::Opened, to: String, url: String, now: i64) {
         text: format!(
             "Use this link to sign in to HighWest. It works once, within 15 minutes:\n\n{url}\n\nIf you didn't ask for it, you can ignore this email."
         ),
+        html: None,
         unsubscribe_url: String::new(),
         hook_url: String::new(),
         thread: None,

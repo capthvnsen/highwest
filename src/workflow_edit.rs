@@ -764,6 +764,18 @@ pub fn apply_step(
         "send_email" => {
             edit_line(&mut n, "subject", form, 200)?;
             edit_area(&mut n, "body", form, 10_000)?;
+            edit_optional(&mut n, "preview", form, crate::design::PREVIEW_MAX)?;
+            match form.get("layout").map(String::as_str) {
+                None => {}
+                Some("designed") => n["layout"] = "designed".into(),
+                // Plain as a step written before there was a choice.
+                Some("plain") if crate::design::is(&n) => {
+                    remove(&mut n, "layout");
+                    remove(&mut n, "preview");
+                }
+                Some("plain") => {}
+                Some(_) => return Err(UNREADABLE),
+            }
         }
         "send_text" => edit_area(&mut n, "body", form, 1600)?,
         "alert_team" => {

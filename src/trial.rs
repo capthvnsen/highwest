@@ -840,8 +840,9 @@ mod tests {
                 let stage = if r.one(8) { 999 } else { r.pick(stages) };
                 json!({ "type": "move_deal", "stageId": stage })
             }
-            10..=12 => {
-                json!({ "type": "send_email", "subject": "Hi {first_name}", "body": "From {business_name} and {owner_name} to {company}" })
+            look @ 10..=12 => {
+                json!({ "type": "send_email", "subject": "Hi {first_name}", "body": "From {business_name} and {owner_name} to {company}",
+                        "layout": if look == 12 { "designed" } else { "plain" } })
             }
             _ => {
                 let body = if r.one(8) {

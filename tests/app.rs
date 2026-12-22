@@ -10514,6 +10514,7 @@ fn out<'a>(our_id: &'a str, to: &'a str) -> em::OutEmail<'a> {
         to,
         subject: "Thanks, Ada",
         text: "Hi Ada",
+        html: Some("<p>Hi Ada</p>"),
         thread: None,
         unsubscribe_url: "http://localhost:48480/u/AAAAAAAAAAAAAAAAAAAAAA",
     }
@@ -10540,6 +10541,10 @@ async fn mailgun_sends_with_our_id_unsubscribe_headers_and_no_tracking_and_find_
     assert_eq!(m["from"], "\"Lane Bakery\" <hello@mg.lanebakery.example>");
     assert_eq!(m["v:our_id"], our.as_str());
     assert_eq!(m["h:Message-Id"], format!("<{our}@mg.lanebakery.example>"));
+    assert_eq!(
+        (&m["text"], &m["html"]),
+        (&json!("Hi Ada"), &json!("<p>Hi Ada</p>"))
+    );
     assert_eq!(
         m["h:List-Unsubscribe"],
         "<http://localhost:48480/u/AAAAAAAAAAAAAAAAAAAAAA>"
@@ -10681,6 +10686,10 @@ async fn postmark_sends_with_metadata_and_maps_its_refusals_to_codes() {
         .unwrap();
     let m = &fake.sends()[0]["msg"];
     assert_eq!(m["Metadata"]["our_id"], our.as_str());
+    assert_eq!(
+        (&m["TextBody"], &m["HtmlBody"]),
+        (&json!("Hi Ada"), &json!("<p>Hi Ada</p>"))
+    );
     assert_eq!(
         (m["TrackOpens"].clone(), m["TrackLinks"].clone()),
         (json!(false), json!("None"))
@@ -13236,3 +13245,6 @@ mod visits;
 
 #[path = "app/moving_in.rs"]
 mod moving_in;
+
+#[path = "app/designed.rs"]
+mod designed;
