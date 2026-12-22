@@ -544,6 +544,9 @@ fn start_text(run: &Value, staff: &[StaffRow]) -> String {
     if txt(run, "eventType") == "call_missed" {
         return "Started when a call was missed".into();
     }
+    if txt(run, "eventType") == "website_visited" {
+        return "Started when they visited the website".into();
+    }
     // Who started it is the start's own cause: a later event can make the run's stricter.
     let cause = txt(run, "eventCause");
     if cause == "agent" && actor.starts_with("agent:") {
@@ -1117,6 +1120,7 @@ fn trigger_line(t: &Value, parts: &Parts) -> String {
                 .map_or("A form that is gone".into(), |(_, name)| name.clone()),
         },
         "call_missed" => "A call is missed".into(),
+        "website_visited" => "Known contacts only".into(),
         "contact_replied" => match edit::shown_channel(&t["channel"]).as_str() {
             "email" => "By email",
             "text" => "By text",
@@ -2028,6 +2032,17 @@ fn address_fields(id: i64, index: usize, parts: &Parts, at: At, is_admin: bool) 
     }
 }
 
+/// The line a business puts on its website, and who it counts.
+fn visit_fields(origin: &str) -> Markup {
+    let src = format!("{origin}{}", crate::public::VISIT_SCRIPT);
+    let code = html! { script src=(src) defer {} }.into_string();
+    html! {
+        (crate::email_ui::copied("visit-code", "Paste this into every page of your website", &code))
+        p.t-meta { "Starts when someone who sent a HighWest form on your website comes back, 30 minutes or more later. At most once a day for each contact." }
+        p.t-meta { "Say in your privacy or cookie notice that your website recognises people who sent a form." }
+    }
+}
+
 /// Which fields of a post are the contact's, and which to save.
 fn webhook_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
     let rows = &parts.hook.rows;
@@ -2323,6 +2338,7 @@ fn side_panel(
                         }
                     }
                     @if kind == "daily" { (daily_fields(t, parts, can_write)) }
+                    @if kind == "website_visited" { (visit_fields(&parts.origin)) }
                     @if hook {
                         (address_fields(id, *index, parts, at, is_admin))
                         (webhook_fields(t, parts, can_write))

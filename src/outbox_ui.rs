@@ -327,6 +327,7 @@ fn cause_words(w: &Cause, staff: &[db::StaffRow]) -> String {
         Some("form") if w.actor.is_some_and(|a| a.starts_with("booking:")) => {
             "From an online booking".into()
         }
+        Some("form") if w.actor == Some("visit") => "From a website visit".into(),
         Some("form") => "From a form".into(),
         Some("late") => "Late".into(),
         Some("restore") => "After a restore".into(),

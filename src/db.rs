@@ -58,6 +58,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0059_workflows_send.sql"),
     include_str!("../migrations/0060_custom_fields.sql"),
     include_str!("../migrations/0061_team_alerts.sql"),
+    include_str!("../migrations/0063_visit_tokens.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;
@@ -1888,6 +1889,8 @@ pub fn archive_contact(c: &Connection, id: i64, actor: &str, now: i64) -> rusqli
              WHERE contact_id = ?1 AND state = 'queued' AND run_id IS NOT NULL",
             [id],
         )?;
+        // For good: a restored contact is known on the website again when they next send a form.
+        tx.execute("DELETE FROM visit_tokens WHERE contact_id = ?1", [id])?;
         activity(
             &tx,
             actor,
@@ -2202,8 +2205,9 @@ fn cause_of(actor: &str) -> &'static str {
     } else if ["form:", "booking:", "hook:"]
         .iter()
         .any(|p| actor.starts_with(p))
+        || actor == "visit"
     {
-        // A stranger on a form, a booking page or a webhook.
+        // A stranger on a form, a booking page, a webhook or the business's website.
         "form"
     } else if actor == "provider" {
         "inbound"
