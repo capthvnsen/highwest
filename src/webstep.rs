@@ -26,7 +26,10 @@ pub const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 pub const MAX_HEADERS: usize = 5;
 pub const MAX_FIELDS: usize = 20;
 pub const MAX_SAVES: usize = 10;
-pub const MAX_WORKFLOW_SAVES: usize = 20;
+/// Values kept from one post. Their bytes have a bound of their own (`flowhook`).
+pub const MAX_POST_SAVES: usize = 20;
+/// Room for a full post beside two full web requests.
+pub const MAX_WORKFLOW_SAVES: usize = 40;
 /// Characters kept of one saved value.
 pub const VALUE_CHARS: usize = 150;
 /// Characters of a post's value kept whole where it is marked as a link for the team. A longer
@@ -385,7 +388,7 @@ pub fn problem(
         return Ok(Some("Use each saved value name once."));
     }
     if !kept.is_empty() && total.len() > MAX_WORKFLOW_SAVES {
-        return Ok(Some("Keep a workflow to 20 saved values."));
+        return Ok(Some("Keep a workflow to 40 saved values."));
     }
     Ok(None)
 }
@@ -680,18 +683,41 @@ pub fn with_values<'a>(
 /// Whether a saved value of this run is, is not, holds, or is set, compared as plain text.
 pub fn holds(c: &Connection, run_id: i64, cond: &Value) -> rusqlite::Result<bool> {
     let saved = run_values(c, run_id)?;
-    let have = cond["name"]
-        .as_str()
-        .and_then(|name| saved.get(name))
-        .map_or(String::new(), |v| v.trim().to_lowercase());
+    let have = cond["name"].as_str().and_then(|name| saved.get(name));
+    Ok(says(have.map_or("", String::as_str), cond))
+}
+
+/// Whether a value passes a condition, compared as plain text whatever its capitals.
+fn says(have: &str, cond: &Value) -> bool {
+    let have = have.trim().to_lowercase();
     let want = cond["value"].as_str().unwrap_or("").trim().to_lowercase();
-    Ok(match cond["op"].as_str().unwrap_or("") {
+    match cond["op"].as_str().unwrap_or("") {
         "set" => !have.is_empty(),
         "is" => have == want,
         "not" => have != want,
         "contains" => !want.is_empty() && have.contains(&want),
+        "one_of" => engine::listed(&want).any(|want| have == want),
         _ => false,
-    })
+    }
+}
+
+/// Whether a post passes a webhook trigger's "Only when". One without it takes every post.
+pub fn passes(trigger: &Value, post: &Value) -> bool {
+    let (mode, conds) = crate::workflow_edit::conditions(trigger);
+    // A version published before there was an "Only when" may hold other words here, never read.
+    if !conds.iter().any(|cond| cond["field"] == "post") {
+        return true;
+    }
+    let holds = |cond: &Value| {
+        let have = cond["name"].as_str().and_then(|path| post.pointer(path));
+        let have = have.and_then(|v| plain(v, usize::MAX, &[]));
+        says(&have.unwrap_or_default(), cond)
+    };
+    if mode == "all" {
+        conds.iter().all(holds)
+    } else {
+        conds.iter().any(holds)
+    }
 }
 
 /// Whether text from an answer repeats a header value that was sent: whole, a long part of it,

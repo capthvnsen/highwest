@@ -45,6 +45,8 @@ pub const HAD_TAG: &str = "They already had the tag";
 pub const OPEN_NOW: &str = "It was already time";
 /// How the result of an "AI reply" step begins when no reply was made.
 pub const HANDED: &str = "Handed to you";
+/// The result of a "Create deal" step that moved the deal they had.
+pub const MOVED: &str = "Moved their open deal";
 pub const GOAL_MAX: usize = 300;
 pub const RESTORED_AT: &str = "restored_at";
 
@@ -301,18 +303,59 @@ pub(crate) fn words_in(c: &Connection, message: &str) -> rusqlite::Result<Vec<St
         .collect())
 }
 
+/// The longest list of values an "is one of" takes.
+pub const LIST_CHARS: usize = 500;
+
+/// The values of an "is one of": what stands between its commas.
+pub fn listed(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn list_ok(v: &Value) -> bool {
+    text(v, LIST_CHARS).is_some_and(|v| listed(v).next().is_some())
+}
+
+/// Whether a webhook's "Only when" can be asked of a post: its conditions name places in it.
+fn only_when_ok(when: &Value) -> bool {
+    let conds = when["all"].as_array().or(when["any"].as_array());
+    (when["all"].is_null() || when["any"].is_null())
+        && conds.is_some_and(|conds| {
+            (1..=10).contains(&conds.len())
+                && conds.iter().all(|cond| {
+                    cond["field"] == "post"
+                        && in_post(&cond["name"])
+                        && match cond["op"].as_str() {
+                            Some("set") => true,
+                            Some("one_of") => list_ok(&cond["value"]),
+                            Some("is" | "not") => {
+                                text(&cond["value"], webstep::VALUE_CHARS).is_some()
+                            }
+                            _ => false,
+                        }
+                })
+        })
+}
+
+/// Whether this can say where in a post something is.
+fn in_post(v: &Value) -> bool {
+    v.as_str()
+        .is_some_and(|p| p.starts_with('/') && p.len() <= 200)
+}
+
 fn condition_ok(c: &Connection, cond: &Value, here: &HashSet<&str>) -> rusqlite::Result<bool> {
     let op = cond["op"].as_str().unwrap_or("");
     Ok(match cond["field"].as_str().unwrap_or("") {
         "value" => {
             cond["name"].as_str().is_some_and(|n| here.contains(n))
                 && (op == "set"
+                    || op == "one_of" && list_ok(&cond["value"])
                     || matches!(op, "is" | "not" | "contains")
                         && text(&cond["value"], webstep::VALUE_CHARS).is_some())
         }
         "custom" => {
             fields::by_key(c, cond["name"].as_str().unwrap_or(""))?.is_some()
                 && (matches!(op, "set" | "unset")
+                    || op == "one_of" && list_ok(&cond["value"]) && cond["valueFrom"].is_null()
                     || matches!(op, "is" | "not" | "contains")
                         && match &cond["valueFrom"] {
                             Value::Null => text(&cond["value"], fields::SHORT).is_some(),
@@ -441,18 +484,17 @@ fn webhook_problem(t: &Value) -> Option<&'static str> {
     if !t["existingOnly"].is_null() && !t["existingOnly"].is_boolean() {
         return Some("Say existingOnly as true or false.");
     }
-    let pointer = |v: &Value| {
-        v.as_str()
-            .is_some_and(|p| p.starts_with('/') && p.len() <= 200)
-    };
     if t["email"].is_null() && t["phone"].is_null() {
         return Some("Pick the field that holds the email or the phone.");
     }
     if ["email", "phone", "name", "lastName", "company"]
         .iter()
-        .any(|k| !t[*k].is_null() && !pointer(&t[*k]))
+        .any(|k| !t[*k].is_null() && !in_post(&t[*k]))
     {
         return Some(POINTER);
+    }
+    if !t["when"].is_null() && !only_when_ok(&t["when"]) {
+        return Some("Finish the Only when conditions.");
     }
     if t["save"].is_null() {
         return None;
@@ -460,8 +502,8 @@ fn webhook_problem(t: &Value) -> Option<&'static str> {
     let Some(kept) = t["save"].as_array() else {
         return Some("This trigger can't be read.");
     };
-    if kept.len() > webstep::MAX_SAVES {
-        Some("Save at most 10 values from the post.")
+    if kept.len() > webstep::MAX_POST_SAVES {
+        Some("Save at most 20 values from the post.")
     } else if !kept
         .iter()
         .all(|s| s["name"].as_str().is_some_and(webstep::name_ok))
@@ -475,7 +517,7 @@ fn webhook_problem(t: &Value) -> Option<&'static str> {
     {
         Some("Say link as true or false.")
     } else {
-        (!kept.iter().all(|s| pointer(&s["path"]))).then_some(POINTER)
+        (!kept.iter().all(|s| in_post(&s["path"]))).then_some(POINTER)
     }
 }
 
@@ -495,7 +537,7 @@ fn webhook_fits(def: &Value, joins: bool) -> Option<&'static str> {
         Some("Give each saved value a name of its own.")
     } else {
         (webstep::saves(t).next().is_some() && every.len() > webstep::MAX_WORKFLOW_SAVES)
-            .then_some("Keep a workflow to 20 saved values.")
+            .then_some("Keep a workflow to 40 saved values.")
     }
 }
 
@@ -784,6 +826,10 @@ pub fn validate_for(
                     Some("Deals are in US dollars. Save this step.")
                 } else if !stage_exists(c, &n["stageId"])? {
                     Some("Pick a stage.")
+                } else if !matches!(n["ifOpen"].as_str(), None | Some("another" | "move"))
+                    || !n["ifOpen"].is_null() && !n["ifOpen"].is_string()
+                {
+                    Some("Pick what to do if they already have an open deal.")
                 } else {
                     assignee_problem(c, n)?
                 }
@@ -1526,14 +1572,19 @@ fn recorded(c: &Connection, run_id: i64, node: &str) -> rusqlite::Result<bool> {
 
 /// The deal a step acts on: the trigger's deal, else the contact's latest open deal.
 fn deal_of(c: &Connection, run: &Run) -> rusqlite::Result<Option<db::Deal>> {
-    if let Some(id) = run.deal_id {
-        return db::deal(c, id);
+    match run.deal_id {
+        Some(id) => db::deal(c, id),
+        None => open_deal(c, run.contact_id),
     }
+}
+
+/// The contact's open deal that changed last.
+fn open_deal(c: &Connection, contact: i64) -> rusqlite::Result<Option<db::Deal>> {
     let id: Option<i64> = c
         .query_row(
             "SELECT id FROM deals WHERE contact_id = ?1 AND closed_at IS NULL
              ORDER BY updated_at DESC, id DESC LIMIT 1",
-            [run.contact_id],
+            [contact],
             |r| r.get(0),
         )
         .optional()?;
@@ -1894,6 +1945,22 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
             advance(c, run, &n["next"], now)
         }
         "add_note" if blank(&n["body"]) => outcome(c, run, n, "The note came out empty", now),
+        "create_deal"
+            if n["ifOpen"] == "move"
+                && let Some(deal) = open_deal(c, contact.id)? =>
+        {
+            let stage = n["stageId"].as_i64().unwrap_or(0);
+            if deal.stage_id == stage {
+                return outcome(c, run, n, "Their open deal is already in this stage", now);
+            }
+            match db::move_deal_in(c, deal.id, stage, None, None, &by, now)? {
+                db::MoveResult::Yes => {
+                    record(c, run, n, "done", MOVED, now)?;
+                    advance(c, run, &n["next"], now)
+                }
+                _ => outcome(c, run, n, "The stage is gone", now),
+            }
+        }
         "add_task" | "create_deal" if blank(&n["title"]) => {
             outcome(c, run, n, "The title came out empty", now)
         }

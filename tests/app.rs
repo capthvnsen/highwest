@@ -6016,9 +6016,10 @@ async fn the_builder_saves_an_invalid_draft_and_marks_the_bad_step() {
         .await;
     assert!(picker.contains(">Messages<"));
     assert!(picker.contains("Send email"));
-    assert!(picker.contains("Connect email first."));
+    // What isn't connected yet can be drafted, and says what it needs.
+    assert!(picker.contains("Connect email to publish"), "{picker}");
     assert!(picker.contains("aria-disabled=\"true\""), "{picker}");
-    assert!(!picker.contains("value=\"send_email\""));
+    assert!(picker.contains("value=\"send_email\""));
     assert!(!picker.contains("Not ready yet"), "{picker}");
 
     assert_eq!(
@@ -6031,7 +6032,7 @@ async fn the_builder_saves_an_invalid_draft_and_marks_the_bad_step() {
 
     let count = view["draft"]["nodes"].as_object().unwrap().len();
     assert_eq!(
-        canvas::add(&t, &member, id, "a", "next", "send_email").await,
+        canvas::add(&t, &member, id, "a", "next", "notify").await,
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
@@ -6521,7 +6522,7 @@ async fn a_form_cannot_introduce_an_unavailable_step_type() {
     canvas::set(&mut forged, "type", "send_email");
     let (status, _, _) = canvas::post(&t, &member, &format!("/workflows/{id}/step"), &forged).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    for kind in ["send_email", "send_text", "notify", "webhook"] {
+    for kind in ["notify", "webhook"] {
         assert_eq!(
             canvas::add(&t, &member, id, "", "start", kind).await,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -12667,7 +12668,7 @@ async fn a_send_step_publishes_only_with_email_connected_and_shows_in_the_picker
     let (_, _, picker) = t
         .get(&format!("/workflows/{id}?after=a&key=next"), Some(&tok))
         .await;
-    assert!(picker.contains("Connect email first."));
+    assert!(picker.contains("Connect email to publish"));
     assert_eq!(
         t.email_post("/settings/email", "admin", MAILGUN_FORM)
             .await
@@ -12678,7 +12679,7 @@ async fn a_send_step_publishes_only_with_email_connected_and_shows_in_the_picker
         .get(&format!("/workflows/{id}?after=a&key=next"), Some(&tok))
         .await;
     assert!(
-        !picker.contains("Connect email first.") && picker.contains("value=\"send_email\""),
+        !picker.contains("Connect email to publish") && picker.contains("value=\"send_email\""),
         "{picker}"
     );
     let bad = mailer("go", "Hi {secret}", "Hello");
@@ -13251,3 +13252,6 @@ mod designed;
 
 #[path = "app/rebuild.rs"]
 mod rebuild;
+
+#[path = "app/stages.rs"]
+mod stages;

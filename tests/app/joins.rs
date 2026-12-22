@@ -817,7 +817,7 @@ async fn the_new_steps_and_a_join_are_built_and_read_with_links_and_forms_alone(
     let list = &reader[reader.find("<ol class=\"flow-list").unwrap()..];
     for says in [
         "Assign owner: Kim Roe",
-        "Create deal: Website",
+        "Create deal: Talking, Website",
         "Wait for tag paid, now or later, at most 2 days",
         "It happened: goes to step 5",
         "Time ran out: goes to step 5",
@@ -939,7 +939,7 @@ async fn a_past_run_draws_the_new_steps_and_the_way_it_took_into_a_join() {
     for says in [
         "Assign owner: Kim Roe",
         "Assigned the owner",
-        "Create deal: Website",
+        "Create deal: New, Website",
         "Created the deal",
         "Wait for tag paid, at most 2 days",
         "It happened",

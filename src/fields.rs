@@ -521,8 +521,8 @@ pub fn unknown(c: &Connection, texts: &[&str]) -> rusqlite::Result<bool> {
     }))
 }
 
-/// Whether a condition on a contact's field holds: `is`, `not`, `contains`, `set` or `unset`, as
-/// plain text.
+/// Whether a condition on a contact's field holds: `is`, `not`, `one_of`, `contains`, `set` or
+/// `unset`, as plain text.
 pub fn holds(c: &Connection, contact: i64, cond: &Value) -> rusqlite::Result<bool> {
     let have: Option<(String, String)> = c
         .query_row(
@@ -538,15 +538,17 @@ pub fn holds(c: &Connection, contact: i64, cond: &Value) -> rusqlite::Result<boo
     };
     let have = have.to_lowercase();
     let want = cond["value"].as_str().unwrap_or("").trim().to_lowercase();
-    let same_number = || {
-        let (a, b) = (number(&have)?, number(&want)?);
+    let same_number = |want: &str| {
+        let (a, b) = (number(&have)?, number(want)?);
         Some(a.parse::<f64>().ok()? == b.parse::<f64>().ok()?)
     };
-    let same = || have == want || kind == "number" && same_number() == Some(true);
+    let same = |want: &str| have == want || kind == "number" && same_number(want) == Some(true);
     Ok(match op {
         "set" => true,
-        "is" => same(),
-        "not" => !same(),
+        "is" => same(&want),
+        "not" => !same(&want),
+        // shortcut: a choice with a comma in its own name can't be one of a list; quote it when asked.
+        "one_of" => crate::engine::listed(&want).any(same),
         "contains" => !want.is_empty() && have.contains(&want),
         _ => false,
     })

@@ -346,6 +346,15 @@ pub fn receive(
     Ok(Got::Taken)
 }
 
+/// A post that made no contact and no run.
+fn unmatched(c: &Connection, workflow: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE workflow_hooks SET unmatched = unmatched + 1 WHERE workflow_id = ?1",
+        [workflow],
+    )?;
+    Ok(())
+}
+
 /// Finds the contact the post names and starts from it, or leaves it for a person.
 fn apply(
     c: &Connection,
@@ -355,6 +364,9 @@ fn apply(
     post: &Value,
     now: i64,
 ) -> rusqlite::Result<()> {
+    if !webstep::passes(trigger, post) {
+        return unmatched(c, workflow);
+    }
     let secrets = [key.to_owned()];
     let said: Map<String, Value> = ["name", "email", "phone", "lastName", "company"]
         .into_iter()
@@ -379,12 +391,7 @@ fn apply(
     let said = inbox::posted_fields(said);
     let existing_only = trigger["existingOnly"] == true;
     match inbox::posted_contact(c, said.clone(), &Origin::of(&actor), existing_only, now)? {
-        Posted::Nothing => {
-            c.execute(
-                "UPDATE workflow_hooks SET unmatched = unmatched + 1 WHERE workflow_id = ?1",
-                [workflow],
-            )?;
-        }
+        Posted::Nothing => unmatched(c, workflow)?,
         Posted::Contact(contact) => start(c, workflow, contact, saved, now)?,
         Posted::Review(by_email, by_phone) => {
             let waiting: i64 = c.query_row(

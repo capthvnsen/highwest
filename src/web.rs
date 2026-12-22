@@ -3762,9 +3762,12 @@ fn settings_markup(
         main.page.page-form {
             div.page-head {
                 h1.t-page { "Settings" }
-                @if me.own_session { a.btn href="/settings/people" { "People" } }
-                a.btn href="/settings/fields" { "Custom fields" }
-                a.btn href="/setup" { "Setup check" }
+                div.cal-actions {
+                    @if me.own_session { a.btn href="/settings/people" { "People" } }
+                    a.btn href="/settings/fields" { "Custom fields" }
+                    a.btn href=(crate::stages::HOME) { "Pipeline stages" }
+                    a.btn href="/setup" { "Setup check" }
+                }
             }
             (crate::forms_ui::settings_tabs("business"))
             @if saved { p.notice role="status" { "Saved." } }
@@ -4709,21 +4712,25 @@ fn format_totals(totals: &[(String, i64)]) -> String {
 
 fn board_markup(
     columns: &[db::BoardColumn],
-    can_write: bool,
+    role: crate::auth::Role,
     selected_stage: i64,
     cursors: &[(i64, f64, i64)],
     sheet_open: bool,
     sheet: Option<Markup>,
 ) -> Markup {
+    let can_write = role.can_write();
     html! {
         main.page.page-wide.page-pipeline {
             div.page-head {
                 h1.t-page { "Pipeline" }
-                @if can_write {
-                    @if sheet_open {
-                        a.btn href="/pipeline/deals/new" { (icon(PLUS)) "Add deal" }
-                    } @else {
-                        a.btn.btn-primary href="/pipeline/deals/new" { (icon(PLUS)) "Add deal" }
+                div.cal-actions {
+                    @if role == crate::auth::Role::Admin { a.btn href=(crate::stages::HOME) { "Stages" } }
+                    @if can_write {
+                        @if sheet_open {
+                            a.btn href="/pipeline/deals/new" { (icon(PLUS)) "Add deal" }
+                        } @else {
+                            a.btn.btn-primary href="/pipeline/deals/new" { (icon(PLUS)) "Add deal" }
+                        }
                     }
                 }
             }
@@ -4787,7 +4794,7 @@ fn render_pipeline(
         &[("Pipeline", "/pipeline")],
         board_markup(
             columns,
-            me.role.can_write(),
+            me.role,
             selected_stage,
             cursors,
             sheet.is_some(),

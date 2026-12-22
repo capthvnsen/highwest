@@ -6,7 +6,7 @@ use super::fields::{field, some_fields};
 use super::*;
 use highwest::{flowhook, webstep};
 
-async fn draft(t: &T, id: i64) -> Value {
+pub(super) async fn draft(t: &T, id: i64) -> Value {
     let text = t
         .sql_text(&format!("SELECT draft FROM workflows WHERE id = {id}"))
         .await;
@@ -14,13 +14,13 @@ async fn draft(t: &T, id: i64) -> Value {
 }
 
 /// A workflow made with the New workflow button.
-async fn made(t: &T) -> i64 {
+pub(super) async fn made(t: &T) -> i64 {
     let to = post(t, &t.person("admin"), "/workflows", &[]).await;
     assert_eq!(to.0, StatusCode::SEE_OTHER, "{}", to.2);
     t.sql_i64("SELECT max(id) FROM workflows").await
 }
 
-async fn problem(t: &T, def: Value) -> String {
+pub(super) async fn problem(t: &T, def: Value) -> String {
     t.db.call(move |c| engine::validate(c, &def))
         .await
         .unwrap()
@@ -29,7 +29,7 @@ async fn problem(t: &T, def: Value) -> String {
 }
 
 /// Posts `body` to a running workflow's own address, and lets everything due happen.
-async fn arrive(t: &T, id: i64, body: Value, now: i64) {
+pub(super) async fn arrive(t: &T, id: i64, body: Value, now: i64) {
     let key = t
         .sql_text(&format!(
             "SELECT key FROM workflow_hooks WHERE workflow_id = {id}"
@@ -42,7 +42,7 @@ async fn arrive(t: &T, id: i64, body: Value, now: i64) {
 }
 
 /// Every step of the newest run, "id:state:result", in order.
-async fn steps(t: &T) -> String {
+pub(super) async fn steps(t: &T) -> String {
     t.sql_text(
         "SELECT coalesce(group_concat(node_id || ':' || state || ':' || coalesce(result, ''), '; ' ORDER BY node_id), '')
          FROM run_steps WHERE run_id = (SELECT max(id) FROM runs)",
@@ -58,9 +58,12 @@ fn hooked(save: Value, nodes: Value) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_step_the_add_menu_offers_can_be_added() {
-    // Email, texts and the agent are on, so the menu offers everything.
-    let w = super::cx::world().await;
-    let t = &w.t;
+    // With everything connected, and with nothing: what isn't connected stops Publish alone.
+    every_step_can_be_added(&super::cx::world().await.t).await;
+    every_step_can_be_added(&setup().await).await;
+}
+
+async fn every_step_can_be_added(t: &T) {
     field(t, "Size", "text", "").await;
     let def = json!({ "v": 1, "triggers": [{ "type": "started_by_hand" }], "start": "a",
         "nodes": { "a": { "type": "add_note", "body": "Hi" } } });
