@@ -56,6 +56,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0057_built_in_sign_in.sql"),
     include_str!("../migrations/0058_ai_receptionist.sql"),
     include_str!("../migrations/0059_workflows_send.sql"),
+    include_str!("../migrations/0060_custom_fields.sql"),
     include_str!("../migrations/0061_team_alerts.sql"),
 ];
 
@@ -642,6 +643,8 @@ pub struct ContactView {
     /// Staff and agents, to name who wrote each timeline row.
     pub names: Vec<StaffRow>,
     pub contact: Contact,
+    /// The business's own fields and what the contact has in each.
+    pub fields: Vec<(crate::fields::Field, String)>,
     pub tags: Vec<String>,
     pub deals: Vec<Deal>,
     /// Every deal the contact has, including the ones not drawn.
@@ -805,6 +808,7 @@ pub fn contact_view(
         edits,
         names: names_list(c)?,
         contact,
+        fields: crate::fields::on_contact(c, id)?,
         tags,
         deals,
         deal_count,

@@ -30,6 +30,8 @@ pub const MERGE_FIELDS: [&str; 7] = [
     "review_link",
 ];
 const REVIEW_LINK_MAX: usize = 300;
+/// The longest email a step writes once its fields are filled in, in characters.
+pub(crate) const BODY_MAX: usize = 50_000;
 
 /// A business's review link: one https address with a host and no spaces or control characters.
 pub fn review_link_ok(v: &str) -> bool {
@@ -893,7 +895,7 @@ pub fn step_message(
             return Ok(StepOutcome::Skipped(FLOOD_SKIP));
         }
     }
-    let mut values = values_for(c, contact)?;
+    let mut values: Vec<(&str, String)> = values_for(c, contact)?;
     if let Some((_, start, zone)) = &booked {
         let when = calendar::moment(*start, &booking_mail::zone_of(c, zone.as_deref())?);
         for value in values.iter_mut().filter(|v| v.0 == "booking_time") {
@@ -910,8 +912,14 @@ pub fn step_message(
     {
         return Ok(StepOutcome::Skipped("No review link in Settings"));
     }
+    let fields = crate::fields::merged(c, contact.id)?;
+    values.extend(fields.iter().map(|(k, v)| (k.as_str(), v.clone())));
     let subject = one_line(&render(n["subject"].as_str().unwrap_or(""), &values), 200);
     let body = clean_note(&render(n["body"].as_str().unwrap_or(""), &values));
+    // Long fields, or one named over and over, can outgrow what a message holds.
+    if !text && body.chars().count() > BODY_MAX {
+        return Ok(StepOutcome::Skipped("Email is too long"));
+    }
     if text && texts::segments(&body).1 > texts::MAX_SEGMENTS {
         return Ok(StepOutcome::Skipped("Text is too long"));
     }

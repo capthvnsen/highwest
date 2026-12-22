@@ -9,7 +9,7 @@
 //! each person has an hour's and a day's worth, and outsiders and agents only a share of it.
 
 use crate::web::{clean_note, shown_phone};
-use crate::{booking_mail, calendar, db, email_ui, engine, inbox, send, texts, webstep};
+use crate::{booking_mail, calendar, db, email_ui, engine, fields, inbox, send, texts, webstep};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -211,12 +211,17 @@ pub fn problem(
     {
         return Ok(Some("The booking values need a booking trigger."));
     }
+    let custom = fields::usable(c, &[&used])?;
     let known = webstep::filled(
         &used,
-        here.iter().copied().chain(FIELDS).chain(BOOKING_FIELDS),
+        here.iter()
+            .copied()
+            .chain(FIELDS)
+            .chain(BOOKING_FIELDS)
+            .chain(custom.iter().map(String::as_str)),
     );
     Ok(send::unknown_fields(&known).then_some(
-        "Use only {full_name}, {first_name}, {last_name}, {phone}, {email}, {company}, {owner_name}, {business_name}, {review_link}, {booking_date}, {booking_time}, {booking_type}, {booking_place}, {booking_notes} or a saved value.",
+        "Use only {full_name}, {first_name}, {last_name}, {phone}, {email}, {company}, {owner_name}, {business_name}, {review_link}, {booking_date}, {booking_time}, {booking_type}, {booking_place}, {booking_notes}, a saved value or a custom field, like {field.size}.",
     ))
 }
 
@@ -295,7 +300,9 @@ fn words(
     n: &Value,
     contact: &db::Contact,
 ) -> rusqlite::Result<(String, String)> {
-    let values = values(c, run_id, contact)?;
+    let custom = fields::merged(c, contact.id)?;
+    let mut values: Vec<(&str, String)> = values(c, run_id, contact)?;
+    values.extend(custom.iter().map(|(k, v)| (k.as_str(), v.clone())));
     let of = |key: &str| send::render(n[key].as_str().unwrap_or(""), &values);
     let text = n["channel"] == "text";
     let mut body = clean_note(&of("body"));
@@ -311,13 +318,15 @@ fn words(
         while texts::segments(&format!("{body}{link}")).1 > texts::MAX_SEGMENTS {
             body.pop();
         }
-        return Ok((String::new(), body + &link));
+        return Ok((String::new(), (body + &link).trim_start().to_owned()));
     }
+    let room = send::BODY_MAX - link.chars().count();
+    let body: String = body.chars().take(room).collect();
     let subject = match send::one_line(&of("subject"), 200) {
         s if s.is_empty() => "Alert from HighWest".into(),
         s => s,
     };
-    Ok((subject, body + &link))
+    Ok((subject, (body + &link).trim_start().to_owned()))
 }
 
 /// Whether this person has had their share of alerts on this channel.

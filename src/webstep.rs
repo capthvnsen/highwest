@@ -526,8 +526,14 @@ fn message_value(raw: &str, max: usize) -> String {
     send::merge_upto(&raw.replace(['{', '}'], ""), max)
 }
 
-/// The step as it reads for this run: saved values put into the text of a message, task, note or
-/// deal. The contact's own fields are left for the send path, which treats them as before.
+/// Whether a step's text takes a saved value, which may be a stranger's words.
+pub fn uses_saved(def: &Value, text: &str) -> bool {
+    all_names(def).iter().any(|name| names_value(text, name))
+}
+
+/// The step as it reads for this run: saved values put into the text of a message, task, note,
+/// deal or field, and custom fields into a task, note or deal. In a message the contact's own
+/// fields are left for the send path, which treats them as before.
 pub fn with_values<'a>(
     c: &Connection,
     run_id: i64,
@@ -539,15 +545,29 @@ pub fn with_values<'a>(
         Some("send_text") => &[("body", 20_000)],
         Some("add_note") => &[("body", 10_000)],
         Some("add_task" | "create_deal") => &[("title", 200)],
+        Some("update_field") => &[("value", crate::fields::LONG + 1)],
         _ => return Ok(Cow::Borrowed(n)),
     };
     let names = all_names(def);
-    if names.is_empty() {
+    let kind = n["type"].as_str().unwrap_or("");
+    let fields = if matches!(kind, "add_note" | "add_task" | "create_deal")
+        && keys
+            .iter()
+            .any(|(key, _)| n[*key].as_str().is_some_and(|t| t.contains("{field.")))
+    {
+        let contact = c.query_row("SELECT contact_id FROM runs WHERE id = ?1", [run_id], |r| {
+            r.get(0)
+        })?;
+        crate::fields::merged(c, contact)?
+    } else {
+        Vec::new()
+    };
+    if names.is_empty() && fields.is_empty() {
         return Ok(Cow::Borrowed(n));
     }
     let saved = run_values(c, run_id)?;
     // The team reads a saved value whole; a customer gets no more of one than of a name.
-    let max = if n["type"] == "alert_team" {
+    let max = if kind == "alert_team" {
         VALUE_CHARS
     } else {
         60
@@ -556,8 +576,22 @@ pub fn with_values<'a>(
         .iter()
         .map(|name| {
             let raw = saved.get(*name).map_or("", String::as_str);
-            (*name, message_value(raw, max))
+            // A field keeps the value whole; what reads it later makes it safe.
+            let safe = if kind == "update_field" {
+                raw.to_owned()
+            } else {
+                message_value(raw, max)
+            };
+            (*name, safe)
         })
+        .chain(fields.iter().map(|(name, value)| {
+            let value = if kind == "add_note" {
+                value.clone()
+            } else {
+                send::one_line(value, 200)
+            };
+            (name.as_str(), value)
+        }))
         .collect();
     let mut out = n.clone();
     for (key, most) in keys {

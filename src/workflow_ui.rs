@@ -124,6 +124,7 @@ fn step_label(kind: &str) -> &'static str {
         "add_note" => "Add a note",
         "move_deal" => "Move deal",
         "assign_owner" => "Assign owner",
+        "update_field" => "Update field",
         "create_deal" => "Create deal",
         "if" => "If",
         "stop" => "Stop",
@@ -172,7 +173,7 @@ fn shown_days(v: &Value) -> i64 {
     v.as_i64().unwrap_or(0)
 }
 
-fn condition_words(cond: &Value, stages: &[Stage]) -> String {
+fn condition_words(cond: &Value, parts: &Parts) -> String {
     let value = &cond["value"];
     match (
         cond["field"].as_str().unwrap_or(""),
@@ -187,12 +188,19 @@ fn condition_words(cond: &Value, stages: &[Stage]) -> String {
         ("owner", "is") => format!("owner is {}", value.as_str().unwrap_or("")),
         ("deal_stage", "is") => format!(
             "deal stage is {}",
-            stage_name(stages, value.as_i64().unwrap_or(0))
+            stage_name(&parts.stages, value.as_i64().unwrap_or(0))
         ),
         ("text_consent", "yes") => "text consent is yes".into(),
         ("text_consent", "no") => "text consent is no".into(),
         ("reply", "none") => format!("no reply in {} days", shown_days(value)),
         ("reply", "some") => format!("replied in {} days", shown_days(value)),
+        ("custom", "set") => format!("{} is set", parts.field_name(&txt(cond, "name"))),
+        ("custom", "unset") => format!("{} is not set", parts.field_name(&txt(cond, "name"))),
+        ("custom", op @ ("is" | "contains")) => format!(
+            "{} {op} {}",
+            parts.field_name(&txt(cond, "name")),
+            value.as_str().unwrap_or("")
+        ),
         ("value", "set") => format!("{} is set", txt(cond, "name")),
         ("value", op @ ("is" | "contains")) => {
             format!(
@@ -270,9 +278,9 @@ fn step_sentence(n: &Value, parts: &Parts) -> String {
                 Some(cond) => {
                     let more = conds.map_or(0, |rows| rows.len().saturating_sub(1));
                     if more == 0 {
-                        format!("If {}", condition_words(cond, stages))
+                        format!("If {}", condition_words(cond, parts))
                     } else {
-                        format!("If {} and {} more", condition_words(cond, stages), more)
+                        format!("If {} and {} more", condition_words(cond, parts), more)
                     }
                 }
                 None => "If".into(),
@@ -292,6 +300,14 @@ fn step_sentence(n: &Value, parts: &Parts) -> String {
         "assign_owner" => match txt(n, "owner") {
             owner if owner.is_empty() => "Assign owner".into(),
             owner => format!("Assign owner: {}", owner_name(&owner, parts)),
+        },
+        "update_field" => match txt(n, "field") {
+            key if key.is_empty() => "Update field".into(),
+            key => format!(
+                "Update field: {} to {}",
+                parts.field_name(&key),
+                first_words(&txt(n, "value"))
+            ),
         },
         "create_deal" => format!("Create deal{}", suffix_text(txt(n, "title"))),
         "web_request" => match webstep::host(n) {
@@ -424,6 +440,7 @@ fn fixed_at(message: &str) -> Option<&'static str> {
         "Connect texts first." => Some("/settings/texts"),
         alerts::NO_MOBILE => Some("/settings/alerts"),
         "Turn on Cx Agent first." => Some("/settings/cx"),
+        "Add a custom field first." => Some("/settings/fields"),
         _ => None,
     }
 }
@@ -694,6 +711,8 @@ struct Parts {
     forms: Vec<(String, String)>,
     /// (id, name) of every booking type.
     bookings: Vec<(String, String)>,
+    /// Every custom field, archived ones too.
+    fields: Vec<crate::fields::Field>,
     /// People with a run that has not ended.
     partway: i64,
     trigger_problems: Vec<Option<&'static str>>,
@@ -718,6 +737,22 @@ impl Parts {
             .iter()
             .map(|s| (s.id.to_string(), s.name.clone()))
             .collect()
+    }
+
+    /// The custom fields in use, by key.
+    fn field_rows(&self) -> Vec<(String, String)> {
+        self.fields
+            .iter()
+            .filter(|f| !f.archived)
+            .map(|f| (f.key.clone(), f.name.clone()))
+            .collect()
+    }
+
+    fn field_name(&self, key: &str) -> String {
+        self.fields
+            .iter()
+            .find(|f| f.key == key)
+            .map_or_else(|| key.to_owned(), |f| f.name.clone())
     }
 }
 
@@ -759,6 +794,7 @@ fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Part
             .map(|f| (f.id.to_string(), f.name))
             .collect(),
         trigger_problems,
+        fields: crate::fields::all(c)?,
         partway: engine::partway(c, id)?,
         bookings: booking_names(c)?,
         form_gone: engine::workflows_missing_a_form(c)?
@@ -786,6 +822,7 @@ fn names(c: &rusqlite::Connection) -> rusqlite::Result<Parts> {
         team: alerts::staff(c)?,
         forms: crate::inbox::form_names(c)?,
         bookings: booking_names(c)?,
+        fields: crate::fields::all(c)?,
         ..Default::default()
     })
 }
@@ -1549,9 +1586,12 @@ fn condition_row(
     let shown = edit::shown_condition(cond);
     let name = |part: &str| format!("cond.{c}.{part}");
     let saved = !values.is_empty() || shown.field == "value";
+    let customs = parts.field_rows();
+    let custom = !customs.is_empty() || shown.field == "custom";
     let fields: Vec<(&str, &str)> = edit::CONDITION_FIELDS
         .into_iter()
         .filter(|(field, _)| *field != "value" || saved)
+        .filter(|(field, _)| *field != "custom" || custom)
         .filter(|(field, _)| *field != "deal_stage" || deal)
         .collect();
     let names: Vec<(String, String)> = values
@@ -1567,8 +1607,8 @@ fn condition_row(
     .to_string();
     html! {
         div.condition-row data-condition-field=(shown.field) data-ops=(ops) {
-            // Redrawn when saved values are offered: the script knows only the other fields.
-            select.select name=(name("field")) disabled[!can_write] aria-label="Condition field" data-condition-field-select="" data-reload=[saved.then_some("")] {
+            // Redrawn when saved values or custom fields are offered: the script knows only the other fields.
+            select.select name=(name("field")) disabled[!can_write] aria-label="Condition field" data-condition-field-select="" data-reload=[(saved || custom).then_some("")] {
                 (options(&fields, &shown.field))
             }
             @if shown.field == "value" {
@@ -1576,10 +1616,15 @@ fn condition_row(
                     (choices(&names, &shown.name, "Choose a value", "A value that isn't set here"))
                 }
             }
+            @if shown.field == "custom" {
+                select.select name=(name("name")) disabled[!can_write] aria-label="Which custom field" {
+                    (choices(&customs, &shown.name, "Choose a field", "A field that isn't in use"))
+                }
+            }
             select.select name=(name("op")) disabled[!can_write] aria-label="Condition" data-condition-op="" {
                 (options(edit::operations(&shown.field), &shown.op))
             }
-            span.condition-value data-condition-text hidden[!matches!(shown.field.as_str(), "tag" | "owner" | "value" | "reply")] {
+            span.condition-value data-condition-text hidden[!matches!(shown.field.as_str(), "tag" | "owner" | "value" | "custom" | "reply")] {
                 input.input type="text" name=(name("valueText")) value=(shown.text) maxlength="200" placeholder="Value" disabled[!can_write] aria-label="Condition value";
             }
             span.condition-value data-condition-stage hidden[shown.field != "deal_stage"] {
@@ -1664,6 +1709,9 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
                 }
             }
         }
+        @if kind == "update_field" {
+            (field_fields(n, parts, can_write))
+        }
         @if kind == "wait" {
             @let wait = edit::shown_wait(n);
             div.wait-row data-wait-row {
@@ -1716,9 +1764,41 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
         }
         @if matches!(kind, "send_email" | "send_text") {
             p.t-meta.web-note { "Values you can use: " (fillable(&parts.view["draft"], &named)) }
-        } @else if !named.is_empty() && matches!(kind, "add_note" | "add_task" | "create_deal") {
+        } @else if !named.is_empty() && matches!(kind, "add_note" | "add_task" | "create_deal" | "update_field") {
             p.t-meta.web-note { "Saved values you can use: " (named.join(" ")) }
         }
+        @let customs = parts.field_rows();
+        @if !customs.is_empty() && matches!(kind, "send_email" | "send_text" | "alert_team" | "add_note" | "add_task" | "create_deal") {
+            p.t-meta.web-note { "Custom fields you can use: " (customs.iter().map(|(key, _)| format!("{{field.{key}}}")).collect::<Vec<_>>().join(" ")) }
+        }
+    }
+}
+
+/// Which field a step sets, and to what.
+fn field_fields(n: &Value, parts: &Parts, can_write: bool) -> Markup {
+    let key = edit::shown_text(&n["field"]);
+    let field = parts.fields.iter().find(|f| f.key == key);
+    let value = n["value"].as_str().unwrap_or("");
+    html! {
+        label.field { span.field-label { "Field" }
+            select.select name="field" disabled[!can_write] data-reload="" {
+                (choices(&parts.field_rows(), &key, "Choose a field", "A field that isn't in use"))
+            }
+        }
+        @if field.is_some_and(|f| f.kind == "long") {
+            label.field { span.field-label { "Set it to" }
+                textarea.textarea rows="6" name="value" maxlength=(crate::fields::LONG) disabled[!can_write] { "\n" (edit::area(value)) }
+            }
+        } @else {
+            (line_field("value", "Set it to", &n["value"], crate::fields::SHORT, can_write))
+        }
+        @match field.map(|f| f.kind.as_str()) {
+            Some("choice") => p.t-meta.web-note { "One of: " (field.map_or(String::new(), |f| f.options.join(", "))) },
+            Some("yesno") => p.t-meta { "yes or no" },
+            Some("date") => p.t-meta { "Like 2026-12-31" },
+            _ => {}
+        }
+        p.t-meta { "This replaces what the field holds." }
     }
 }
 
@@ -2278,6 +2358,10 @@ fn side_panel(
             let email = (!parts.email).then_some("Connect email first.");
             let text = (!parts.text).then_some("Connect texts first.");
             let agent = (!parts.agent).then_some("Turn on Cx Agent first.");
+            let no_fields = parts
+                .field_rows()
+                .is_empty()
+                .then_some("Add a custom field first.");
             let admins = (!is_admin).then_some("Only an admin can add this step.");
             let either = (!parts.email && !parts.text).then_some("Connect email or texts first.");
             let groups: [(&str, Vec<Pick>); 6] = [
@@ -2298,6 +2382,7 @@ fn side_panel(
                         ("add_task", "Add task", None),
                         ("add_note", "Add note", None),
                         ("assign_owner", "Assign owner", None),
+                        ("update_field", "Update field", no_fields),
                     ],
                 ),
                 (
@@ -3395,6 +3480,14 @@ fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
                 owner_name(&txt(n, "owner"), parts)
             ),
         ),
+        "update_field" => (
+            "Would update the field".into(),
+            format!(
+                "Would set {} to \u{201c}{}\u{201d}.",
+                parts.field_name(&txt(n, "field")),
+                first_words(&txt(n, "value"))
+            ),
+        ),
         "create_deal" => (
             "Would create the deal".into(),
             format!(
@@ -4152,8 +4245,9 @@ pub async fn add_step(
         );
         let (email, text) = channels_connected(c)?;
         let ready = match kind.as_str() {
-            "add_tag" | "remove_tag" | "add_task" | "add_note" | "assign_owner" | "create_deal"
-            | "move_deal" | "wait" | "if" | "stop" | "web_request" => true,
+            "add_tag" | "remove_tag" | "add_task" | "add_note" | "assign_owner"
+            | "update_field" | "create_deal" | "move_deal" | "wait" | "if" | "stop"
+            | "web_request" => true,
             "send_email" => email,
             "send_text" => text,
             "alert_team" => email || text,
@@ -4444,6 +4538,9 @@ fn diff_value_text(field: &str, v: &Value, node: &Value, parts: &Parts) -> Strin
             || value_text(v),
             |cents| format_money(cents, &edit::shown_currency(node)),
         ),
+        "field" => v
+            .as_str()
+            .map_or_else(|| value_text(v), |key| parts.field_name(key)),
         "owner" => v
             .as_str()
             .map_or_else(|| value_text(v), |owner| owner_name(owner, parts)),
@@ -5412,6 +5509,7 @@ fn past_step(run: &Value, node: &str, n: &Value, zone: &str, now: i64) -> Past {
             "add_note" => said("would", "Added a note".into()),
             "move_deal" => said("would", "Moved the deal".into()),
             "assign_owner" => said("would", "Assigned the owner".into()),
+            "update_field" => said("would", "Updated the field".into()),
             "create_deal" => said("would", "Created the deal".into()),
             _ if result.is_empty() => said("would", "Done".into()),
             _ => said("would", result.clone()),
@@ -5733,6 +5831,7 @@ mod tests {
             "add_note",
             "move_deal",
             "assign_owner",
+            "update_field",
             "create_deal",
             "if",
             "stop",

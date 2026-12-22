@@ -284,6 +284,7 @@ pub(super) const READS: &[&str] = &[
     "list_stages",
     "list_staff",
     "list_tags",
+    "list_fields",
     "view_connections",
     "list_tasks",
     "list_conversations",
@@ -304,7 +305,8 @@ pub(super) fn input_for(tool: &str, w: &World, run: i64) -> Value {
         "move_booking" => json!({ "bookingId": 1, "revision": 1, "start": slot(4, 11) }),
         "cancel_booking" => json!({ "bookingId": 1, "revision": 1 }),
         "list_contacts" | "list_deals" | "list_workflows" | "list_forms" | "list_stages"
-        | "list_staff" | "list_tags" | "view_connections" | "list_tasks" | "list_conversations" => {
+        | "list_staff" | "list_tags" | "list_fields" | "view_connections" | "list_tasks"
+        | "list_conversations" => {
             json!({})
         }
         "update_deal" => json!({ "dealId": w.deal, "patch": { "title": "Three tier cake" } }),
@@ -438,6 +440,7 @@ role_table! {
     a_key_list_stages_follows_the_role_table => "list_stages",
     a_key_list_staff_follows_the_role_table => "list_staff",
     a_key_list_tags_follows_the_role_table => "list_tags",
+    a_key_list_fields_follows_the_role_table => "list_fields",
     a_key_view_connections_follows_the_role_table => "view_connections",
     a_key_list_tasks_follows_the_role_table => "list_tasks",
     a_key_list_conversations_follows_the_role_table => "list_conversations",
@@ -2896,7 +2899,7 @@ async fn a_key_reads_stages_staff_tags_and_what_is_connected() {
     assert_eq!(out["untrusted"]["tags"][0], "t101");
     assert_eq!(out["untrusted"]["tags"].as_array().unwrap().len(), 20);
     assert_eq!(out["next"], Value::Null);
-    for tool in ["list_stages", "list_staff", "list_tags"] {
+    for tool in ["list_stages", "list_staff", "list_tags", "list_fields"] {
         let (_, out) = t.v1(&key, tool, json!({ "limit": 101 })).await;
         assert_eq!(out["error"], "bad_input", "{tool}");
     }

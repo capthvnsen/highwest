@@ -17,6 +17,8 @@ mod email_ui;
 pub use email_ui::{recheck_replies, spawn_reply_checks};
 mod agents_ui;
 pub mod engine;
+pub mod fields;
+mod fields_ui;
 pub mod flowhook;
 mod forms_ui;
 pub mod google;
@@ -333,6 +335,20 @@ pub fn app(state: Arc<AppState>) -> Router {
             get(keys_ui::revoke_page).post(keys_ui::revoke),
         )
         .route(
+            "/settings/fields",
+            get(fields_ui::fields_page).post(fields_ui::add),
+        )
+        .route(
+            "/settings/fields/{id}",
+            get(fields_ui::field_page).post(fields_ui::save),
+        )
+        .route("/settings/fields/{id}/archive", post(fields_ui::archive))
+        .route("/settings/fields/{id}/restore", post(fields_ui::restore))
+        .route(
+            "/settings/import-export/fields",
+            post(import_ui::map_columns),
+        )
+        .route(
             "/settings/import-export",
             get(import_ui::import_export_page),
         )
@@ -445,6 +461,11 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/messages/{id}/done", post(outbox_ui::reply_done))
         .route("/contacts/{id}/tasks", post(web::add_contact_task))
         .route("/contacts/{id}/tags", post(web::tag_contact))
+        .route(
+            "/contacts/{id}/fields",
+            // Every field's longest text, as a form writes it.
+            post(web::save_fields).route_layer(DefaultBodyLimit::max(8_000_000)),
+        )
         .route("/contacts/{id}/consent", post(web::set_consent))
         .route("/contacts/{id}/opt-out/remove", post(web::remove_opt_out))
         .route("/contacts/{id}/archive", post(web::archive_contact))

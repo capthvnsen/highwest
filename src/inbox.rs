@@ -3,6 +3,7 @@
 //! Nothing here sends.
 
 use crate::db::{self, Added, NewContact, Origin};
+use crate::fields::{self, Field};
 use crate::time;
 use crate::web::{clean, clean_note, e164, typed_phone, valid_email};
 use base64::Engine;
@@ -27,6 +28,8 @@ pub const FIELDS: [&str; 5] = ["name", "email", "phone", "company", "message"];
 /// Longest answer kept per field, in characters. With JSON escaping at most 4 bytes a
 /// character, the answers always fit the 16 KB column.
 pub const FIELD_MAX: [usize; 5] = [200, 254, 40, 200, 3000];
+/// What `submissions.answers` holds.
+const ANSWERS_MAX: usize = 16_384;
 pub const TODAY_PAGE: usize = 25;
 /// New form answers shown on Today before "Show all".
 const FRESH_FIRST: usize = 5;
@@ -789,6 +792,8 @@ pub struct Form {
     pub name: String,
     /// Field name to "off", "optional" or "required".
     pub fields: Map<String, Value>,
+    /// The custom fields it shows, and whether each is required.
+    pub custom: Vec<(Field, bool)>,
     pub consent: Option<(i64, String)>,
     pub enabled: bool,
 }
@@ -802,8 +807,28 @@ impl Form {
     }
 }
 
-const FORM_SELECT: &str = "SELECT f.id, f.key, f.name, f.fields, f.consent_id, fc.text, f.enabled
+const FORM_SELECT: &str =
+    "SELECT f.id, f.key, f.name, f.fields, f.consent_id, fc.text, f.enabled, f.custom
      FROM forms f LEFT JOIN form_consents fc ON fc.id = f.consent_id WHERE f.removed_at IS NULL";
+
+fn form_where(
+    c: &Connection,
+    column: &str,
+    value: impl rusqlite::ToSql,
+) -> rusqlite::Result<Option<Form>> {
+    let found = c
+        .query_row(
+            &format!("{FORM_SELECT} AND f.{column} = ?1"),
+            [value],
+            |r| Ok((form_row(r)?, r.get::<_, String>(7)?)),
+        )
+        .optional()?;
+    let Some((mut form, custom)) = found else {
+        return Ok(None);
+    };
+    form.custom = fields::shown(c, &object(&custom))?;
+    Ok(Some(form))
+}
 
 fn form_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Form> {
     let fields: String = r.get(3)?;
@@ -819,19 +844,18 @@ fn form_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Form> {
             .ok()
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default(),
+        custom: Vec::new(),
         consent,
         enabled: r.get(6)?,
     })
 }
 
 pub fn form(c: &Connection, id: i64) -> rusqlite::Result<Option<Form>> {
-    c.query_row(&format!("{FORM_SELECT} AND f.id = ?1"), [id], form_row)
-        .optional()
+    form_where(c, "id", id)
 }
 
 pub(crate) fn form_by_key(c: &Connection, key: &str) -> rusqlite::Result<Option<Form>> {
-    c.query_row(&format!("{FORM_SELECT} AND f.key = ?1"), [key], form_row)
-        .optional()
+    form_where(c, "key", key)
 }
 
 pub struct FormSummary {
@@ -945,6 +969,8 @@ pub fn create_form(c: &Connection, name: &str, actor: &str, now: i64) -> rusqlit
 pub struct FormEdit {
     pub name: String,
     pub fields: Map<String, Value>,
+    /// Custom field key to "optional" or "required".
+    pub custom: Map<String, Value>,
     /// The consent box's wording, or None for no box.
     pub consent: Option<String>,
     pub enabled: bool,
@@ -975,14 +1001,15 @@ pub fn save_form(
         }
     };
     tx.execute(
-        "UPDATE forms SET name = ?1, fields = ?2, consent_id = ?3, enabled = ?4, updated_at = ?5 WHERE id = ?6",
+        "UPDATE forms SET name = ?1, fields = ?2, consent_id = ?3, enabled = ?4, updated_at = ?5, custom = ?7 WHERE id = ?6",
         params![
             e.name,
             Value::Object(e.fields.clone()).to_string(),
             consent_id,
             e.enabled,
             now,
-            id
+            id,
+            Value::Object(e.custom.clone()).to_string()
         ],
     )?;
     db::activity(
@@ -1066,6 +1093,22 @@ fn answers(form: &Form, posted: &BTreeMap<String, String>) -> Answers {
             shown.insert((*f).into(), v.into());
         }
     }
+    for (field, _) in &form.custom {
+        let raw = posted.get(&field.input()).map_or("", String::as_str);
+        let v = if field.kind == "long" {
+            cut(&clean_note(raw), FIELD_MAX[4])
+        } else {
+            cut(&clean(raw), fields::SHORT)
+        };
+        if v.is_empty() {
+            continue;
+        }
+        shown.insert(field.input(), v.into());
+        // shortcut: what a form with several long texts can't store is left out, until `answers` holds more.
+        if Value::Object(shown.clone()).to_string().len() > ANSWERS_MAX {
+            shown.remove(&field.input());
+        }
+    }
     answers_from(shown)
 }
 
@@ -1073,7 +1116,10 @@ fn answers(form: &Form, posted: &BTreeMap<String, String>) -> Answers {
 pub(crate) fn first_values(body: &[u8]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in form_urlencoded::parse(body) {
-        if (FIELDS.contains(&k.as_ref()) || k == "consent" || k == HONEYPOT)
+        if (FIELDS.contains(&k.as_ref())
+            || k == "consent"
+            || k == HONEYPOT
+            || k.starts_with(fields::PREFIX))
             && !out.contains_key(k.as_ref())
         {
             out.insert(k.into_owned(), v.into_owned());
@@ -1289,24 +1335,32 @@ fn route(c: &Connection, sub: &Submission, now: i64) -> rusqlite::Result<&'stati
     })
 }
 
-/// Fills only a blank name or company; never overwrites, never changes the owner, an address
+/// Fills only a blank name, company or custom field; never overwrites, never changes the owner, an address
 /// or consent. Anyone who knows a customer's email could otherwise attach their own phone (or,
 /// knowing the phone, their own email) and receive what is sent to that customer.
-fn fill(c: &Connection, id: i64, a: &Answers, actor: &str, now: i64) -> rusqlite::Result<()> {
+fn fill(
+    c: &Connection,
+    id: i64,
+    a: &Answers,
+    custom: &[(Field, String)],
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
     let Some(old) = db::contact(c, id)? else {
         return Ok(());
     };
-    let mut changed = Vec::new();
+    let mut changed: Vec<String> = Vec::new();
     let names = old.first_name.is_empty()
         && old.last_name.is_empty()
         && !(a.first.is_empty() && a.last.is_empty());
     if names {
-        changed.push("name");
+        changed.push("name".into());
     }
     let company = old.company.is_empty() && !a.company.is_empty();
     if company {
-        changed.push("company");
+        changed.push("company".into());
     }
+    changed.extend(fields::fill(c, id, custom)?);
     c.execute(
         "UPDATE contacts SET
            first_name = CASE WHEN ?1 THEN ?2 ELSE first_name END,
@@ -1342,6 +1396,7 @@ fn apply_submission(
     let actor = format!("form:{}", sub.form_id);
     let by = Origin::of(&actor);
     let a = &sub.answers;
+    let (custom, not_held) = fields::answered(c, &a.shown)?;
     let (id, outcome) = match target {
         None => {
             let n = NewContact {
@@ -1352,12 +1407,15 @@ fn apply_submission(
                 company: a.company.clone(),
             };
             match db::insert_contact(c, &n, None, "form", &by, now)? {
-                Added::Yes(id) => (id, "created"),
+                Added::Yes(id) => {
+                    fields::fill(c, id, &custom)?;
+                    (id, "created")
+                }
                 _ => return Ok(None),
             }
         }
         Some(id) => {
-            fill(c, id, a, &actor, now)?;
+            fill(c, id, a, &custom, &actor, now)?;
             (id, "filled")
         }
     };
@@ -1377,12 +1435,18 @@ fn apply_submission(
         )?;
     }
     let odd = unread_phone(&a.shown).map(|typed| format!("Phone as typed, not saved: {typed}"));
-    let note = [odd.as_deref(), Some(a.message.as_str())]
+    let note = odd
         .into_iter()
-        .flatten()
+        .chain(
+            not_held
+                .iter()
+                .map(|(name, typed)| format!("{name} as typed, not saved: {typed}")),
+        )
+        .chain([a.message.clone()])
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
+    let note = cut(&note, 10_000);
     if !note.is_empty() {
         db::add_note_in(c, id, &note, &actor, now)?;
     }
@@ -1461,7 +1525,7 @@ pub(crate) fn posted_contact(
         }
         Match::Review(x, y) => Posted::Review(x, y),
         Match::One(id) => {
-            fill(c, id, &a, by.actor, now)?;
+            fill(c, id, &a, &[], by.actor, now)?;
             Posted::Contact(id)
         }
         Match::New => match db::insert_contact(c, &new_contact(&a), None, "form", by, now)? {
@@ -1506,7 +1570,7 @@ pub(crate) fn chosen_contact(
             now,
         )?;
     }
-    fill(c, id, &a, hook, now)?;
+    fill(c, id, &a, &[], hook, now)?;
     Ok(Some(id))
 }
 
@@ -1579,7 +1643,7 @@ pub(crate) fn visitor_contact(
     let found = match match_contacts(c, &a)? {
         Match::New => None,
         Match::One(id) => {
-            fill(c, id, &a, by.actor, now)?;
+            fill(c, id, &a, &[], by.actor, now)?;
             Some(id)
         }
         Match::Review(by_email, by_phone) => by_email.or(by_phone),
@@ -2521,6 +2585,19 @@ mod tests {
                 .iter()
                 .map(|f| ((*f).to_owned(), Value::from("optional")))
                 .collect(),
+            custom: (0..40)
+                .map(|id| {
+                    let field = Field {
+                        id,
+                        key: format!("f{id}"),
+                        name: String::new(),
+                        kind: "long".into(),
+                        options: Vec::new(),
+                        archived: false,
+                    };
+                    (field, false)
+                })
+                .collect(),
             consent: None,
             enabled: true,
         };
@@ -2528,11 +2605,13 @@ mod tests {
         for fill in ["\u{1F600}", "\"", "\\"] {
             let posted: BTreeMap<String, String> = FIELDS
                 .iter()
-                .map(|f| ((*f).to_owned(), fill.repeat(10_000)))
+                .map(|f| (*f).to_owned())
+                .chain((0..40).map(|id| format!("field.f{id}")))
+                .map(|f| (f, fill.repeat(10_000)))
                 .collect();
             let a = answers(&form, &posted);
             let stored = Value::Object(a.shown).to_string();
-            assert!(stored.len() <= 16_384, "{fill}: {}", stored.len());
+            assert!(stored.len() <= ANSWERS_MAX, "{fill}: {}", stored.len());
         }
     }
 

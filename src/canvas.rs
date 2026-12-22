@@ -346,6 +346,7 @@ const ICONS: &[(&str, &str)] = &[
         "assign_owner",
         "M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM4 20a8 8 0 0 1 16 0",
     ),
+    ("update_field", "M4 20h4L19 9l-4-4L4 16v4ZM13 7l4 4"),
     ("create_deal", "M4 7h16v13H4zM9 7V4h6v3M12 10v7M8.5 13.5h7"),
     ("wait", "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM12 7v5l3 2"),
     ("if", "M4 12h6l5-6h5M10 12l5 6h5"),

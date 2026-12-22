@@ -2,6 +2,7 @@
 //! crash, restore or STOP lets one go that shouldn't.
 
 use super::canvas::{add, save_step};
+use super::fields::{TEXT, some_fields};
 use super::texts::text_setup;
 use super::*;
 
@@ -561,6 +562,14 @@ async fn the_editor_the_test_and_the_publish_page_say_who_is_told() {
         .await,
         "2[1]1"
     );
+    some_fields(&t).await;
+    let page = t
+        .page_of_admin(&format!("/workflows/{id}?step={node}"))
+        .await;
+    assert!(
+        page.contains("Custom fields you can use: {field.alert_subject} {field.alert_text}"),
+        "{page}"
+    );
     let page = t.page_of_admin(&format!("/workflows/{id}/publish")).await;
     for words in [
         "Team alerts in this draft",
@@ -602,5 +611,167 @@ async fn an_agents_draft_names_people_by_id_and_waits_for_an_admin() {
         out["workflow"]["untrusted"]["problems"][0]["message"],
         "Name people by their id, and toOwner as true or false.",
         "{out}"
+    );
+}
+
+/// A key an admin made by hand writes both fields, then adds the tag that starts the workflow.
+async fn told_by_key(t: &T, key: &str, contact: i64, subject: &str, text: &str) {
+    for (tool, input) in [
+        (
+            "tag_contact",
+            json!({ "contactId": contact, "remove": ["go"] }),
+        ),
+        (
+            "update_contact",
+            json!({ "contactId": contact, "patch": { "fields": { "alert_subject": subject, "alert_text": text } } }),
+        ),
+        (
+            "tag_contact",
+            json!({ "contactId": contact, "add": ["go"] }),
+        ),
+    ] {
+        let (status, out) = t.v1(key, tool, input).await;
+        assert_eq!(status, StatusCode::OK, "{tool}: {out}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_made_keys_own_words_reach_the_team_whole_and_a_strangers_do_not() {
+    let (t, fake) = mail_setup().await;
+    staffed(&t).await;
+    some_fields(&t).await;
+    let mut def = alert("email", json!([1]), false, "{field.alert_text}");
+    def["nodes"]["a"]["subject"] = "{field.alert_subject}".into();
+    let id = t.live_workflow(def.clone()).await;
+    let now = highwest::now_ms() + 10_000;
+    let ada = t.named("ada@example.com", "Ada", now).await;
+    let (key, _) = t.key("Alerts", true, false).await;
+    told_by_key(&t, &key, ada, "Leak at Ada's", TEXT).await;
+    t.drain(now).await;
+    assert_eq!(t.pass(now).await, 1);
+    let link = format!("\n\nOpen in HighWest: {ISS}/contacts/{ada}");
+    let last = || {
+        let m = fake.sends().last().unwrap()["msg"].clone();
+        ["subject", "text"].map(|k| m[k].as_str().unwrap().to_owned())
+    };
+    assert_eq!(
+        last(),
+        ["Leak at Ada's".to_owned(), format!("{TEXT}{link}")]
+    );
+    assert_eq!(
+        t.sql_text("SELECT cause FROM team_alerts").await,
+        "agent",
+        "a key keeps to the agents' share"
+    );
+    assert_eq!(t.sql_i64("SELECT count(*) FROM messages").await, 0);
+
+    // The test shows the same words, with nothing written.
+    let page = t
+        .page_of_admin(&format!("/workflows/{id}?panel=test&contact={ada}"))
+        .await;
+    assert!(page.contains("Roof leak at 5 High St"), "{page}");
+    assert!(!page.contains("{field.alert_text}\u{201d}"), "{page}");
+
+    // A value is filled in once, never read as a template itself.
+    told_by_key(&t, &key, ada, "{email}", "{phone} {field.alert_subject}").await;
+    t.drain(now).await;
+    t.pass(now).await;
+    assert_eq!(
+        last(),
+        [
+            "{email}".to_owned(),
+            format!("{{phone}} {{field.alert_subject}}{link}")
+        ]
+    );
+
+    // The same words from a form, say: one line, and none with a link. The team is told all the
+    // same, with the way to the contact.
+    for (text, wanted) in [
+        ("One\nTwo", format!("OneTwo{link}")),
+        (TEXT, link.trim_start().to_owned()),
+    ] {
+        t.sql(&format!(
+            "UPDATE contact_fields SET trusted = 0, value = iif(field_id = 1, 'Hello', '{text}');
+             DELETE FROM contact_tags"
+        ))
+        .await;
+        t.tag_at(ada, "go", "form:1", now).await;
+        t.drain(now).await;
+        assert_eq!(t.pass(now).await, 1);
+        assert_eq!(last(), ["Hello".to_owned(), wanted]);
+    }
+
+    // Archived since it was published: still filled in, never shown as braces, and no new draft
+    // may name it.
+    t.sql("DELETE FROM contact_fields").await;
+    told_by_key(&t, &key, ada, "Still here", TEXT).await;
+    t.sql(
+        "UPDATE custom_fields SET archived_at = 1; DELETE FROM contact_fields WHERE field_id = 1",
+    )
+    .await;
+    t.drain(now).await;
+    t.pass(now).await;
+    assert_eq!(
+        last(),
+        ["Alert from HighWest".to_owned(), format!("{TEXT}{link}")]
+    );
+    assert!(
+        t.wrong(def)
+            .await
+            .ends_with("or a custom field, like {field.size}.")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_field_is_cut_and_never_costs_an_alert_its_link() {
+    let long = "é{ ~ ".repeat(1_000);
+    let (t, fake) = text_setup("twilio").await;
+    staffed(&t).await;
+    some_fields(&t).await;
+    t.live_workflow(alert(
+        "text",
+        json!([2]),
+        false,
+        &"{field.alert_text}".repeat(3),
+    ))
+    .await;
+    let now = highwest::now_ms() + 10_000;
+    let ada = t.named("ada@example.com", "Ada", now).await;
+    let (key, _) = t.key("Alerts", true, false).await;
+    let link = format!("\n\nOpen in HighWest: {ISS}/contacts/{ada}");
+    for text in [&long, &"\u{1f6a8}".repeat(5_000)] {
+        told_by_key(&t, &key, ada, "x", text).await;
+        t.drain(now).await;
+        assert_eq!(t.pass(now).await, 1, "{:?}", t.said().await);
+        let sent = fake.sends().last().unwrap()["msg"]["Body"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(sent.ends_with(&link), "{sent}");
+        assert_eq!(highwest::texts::segments(&sent).1, 10);
+    }
+
+    let (t, fake) = mail_setup().await;
+    staffed(&t).await;
+    some_fields(&t).await;
+    t.live_workflow(alert(
+        "email",
+        json!([1]),
+        false,
+        &"{field.alert_text}".repeat(20),
+    ))
+    .await;
+    let ada = t.named("ada@example.com", "Ada", now).await;
+    let (key, _) = t.key("Alerts", true, false).await;
+    told_by_key(&t, &key, ada, "x", &long).await;
+    t.drain(now).await;
+    assert_eq!(t.pass(now).await, 1);
+    let m = fake.sends().last().unwrap()["msg"].clone();
+    let sent = m["text"].as_str().unwrap();
+    assert_eq!(sent.chars().count(), 50_000);
+    assert!(
+        sent.ends_with(&format!("/contacts/{ada}")),
+        "{}",
+        &sent[sent.len() - 80..]
     );
 }

@@ -1322,8 +1322,12 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
     after
         .remove("conversation_activity")
         .expect("migration creates conversation_activity");
+    // 0060 adds two empty tables, and to each form the custom fields it shows: none on an old one.
+    assert!(after.remove("custom_fields").unwrap().is_empty());
+    assert!(after.remove("contact_fields").unwrap().is_empty());
     // 0020 appends one to forms.
     for row in after.get_mut("forms").unwrap() {
+        assert_eq!(row.pop().as_deref(), Some("Text(\"{}\")"));
         assert_eq!(row.pop().as_deref(), Some("Null"));
     }
     // 0016 appends four columns to messages, 0018 three, 0023 one, 0037 four, 0041 one, 0047 one,

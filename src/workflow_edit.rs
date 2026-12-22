@@ -193,7 +193,7 @@ pub fn shown_wait(n: &Value) -> Wait {
     }
 }
 
-pub const CONDITION_FIELDS: [(&str, &str); 8] = [
+pub const CONDITION_FIELDS: [(&str, &str); 9] = [
     ("tag", "Tag"),
     ("email", "Email"),
     ("phone", "Phone"),
@@ -201,6 +201,8 @@ pub const CONDITION_FIELDS: [(&str, &str); 8] = [
     ("deal_stage", "Deal stage"),
     ("text_consent", "Text consent"),
     ("reply", "Reply"),
+    // Offered only once Settings has one.
+    ("custom", "A custom field"),
     // Offered only where a step before saves one.
     ("value", "A saved value"),
 ];
@@ -213,6 +215,12 @@ pub fn operations(field: &str) -> &'static [(&'static str, &'static str)] {
         "text_consent" => &[("yes", "is yes"), ("no", "is no")],
         "reply" => &[("none", "no reply in days:"), ("some", "replied in days:")],
         "value" => &[("is", "is"), ("contains", "contains"), ("set", "is set")],
+        "custom" => &[
+            ("is", "is"),
+            ("contains", "contains"),
+            ("set", "is set"),
+            ("unset", "is not set"),
+        ],
         _ => &[],
     }
 }
@@ -223,7 +231,7 @@ pub struct Condition {
     pub op: String,
     pub text: String,
     pub stage: String,
-    /// Which saved value.
+    /// Which saved value, or the custom field's key.
     pub name: String,
 }
 
@@ -236,7 +244,7 @@ pub fn shown_condition(cond: Option<&Value>) -> Condition {
     Condition {
         text: when(matches!(
             field.as_str(),
-            "tag" | "owner" | "value" | "reply"
+            "tag" | "owner" | "value" | "custom" | "reply"
         )),
         stage: when(field == "deal_stage"),
         name: line(get("name").unwrap_or("")),
@@ -422,9 +430,9 @@ fn condition(sent: &Condition) -> Result<Value, Refused> {
     match sent.field.as_str() {
         "tag" | "owner" => out["value"] = cut(&sent.text, 200)?.into(),
         "reply" => out["value"] = number(&sent.text)?.into(),
-        "value" => {
-            out["name"] = cut(&sent.name, 30)?.into();
-            if op != "set" {
+        "value" | "custom" => {
+            out["name"] = cut(&sent.name, 40)?.into();
+            if !matches!(op, "set" | "unset") {
                 out["value"] = cut(&sent.text, crate::webstep::VALUE_CHARS)?.into();
             }
         }
@@ -708,6 +716,10 @@ pub fn apply_step(
             }
         }
         "add_note" => edit_area(&mut n, "body", form, 5000)?,
+        "update_field" => {
+            edit_line(&mut n, "field", form, 40)?;
+            edit_area(&mut n, "value", form, crate::fields::LONG)?;
+        }
         "move_deal" => edit_id(&mut n, "stageId", form, |id| {
             stages.iter().any(|s| s.id == id)
         })?,
@@ -916,6 +928,10 @@ fn default_node(kind: &str, stages: &[Stage]) -> Value {
             n["body"] = "".into();
         }
         "assign_owner" => n["owner"] = "".into(),
+        "update_field" => {
+            n["field"] = "".into();
+            n["value"] = "".into();
+        }
         "create_deal" => n["title"] = "".into(),
         "wait" => n["for"] = json!({ "minutes": 5 }),
         "web_request" => {

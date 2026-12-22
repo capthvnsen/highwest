@@ -14,11 +14,11 @@
       "name": "view_contact",
       "input": { "contactId": "integer" },
       "effect": "read; counts one row toward the daily contact cap",
-      "answer": ["url", "contact {id, owner, source, textConsent, archived, createdAt, updatedAt, untrusted {firstName, lastName, email, phone, company, tags}}", "deals[]", "tasks[]", "timeline[] (latest 20)"]
+      "answer": ["url", "contact {id, owner, source, textConsent, archived, createdAt, updatedAt, untrusted {firstName, lastName, email, phone, company, tags, fields {<key>: value; empty ones left out}}}", "deals[]", "tasks[]", "timeline[] (latest 20)"]
     },
     {
       "name": "add_contact",
-      "input": { "firstName": "string, optional", "lastName": "string, optional", "email": "string, optional", "phone": "E.164, optional", "company": "string, optional", "tags": "up to 20 strings, optional" },
+      "input": { "firstName": "string, optional", "lastName": "string, optional", "email": "string, optional", "phone": "E.164, optional", "company": "string, optional", "fields": "custom fields by key, optional; kept only on a new contact", "tags": "up to 20 strings, optional" },
       "never": ["consent", "owner"],
       "effect": "write; returns the existing contact on an exact email or phone match; source agent, owner the person; any message it causes waits on Today",
       "answer": ["url", "contact {id, created}"]
@@ -33,7 +33,8 @@
           "email": "string, optional",
           "phone": "string, optional",
           "company": "string, optional",
-          "owner": "staff email, optional"
+          "owner": "staff email, optional",
+          "fields": "custom fields by key, optional: text, a number, or true or false"
         },
         "never": ["consent"]
       },
@@ -146,7 +147,7 @@
       "name": "view_form",
       "input": { "formId": "integer" },
       "effect": "read",
-      "answer": ["url", "form {id, enabled, fields, untrusted {name, consentText, snippet}}"]
+      "answer": ["url", "form {id, enabled, fields, customFields {<key>: optional or required}, untrusted {name, consentText, snippet}}"]
     },
     {
       "name": "list_stages",
@@ -165,6 +166,12 @@
       "input": { "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
       "effect": "read",
       "answer": ["url", "untrusted {tags[]}", "next"]
+    },
+    {
+      "name": "list_fields",
+      "input": { "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
+      "effect": "read; the custom fields contacts can have, archived ones left out",
+      "answer": ["url", "fields[] {key, type: text, long, number, date, choice or yesno, untrusted {name, options[]}}", "next"]
     },
     {
       "name": "view_connections",

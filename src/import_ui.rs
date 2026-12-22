@@ -1,6 +1,7 @@
 //! Settings → Import and export.
 
 use crate::auth::{Person, Role};
+use crate::fields::{self, Field};
 use crate::import_export::{self as ie, ImportSummary, PendingImport};
 use crate::web::{bare, icon, oops, shell, theme_of};
 use crate::{AppState, db, now_ms};
@@ -11,6 +12,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 type S = State<Arc<AppState>>;
@@ -64,7 +66,7 @@ fn main_markup(problem: Option<&str>) -> Markup {
                     div.field {
                         label for="file" { "CSV file" }
                         input.input id="file" name="file" type="file" accept=".csv,text/csv" required aria-describedby="columns";
-                        p.t-meta id="columns" { "Columns read: Name (or First name and Last name), Email, Phone, Company, Tags, Email opt out, Text opt out, Do not contact and Text consent. Up to 5 MB and 50,000 rows." }
+                        p.t-meta id="columns" { "Columns read: Name (or First name and Last name), Email, Phone, Company, Tags, Email opt out, Text opt out, Do not contact, Text consent and any custom field by its name. Up to 5 MB and 50,000 rows." }
                     }
                     button.btn.btn-primary type="submit" { (icon(UPLOAD)) "Preview import" }
                 }
@@ -182,7 +184,51 @@ fn not_imported(columns: &[String]) -> Markup {
     }
 }
 
-fn preview_markup(id: &str, filename: &str, planning: &ie::Planning) -> Markup {
+/// Where each column nothing is read from could go, by hand.
+fn column_fields(id: &str, parsed: &ie::ParsedImport, all: &[Field]) -> Markup {
+    let free: Vec<&Field> = all
+        .iter()
+        .filter(|f| parsed.custom.iter().all(|(_, had)| had.id != f.id))
+        .collect();
+    html! {
+        @if !parsed.not_imported.is_empty() {
+            details.reveal {
+                summary.btn.btn-sm { "Import into custom fields" }
+                form.stack method="post" action="/settings/import-export/fields" {
+                    input type="hidden" name="import" value=(id);
+                    @for (i, header) in &parsed.not_imported {
+                        div.field {
+                            label for=(format!("c{i}")) { (header) }
+                            select.select id=(format!("c{i}")) name=(format!("c{i}")) {
+                                option value="" { "Don't import" }
+                                @for f in &free { option value=(format!("f{}", f.id)) { (f.name) } }
+                                // A choice needs its list first, in Settings.
+                                @for (kind, label) in fields::KINDS.iter().filter(|(k, _)| *k != "choice") {
+                                    option value=(format!("new-{kind}")) { "New field: " (label) }
+                                }
+                            }
+                        }
+                    }
+                    div.form-actions { button.btn type="submit" { "Update preview" } }
+                }
+            }
+        }
+    }
+}
+
+fn preview_markup(
+    id: &str,
+    filename: &str,
+    planning: &ie::Planning,
+    all: &[Field],
+    problem: Option<&str>,
+) -> Markup {
+    let not_read: Vec<String> = (planning.parsed.not_imported.iter())
+        .map(|(_, h)| h.chars().take(40).collect())
+        .collect();
+    let custom: Vec<&str> = (planning.parsed.custom.iter())
+        .map(|(_, f)| f.name.as_str())
+        .collect();
     let (parsed, plan) = (&planning.parsed, &planning.plan);
     let consents = plan.consents_new + plan.consents_matched;
     let usable = plan.added + plan.matched + plan.email_outs + plan.text_outs > 0;
@@ -192,6 +238,7 @@ fn preview_markup(id: &str, filename: &str, planning: &ie::Planning) -> Markup {
             (crate::forms_ui::settings_tabs("import-export"))
             section.card.section {
                 div.section-head { h2.t-section { "Import contacts" } }
+                (notice(problem))
                 div.t-meta { (filename) }
                 p { "Importing starts no workflows and sends nothing." }
                 div.rows {
@@ -220,7 +267,10 @@ fn preview_markup(id: &str, filename: &str, planning: &ie::Planning) -> Markup {
                 @if parsed.unclear_consent > 0 {
                     p { (plural(parsed.unclear_consent, "unclear value in the consent column counts as no consent.", "unclear values in the consent column count as no consent.")) }
                 }
-                (not_imported(&parsed.not_imported))
+                @if !custom.is_empty() { p { "Custom fields: " (custom.join(", ")) } }
+                (not_imported(&not_read))
+                (column_fields(id, parsed, all))
+                (rows_table(&parsed.bad_values, "Value", "Why it won't be added"))
                 (rows_table(&parsed.bad_tags, "Tag", "Why it won't be added"))
                 (skipped_table(&plan.skipped))
                 @if plan.matched > 0 {
@@ -362,7 +412,27 @@ pub async fn preview_import(
         Ok(file) => file,
         Err(sentence) => return page(&me, &h, "Import", main_markup(Some(sentence))),
     };
-    let parsed = match ie::parse_file(&filename, &bytes) {
+    let id = crate::email::random_token();
+    show_preview(s, me, h, id, filename, bytes, None, None).await
+}
+
+/// Reads the file, keeps it for the second click and shows what it would do. `custom` is the
+/// custom field each column goes to, or none to go by the columns' names.
+#[allow(clippy::too_many_arguments)]
+async fn show_preview(
+    s: Arc<AppState>,
+    me: Person,
+    h: HeaderMap,
+    id: String,
+    filename: String,
+    content: Bytes,
+    custom: Option<HashMap<usize, i64>>,
+    problem: Option<String>,
+) -> Response {
+    let Ok(all) = s.db.call(|c| fields::active(c)).await else {
+        return oops();
+    };
+    let parsed = match ie::parse_file(&filename, &content, &all, custom.as_ref()) {
         Ok(parsed) => parsed,
         Err(refusal) => {
             return page(&me, &h, "Import", main_markup(Some(refusal.sentence())));
@@ -380,21 +450,75 @@ pub async fn preview_import(
             Err(_) => return oops(),
         }
     };
-    let id = crate::email::random_token();
+    let markup = preview_markup(&id, &filename, &planning, &all, problem.as_deref());
     let pending = PendingImport {
-        content: bytes,
+        filename,
+        content,
+        custom: (planning.parsed.custom.iter())
+            .map(|(i, f)| (*i, f.id))
+            .collect(),
         actor: format!("import:{}", me.email),
         at: now_ms(),
     };
-    if !prune_and_insert(&s, id.clone(), pending) {
+    if !prune_and_insert(&s, id, pending) {
         return oops();
     }
-    page(
-        &me,
-        &h,
-        "Import contacts",
-        preview_markup(&id, &filename, &planning),
-    )
+    page(&me, &h, "Import contacts", markup)
+}
+
+const NOT_READY: &str = "That import is no longer ready. Choose the file again.";
+
+/// Sends columns to custom fields, adding the ones asked for, and shows the preview again.
+/// Each column answers as `c<index>`: `f<field id>`, or `new-<kind>` for a field named after it.
+pub async fn map_columns(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Form(f): Form<HashMap<String, String>>,
+) -> Response {
+    if me.role != Role::Admin {
+        return refused();
+    }
+    let id = f.get("import").cloned().unwrap_or_default();
+    let mine = format!("import:{}", me.email);
+    let Some(pending) = take_pending(&s, &id).filter(|p| p.actor == mine) else {
+        return page(&me, &h, "Import", main_markup(Some(NOT_READY)));
+    };
+    let (content, had) = (pending.content.clone(), pending.custom.clone());
+    let actor = format!("person:{}", me.email);
+    let mapped = s.db.call(move |c| {
+        let tx = c.transaction()?;
+        let all = fields::active(&tx)?;
+        let mut custom = had.clone();
+        let Ok(parsed) = ie::parse_file("contacts.csv", &content, &all, Some(&had)) else {
+            return Ok((had, None));
+        };
+        for (i, header) in &parsed.not_imported {
+            let pick = f.get(&format!("c{i}")).map_or("", String::as_str);
+            let field = if let Some(kind) = pick.strip_prefix("new-") {
+                match fields::create(&tx, header, kind, "", &actor, now_ms())? {
+                    Ok(field) => Some(field.id),
+                    Err(problem) => return Ok((had, Some(format!("{header}: {problem}")))),
+                }
+            } else {
+                let id = pick.strip_prefix('f').and_then(|id| id.parse().ok());
+                id.filter(|id| all.iter().any(|f| f.id == *id))
+            };
+            let Some(field) = field else { continue };
+            if custom.values().any(|had| *had == field) {
+                let problem = format!("{header}: Another column goes to that field.");
+                return Ok((had, Some(problem)));
+            }
+            custom.insert(*i, field);
+        }
+        tx.commit()?;
+        Ok((custom, None))
+    });
+    let Ok((custom, problem)) = mapped.await else {
+        return oops();
+    };
+    let (filename, content) = (pending.filename, pending.content);
+    show_preview(s, me, h, id, filename, content, Some(custom), problem).await
 }
 
 #[derive(Deserialize)]
@@ -421,16 +545,13 @@ async fn import_response(
 ) -> Response {
     let actor = format!("import:{}", me.email);
     if pending.actor != actor {
-        return page(
-            &me,
-            &h,
-            "Import",
-            main_markup(Some(
-                "That import is no longer ready. Choose the file again.",
-            )),
-        );
+        return page(&me, &h, "Import", main_markup(Some(NOT_READY)));
     }
-    let parsed = match ie::parse_file("contacts.csv", &pending.content) {
+    let Ok(all) = s.db.call(|c| fields::active(c)).await else {
+        return oops();
+    };
+    let chosen = Some(&pending.custom);
+    let parsed = match ie::parse_file("contacts.csv", &pending.content, &all, chosen) {
         Ok(parsed) => parsed,
         Err(refusal) => {
             return page(&me, &h, "Import", main_markup(Some(refusal.sentence())));
@@ -478,14 +599,7 @@ pub async fn commit_import(
         ie::MatchChoice::Skip
     };
     let Some(pending) = take_pending(&s, &f.import) else {
-        return page(
-            &me,
-            &h,
-            "Import",
-            main_markup(Some(
-                "That import is no longer ready. Choose the file again.",
-            )),
-        );
+        return page(&me, &h, "Import", main_markup(Some(NOT_READY)));
     };
     let vouched = f.consent.as_deref() == Some("yes");
     import_response(s, me, h, pending, choice, vouched).await

@@ -34,6 +34,7 @@
         "email": { "type": "string" },
         "phone": { "type": "string", "description": "With the country code, like +13125550100." },
         "company": { "type": "string" },
+        "fields": { "type": "object", "maxProperties": 100, "additionalProperties": { "type": ["string", "number", "boolean"], "maxLength": 5000 }, "description": "Custom fields by key, as list_fields gives them: a date like 2026-12-31, one of a choice's options, or true or false for yes or no. Kept only when the contact is new." },
         "tags": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 100 } }
       }
     }
@@ -56,7 +57,8 @@
             "email": { "type": "string" },
             "phone": { "type": "string" },
             "company": { "type": "string" },
-            "owner": { "type": "string", "description": "A staff email." }
+            "owner": { "type": "string", "description": "A staff email." },
+            "fields": { "type": "object", "maxProperties": 100, "additionalProperties": { "type": ["string", "number", "boolean"], "maxLength": 5000 }, "description": "Custom fields to change, by key, as list_fields gives them: a date like 2026-12-31, one of a choice's options, or true or false for yes or no." }
           }
         }
       },
@@ -186,7 +188,7 @@
         "stopOnReply": { "type": "boolean", "description": "Whether a reply from the contact ends their run, except where a step waits for one. true on a new workflow. Only while never published." },
         "definition": {
           "type": "object",
-          "description": "Workflow definition. start names the first step, each step names the ones after it, no line leads back to an earlier step and every step is reached. Version 1 steps are a tree: no step is led to twice. Version 2 also lets lines join at one step, and has the webhook trigger, assign_owner, create_deal, web_request, ai_reply, alert_team, a wait with an event and conditions on a saved value; send 2 only when you use one of these.",
+          "description": "Workflow definition. start names the first step, each step names the ones after it, no line leads back to an earlier step and every step is reached. Version 1 steps are a tree: no step is led to twice. Version 2 also lets lines join at one step, and has the webhook trigger, assign_owner, create_deal, web_request, ai_reply, update_field, alert_team, a wait with an event and conditions on a saved value or a custom field; send 2 only when you use one of these.",
           "properties": {
             "v": { "enum": [1, 2] },
             "triggers": {
@@ -204,7 +206,7 @@
                   "typeId": { "type": "integer", "description": "For booking_made, booking_moved, booking_cancelled and booking_ended: a booking type. Left out for any." },
                   "at": { "type": "string", "pattern": "^[0-2][0-9]:[0-5][0-9]$", "description": "For daily: the time of day, like 09:00, in the business's time zone." },
                   "days": { "type": "array", "minItems": 1, "maxItems": 7, "items": { "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] }, "description": "For daily: which days. Left out for every day." },
-                  "when": { "type": "object", "description": "For daily: which contacts, as all or any (not both) of 1 to 10 conditions like an if step's, using tag, email, phone, owner, text_consent or reply (not deal_stage or value). A daily trigger needs it.", "properties": { "all": { "type": "array" }, "any": { "type": "array" } } },
+                  "when": { "type": "object", "description": "For daily: which contacts, as all or any (not both) of 1 to 10 conditions like an if step's, using tag, email, phone, owner, text_consent, reply or custom (not deal_stage or value). A daily trigger needs it.", "properties": { "all": { "type": "array" }, "any": { "type": "array" } } },
                   "email": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the email in the post, like /email. Name email, phone or both." },
                   "phone": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the phone number in the post." },
                   "name": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the person's name in the post." },
@@ -230,14 +232,16 @@
               "additionalProperties": {
                 "type": "object",
                 "properties": {
-                  "type": { "enum": ["send_email", "send_text", "add_tag", "remove_tag", "add_task", "add_note", "assign_owner", "create_deal", "move_deal", "wait", "if", "stop", "web_request", "ai_reply", "alert_team"], "description": "alert_team (version 2) emails or texts the business's own people, never the contact: channel, people and toOwner say how and who, and it uses subject (email only) and body. It sends by itself once a person has published the workflow, up to an hourly and a daily limit for each person." },
+                  "type": { "enum": ["send_email", "send_text", "add_tag", "remove_tag", "update_field", "add_task", "add_note", "assign_owner", "create_deal", "move_deal", "wait", "if", "stop", "web_request", "ai_reply", "alert_team"], "description": "alert_team (version 2) emails or texts the business's own people, never the contact: channel, people and toOwner say how and who, and it uses subject (email only) and body. It sends by itself once a person has published the workflow, up to an hourly and a daily limit for each person." },
                   "channel": { "enum": ["email", "text"], "description": "For alert_team. A text needs a mobile number an admin saved for each person." },
                   "people": { "type": "array", "maxItems": 10, "items": { "type": "integer", "minimum": 1 }, "description": "For alert_team: who gets it, each by the id list_staff gives. An address or a number is refused." },
                   "toOwner": { "type": "boolean", "description": "For alert_team: also tell the contact's owner." },
                   "next": { "type": ["string", "null"], "description": "The step after this one, or null to end. Not for if or stop." },
-                  "subject": { "type": "string", "maxLength": 200, "description": "For send_email and alert_team. May use {first_name}, {last_name}, {company}, {owner_name} and {business_name}." },
+                  "subject": { "type": "string", "maxLength": 200, "description": "For send_email and alert_team. May use {first_name}, {last_name}, {company}, {owner_name}, {business_name} and a custom field as {field.<key>}; so may the body, and a note, task or deal title may use {field.<key>}." },
                   "body": { "type": "string", "description": "The words of send_email (up to 10,000 characters), send_text (up to 1,600), alert_team (the same for its channel) or add_note. In alert_team only, subject and body may also use {full_name}, {phone} and {email}, and in a workflow a booking starts {booking_date}, {booking_time}, {booking_type}, {booking_place} and {booking_notes}." },
                   "tag": { "type": "string", "maxLength": 100, "description": "For add_tag and remove_tag." },
+                  "field": { "type": "string", "description": "For update_field (version 2): a custom field's key." },
+                  "value": { "type": "string", "maxLength": 5000, "description": "For update_field: what the field is set to, replacing what it holds. May use a saved value as {name}." },
                   "title": { "type": "string", "maxLength": 200, "description": "For add_task and create_deal." },
                   "owner": { "type": "string", "description": "For assign_owner (version 2): a staff email." },
                   "valueCents": { "type": "integer", "minimum": 0, "maximum": 999999999999, "description": "For create_deal (version 2): the value in cents. Left out for none." },
@@ -281,12 +285,12 @@
                   "happened": { "type": ["string", "null"], "description": "For a wait with event: the step when it happens. next is the step when time runs out." },
                   "when": {
                     "type": "object",
-                    "description": "For if: send all or any, not both. In each condition tag takes has or lacks and a tag; email and phone take set or unset; owner takes is and a staff email; deal_stage takes is and a stage id; text_consent takes yes or no; reply takes none or some and a number of days from 1 to 365 as its value (none: no reply from the contact in that many days; an automatic reply is not a reply); value (version 2) takes the name of a saved value and is, contains or set.",
+                    "description": "For if: send all or any, not both. In each condition tag takes has or lacks and a tag; email and phone take set or unset; owner takes is and a staff email; deal_stage takes is and a stage id; text_consent takes yes or no; reply takes none or some and a number of days from 1 to 365 as its value (none: no reply from the contact in that many days; an automatic reply is not a reply); value (version 2) takes the name of a saved value and is, contains or set; custom (version 2) takes a custom field's key as its name and is, contains, set or unset.",
                     "properties": {
                       "all": { "type": "array", "minItems": 1, "maxItems": 10, "items": {
                         "type": "object",
                         "properties": {
-                          "field": { "enum": ["tag", "email", "phone", "owner", "deal_stage", "text_consent", "reply", "value"] },
+                          "field": { "enum": ["tag", "email", "phone", "owner", "deal_stage", "text_consent", "reply", "value", "custom"] },
                           "op": { "enum": ["has", "lacks", "set", "unset", "is", "yes", "no", "contains", "none", "some"] },
                           "name": { "type": "string" },
                           "value": { "type": ["string", "integer"] }
@@ -296,7 +300,7 @@
                       "any": { "type": "array", "minItems": 1, "maxItems": 10, "items": {
                         "type": "object",
                         "properties": {
-                          "field": { "enum": ["tag", "email", "phone", "owner", "deal_stage", "text_consent", "reply", "value"] },
+                          "field": { "enum": ["tag", "email", "phone", "owner", "deal_stage", "text_consent", "reply", "value", "custom"] },
                           "op": { "enum": ["has", "lacks", "set", "unset", "is", "yes", "no", "contains", "none", "some"] },
                           "name": { "type": "string" },
                           "value": { "type": ["string", "integer"] }
@@ -501,6 +505,17 @@
   },
   "list_tags": {
     "description": "Lists the tags that contacts have now.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
+        "cursor": { "type": "integer", "minimum": 1, "description": "next from the last page." }
+      }
+    }
+  },
+  "list_fields": {
+    "description": "Lists the custom fields a contact can have: each one's key, its type (text, long, number, date, choice or yesno), its name and a choice's options. An admin adds them, in HighWest. In a message, task or note a field's value goes in as {field.<key>}.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
