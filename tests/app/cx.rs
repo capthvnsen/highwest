@@ -105,8 +105,8 @@ fn passes(reason: &str) -> Value {
     json!({ "action": "handoff", "reason": reason, "topic": "other", "confident": true, "used": [], "text": "" })
 }
 
-struct W {
-    t: T,
+pub(super) struct W {
+    pub(super) t: T,
     model: Arc<Model>,
     ada: i64,
 }
@@ -178,7 +178,7 @@ async fn world_with(log: bool) -> W {
     w
 }
 
-async fn world() -> W {
+pub(super) async fn world() -> W {
     world_with(false).await
 }
 

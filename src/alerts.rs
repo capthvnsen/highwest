@@ -11,7 +11,7 @@
 use crate::web::{clean_note, shown_phone};
 use crate::{booking_mail, calendar, db, email_ui, engine, fields, inbox, send, texts, webstep};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::HashSet;
 
 const HOUR: i64 = 3_600_000;
@@ -334,6 +334,26 @@ fn words(
         s => s,
     };
     Ok((subject, (body + &link).trim_start().to_owned()))
+}
+
+/// What each step of a run told the team, by step: who, the subject and the words. Everyone a
+/// step alerts gets the same.
+pub fn said(c: &Connection, run_id: i64) -> rusqlite::Result<Value> {
+    let mut st = c.prepare_cached(
+        "SELECT a.node_id, group_concat(coalesce(nullif(s.name, ''), a.person), ', '),
+                max(a.subject), max(a.body)
+         FROM team_alerts a LEFT JOIN staff s ON s.email = a.person
+         WHERE a.run_id = ?1 GROUP BY a.node_id",
+    )?;
+    let rows = st.query_map([run_id], |r| {
+        let said = json!({
+            "to": r.get::<_, String>(1)?,
+            "subject": r.get::<_, String>(2)?,
+            "body": r.get::<_, String>(3)?,
+        });
+        Ok((r.get::<_, String>(0)?, said))
+    })?;
+    Ok(Value::Object(rows.collect::<rusqlite::Result<_>>()?))
 }
 
 /// Whether this person has had their share of alerts on this channel.

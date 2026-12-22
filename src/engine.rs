@@ -91,7 +91,37 @@ fn merge_problem(
 
 const NO_FIELD: &str = "This names a custom field or a business value that isn't in use.";
 
-/// What is wrong with an "Update field" step. A value with saved values in it is checked when
+/// How many fields one "Update field" step sets.
+pub const MOST_FIELDS: usize = 10;
+
+/// The fields an "Update field" step sets and to what: its first, then the rest under `more`.
+pub fn field_rows(n: &Value) -> impl Iterator<Item = &Value> {
+    std::iter::once(n).chain(n["more"].as_array().into_iter().flatten())
+}
+
+/// What is wrong with an "Update field" step.
+fn fields_problem(
+    c: &Connection,
+    def: &Value,
+    n: &Value,
+    here: &HashSet<&str>,
+) -> rusqlite::Result<Option<&'static str>> {
+    if !n["more"].is_null() && !n["more"].is_array() {
+        return Ok(Some("This step can't be read."));
+    }
+    let mut seen = HashSet::new();
+    for row in field_rows(n) {
+        if let Some(p) = field_problem(c, def, row, here)? {
+            return Ok(Some(p));
+        }
+        if !seen.insert(row["field"].as_str()) {
+            return Ok(Some("Set each field once."));
+        }
+    }
+    Ok((seen.len() > MOST_FIELDS).then_some("Set at most 10 fields in one step."))
+}
+
+/// What is wrong with one field and its value. A value with saved values in it is checked when
 /// it is known.
 fn field_problem(
     c: &Connection,
@@ -277,14 +307,17 @@ fn condition_ok(c: &Connection, cond: &Value, here: &HashSet<&str>) -> rusqlite:
         "value" => {
             cond["name"].as_str().is_some_and(|n| here.contains(n))
                 && (op == "set"
-                    || matches!(op, "is" | "contains")
+                    || matches!(op, "is" | "not" | "contains")
                         && text(&cond["value"], webstep::VALUE_CHARS).is_some())
         }
         "custom" => {
             fields::by_key(c, cond["name"].as_str().unwrap_or(""))?.is_some()
                 && (matches!(op, "set" | "unset")
-                    || matches!(op, "is" | "contains")
-                        && text(&cond["value"], fields::SHORT).is_some())
+                    || matches!(op, "is" | "not" | "contains")
+                        && match &cond["valueFrom"] {
+                            Value::Null => text(&cond["value"], fields::SHORT).is_some(),
+                            from => from.as_str().is_some_and(|n| here.contains(n)),
+                        })
         }
         "tag" => matches!(op, "has" | "lacks") && tag_of(&cond["value"]).is_some(),
         "email" | "phone" => matches!(op, "set" | "unset"),
@@ -415,7 +448,7 @@ fn webhook_problem(t: &Value) -> Option<&'static str> {
     if t["email"].is_null() && t["phone"].is_null() {
         return Some("Pick the field that holds the email or the phone.");
     }
-    if ["email", "phone", "name"]
+    if ["email", "phone", "name", "lastName", "company"]
         .iter()
         .any(|k| !t[*k].is_null() && !pointer(&t[*k]))
     {
@@ -436,6 +469,11 @@ fn webhook_problem(t: &Value) -> Option<&'static str> {
         Some(
             "Name each saved value with small letters, numbers or _, and not like a contact field.",
         )
+    } else if !kept
+        .iter()
+        .all(|s| s["link"].is_null() || s["link"].is_boolean())
+    {
+        Some("Say link as true or false.")
     } else {
         (!kept.iter().all(|s| pointer(&s["path"]))).then_some(POINTER)
     }
@@ -605,8 +643,14 @@ pub fn validate_for(
             {
                 Some(webstep::UNSET)
             }
-            "update_field" if unset(&["value"]) => Some(webstep::UNSET),
-            "update_field" => field_problem(c, def, n, here)?,
+            "update_field"
+                if field_rows(n).any(|row| {
+                    webstep::unset(row["value"].as_str().unwrap_or(""), &saved, here)
+                }) =>
+            {
+                Some(webstep::UNSET)
+            }
+            "update_field" => fields_problem(c, def, n, here)?,
             "add_note" | "add_task" | "create_deal"
                 if fields::unknown(c, &["body", "title"].map(|k| n[k].as_str().unwrap_or("")))? =>
             {
@@ -688,10 +732,14 @@ pub fn validate_for(
                 let mut missing = false;
                 for cond in conds.into_iter().flatten() {
                     ok = ok && condition_ok(c, cond, here)?;
-                    missing |= cond["field"] == "value"
-                        && cond["name"]
-                            .as_str()
-                            .is_some_and(|n| saved.contains(&n) && !here.contains(n));
+                    let used = if cond["field"] == "value" {
+                        &cond["name"]
+                    } else {
+                        &cond["valueFrom"]
+                    };
+                    missing |= used
+                        .as_str()
+                        .is_some_and(|n| saved.contains(&n) && !here.contains(n));
                 }
                 if missing {
                     Some(webstep::UNSET)
@@ -1571,7 +1619,24 @@ fn holds(
             Some(run) => webstep::holds(c, run.id, cond)?,
             None => false,
         },
-        "custom" => fields::holds(c, contact.id, cond)?,
+        "custom" => match (cond["valueFrom"].as_str(), run) {
+            (None, _) => fields::holds(c, contact.id, cond)?,
+            (Some(_), None) => false,
+            (Some(from), Some(run)) => {
+                let posted = webstep::run_values(c, run.id)?.remove(from);
+                let posted = posted.as_deref().unwrap_or("").trim();
+                // A value the post left out is like nothing, so it is never taken for a repeat.
+                if posted.is_empty() {
+                    return Ok(op == "not");
+                }
+                // As the field would keep it: a day of a timestamp, or "yes" for "true".
+                let kept = fields::by_key(c, cond["name"].as_str().unwrap_or(""))?
+                    .and_then(|f| f.read(fields::day_of(&f, posted)).ok());
+                let mut cond = cond.clone();
+                cond["value"] = kept.unwrap_or_else(|| posted.to_owned()).into();
+                fields::holds(c, contact.id, &cond)?
+            }
+        },
         // An automatic reply is not one: the same test that keeps it from ending a run.
         "reply" => {
             let since = now - cond["value"].as_i64().unwrap_or(0) * DAY;
@@ -1894,23 +1959,45 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
             outcome(c, run, n, result, now)
         }
         "update_field" => {
-            let field = fields::by_key(c, n["field"].as_str().unwrap_or(""))?;
-            let value = n["value"].as_str().unwrap_or("");
-            let result = match field.map(|f| (f.read(fields::day_of(&f, value)), f)) {
-                None => "The field is archived",
-                Some((Err(_), _)) => "The field can't hold this value",
-                Some((Ok(v), _)) if v.is_empty() => "The value came out empty",
-                Some((Ok(v), field)) => {
-                    let typed = def["nodes"][&run.node_id]["value"].as_str().unwrap_or("");
-                    let trusted = !webstep::uses_saved(&def, typed);
-                    if fields::set(c, contact.id, &[(field, v)], &actor, trusted, now)? {
-                        ""
-                    } else {
-                        "It already has this value"
+            const SAME: &str = "It already has this value";
+            let mut set = false;
+            // Each field that was not set, and why.
+            let mut left: Vec<(String, &str)> = Vec::new();
+            for (row, typed) in field_rows(n).zip(field_rows(&def["nodes"][&run.node_id])) {
+                let key = row["field"].as_str().unwrap_or("");
+                let value = row["value"].as_str().unwrap_or("");
+                let field = fields::by_key(c, key)?;
+                let name = field.as_ref().map_or(key, |f| &f.name).to_owned();
+                let result = match field.map(|f| (f.read(fields::day_of(&f, value)), f)) {
+                    None => "The field is archived",
+                    Some((Err(_), _)) => "The field can't hold this value",
+                    Some((Ok(v), _)) if v.is_empty() => "The value came out empty",
+                    Some((Ok(v), field)) => {
+                        let typed = typed["value"].as_str().unwrap_or("");
+                        let trusted = !webstep::uses_saved(&def, typed);
+                        if fields::set(c, contact.id, &[(field, v)], &actor, trusted, now)? {
+                            set = true;
+                            continue;
+                        }
+                        SAME
                     }
-                }
-            };
-            outcome(c, run, n, result, now)
+                };
+                left.push((name, result));
+            }
+            let failed = || left.iter().filter(|(_, why)| *why != SAME);
+            if !set {
+                let why = failed()
+                    .next()
+                    .or(left.first())
+                    .map_or(SAME, |(_, why)| *why);
+                return outcome(c, run, n, why, now);
+            }
+            let not_set: Vec<String> = failed()
+                .map(|(name, why)| format!("Not set: {name}. {why}"))
+                .collect();
+            let said: String = not_set.join(". ").chars().take(200).collect();
+            record(c, run, n, "done", &said, now)?;
+            advance(c, run, &n["next"], now)
         }
         "create_deal" => {
             // A step published in another currency keeps making its deals as stored; only saving
@@ -2270,19 +2357,20 @@ pub fn replied(c: &Connection, contact_id: i64, now: i64) -> rusqlite::Result<()
                 }
                 None => end(c, id, "done", "they replied", now)?,
             }
-        } else if stops_on_reply(&settings) {
+        } else if stops_on_reply(&settings, &definition) {
             end(c, id, "stopped", "they replied", now)?;
         }
     }
     // A run that has finished, or goes on now they replied, may have left a message still to go.
-    let queued: Vec<(i64, String)> = c
+    let queued: Vec<(i64, String, String)> = c
         .prepare_cached(
-            "SELECT m.id, w.settings FROM messages m JOIN runs r ON r.id = m.run_id
+            "SELECT m.id, w.settings, v.definition FROM messages m JOIN runs r ON r.id = m.run_id
+             JOIN workflow_versions v ON v.id = r.version_id
              JOIN workflows w ON w.id = r.workflow_id WHERE m.contact_id = ?1 AND m.state = 'queued'",
         )?
-        .query_map([contact_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([contact_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for (id, _) in queued.iter().filter(|(_, s)| stops_on_reply(s)) {
+    for (id, ..) in queued.iter().filter(|(_, s, def)| stops_on_reply(s, def)) {
         c.execute(
             "UPDATE messages SET state = 'discarded' WHERE id = ?1",
             [id],
@@ -2291,9 +2379,31 @@ pub fn replied(c: &Connection, contact_id: i64, now: i64) -> rusqlite::Result<()
     Ok(())
 }
 
-/// Stop on reply is on unless a person turned it off.
-pub fn stops_on_reply(settings: &str) -> bool {
-    serde_json::from_str::<Value>(settings).map_or(true, |s| s["stopOnReply"] != false)
+/// "Stop when they reply" of a workflow nobody has set it for: on once it messages the contact.
+/// Only the editor's own new workflows hold it; one that holds nothing at all stops, as before.
+const BY_ITSELF: &str = "auto";
+
+/// Whether any step sends the contact something.
+fn messages_contact(def: &Value) -> bool {
+    def["nodes"].as_object().is_some_and(|nodes| {
+        nodes.values().any(|n| {
+            matches!(
+                n["type"].as_str(),
+                Some("send_email" | "send_text" | "ai_reply")
+            )
+        })
+    })
+}
+
+/// Stop on reply is on unless a person turned it off, or the workflow sends the contact nothing
+/// and nobody has chosen.
+pub fn stops_on_reply(settings: &str, definition: &str) -> bool {
+    let read = |s: &str| serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
+    match &read(settings)["stopOnReply"] {
+        Value::Bool(on) => *on,
+        auto if auto == BY_ITSELF => messages_contact(&read(definition)),
+        _ => true,
+    }
 }
 
 /// The daily triggers of live workflows: (workflow, when its version went live, index, trigger).
@@ -2737,6 +2847,15 @@ pub fn create(
     Ok((id, problems))
 }
 
+/// Makes a new workflow stop on a reply only once it messages the contact, until a person says.
+pub fn stop_on_reply_by_itself(c: &Connection, id: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE workflows SET settings = json_set(settings, '$.stopOnReply', ?1) WHERE id = ?2",
+        params![BY_ITSELF, id],
+    )?;
+    Ok(())
+}
+
 pub fn save_draft(
     c: &Connection,
     id: i64,
@@ -2935,10 +3054,12 @@ pub fn set_switch(
     now: i64,
 ) -> rusqlite::Result<SettingSaved> {
     let tx = db::unit(c)?;
-    let Some(settings) = tx
-        .query_row("SELECT settings FROM workflows WHERE id = ?1", [id], |r| {
-            r.get::<_, String>(0)
-        })
+    let Some((settings, draft)) = tx
+        .query_row(
+            "SELECT settings, draft FROM workflows WHERE id = ?1",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
         .optional()?
     else {
         return Ok(SettingSaved::Missing);
@@ -2951,7 +3072,9 @@ pub fn set_switch(
         "stopOnReply" | "stopOnBooking" => key,
         _ => "reentry",
     };
-    if settings[key] == on {
+    // Saving another setting sends this one along as it was shown, which is no choice.
+    let shown = settings[key] == BY_ITSELF && stops_on_reply(&settings.to_string(), &draft) == on;
+    if settings[key] == on || shown {
         return Ok(SettingSaved::Yes);
     }
     settings[key] = on.into();
@@ -3215,13 +3338,17 @@ pub fn view(c: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
     let Some((name, state, draft, changed_by, settings, number, live, by, at)) = row else {
         return Ok(None);
     };
-    let draft: Value = serde_json::from_str(&draft).unwrap_or(Value::Null);
     let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
+    let mut shown = parse(&settings);
+    if shown["stopOnReply"] == BY_ITSELF {
+        shown["stopOnReply"] = stops_on_reply(&settings, &draft).into();
+    }
+    let draft = parse(&draft);
     Ok(Some(json!({
         "id": id,
         "name": name,
         "state": state,
-        "settings": parse(&settings),
+        "settings": shown,
         "draft": draft,
         "draftChangedBy": changed_by,
         "problems": problems_json(&validate_for(c, Some(id), &draft)?),
@@ -3529,6 +3656,7 @@ pub fn run_screen(c: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
         "eventData": event_data,
         "eventCause": event_cause,
         "steps": screen_steps(c, id)?,
+        "alerts": crate::alerts::said(c, id)?,
     })))
 }
 

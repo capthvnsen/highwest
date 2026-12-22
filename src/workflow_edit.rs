@@ -26,6 +26,9 @@ pub const LOOP: Refused = "That would make a loop.";
 pub const ONLY_AT_END: Refused = "Only the end of a path can join another step.";
 pub const NOT_MONEY: Refused = "Type a number, like 1200.";
 
+/// The name of the Stop step the editor starts a new workflow with.
+pub const FIRST_STOP: &str = "a";
+
 /// Every key a line can be stored under.
 const LINES: [&str; 7] = [
     "next", "yes", "no", "replied", "happened", "failed", "handoff",
@@ -237,7 +240,7 @@ pub const CONDITION_FIELDS: [(&str, &str); 11] = [
     ("trigger", "What started it"),
     // Offered only once Settings has one.
     ("custom", "A custom field"),
-    // Offered only where a step before saves one.
+    // Offered only where a step before saves one; the panel says where from.
     ("value", "A saved value"),
 ];
 
@@ -256,9 +259,15 @@ pub fn operations(field: &str) -> &'static [(&'static str, &'static str)] {
         "trigger" => &[("is", "is"), ("not", "is not")],
         "text_consent" => &[("yes", "is yes"), ("no", "is no")],
         "reply" => &[("none", "no reply in days:"), ("some", "replied in days:")],
-        "value" => &[("is", "is"), ("contains", "contains"), ("set", "is set")],
+        "value" => &[
+            ("is", "is"),
+            ("not", "is not"),
+            ("contains", "contains"),
+            ("set", "is set"),
+        ],
         "custom" => &[
             ("is", "is"),
+            ("not", "is not"),
             ("contains", "contains"),
             ("set", "is set"),
             ("unset", "is not set"),
@@ -275,6 +284,8 @@ pub struct Condition {
     pub stage: String,
     /// Which saved value, or the custom field's key.
     pub name: String,
+    /// The saved value a custom field is compared with, instead of `text`.
+    pub from: String,
 }
 
 pub fn shown_condition(cond: Option<&Value>) -> Condition {
@@ -290,6 +301,7 @@ pub fn shown_condition(cond: Option<&Value>) -> Condition {
         )),
         stage: when(field == "deal_stage"),
         name: line(get("name").unwrap_or("")),
+        from: line(get("valueFrom").unwrap_or("")),
         field,
         op,
     }
@@ -518,8 +530,11 @@ fn condition(sent: &Condition) -> Result<Value, Refused> {
         "reply" => out["value"] = number(&sent.text)?.into(),
         "value" | "custom" => {
             out["name"] = cut(&sent.name, 40)?.into();
-            if !matches!(op, "set" | "unset") {
-                out["value"] = cut(&sent.text, crate::webstep::VALUE_CHARS)?.into();
+            let from = sent.field == "custom" && !sent.from.is_empty();
+            match op {
+                "set" | "unset" => {}
+                _ if from => out["valueFrom"] = cut(&sent.from, 40)?.into(),
+                _ => out["value"] = cut(&sent.text, crate::webstep::VALUE_CHARS)?.into(),
             }
         }
         "deal_stage" => {
@@ -549,6 +564,7 @@ fn edit_conditions(n: &mut Value, form: &Fields) -> Result<(), Refused> {
             text: or("valueText"),
             stage: or("valueStage"),
             name: or("name"),
+            from: or("from"),
         };
         let was = rows.get(sent_rows);
         if sent != shown_condition(was) {
@@ -749,6 +765,68 @@ fn add_picked(n: &mut Value, form: &Fields) -> Result<(), Refused> {
     Ok(())
 }
 
+/// The boxes beside the values of a post, "This is a link, shown to your team only". Each goes
+/// by the value's name, so a box drawn for one value never marks another.
+fn edit_links(t: &mut Value, form: &Fields) {
+    let rows = t.get_mut("save").and_then(Value::as_array_mut);
+    for row in rows.into_iter().flatten() {
+        let key = format!("link.{}", shown_text(&row["name"]));
+        if form.contains_key(&format!("{key}Shown")) {
+            if form.contains_key(&key) {
+                row["link"] = true.into();
+            } else {
+                remove(row, "link");
+            }
+        }
+    }
+}
+
+/// The fields an "Update field" step sets: the first is the step's own, as it was when a step
+/// had only one, and the rest are under `more`.
+fn edit_field_rows(n: &mut Value, form: &Fields) -> Result<(), Refused> {
+    let mut rows = n["more"].as_array().cloned().unwrap_or_default();
+    for (i, row) in std::iter::once(&mut *n).chain(&mut rows).enumerate() {
+        let sent: Fields = ["field", "value"]
+            .into_iter()
+            .filter_map(|key| Some((key.into(), form.get(&field_box(i, key))?.clone())))
+            .collect();
+        edit_line(row, "field", &sent, 40)?;
+        edit_area(row, "value", &sent, crate::fields::LONG)?;
+    }
+    match form.get("row").map(String::as_str) {
+        None => {}
+        Some("add") if rows.len() + 1 < crate::engine::MOST_FIELDS => {
+            rows.push(json!({ "field": "", "value": "" }));
+        }
+        Some(action) => {
+            let index: usize = action
+                .strip_prefix("remove:")
+                .and_then(|i| i.parse().ok())
+                .filter(|i| *i <= rows.len() && !rows.is_empty())
+                .ok_or(UNREADABLE)?;
+            if index > 0 {
+                rows.remove(index - 1);
+            } else {
+                let next = rows.remove(0);
+                n["field"] = next["field"].clone();
+                n["value"] = next["value"].clone();
+            }
+        }
+    }
+    if n["more"].as_array().map_or(&[][..], Vec::as_slice) != rows {
+        set_rows(n, "more", rows);
+    }
+    Ok(())
+}
+
+/// The name of a box in row `i` of an "Update field" step.
+pub fn field_box(i: usize, key: &str) -> String {
+    match i {
+        0 => key.to_owned(),
+        i => format!("more.{i}.{key}"),
+    }
+}
+
 /// One step's panel, saved. The step keeps its kind.
 pub fn apply_step(
     nodes: &Map<String, Value>,
@@ -826,10 +904,7 @@ pub fn apply_step(
             })?;
         }
         "add_note" => edit_area(&mut n, "body", form, 5000)?,
-        "update_field" => {
-            edit_line(&mut n, "field", form, 40)?;
-            edit_area(&mut n, "value", form, crate::fields::LONG)?;
-        }
+        "update_field" => edit_field_rows(&mut n, form)?,
         "move_deal" => edit_id(&mut n, "stageId", form, |id| {
             stages.iter().any(|s| s.id == id)
         })?,
@@ -948,7 +1023,7 @@ pub fn apply_trigger(was: &Value, form: &Fields, picks: &Picks) -> Result<Value,
             }
         }
         "webhook" => {
-            for field in ["email", "phone", "name"] {
+            for field in ["email", "phone", "name", "lastName", "company"] {
                 if let Some(sent) = form.get(&format!("map.{field}"))
                     && *sent != shown_text(&was[field])
                 {
@@ -961,6 +1036,7 @@ pub fn apply_trigger(was: &Value, form: &Fields, picks: &Picks) -> Result<Value,
             }
             edit_rows(&mut t, "save", form, [("name", 30), ("path", 200)])?;
             add_picked(&mut t, form)?;
+            edit_links(&mut t, form);
             edit_switch(&mut t, "existingOnly", form);
         }
         _ => {}
@@ -1161,6 +1237,21 @@ pub fn add_step(
     }
     upgrade(def, &id, &Value::Null);
     Ok(id)
+}
+
+/// Takes away the Stop a new workflow starts with, once pointing a line elsewhere has left
+/// nothing leading to it: it blocked Publish, and the end of a path stops by itself. Every step
+/// a person adds has another kind of name, so it stays for them to see.
+pub fn drop_first_stop(def: &mut Value, was: &Value) {
+    let leads = |n: &Value| outputs(n).iter().any(|k| n[*k] == FIRST_STOP);
+    let nodes = &def["nodes"];
+    if leads(was)
+        && nodes[FIRST_STOP] == json!({ "type": "stop" })
+        && def["start"] != FIRST_STOP
+        && !nodes.as_object().is_some_and(|all| all.values().any(leads))
+    {
+        remove(&mut def["nodes"], FIRST_STOP);
+    }
 }
 
 /// Makes a version 1 draft version 2 once step `id`, which was `was`, holds something only

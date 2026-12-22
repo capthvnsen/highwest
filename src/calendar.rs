@@ -12,6 +12,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 const MINUTE: i64 = 60_000;
 const BLOCK_MAX: i64 = 366 * 86_400_000;
+/// The most characters of a booking's or a block's note, as the column holds.
+pub const NOTE_MAX: usize = 200;
 
 /// Why something was not done: the field to mark and the sentence a person reads.
 #[derive(Debug)]
@@ -865,6 +867,8 @@ pub enum Customer {
         consent: bool,
         /// The time zone they picked their time in.
         zone: String,
+        /// Anything they wrote, a stranger's words.
+        notes: String,
     },
 }
 
@@ -1102,11 +1106,15 @@ pub fn book(c: &Connection, r: &Request, actor: &str, now: i64, google: &Seen) -
     }
     let public = match &r.customer {
         Customer::Visitor {
-            email, phone, zone, ..
-        } => Some((email, phone, zone)),
+            email,
+            phone,
+            zone,
+            notes,
+            ..
+        } => Some((email, phone, zone, notes)),
         _ => None,
     };
-    if let Some((email, phone, _)) = public
+    if let Some((email, phone, ..)) = public
         && let Some(everyone) = over_cap(&tx, email, phone, now)?
     {
         // One customer holding their three is not a burst: Today hears only of the app's cap.
@@ -1133,8 +1141,8 @@ pub fn book(c: &Connection, r: &Request, actor: &str, now: i64, google: &Seen) -
     };
     tx.execute(
         "INSERT INTO bookings (kind, type_id, person_email, contact_id, start_at, end_at, gap_minutes,
-           source, request_key, created_at, updated_at, assigned_at, token, email, phone, visitor_zone)
-         VALUES ('booking', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9, ?10, ?11, ?12, ?13)",
+           source, request_key, created_at, updated_at, assigned_at, token, email, phone, visitor_zone, note)
+         VALUES ('booking', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             kind.id,
             person,
@@ -1149,6 +1157,7 @@ pub fn book(c: &Connection, r: &Request, actor: &str, now: i64, google: &Seen) -
             public.map(|p| p.0),
             public.map(|p| p.1),
             public.map(|p| p.2),
+            public.map_or("", |p| p.3),
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -1369,7 +1378,7 @@ pub fn block(
     if end - start > BLOCK_MAX {
         return refuse("until", "Block up to a year at a time.");
     }
-    if text.chars().count() > 200 {
+    if text.chars().count() > NOTE_MAX {
         return refuse("note", "Keep the note under 200 characters.");
     }
     if let Some(id) = clash(&tx, person, start, end, 0, 0)?

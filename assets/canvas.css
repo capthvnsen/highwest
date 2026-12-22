@@ -3,11 +3,10 @@
 .flow-top .tabs,.wait-row>.field{margin:0}
 .flow-top .workflow-actions{margin-left:auto}
 .name-form{display:flex;flex:1 220px;max-width:430px;flex-wrap:wrap;align-items:center;gap:var(--s2);min-width:0}
-.name-form .workflow-name{flex:1 100px;max-width:320px;min-width:0;border-color:#0000;background:#0000;font-size:var(--t-16);font-weight:650;margin-left:calc(-1px - var(--s3))}
+.name-form .workflow-name{flex:1 100px;max-width:320px;min-width:0;border-color:#0000;background:#0000;font-size:var(--t-16);font-weight:650;margin-left:calc(-1px - var(--s3));height:auto;min-height:36px;padding-block:6px;resize:none;field-sizing:content}
 .name-form .workflow-name:hover{border-color:var(--border)}
 .name-form .workflow-name:focus{border-color:#0000;background:var(--surface)}
 .name-form .workflow-name[aria-invalid=true]{border-color:var(--danger)}
-/* Enter saves. */
 .name-form:not(:focus-within) button{opacity:0}
 .flow-body{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--s4);align-items:start}
 .flow-body.has-panel{grid-template-columns:minmax(0,1fr) 340px}
@@ -21,7 +20,7 @@
 .put span{display:block;border:1.5px solid var(--accent);border-radius:var(--r-full);background:var(--surface);color:var(--accent-text);font:650 12px/21px var(--font-ui);white-space:nowrap}
 .put:focus-visible,.node:focus-visible,.plus:focus-visible{outline:none}
 .put:hover span,.put:focus-visible span{background:var(--accent-soft);outline:2px solid var(--accent-text)}
-.canvas{overflow:auto;min-height:240px;max-height:calc(100vh - 250px);border:1px solid var(--border);border-radius:var(--r-lg);background:var(--frame) radial-gradient(color-mix(in srgb,var(--text-3) 22%,#0000) 1px,#0000 1px) 0 0/16px 16px local;cursor:grab}
+.canvas{overflow:auto;min-height:240px;height:calc(100vh - 250px);border:1px solid var(--border);border-radius:var(--r-lg);background:var(--frame) radial-gradient(color-mix(in srgb,var(--text-3) 22%,#0000) 1px,#0000 1px) 0 0/16px 16px local;cursor:grab}
 .canvas.panning{cursor:grabbing;user-select:none}
 .flow-svg.fit{max-width:100%;height:auto}
 .flow-svg text{fill:var(--text-2);font:12px var(--font-ui)}

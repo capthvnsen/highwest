@@ -213,14 +213,16 @@
                   "when": { "type": "object", "description": "For daily: which contacts, as all or any (not both) of 1 to 10 conditions like an if step's, using tag, email, phone, owner, opted_out, text_consent, reply or custom (not deal_stage, value or trigger). A daily trigger needs it.", "properties": { "all": { "type": "array" }, "any": { "type": "array" } } },
                   "email": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the email in the post, like /email. Name email, phone or both." },
                   "phone": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the phone number in the post." },
-                  "name": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the person's name in the post." },
+                  "name": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the person's name in the post. With lastName, the first name." },
+                  "lastName": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the last name in the post." },
+                  "company": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the company in the post." },
                   "save": {
                     "type": "array",
                     "maxItems": 10,
                     "description": "For webhook: values kept from the post, for later steps to use as {name}. The workflow's address is made by HighWest and only an admin can see it, in HighWest.",
                     "items": {
                       "type": "object",
-                      "properties": { "name": { "type": "string", "pattern": "^[a-z0-9_]{1,30}$" }, "path": { "type": "string", "maxLength": 200, "description": "A JSON pointer, like /order/id." } },
+                      "properties": { "name": { "type": "string", "pattern": "^[a-z0-9_]{1,30}$" }, "path": { "type": "string", "maxLength": 200, "description": "A JSON pointer, like /order/id." }, "link": { "type": "boolean", "description": "true when the value is a link the business's own team may see: one https address of up to 500 characters then shows in alert_team and add_task. It never reaches the contact, a field or a deal. Left out, a link in the value is dropped everywhere." } },
                       "required": ["name", "path"]
                     }
                   }
@@ -249,7 +251,8 @@
                   "tag": { "type": "string", "maxLength": 100, "description": "For add_tag and remove_tag." },
                   "field": { "type": "string", "description": "For update_field (version 2): a custom field's key." },
                   "value": { "type": "string", "maxLength": 5000, "description": "For update_field: what the field is set to, replacing what it holds. May use a saved value as {name}. A date field takes a full timestamp and keeps its day." },
-                  "title": { "type": "string", "maxLength": 200, "description": "For add_task and create_deal. A task's title and body may use {full_name}, {first_name}, {last_name}, {phone}, {email} and {company}." },
+                  "more": { "type": "array", "maxItems": 9, "description": "For update_field: more fields the same step sets, each once.", "items": { "type": "object", "properties": { "field": { "type": "string" }, "value": { "type": "string", "maxLength": 5000 } }, "required": ["field", "value"] } },
+                  "title": { "type": "string", "maxLength": 200, "description": "For add_task and create_deal. A task's title and body and a deal's title may use {full_name}, {first_name}, {last_name}, {phone}, {email} and {company}." },
                   "owner": { "type": "string", "description": "For assign_owner (version 2): a staff email. For add_task and create_deal (version 2), who it is for; left out for the contact's owner." },
                   "fallback": { "type": "string", "description": "For add_task and create_deal (version 2): a staff email, for when the contact has no owner." },
                   "valueCents": { "type": "integer", "minimum": 0, "maximum": 999999999999, "description": "For create_deal (version 2): the value in cents. Left out for none." },
@@ -296,7 +299,7 @@
                   "happened": { "type": ["string", "null"], "description": "For a wait with event: the step when it happens. next is the step when time runs out." },
                   "when": {
                     "type": "object",
-                    "description": "For if: send all or any, not both. In each condition tag takes has or lacks and a tag; email and phone take set or unset; owner takes is and a staff email, or set or unset (version 2: has an owner or none); opted_out (version 2) takes any, email, text or none; trigger (version 2) takes is or not and the kind of trigger that started the run; deal_stage takes is and a stage id; text_consent takes yes or no; reply takes none or some and a number of days from 1 to 365 as its value (none: no reply from the contact in that many days; an automatic reply is not a reply); value (version 2) takes the name of a saved value and is, contains or set; custom (version 2) takes a custom field's key as its name and is, contains, set or unset.",
+                    "description": "For if: send all or any, not both. In each condition tag takes has or lacks and a tag; email and phone take set or unset; owner takes is and a staff email, or set or unset (version 2: has an owner or none); opted_out (version 2) takes any, email, text or none; trigger (version 2) takes is or not and the kind of trigger that started the run; deal_stage takes is and a stage id; text_consent takes yes or no; reply takes none or some and a number of days from 1 to 365 as its value (none: no reply from the contact in that many days; an automatic reply is not a reply); value (version 2) takes the name of a saved value and is, not, contains or set; custom (version 2) takes a custom field's key as its name and is, not, contains, set or unset, with a value, or valueFrom to compare the field with what a post or an answer gave. A saved value that came empty is like nothing: is and contains are false and not is true.",
                     "properties": {
                       "all": { "type": "array", "minItems": 1, "maxItems": 10, "items": {
                         "type": "object",
@@ -304,7 +307,8 @@
                           "field": { "enum": ["tag", "email", "phone", "owner", "opted_out", "trigger", "deal_stage", "text_consent", "reply", "value", "custom"] },
                           "op": { "enum": ["has", "lacks", "set", "unset", "is", "not", "yes", "no", "contains", "none", "some", "any", "email", "text"] },
                           "name": { "type": "string" },
-                          "value": { "type": ["string", "integer"] }
+                          "value": { "type": ["string", "integer"] },
+                          "valueFrom": { "type": "string", "description": "For custom with is, not or contains, instead of value: the name of a saved value to compare with." }
                         },
                         "required": ["field", "op"]
                       } },
@@ -314,7 +318,8 @@
                           "field": { "enum": ["tag", "email", "phone", "owner", "opted_out", "trigger", "deal_stage", "text_consent", "reply", "value", "custom"] },
                           "op": { "enum": ["has", "lacks", "set", "unset", "is", "not", "yes", "no", "contains", "none", "some", "any", "email", "text"] },
                           "name": { "type": "string" },
-                          "value": { "type": ["string", "integer"] }
+                          "value": { "type": ["string", "integer"] },
+                          "valueFrom": { "type": "string", "description": "For custom with is, not or contains, instead of value: the name of a saved value to compare with." }
                         },
                         "required": ["field", "op"]
                       } }

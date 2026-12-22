@@ -1855,7 +1855,7 @@ async fn a_web_request_is_set_up_tested_and_published_without_page_script() {
         .to_owned();
     let panel = page(&t, "admin", &format!("/workflows/{id}?step={last}")).await;
     assert!(
-        panel.contains("Saved values you can use: {state_now} {total}"),
+        panel.contains("Values from a web request: {state_now} {total}"),
         "{panel}"
     );
     let (status, _, said) = save_step(&t, &admin, id, &last, &[("body", "Total {total}")]).await;
