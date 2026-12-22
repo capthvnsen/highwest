@@ -1,6 +1,7 @@
 # Test only: the local sign-in stand-in. Build from the repository root with no network:
 #   docker build --network none -f dev/signer/Dockerfile -t highwest-dev-signer .
 FROM rust@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS build
+LABEL highwest.stage=build
 WORKDIR /src
 COPY .cargo-home/registry /fetched/registry
 COPY scripts/verify-crates.sh /verify-crates.sh
