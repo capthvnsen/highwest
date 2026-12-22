@@ -158,6 +158,7 @@ fn visitor_booking(type_id: i64, start: i64, email: &str, phone: &str) -> Ask {
         person: None,
         start,
         customer: Customer::Visitor {
+            notes: String::new(),
             name: "Ada Lane".into(),
             email: email.into(),
             phone: phone.into(),
@@ -1546,7 +1547,7 @@ async fn a_strangers_pages_mark_what_is_wrong_and_a_move_shows_the_time_being_mo
     );
     for rule in [
         ".notice[role]{border-color:var(--red)",
-        "input[aria-invalid],select[aria-invalid]{border:2px solid var(--red)}",
+        "input[aria-invalid],select[aria-invalid],textarea[aria-invalid]{border:2px solid var(--red)}",
     ] {
         assert!(page.contains(rule), "{rule}");
     }
@@ -1564,5 +1565,40 @@ async fn a_strangers_pages_mark_what_is_wrong_and_a_move_shows_the_time_being_mo
     assert!(
         now < times && week[now..times].contains(">Keep it</a>"),
         "{week}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_visitors_notes_are_kept_as_a_strangers_plain_words() {
+    let t = setup().await;
+    let (_, key) = shop(&t, &[SAM], open_kind(&[SAM])).await;
+    let path = format!("/b/{key}");
+    let start = at(day(3), 10, 0);
+    let note = "SELECT note FROM bookings ORDER BY id DESC LIMIT 1";
+    let page = visit(&t, &format!("{path}?tz=UTC&at={start}")).await.2;
+    assert!(page.contains("Notes (optional)"), "{page}");
+    // Left out, as an older page would send it, a booking is made as before.
+    location(&send(&t, &path, &form(start, "", "")).await);
+    assert_eq!(t.sql_text(note).await, "");
+    // Too long is refused and kept to be cut down. Characters count, not bytes.
+    let long = "\u{e9}".repeat(calendar::NOTE_MAX + 1);
+    let later = at(day(3), 14, 0);
+    let ask = |words: &str| format!("{}&notes={}", form(later, "", ""), fe(words));
+    let (status, _, page) = send(&t, &path, &ask(&long)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{page}");
+    assert!(
+        page.contains("Keep the notes to 200 characters.") && page.contains(&long),
+        "{page}"
+    );
+    assert_eq!(t.sql_i64(BOOKINGS).await, 1);
+    // What goes in is text: it is never markup where staff read it.
+    let words = "<b>Left knee</b> {email}";
+    location(&send(&t, &path, &ask(words)).await);
+    assert_eq!(t.sql_text(note).await, words);
+    let id = t.sql_i64("SELECT max(id) FROM bookings").await;
+    let sheet = t.page_of_admin(&format!("/calendar/bookings/{id}")).await;
+    assert!(
+        sheet.contains("&lt;b&gt;Left knee&lt;/b&gt;") && !sheet.contains("<b>Left knee"),
+        "{sheet}"
     );
 }

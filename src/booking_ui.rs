@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-pub(crate) const STYLE: &str = ":root{--bg:#fff;--fg:#111;--mut:#5c5c5c;--line:#8f8f8f;--blue:#e39b2d;--edge:#8a4e00;--link:#8a4e00;--red:#b42318}@media (prefers-color-scheme:dark){:root{--bg:#0b0b0b;--fg:#f2f2f2;--mut:#a6a6a6;--line:#6b6b6b;--link:#f5be63;--blue:#f2b048;--edge:#f5be63;color-scheme:dark}}body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}main{max-width:520px;margin:0 auto;padding:32px 16px 48px;overflow-wrap:anywhere}h1{font-size:24px;line-height:1.25;font-weight:600;letter-spacing:-.02em;margin:0 0 4px}h2{font-size:17px;font-weight:600;margin:32px 0 12px}h3{font-size:14px;font-weight:600;margin:20px 0 8px}p{margin:0 0 8px}.mut{color:var(--mut)}.pre{white-space:pre-line}a{color:var(--link)}[hidden]{display:none!important}label{display:block;font-size:14px;margin:0 0 4px}input,select,textarea{box-sizing:border-box;width:100%;min-height:44px;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 12px}[type=checkbox]{width:auto;min-height:0}.field{margin:0 0 16px}.check{display:flex;gap:12px;align-items:center;min-height:44px;margin:0 0 16px}.check input{width:20px;min-height:20px;height:20px;margin:0;accent-color:var(--blue)}.zone{display:flex;gap:8px;align-items:flex-end}.zone>div{flex:1;min-width:0}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:16px 0 0}.week{justify-content:space-between;font-variant-numeric:tabular-nums}.times{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;font-variant-numeric:tabular-nums}.times .btn{padding:8px 2px;border-color:color-mix(in srgb,var(--line) 50%,transparent)}@media (min-width:480px){.times{grid-template-columns:repeat(4,minmax(0,1fr))}}.btn,button{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:8px 16px;font:500 16px/1.25 system-ui,sans-serif;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:6px;text-decoration:none;cursor:pointer;transition:background-color .12s,border-color .12s}.btn:hover,button:hover{background:color-mix(in srgb,var(--fg) 5%,var(--bg))}.btn:active,button:active{background:color-mix(in srgb,var(--fg) 9%,var(--bg))}.time{color:var(--link)}.primary{color:#1c1100;background:var(--blue);border-color:var(--edge)}.danger{color:#fff;background:var(--red);border-color:var(--red)}.primary:hover,.primary:active{background:var(--blue);filter:brightness(.9)}.danger:hover,.danger:active{background:var(--red);filter:brightness(.92)}:focus-visible{outline:2px solid var(--link);outline-offset:2px}@media (prefers-reduced-motion:reduce){*{transition:none!important}}.notice{border-left:3px solid var(--blue);padding:4px 0 4px 12px;margin:0 0 16px}.notice[role]{border-color:var(--red);color:var(--red)}input[aria-invalid],select[aria-invalid]{border:2px solid var(--red)}";
+pub(crate) const STYLE: &str = ":root{--bg:#fff;--fg:#111;--mut:#5c5c5c;--line:#8f8f8f;--blue:#e39b2d;--edge:#8a4e00;--link:#8a4e00;--red:#b42318}@media (prefers-color-scheme:dark){:root{--bg:#0b0b0b;--fg:#f2f2f2;--mut:#a6a6a6;--line:#6b6b6b;--link:#f5be63;--blue:#f2b048;--edge:#f5be63;color-scheme:dark}}body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}main{max-width:520px;margin:0 auto;padding:32px 16px 48px;overflow-wrap:anywhere}h1{font-size:24px;line-height:1.25;font-weight:600;letter-spacing:-.02em;margin:0 0 4px}h2{font-size:17px;font-weight:600;margin:32px 0 12px}h3{font-size:14px;font-weight:600;margin:20px 0 8px}p{margin:0 0 8px}.mut{color:var(--mut)}.pre{white-space:pre-line}a{color:var(--link)}[hidden]{display:none!important}label{display:block;font-size:14px;margin:0 0 4px}input,select,textarea{box-sizing:border-box;width:100%;min-height:44px;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 12px}[type=checkbox]{width:auto;min-height:0}.field{margin:0 0 16px}.check{display:flex;gap:12px;align-items:center;min-height:44px;margin:0 0 16px}.check input{width:20px;min-height:20px;height:20px;margin:0;accent-color:var(--blue)}.zone{display:flex;gap:8px;align-items:flex-end}.zone>div{flex:1;min-width:0}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:16px 0 0}.week{justify-content:space-between;font-variant-numeric:tabular-nums}.times{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;font-variant-numeric:tabular-nums}.times .btn{padding:8px 2px;border-color:color-mix(in srgb,var(--line) 50%,transparent)}@media (min-width:480px){.times{grid-template-columns:repeat(4,minmax(0,1fr))}}.btn,button{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:8px 16px;font:500 16px/1.25 system-ui,sans-serif;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:6px;text-decoration:none;cursor:pointer;transition:background-color .12s,border-color .12s}.btn:hover,button:hover{background:color-mix(in srgb,var(--fg) 5%,var(--bg))}.btn:active,button:active{background:color-mix(in srgb,var(--fg) 9%,var(--bg))}.time{color:var(--link)}.primary{color:#1c1100;background:var(--blue);border-color:var(--edge)}.danger{color:#fff;background:var(--red);border-color:var(--red)}.primary:hover,.primary:active{background:var(--blue);filter:brightness(.9)}.danger:hover,.danger:active{background:var(--red);filter:brightness(.92)}:focus-visible{outline:2px solid var(--link);outline-offset:2px}@media (prefers-reduced-motion:reduce){*{transition:none!important}}.notice{border-left:3px solid var(--blue);padding:4px 0 4px 12px;margin:0 0 16px}.notice[role]{border-color:var(--red);color:var(--red)}input[aria-invalid],select[aria-invalid],textarea[aria-invalid]{border:2px solid var(--red)}";
 
 /// Switches the times to the visitor's zone, once: the address then says which.
 const SCRIPT: &str = "(()=>{const s=document.getElementById(\"tz\"),u=new URL(location.href);if(!s||u.searchParams.has(\"tz\"))return;const z=Intl.DateTimeFormat().resolvedOptions().timeZone;if(z&&z!==s.value){u.searchParams.set(\"tz\",z);location.replace(u)}})();";
@@ -446,6 +446,10 @@ fn details(
             (input("name", "Name", "text", "name", 100, None))
             (input("email", "Email", "email", "email", 254, None))
             (input("phone", "Phone", "tel", "tel", 40, Some("So you can be reached about this booking.")))
+            div.field {
+                label for="notes" { "Notes (optional)" }
+                textarea id="notes" name="notes" rows="3" maxlength=(calendar::NOTE_MAX) aria-invalid=[bad("notes")] { "\n" (get(typed, "notes")) }
+            }
             label.check {
                 input type="checkbox" name="consent" value="yes" checked[!get(typed, "consent").is_empty()];
                 span { (inbox::CONSENT) }
@@ -540,6 +544,7 @@ fn send_booking(
     let name = clean(get(f, "name"));
     let email = clean(get(f, "email")).to_lowercase();
     let phone = typed_phone(get(f, "phone"));
+    let notes = crate::web::clean_note(get(f, "notes"));
     let problem = if name.is_empty() || name.chars().count() > 100 {
         Some(("name", "Enter your name, up to 100 characters."))
     } else if !valid_email(&email) || email.chars().count() > 254 {
@@ -548,6 +553,8 @@ fn send_booking(
         Some(("phone", "Enter your phone number."))
     } else if phone.is_err() {
         Some(("phone", CHECK_PHONE))
+    } else if notes.chars().count() > calendar::NOTE_MAX {
+        Some(("notes", "Keep the notes to 200 characters."))
     } else {
         None
     };
@@ -568,6 +575,7 @@ fn send_booking(
             phone,
             consent: !get(f, "consent").is_empty(),
             zone: zone.name.clone(),
+            notes,
         },
         key: get(f, "key").to_owned(),
         email_customer: true,

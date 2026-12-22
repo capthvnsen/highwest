@@ -29,6 +29,9 @@ pub const MAX_SAVES: usize = 10;
 pub const MAX_WORKFLOW_SAVES: usize = 20;
 /// Characters kept of one saved value.
 pub const VALUE_CHARS: usize = 150;
+/// Characters of a post's value kept whole where it is marked as a link for the team. A longer
+/// one is left out: cut short, it would lead somewhere else.
+pub const LINK_CHARS: usize = 500;
 /// Bytes of saved values one step keeps.
 const MAX_OUTPUT: usize = 4096;
 /// Bytes of a test answer's fields kept, under the column's bound with the words beside them.
@@ -96,6 +99,16 @@ pub fn saves(n: &Value) -> impl Iterator<Item = (&str, &str)> {
     list.iter()
         .filter_map(|s| Some((s["name"].as_str()?, s["path"].as_str()?)))
         .filter(|(name, _)| name_ok(name))
+}
+
+/// The values of a post marked "This is a link, shown to your team only".
+pub fn team_links(def: &Value) -> Vec<&str> {
+    let hook = crate::flowhook::trigger(def);
+    hook.into_iter()
+        .flat_map(|t| rows(&t["save"]))
+        .filter(|s| s["link"] == true)
+        .filter_map(|s| s["name"].as_str())
+        .collect()
 }
 
 /// Everything that saves values in a definition: its triggers and its steps.
@@ -526,6 +539,13 @@ fn message_value(raw: &str, max: usize) -> String {
     send::merge_upto(&raw.replace(['{', '}'], ""), max)
 }
 
+/// A value marked as a link, as the team reads it: whole when it is one https address and
+/// nothing else, which also rules out braces, spaces, quotes and a name before an `@`.
+fn team_value(raw: &str) -> Option<String> {
+    let v = raw.trim();
+    (v.chars().count() <= LINK_CHARS && crate::design::address_ok(v)).then(|| v.to_owned())
+}
+
 /// Whether a step's text takes a saved value, which may be a stranger's words.
 pub fn uses_saved(def: &Value, text: &str) -> bool {
     all_names(def).iter().any(|name| names_value(text, name))
@@ -581,8 +601,8 @@ pub fn with_values<'a>(
     } else {
         Vec::new()
     };
-    // Only staff read a task, so it may say whose it is as an alert does.
-    let theirs = if kind == "add_task"
+    // Only staff read a task or a deal, so it may say whose it is as an alert does.
+    let theirs = if matches!(kind, "add_task" | "create_deal")
         && keys
             .iter()
             .any(|(key, _)| n[*key].as_str().is_some_and(|t| t.contains('{')))
@@ -602,12 +622,21 @@ pub fn with_values<'a>(
     } else {
         60
     };
+    let links = team_links(def);
     let values: Vec<(&str, String)> = names
         .iter()
         .map(|name| {
             let raw = saved.get(*name).map_or("", String::as_str);
-            // A field keeps the value whole; what reads it later makes it safe.
-            let safe = if kind == "update_field" {
+            let link = links.contains(name);
+            // The two steps only the team reads. Everywhere else the link is dropped below.
+            let shown = link && matches!(kind, "alert_team" | "add_task");
+            let safe = if let Some(link) = team_value(raw).filter(|_| shown) {
+                link
+            } else if kind == "update_field" && link {
+                // A field reaches messages, which a link for the team never may.
+                message_value(raw, LINK_CHARS)
+            } else if kind == "update_field" {
+                // A field keeps the value whole; what reads it later makes it safe.
                 raw.to_owned()
             } else {
                 message_value(raw, max)
@@ -626,19 +655,29 @@ pub fn with_values<'a>(
         .chain(theirs)
         .collect();
     let mut out = n.clone();
-    for (key, most) in keys {
-        if let Some(t) = n[*key].as_str() {
-            out[*key] = send::render(t, &values)
-                .chars()
-                .take(*most)
-                .collect::<String>()
-                .into();
+    let fill = |n: &mut Value| {
+        for (key, most) in keys {
+            if let Some(t) = n[*key].as_str() {
+                n[*key] = send::render(t, &values)
+                    .chars()
+                    .take(*most)
+                    .collect::<String>()
+                    .into();
+            }
         }
+    };
+    fill(&mut out);
+    if kind == "update_field" {
+        out["more"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .for_each(fill);
     }
     Ok(Cow::Owned(out))
 }
 
-/// Whether a saved value of this run is, holds, or is set, compared as plain text.
+/// Whether a saved value of this run is, is not, holds, or is set, compared as plain text.
 pub fn holds(c: &Connection, run_id: i64, cond: &Value) -> rusqlite::Result<bool> {
     let saved = run_values(c, run_id)?;
     let have = cond["name"]
@@ -649,6 +688,7 @@ pub fn holds(c: &Connection, run_id: i64, cond: &Value) -> rusqlite::Result<bool
     Ok(match cond["op"].as_str().unwrap_or("") {
         "set" => !have.is_empty(),
         "is" => have == want,
+        "not" => have != want,
         "contains" => !want.is_empty() && have.contains(&want),
         _ => false,
     })
@@ -696,21 +736,31 @@ pub(crate) fn plain(v: &Value, most: usize, secrets: &[String]) -> Option<String
 /// The values a step keeps from an answer, as stored: nothing else of the answer is kept.
 fn extract(saves: &[(String, String)], answer: &[u8], secrets: &[String]) -> Option<String> {
     let answer = serde_json::from_slice(answer).ok()?;
-    picked(saves, &answer, secrets, MAX_OUTPUT).map(|kept| Value::Object(kept).to_string())
+    picked(saves, &[], &answer, secrets, MAX_OUTPUT).map(|kept| Value::Object(kept).to_string())
 }
 
-/// The ticked values of an answer or a post, within `most` bytes as stored.
+/// The ticked values of an answer or a post, within `most` bytes as stored. Those named in
+/// `links` are kept whole or not at all.
 pub(crate) fn picked(
     saves: &[(String, String)],
+    links: &[&str],
     answer: &Value,
     secrets: &[String],
     most: usize,
 ) -> Option<Map<String, Value>> {
     let mut out = Map::new();
     for (name, path) in saves {
-        let Some(v) = answer
-            .pointer(path)
-            .and_then(|v| plain(v, VALUE_CHARS, secrets))
+        let link = links.contains(&name.as_str());
+        let max = if link { LINK_CHARS + 1 } else { VALUE_CHARS };
+        let found = answer.pointer(path);
+        // A line break taken out of the middle would join two addresses into one.
+        let whole = |v: &str| {
+            let sent = found.and_then(Value::as_str);
+            v.chars().count() <= LINK_CHARS && sent.is_none_or(|sent| sent.trim() == v.trim())
+        };
+        let Some(v) = found
+            .and_then(|v| plain(v, max, secrets))
+            .filter(|v| !link || whole(v))
         else {
             continue;
         };

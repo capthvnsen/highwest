@@ -69,30 +69,36 @@ pub fn business_values(c: &Connection) -> rusqlite::Result<Vec<(String, String)>
         .unwrap_or_default())
 }
 
-/// What is wrong with a list of business values, if anything.
-pub fn business_problem(values: &[(String, String)]) -> Option<&'static str> {
+/// What is wrong with a list of business values, if anything, and which row it is in.
+pub fn business_problem(values: &[(String, String)]) -> Option<(usize, &'static str)> {
     let name_ok = |n: &str| {
         (1..=30).contains(&n.len())
             && n.bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     };
     if values.len() > BUSINESS_VALUES {
-        Some("Saved values: keep 10 at most.")
-    } else if values.iter().any(|(n, _)| !name_ok(n)) {
-        Some("Saved values: name each with small letters, numbers or _, like meeting_link.")
-    } else if values
-        .iter()
-        .enumerate()
-        .any(|(i, (n, _))| values[..i].iter().any(|(other, _)| other == n))
+        Some((BUSINESS_VALUES, "Saved values: keep 10 at most."))
+    } else if let Some(i) = values.iter().position(|(n, _)| !name_ok(n)) {
+        Some((
+            i,
+            "Saved values: name each with small letters, numbers or _, like meeting_link.",
+        ))
+    } else if let Some(i) =
+        (0..values.len()).find(|&i| values[..i].iter().any(|(n, _)| *n == values[i].0))
     {
-        Some("Saved values: give each a name of its own.")
+        Some((i, "Saved values: give each a name of its own."))
     } else {
         values
             .iter()
-            .any(|(_, v)| {
+            .position(|(_, v)| {
                 v.is_empty() || v.chars().count() > BUSINESS_VALUE_MAX || v.contains(['{', '}'])
             })
-            .then_some("Saved values: give each a value of up to 300 characters, without { or }.")
+            .map(|i| {
+                (
+                    i,
+                    "Saved values: give each a value of up to 300 characters, without { or }.",
+                )
+            })
     }
 }
 /// Messages one contact gets in a day, across both channels.

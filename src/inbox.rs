@@ -1120,11 +1120,13 @@ fn answers_from(shown: Map<String, Value>) -> Answers {
             .unwrap_or("")
             .to_owned()
     };
-    let name = get("name");
-    let (first, last) = name
-        .split_once(char::is_whitespace)
-        .map(|(a, b)| (a.to_owned(), b.trim().to_owned()))
-        .unwrap_or((name.clone(), String::new()));
+    let (name, own_last) = (get("name"), get("lastName"));
+    let (first, last) = match name.split_once(char::is_whitespace) {
+        // A webhook that gives the last name apart leaves the name whole.
+        _ if !own_last.is_empty() => (name, own_last),
+        Some((a, b)) => (a.to_owned(), b.trim().to_owned()),
+        None => (name, String::new()),
+    };
     let email = get("email").to_lowercase();
     Answers {
         first,
@@ -1547,12 +1549,16 @@ pub(crate) fn posted_fields(mut said: Map<String, Value>) -> Map<String, Value> 
         let Some(v) = said.get(*field).and_then(Value::as_str) else {
             continue;
         };
-        if *field == "name" {
+        if matches!(*field, "name" | "company") {
             let v = cut(v, max);
             said.insert((*field).into(), v.into());
         } else if v.chars().count() > max {
             said.remove(*field);
         }
+    }
+    if let Some(last) = said.get("lastName").and_then(Value::as_str) {
+        let last = cut(last, FIELD_MAX[0]);
+        said.insert("lastName".into(), last.into());
     }
     said
 }
@@ -1572,7 +1578,7 @@ fn new_contact(a: &Answers) -> NewContact {
         last_name: a.last.clone(),
         email: a.email.clone(),
         phone: a.phone.clone(),
-        company: String::new(),
+        company: a.company.clone(),
     }
 }
 

@@ -1114,6 +1114,7 @@ async fn a_booking_releases_only_waits_for_its_kind_of_booking() {
             person: None,
             start,
             customer: highwest::calendar::Customer::Visitor {
+                notes: String::new(),
                 name: "Ada".into(),
                 email: "book@example.com".into(),
                 phone: String::new(),

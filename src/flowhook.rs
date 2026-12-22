@@ -254,10 +254,16 @@ pub fn example_values(
         return Ok(Map::new());
     };
     let rows = panel(c, workflow)?.rows;
+    let links = webstep::team_links(def);
     Ok(webstep::saves(t)
         .filter_map(|(name, path)| {
             rows.iter().find(|(p, _)| p == path)?;
-            Some((name.to_owned(), format!("Sample {name}").into()))
+            let sample = if links.contains(&name) {
+                "https://example.com/sample".to_owned()
+            } else {
+                format!("Sample {name}")
+            };
+            Some((name.to_owned(), sample.into()))
         })
         .collect())
 }
@@ -350,7 +356,7 @@ fn apply(
     now: i64,
 ) -> rusqlite::Result<()> {
     let secrets = [key.to_owned()];
-    let said: Map<String, Value> = ["name", "email", "phone"]
+    let said: Map<String, Value> = ["name", "email", "phone", "lastName", "company"]
         .into_iter()
         .filter_map(|field| {
             let v = post.pointer(trigger[field].as_str()?)?;
@@ -366,7 +372,9 @@ fn apply(
     let saves: Vec<(String, String)> = webstep::saves(trigger)
         .map(|(name, path)| (name.to_owned(), path.to_owned()))
         .collect();
-    let saved = webstep::picked(&saves, post, &secrets, MAX_VALUES).unwrap_or_default();
+    let def = json!({ "triggers": [trigger] });
+    let links = webstep::team_links(&def);
+    let saved = webstep::picked(&saves, &links, post, &secrets, MAX_VALUES).unwrap_or_default();
     let actor = format!("hook:{workflow}");
     let said = inbox::posted_fields(said);
     let existing_only = trigger["existingOnly"] == true;

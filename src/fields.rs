@@ -521,7 +521,8 @@ pub fn unknown(c: &Connection, texts: &[&str]) -> rusqlite::Result<bool> {
     }))
 }
 
-/// Whether a condition on a contact's field holds: `is`, `contains`, `set` or `unset`, as plain text.
+/// Whether a condition on a contact's field holds: `is`, `not`, `contains`, `set` or `unset`, as
+/// plain text.
 pub fn holds(c: &Connection, contact: i64, cond: &Value) -> rusqlite::Result<bool> {
     let have: Option<(String, String)> = c
         .query_row(
@@ -533,7 +534,7 @@ pub fn holds(c: &Connection, contact: i64, cond: &Value) -> rusqlite::Result<boo
         .optional()?;
     let op = cond["op"].as_str().unwrap_or("");
     let Some((have, kind)) = have else {
-        return Ok(op == "unset");
+        return Ok(matches!(op, "unset" | "not"));
     };
     let have = have.to_lowercase();
     let want = cond["value"].as_str().unwrap_or("").trim().to_lowercase();
@@ -541,9 +542,11 @@ pub fn holds(c: &Connection, contact: i64, cond: &Value) -> rusqlite::Result<boo
         let (a, b) = (number(&have)?, number(&want)?);
         Some(a.parse::<f64>().ok()? == b.parse::<f64>().ok()?)
     };
+    let same = || have == want || kind == "number" && same_number() == Some(true);
     Ok(match op {
         "set" => true,
-        "is" => have == want || kind == "number" && same_number() == Some(true),
+        "is" => same(),
+        "not" => !same(),
         "contains" => !want.is_empty() && have.contains(&want),
         _ => false,
     })

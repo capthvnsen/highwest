@@ -982,6 +982,7 @@ fn entry_sheet(
             dt { "Contact" } dd { a.link href=(format!("/contacts/{}", e.contact_id.unwrap_or_default())) { (shown_phone(&e.contact)) } }
             @if let Some(phone) = &e.phone { dt { "Phone" } dd.mono { (shown_phone(phone)) } }
             @if let Some(email) = &e.email { dt { "Email" } dd.mono { (email) } }
+            @if !e.note.is_empty() { dt { "Notes" } dd { (e.note) } }
         }
         @if !emails.is_empty() {
             div.t-section { "Emails" }

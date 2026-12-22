@@ -10,7 +10,7 @@ const AGENT: &str = "agent:a1:member@example.com";
 const BO_PHONE: &str = "+14155550177";
 
 /// Sam is 1 and Bo is 2. Bo has a mobile number saved.
-async fn staffed(t: &T) {
+pub(super) async fn staffed(t: &T) {
     t.sql(&format!(
         "DELETE FROM staff;
          INSERT INTO staff (email, name, last_seen_at) VALUES ('sam@example.com', 'Sam', 1);

@@ -1358,7 +1358,7 @@ async fn a_webhook_workflow_is_built_with_links_and_forms_alone() {
     );
     // The next step lists the value and may use it.
     let step = page(&t, "admin", &format!("/workflows/{id}?step=a")).await;
-    assert!(step.contains("Saved values you can use: {total}"), "{step}");
+    assert!(step.contains("Values from the post: {total}"), "{step}");
     let mut fields = step_form(&t, &admin, id, "a").await;
     set(&mut fields, "body", "Total {total}");
     post(&t, &admin, &format!("/workflows/{id}/step"), &fields).await;

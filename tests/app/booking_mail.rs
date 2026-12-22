@@ -67,6 +67,7 @@ fn hostile(email: &str) -> Customer {
     // A phone of its own: one phone holds only a few upcoming bookings.
     static N: AtomicUsize = AtomicUsize::new(1);
     Customer::Visitor {
+        notes: String::new(),
         name: "Zedhostile <b>Win</b>".into(),
         email: email.into(),
         phone: format!("+4420000000{:02}", N.fetch_add(1, Ordering::SeqCst)),
@@ -1333,6 +1334,7 @@ async fn the_starter_reminder_says_when_and_goes_to_the_address_typed_on_the_boo
     .await;
     let start = NOON + 3 * DAY_MS + 3 * HOUR_MS;
     let customer = Customer::Visitor {
+        notes: String::new(),
         name: "Ada Lane".into(),
         email: "typed@example.com".into(),
         phone: "+442000000999".into(),

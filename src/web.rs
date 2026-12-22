@@ -3756,6 +3756,7 @@ fn settings_markup(
     saved: bool,
 ) -> Markup {
     let bad = |name: &str| problems.iter().any(|(p, _)| *p == name).then_some("true");
+    let bad_value = crate::send::business_problem(&b.values).map(|(i, _)| i);
     let zones = time::zone_names();
     let body = html! {
         main.page.page-form {
@@ -3785,13 +3786,14 @@ fn settings_markup(
                 }
                 details.original open[!b.values.is_empty() || bad("values").is_some()] {
                     summary { "Saved values" }
-                    p.t-meta { "Such as a meeting link. A message uses one as {business.name}, with the name you give it. Empty a row to remove it." }
+                    p.t-meta { "Such as a meeting link. Name it meeting_link and a message uses it as {business.meeting_link}. Empty a row to remove it." }
                     // Two empty rows at a time: saving brings the next.
                     @for i in 0..(b.values.len() + 2).min(crate::send::BUSINESS_VALUES).max(b.values.len()) {
                         @let (name, value) = b.values.get(i).cloned().unwrap_or_default();
+                        @let wrong = (bad_value == Some(i)).then_some("true");
                         div.field { div.form-actions {
-                            input.input type="text" name=(format!("value.{i}.name")) value=(name) maxlength="30" placeholder=[(i == 0).then_some("meeting_link")] autocomplete="off" spellcheck="false" aria-label=(format!("Name {}", i + 1)) aria-invalid=[bad("values")];
-                            input.input type="text" name=(format!("value.{i}.value")) value=(value) maxlength="300" placeholder=[(i == 0).then_some("https://")] autocomplete="off" aria-label=(format!("Value {}", i + 1)) aria-invalid=[bad("values")];
+                            input.input type="text" name=(format!("value.{i}.name")) value=(name) maxlength="30" placeholder=[(i == 0).then_some("meeting_link")] autocomplete="off" spellcheck="false" aria-label=(format!("Name {}", i + 1)) aria-invalid=[wrong];
+                            input.input type="text" name=(format!("value.{i}.value")) value=(value) maxlength="300" placeholder=[(i == 0).then_some("https://")] autocomplete="off" aria-label=(format!("Value {}", i + 1)) aria-invalid=[wrong];
                         } }
                     }
                 }
@@ -3985,7 +3987,7 @@ pub async fn update_settings(
             "Review link: use a web address starting with https:// and no spaces.",
         ));
     }
-    if let Some(problem) = crate::send::business_problem(&typed.values) {
+    if let Some((_, problem)) = crate::send::business_problem(&typed.values) {
         problems.push(("values", problem));
     }
     if !typed.logo.is_empty() && !crate::design::address_ok(&typed.logo) {
@@ -5584,20 +5586,22 @@ pub async fn save_workflow_settings(
                     saved = engine::set_switch(c, id, key, on, &actor, now)?;
                 }
             }
-            let settings: Option<String> = c
-                .query_row("SELECT settings FROM workflows WHERE id = ?1", [id], |r| {
-                    r.get(0)
-                })
+            let settings: Option<(String, String)> = c
+                .query_row(
+                    "SELECT settings, draft FROM workflows WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .optional()?;
             Ok((saved, settings))
         })
         .await
     {
-        Ok((engine::SettingSaved::Yes, Some(settings))) => {
+        Ok((engine::SettingSaved::Yes, Some((settings, draft)))) => {
             let v: Value = serde_json::from_str(&settings).unwrap_or(Value::Null);
             Json(serde_json::json!({ "settings": {
                 "reentry": v["reentry"] == true,
-                "stopOnReply": engine::stops_on_reply(&settings),
+                "stopOnReply": engine::stops_on_reply(&settings, &draft),
                 "stopOnBooking": engine::stops_on_booking(&settings),
             } }))
             .into_response()

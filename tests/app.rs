@@ -13248,3 +13248,6 @@ mod moving_in;
 
 #[path = "app/designed.rs"]
 mod designed;
+
+#[path = "app/rebuild.rs"]
+mod rebuild;
