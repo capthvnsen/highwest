@@ -59,7 +59,7 @@ fn count(html: &str, what: &str) -> usize {
 async fn a_strangers_words_are_only_words_and_the_owners_links_work() {
     let (t, fake) = ready().await;
     let def = json!({ "v": 2, "triggers": [{ "type": "webhook", "email": "/email", "name": "/name",
-        "save": [{ "name": "order", "path": "/order" }] }], "start": "a", "nodes": { "a": step(NEWS) } });
+        "save": [{ "name": "order", "path": "/order" }, { "name": "review_link", "path": "/order" }] }], "start": "a", "nodes": { "a": step(NEWS) } });
     let id = t.live_workflow(def).await;
     let key = t
         .sql_text(&format!(
@@ -347,7 +347,7 @@ async fn the_editor_offers_the_look_and_shows_the_real_email_shut_in() {
     assert!(test.contains("Hello Sam") && test.contains(&look), "{test}");
     let publish = t.page_of_admin(&format!("/workflows/{id}/publish")).await;
     assert!(
-        publish.contains("look changed from plain to designed"),
+        publish.contains("Look changed from plain to designed"),
         "{publish}"
     );
     // Back to plain is the step as it began.

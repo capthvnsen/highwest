@@ -1014,11 +1014,13 @@ pub fn step_message(
     }
     let subject = one_line(&render(n["subject"].as_str().unwrap_or(""), &values), 200);
     let laid_out = if designed {
-        // Its saved values come apart from its words (`webstep::with_values`).
+        // Its saved values come apart from its words (`webstep::with_values`), and last: one that a
+        // webhook saves as `review_link` must not say where a link goes.
         let saved = n["saved"].as_object().into_iter().flatten();
-        let values: Vec<(&str, String)> = saved
-            .map(|(k, v)| (k.as_str(), v.as_str().unwrap_or("").to_owned()))
-            .chain(values.iter().cloned())
+        let values: Vec<(&str, String)> = values
+            .iter()
+            .cloned()
+            .chain(saved.map(|(k, v)| (k.as_str(), v.as_str().unwrap_or("").to_owned())))
             .collect();
         let of = |k: &str| n[k].as_str().unwrap_or("");
         match design::write(of("body"), of("preview"), &values, design::look(c)?) {
