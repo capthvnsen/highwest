@@ -196,12 +196,19 @@ docker run -d --name "$STARTC" --network none --read-only --tmpfs /tmp:rw,noexec
   --cap-drop ALL --security-opt no-new-privileges --memory 64m --memory-swap 64m \
   -v "$P-bigdata":/data -e HW_PUBLIC_URL=http://localhost -e HW_ISSUER=http://localhost \
   -e HW_INSTALL_ID=release-check -e HW_IDENTITY_URL=http://127.0.0.1:9/k "$entry_image" >/dev/null
-for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+# The upgrade first copies the whole database, so a slow disk can take many seconds. Wait them out
+# while the app still runs: the limit below judges the time, and a crash is told apart from it.
+for n in $(seq 300); do
   docker logs "$STARTC" 2>&1 | grep -q 'ready in' && break
+  [ "$(docker inspect -f '{{.State.Running}}' "$STARTC")" = true ] || break
   sleep 0.2
 done
 bigready=$(docker logs "$STARTC" 2>&1 | sed -n 's/.*ready in \([0-9][0-9]*\) ms.*/\1/p' | head -n 1)
-[ -n "$bigready" ] || fail "release image never became ready on the 100 MB database"
+if [ -z "$bigready" ]; then
+  docker logs "$STARTC" 2>&1 | tail -n 20 | tee -a "$OUT"
+  log "state: $(docker inspect -f '{{.State.Status}}, exit {{.State.ExitCode}}, out of memory {{.State.OOMKilled}}' "$STARTC")"
+  fail "release image never became ready on the 100 MB database"
+fi
 if [ "$bigready" -lt 300 ]; then
   :
 elif [ "${HW_BENCH_ADVISORY:-}" = "1" ]; then
