@@ -1760,10 +1760,16 @@ pub(crate) fn recorded(
             crate::cx::went(&tx, id, now)?;
         }
         Outcome::Retry(code) if (attempt as usize) <= RETRY_MIN.len() => {
-            tx.execute(
+            // `messages` is named in full, so the test that counts what can queue one sees it.
+            let sql = if queue == Queue::Messages {
+                "UPDATE messages SET state = 'queued', sent_at = NULL, error_code = ?1, due_at = ?2 WHERE id = ?3"
+            } else {
                 &format!(
                     "UPDATE {from} SET state = 'queued', sent_at = NULL, error_code = ?1, due_at = ?2 WHERE id = ?3"
-                ),
+                )
+            };
+            tx.execute(
+                sql,
                 params![code, now + RETRY_MIN[attempt as usize - 1] * MINUTE, id],
             )?;
         }
@@ -1794,12 +1800,14 @@ pub(crate) fn recorded(
             )?;
         }
         Outcome::BadKey => {
-            tx.execute(
+            let sql = if queue == Queue::Messages {
+                "UPDATE messages SET state = 'queued', sent_at = NULL, attempt = attempt - 1 WHERE id = ?1"
+            } else {
                 &format!(
                     "UPDATE {from} SET state = 'queued', sent_at = NULL, attempt = attempt - 1 WHERE id = ?1"
-                ),
-                [id],
-            )?;
+                )
+            };
+            tx.execute(sql, [id])?;
             tx.execute(
                 "UPDATE connections SET state = 'needs_attention', last_error_code = 'bad_key', updated_at = ?1
                  WHERE channel = ?2 AND state = 'connected'",
