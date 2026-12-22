@@ -99,10 +99,10 @@
     },
     {
       "name": "save_workflow_draft",
-      "input": { "workflowId": "integer, or name to make a new one", "name": "string, optional", "definition": "workflow definition version 1" },
-      "keyOnly": { "reentry": "boolean, optional", "stopOnReply": "boolean, optional" },
+      "input": { "workflowId": "integer, or name to make a new one", "name": "string, optional", "definition": "workflow definition version 1 or 2" },
+      "keyOnly": { "reentry": "boolean, optional", "stopOnReply": "boolean, optional", "stopOnBooking": "boolean, optional" },
       "effect": "write; draft only, never publishes; marked as changed by the agent",
-      "refused": ["renaming a published workflow", "writing over unpublished changes that are not the caller's own", "reentry or stopOnReply once published, or after anyone else changed the workflow"],
+      "refused": ["renaming a published workflow", "writing over unpublished changes that are not the caller's own", "reentry, stopOnReply or stopOnBooking once published, or after anyone else changed the workflow"],
       "answer": ["url", "workflow {id, untrusted {problems}}"]
     },
     {
@@ -183,7 +183,7 @@
       "name": "list_tasks",
       "input": { "contactId": "integer, optional", "dealId": "integer, optional", "owner": "staff email, optional", "done": "boolean, default false", "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
       "effect": "read; newest first",
-      "answer": ["url", "tasks[] {id, url, contactId, dealId, dueDate, done, doneAt, owner, createdAt, untrusted {title}}", "next"]
+      "answer": ["url", "tasks[] {id, url, contactId, dealId, dueDate, done, doneAt, owner, createdAt, untrusted {title, description}}", "next"]
     },
     {
       "name": "list_conversations",

@@ -6,7 +6,7 @@ use highwest::fields;
 
 pub(super) const TEXT: &str = "Roof leak at 5 High St\n\nSee https://alerts.example/1 & call back";
 
-async fn field(t: &T, name: &str, kind: &str, options: &str) {
+pub(super) async fn field(t: &T, name: &str, kind: &str, options: &str) {
     let (status, to) = t
         .sends(
             "/settings/fields",
