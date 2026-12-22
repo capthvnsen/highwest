@@ -4,7 +4,7 @@
 use super::*;
 use highwest::fields;
 
-const TEXT: &str = "Roof leak at 5 High St\n\nSee https://alerts.example/1 & call back";
+pub(super) const TEXT: &str = "Roof leak at 5 High St\n\nSee https://alerts.example/1 & call back";
 
 async fn field(t: &T, name: &str, kind: &str, options: &str) {
     let (status, to) = t
@@ -18,7 +18,7 @@ async fn field(t: &T, name: &str, kind: &str, options: &str) {
 }
 
 /// Alert subject, Alert text, Budget and Size.
-async fn some_fields(t: &T) {
+pub(super) async fn some_fields(t: &T) {
     field(t, "Alert subject", "text", "").await;
     field(t, "Alert text", "long", "").await;
     field(t, "Budget", "number", "").await;

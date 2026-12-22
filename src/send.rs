@@ -12,15 +12,13 @@ use crate::db::{self, DbError};
 use crate::email::{self, EmailProvider, Found, ProviderError, SealKey};
 use crate::texts::{self, OutText, TextProvider};
 use crate::web::{clean, clean_note};
-use crate::{AppState, booking_mail, calendar, inbox, now_ms};
+use crate::{AppState, alerts, booking_mail, calendar, inbox, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 
 const MINUTE: i64 = 60_000;
-/// Where an assigned person's booking notices wait: they have no contact, which `messages` needs.
-const NOTICES: &str = "booking_notices";
 pub const DAY: i64 = 24 * 60 * MINUTE;
 pub const MERGE_FIELDS: [&str; 7] = [
     "first_name",
@@ -33,7 +31,7 @@ pub const MERGE_FIELDS: [&str; 7] = [
 ];
 const REVIEW_LINK_MAX: usize = 300;
 /// The longest email a step writes once its fields are filled in, in characters.
-const BODY_MAX: usize = 50_000;
+pub(crate) const BODY_MAX: usize = 50_000;
 
 /// A business's review link: one https address with a host and no spaces or control characters.
 pub fn review_link_ok(v: &str) -> bool {
@@ -98,7 +96,12 @@ pub fn dotted_host(word: &str) -> bool {
 /// A value a stranger may have written, made safe to merge: no control characters or line
 /// breaks, at most 60 characters, and nothing at all when it looks like a link.
 pub fn merge_value(raw: &str) -> String {
-    let v: String = clean(raw).chars().take(60).collect();
+    merge_upto(raw, 60)
+}
+
+/// `merge_value` for a value that may be longer.
+pub(crate) fn merge_upto(raw: &str, max: usize) -> String {
+    let v: String = clean(raw).chars().take(max).collect();
     if looks_like_link(&v) {
         String::new()
     } else {
@@ -277,6 +280,16 @@ pub fn consented(c: &Connection, contact_id: i64, number: &str) -> rusqlite::Res
     )
 }
 
+/// Whether a text from this number may mean stop, and no person has decided yet.
+pub(crate) fn asked_stop(c: &Connection, number: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE flag = 'asked_stop' AND flag_done_at IS NULL
+               AND contact_id IS NOT NULL AND direction = 'in' AND from_addr = ?1)",
+        [number],
+        |r| r.get(0),
+    )
+}
+
 /// What stops this message going to this address now: the address, an opt-out, consent to
 /// texts, a limit.
 pub fn refusal(
@@ -307,13 +320,7 @@ pub fn refusal(
     if text && !contact_id.map_or(Ok(false), |id| consented(c, id, address))? {
         return Ok(Some(Refusal::NoConsent));
     }
-    let asked: bool = text && c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM messages WHERE flag = 'asked_stop' AND flag_done_at IS NULL
-               AND contact_id IS NOT NULL AND direction = 'in' AND from_addr = ?1)",
-        [address],
-        |r| r.get(0),
-    )?;
-    if asked {
+    if text && asked_stop(c, address)? {
         return Ok(Some(Refusal::AskedStop));
     }
     let today: i64 = c.query_row(
@@ -507,7 +514,7 @@ struct NewMessage<'a> {
     node_id: Option<&'a str>,
 }
 
-fn connection_id(c: &Connection, channel: &str) -> rusqlite::Result<Option<i64>> {
+pub(crate) fn connection_id(c: &Connection, channel: &str) -> rusqlite::Result<Option<i64>> {
     c.query_row(
         "SELECT id FROM connections WHERE channel = ?1 AND state != 'removed'",
         [channel],
@@ -1251,11 +1258,20 @@ pub enum Prov {
     Text(Box<dyn TextProvider>),
 }
 
+/// Where a message waits. The assigned person's booking notices and the team's alerts have no
+/// contact, which `messages` needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Queue {
+    Messages,
+    Notices,
+    Alerts,
+}
+
 /// One message marked `sending` and ready for the provider call.
 pub struct Job {
+    /// Its row in the table of its queue.
     pub id: i64,
-    /// A staff booking notice: `id` is its row in `booking_notices`.
-    pub notice: bool,
+    pub queue: Queue,
     pub our_id: String,
     pub to: String,
     pub subject: String,
@@ -1277,15 +1293,19 @@ pub enum Take {
     Wait(Option<i64>),
 }
 
-fn table(notice: bool) -> &'static str {
-    if notice { NOTICES } else { "messages" }
+fn table(queue: Queue) -> &'static str {
+    match queue {
+        Queue::Messages => "messages",
+        Queue::Notices => "booking_notices",
+        Queue::Alerts => "team_alerts",
+    }
 }
 
-fn fail(c: &Connection, notice: bool, id: i64, code: &str) -> rusqlite::Result<()> {
+fn fail(c: &Connection, queue: Queue, id: i64, code: &str) -> rusqlite::Result<()> {
     c.execute(
         &format!(
             "UPDATE {} SET state = 'failed', error_code = ?1 WHERE id = ?2",
-            table(notice)
+            table(queue)
         ),
         params![code, id],
     )?;
@@ -1393,6 +1413,7 @@ pub fn take(
                 [],
             )?;
         }
+        alerts::no_connection(&tx, channel)?;
         tx.commit()?;
         return Ok(Take::Wait(None));
     }
@@ -1406,6 +1427,24 @@ pub fn take(
         return Ok(Take::Wait(None));
     };
     let paused = crate::engine::paused(&tx)?;
+    // The team's alerts first: they keep to none of the customers' hours or limits below, and
+    // their own caps (`alerts.rs`) keep them few.
+    if !paused && let Some(next) = alerts::take(&tx, channel, now)? {
+        tx.commit()?;
+        return Ok(Take::Send(Job {
+            id: next.id,
+            queue: Queue::Alerts,
+            our_id: email::random_token(),
+            to: next.to,
+            subject: next.subject,
+            text: next.body,
+            unsubscribe_url: String::new(),
+            hook_url: format!("{origin}/h/{}", opened.key),
+            thread: None,
+            provider: opened.provider,
+            settings: opened.settings,
+        }));
+    }
     #[allow(clippy::type_complexity)]
     let rows: Vec<(
         i64,
@@ -1484,6 +1523,11 @@ pub fn take(
         booking,
     ) in rows
     {
+        let queue = if notice {
+            Queue::Notices
+        } else {
+            Queue::Messages
+        };
         // An archived contact, a workflow turned off or a run stopped since the message was queued
         // (a try under way then may have come back to be tried again), or a message meant for
         // before a booking that has begun (the engine may not have looked yet).
@@ -1491,7 +1535,7 @@ pub fn take(
             tx.execute(
                 &format!(
                     "UPDATE {} SET state = 'discarded' WHERE id = ?1",
-                    table(notice)
+                    table(queue)
                 ),
                 [id],
             )?;
@@ -1520,7 +1564,7 @@ pub fn take(
             continue;
         }
         if channel == "text" && texts::segments(&body).1 > texts::MAX_SEGMENTS {
-            fail(&tx, notice, id, "too_long")?;
+            fail(&tx, queue, id, "too_long")?;
             continue;
         }
         let visitor = booking && author == "calendar:visitor";
@@ -1549,13 +1593,13 @@ pub fn take(
             continue;
         }
         if let Some(r) = stops {
-            fail(&tx, notice, id, r.code())?;
+            fail(&tx, queue, id, r.code())?;
             continue;
         }
         tx.execute(
             &format!(
                 "UPDATE {} SET state = 'sending', sent_at = ?1, attempt = attempt + 1 WHERE id = ?2",
-                table(notice)
+                table(queue)
             ),
             params![now, id],
         )?;
@@ -1583,7 +1627,7 @@ pub fn take(
         tx.commit()?;
         return Ok(Take::Send(Job {
             id,
-            notice,
+            queue,
             our_id,
             text,
             to,
@@ -1600,6 +1644,10 @@ pub fn take(
         [channel],
         |r| r.get(0),
     )?;
+    next = next
+        .into_iter()
+        .chain(alerts::next_due(&tx, channel)?)
+        .min();
     if channel == "email" {
         next = next
             .into_iter()
@@ -1671,19 +1719,23 @@ pub fn call(job: &Job, sent_at: i64) -> Outcome {
 
 /// Records what the provider said, in the second transaction.
 pub fn record(c: &Connection, id: i64, outcome: &Outcome, now: i64) -> rusqlite::Result<()> {
-    recorded(c, false, id, outcome, now)
+    recorded(c, Queue::Messages, id, outcome, now)
 }
 
-fn recorded(
+pub(crate) fn recorded(
     c: &Connection,
-    notice: bool,
+    queue: Queue,
     id: i64,
     outcome: &Outcome,
     now: i64,
 ) -> rusqlite::Result<()> {
     let tx = c.unchecked_transaction()?;
-    let from = table(notice);
-    let channel = if notice { "'email'" } else { "channel" };
+    let from = table(queue);
+    let channel = if queue == Queue::Notices {
+        "'email'"
+    } else {
+        "channel"
+    };
     let row: Option<(i64, String, String)> = tx
         .query_row(
             &format!(
@@ -1697,12 +1749,16 @@ fn recorded(
         return Ok(());
     };
     match outcome {
-        Outcome::Sent(_) if notice => {
+        Outcome::Sent(_) if queue != Queue::Messages => {
             tx.execute(
-                "UPDATE booking_notices SET state = 'sent', error_code = NULL, sent_at = ?1 WHERE id = ?2",
+                &format!(
+                    "UPDATE {from} SET state = 'sent', error_code = NULL, sent_at = ?1 WHERE id = ?2"
+                ),
                 params![now, id],
             )?;
-            booking_mail::counted(&tx, id, now)?;
+            if queue == Queue::Notices {
+                booking_mail::counted(&tx, id, now)?;
+            }
         }
         Outcome::Sent(pid) => {
             tx.execute(
@@ -1712,10 +1768,13 @@ fn recorded(
             crate::cx::went(&tx, id, now)?;
         }
         Outcome::Retry(code) if (attempt as usize) <= RETRY_MIN.len() => {
-            let sql = if notice {
-                "UPDATE booking_notices SET state = 'queued', sent_at = NULL, error_code = ?1, due_at = ?2 WHERE id = ?3"
-            } else {
+            // `messages` is named in full, so the test that counts what can queue one sees it.
+            let sql = if queue == Queue::Messages {
                 "UPDATE messages SET state = 'queued', sent_at = NULL, error_code = ?1, due_at = ?2 WHERE id = ?3"
+            } else {
+                &format!(
+                    "UPDATE {from} SET state = 'queued', sent_at = NULL, error_code = ?1, due_at = ?2 WHERE id = ?3"
+                )
             };
             tx.execute(
                 sql,
@@ -1723,7 +1782,7 @@ fn recorded(
             )?;
         }
         Outcome::Retry(code) | Outcome::Failed(code) => {
-            fail(&tx, notice, id, code)?;
+            fail(&tx, queue, id, code)?;
             tx.execute(
                 &format!("UPDATE {from} SET sent_at = NULL WHERE id = ?1"),
                 [id],
@@ -1732,12 +1791,14 @@ fn recorded(
                 inbox::opt_out(&tx, &channel, &to, "provider", now, now)?;
             }
         }
-        Outcome::Unconfirmed if notice => {
+        Outcome::Unconfirmed if queue != Queue::Messages => {
             tx.execute(
-                "UPDATE booking_notices SET state = 'unconfirmed' WHERE id = ?1",
+                &format!("UPDATE {from} SET state = 'unconfirmed' WHERE id = ?1"),
                 [id],
             )?;
-            booking_mail::counted(&tx, id, now)?;
+            if queue == Queue::Notices {
+                booking_mail::counted(&tx, id, now)?;
+            }
         }
         Outcome::Unconfirmed => {
             tx.execute(
@@ -1747,10 +1808,12 @@ fn recorded(
             )?;
         }
         Outcome::BadKey => {
-            let sql = if notice {
-                "UPDATE booking_notices SET state = 'queued', sent_at = NULL, attempt = attempt - 1 WHERE id = ?1"
-            } else {
+            let sql = if queue == Queue::Messages {
                 "UPDATE messages SET state = 'queued', sent_at = NULL, attempt = attempt - 1 WHERE id = ?1"
+            } else {
+                &format!(
+                    "UPDATE {from} SET state = 'queued', sent_at = NULL, attempt = attempt - 1 WHERE id = ?1"
+                )
             };
             tx.execute(sql, [id])?;
             tx.execute(
@@ -1760,23 +1823,33 @@ fn recorded(
             )?;
         }
     }
+    if queue == Queue::Alerts {
+        alerts::told(&tx, id)?;
+    }
     tx.commit()
 }
 
 /// Messages left `sending` by a crash, sleep or kill: each is looked up with `find`. Only
 /// `Found` moves on; anything else waits on Today, never sent blind.
 pub async fn reconcile(s: &AppState, now: i64) -> Result<usize, DbError> {
-    // A staff notice left `sending` has nothing to be looked up by: it is never sent again.
+    // A staff notice or alert left `sending` has nothing to be looked up by: it is never sent again.
     let mut n =
         s.db.call(move |c| {
-            let left: Vec<i64> = c
-                .prepare("SELECT id FROM booking_notices WHERE state = 'sending'")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            for &id in &left {
-                recorded(c, true, id, &Outcome::Unconfirmed, now)?;
+            let mut n = 0;
+            for queue in [Queue::Notices, Queue::Alerts] {
+                let left: Vec<i64> = c
+                    .prepare(&format!(
+                        "SELECT id FROM {} WHERE state = 'sending'",
+                        table(queue)
+                    ))?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for &id in &left {
+                    recorded(c, queue, id, &Outcome::Unconfirmed, now)?;
+                }
+                n += left.len();
             }
-            Ok(left.len())
+            Ok(n)
         })
         .await?;
     for channel in CHANNELS {
@@ -2060,11 +2133,11 @@ pub async fn pass(s: &AppState, now: i64) -> Result<(usize, Option<i64>), DbErro
             if let Some((_, token)) = job.unsubscribe_url.rsplit_once("/u/") {
                 s.known.set(inbox::Class::Unsubscribe, token, true);
             }
-            let (notice, id) = (job.notice, job.id);
+            let (queue, id) = (job.queue, job.id);
             let outcome = tokio::task::spawn_blocking(move || call(&job, now))
                 .await
                 .unwrap_or(Outcome::Unconfirmed);
-            s.db.call(move |c| recorded(c, notice, id, &outcome, now))
+            s.db.call(move |c| recorded(c, queue, id, &outcome, now))
                 .await?;
             sent += 1;
         }

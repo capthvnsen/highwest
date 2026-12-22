@@ -191,7 +191,14 @@ pub fn take(real: &ReadOnly, ask: &Ask, start: i64) -> rusqlite::Result<Taken> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut tables = Vec::new();
-    for table in ["settings", "staff", "stages", "connections", "inbox_state"] {
+    for table in [
+        "settings",
+        "staff",
+        "people",
+        "stages",
+        "connections",
+        "inbox_state",
+    ] {
         tables.push(read(real, table, "1", [])?);
     }
     tables.push(read(real, "workflows", "id = ?1", [ask.workflow])?);
@@ -223,6 +230,12 @@ pub fn take(real: &ReadOnly, ask: &Ask, start: i64) -> rusqlite::Result<Taken> {
         "messages",
         MESSAGES,
         params![start - send::DAY, email, phone],
+    )?);
+    tables.push(read(
+        real,
+        "team_alerts",
+        "created_at > ?1",
+        [start - send::DAY],
     )?);
     tables.push(read(real, "runs", COUNTED, [])?);
     tables.push(read(
@@ -273,6 +286,10 @@ fn scratch(taken: Taken, ask: &Ask, seal: &SealKey) -> rusqlite::Result<(Connect
     // Nor may their messages go.
     c.execute(
         "UPDATE messages SET state = 'discarded' WHERE state = 'queued'",
+        [],
+    )?;
+    c.execute(
+        "UPDATE team_alerts SET state = 'sent' WHERE state IN ('queued', 'sending')",
         [],
     )?;
     // A booking trigger is tried with a pretend booking, a week past the longest wait before it.
@@ -460,6 +477,29 @@ fn would_ask(
     }))
 }
 
+/// What a step would tell the team, to people by name: a test never shows a colleague's number.
+fn alert(c: &Connection, run: i64, node: &str) -> rusqlite::Result<Option<Message>> {
+    c.query_row(
+        "SELECT a.channel, group_concat(coalesce(nullif(s.name, ''), a.person), ', '), a.subject, max(a.body)
+         FROM team_alerts a LEFT JOIN staff s ON s.email = a.person
+         WHERE a.run_id = ?1 AND a.node_id = ?2 GROUP BY a.node_id",
+        params![run, node],
+        |r| {
+            Ok(Message {
+                channel: r.get(0)?,
+                to: r.get(1)?,
+                subject: r.get(2)?,
+                body: r.get(3)?,
+                state: "sent".into(),
+                error: None,
+                sent_at: None,
+                waiting_reason: None,
+            })
+        },
+    )
+    .optional()
+}
+
 /// What the run would do, step by step. Needs no real database: it walks the throwaway copy.
 /// A wait takes no time here, and a message that waits on Today is taken as sent at once by a
 /// person, so the steps after it show.
@@ -594,7 +634,7 @@ pub fn run(taken: Taken, ask: &Ask) -> rusqlite::Result<Walk> {
                 send::take(&c, channel, Some(&seal), &nowhere, "", now)?
             {
                 let id = send::Outcome::Sent(format!("test-{}", job.id));
-                send::record(&c, job.id, &id, now)?;
+                send::recorded(&c, job.queue, job.id, &id, now)?;
             }
         }
         let run_due = at(&c, run)?.due;
@@ -638,6 +678,9 @@ pub fn run(taken: Taken, ask: &Ask) -> rusqlite::Result<Walk> {
                 },
             )
             .optional()?;
+        if step.shown["type"] == "alert_team" {
+            step.message = alert(&c, run, &step.node)?;
+        }
     }
     let ran = at(&c, run)?;
     let end = match problem {

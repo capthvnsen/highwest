@@ -336,6 +336,7 @@ const ICONS: &[(&str, &str)] = &[
     ("trigger", "M13 3 5 14h6l-1 7 8-11h-6l1-7Z"),
     ("send_email", "M3 6h18v12H3zM3 7l9 7 9-7"),
     ("send_text", "M4 5h16v11H9l-5 4V5Z"),
+    ("alert_team", "M6 16V11a6 6 0 0 1 12 0v5l2 2H4l2-2ZM10 21h4"),
     ("add_tag", "M3 3h8l10 10-8 8L3 11V3ZM7.5 7.5h.01"),
     ("remove_tag", "M3 3h8l10 10-8 8L3 11V3ZM7 8h4"),
     ("add_task", "M4 4h16v16H4zM8 12l3 3 5-6"),

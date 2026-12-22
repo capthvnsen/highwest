@@ -2878,7 +2878,7 @@ async fn a_key_reads_stages_staff_tags_and_what_is_connected() {
     let (_, out) = t.v1(&key, "list_staff", json!({})).await;
     assert_eq!(
         out["staff"],
-        json!([{ "email": "sam@example.com", "untrusted": { "name": "Sam" } }]),
+        json!([{ "id": 1, "email": "sam@example.com", "untrusted": { "name": "Sam" } }]),
         "{out}"
     );
     let (_, out) = t.v1(&key, "view_connections", json!({})).await;

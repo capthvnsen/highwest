@@ -680,6 +680,29 @@ pub fn apply_step(
             edit_area(&mut n, "body", form, 10_000)?;
         }
         "send_text" => edit_area(&mut n, "body", form, 1600)?,
+        "alert_team" => {
+            if let Some(sent) = form.get("channel") {
+                if !matches!(sent.as_str(), "email" | "text") {
+                    return Err(UNREADABLE);
+                }
+                n["channel"] = sent.as_str().into();
+            }
+            edit_line(&mut n, "subject", form, 200)?;
+            if n["channel"] == "text" {
+                remove(&mut n, "subject");
+            } else if n["subject"].is_null() {
+                n["subject"] = "".into();
+            }
+            edit_area(&mut n, "body", form, 10_000)?;
+            if form.contains_key("peopleShown") {
+                let people: Vec<i64> = form
+                    .keys()
+                    .filter_map(|k| k.strip_prefix("person.")?.parse().ok())
+                    .collect();
+                n["people"] = json!(people);
+                n["toOwner"] = form.contains_key("toOwner").into();
+            }
+        }
         "add_task" => {
             edit_line(&mut n, "title", form, 200)?;
             if let Some(sent) = form.get("dueInDays")
@@ -894,6 +917,13 @@ fn default_node(kind: &str, stages: &[Stage]) -> Value {
         "add_task" => n["title"] = "".into(),
         "add_note" | "send_text" => n["body"] = "".into(),
         "send_email" => {
+            n["subject"] = "".into();
+            n["body"] = "".into();
+        }
+        "alert_team" => {
+            n["channel"] = "email".into();
+            n["people"] = json!([]);
+            n["toOwner"] = false.into();
             n["subject"] = "".into();
             n["body"] = "".into();
         }

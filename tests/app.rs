@@ -13118,6 +13118,8 @@ async fn an_email_after_a_wait_that_highwest_slept_through_is_late() {
 mod a4;
 #[path = "app/a5.rs"]
 mod a5;
+#[path = "app/alerts.rs"]
+mod alerts;
 #[path = "app/api.rs"]
 mod api;
 #[path = "app/booking.rs"]

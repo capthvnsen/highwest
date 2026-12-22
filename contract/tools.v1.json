@@ -159,7 +159,7 @@
       "name": "list_staff",
       "input": { "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
       "effect": "read",
-      "answer": ["url", "staff[] {email, untrusted {name}}", "next"]
+      "answer": ["url", "staff[] {id, email, untrusted {name}}", "next"]
     },
     {
       "name": "list_tags",

@@ -753,7 +753,8 @@ pub(crate) fn opted_out(c: &Connection, channel: &str, address: &str) -> rusqlit
 
 /// A start word undoes a stop, at the time it happened: the latest event wins and on a tie the
 /// stop does, so a stop and a start delivered out of order end the way they happened. It never
-/// makes a number textable by itself: only a number someone consented for is opted back in.
+/// makes a number textable by itself: only a number someone consented for, or a
+/// colleague's number an admin saved for alerts, is opted back in.
 pub fn opt_in(
     c: &Connection,
     channel: &str,
@@ -763,7 +764,8 @@ pub fn opt_in(
     now: i64,
 ) -> rusqlite::Result<bool> {
     let consented: bool = c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM contacts WHERE text_consent = 'yes' AND text_consent_phone = ?1)",
+        "SELECT EXISTS (SELECT 1 FROM contacts WHERE text_consent = 'yes' AND text_consent_phone = ?1)
+             OR EXISTS (SELECT 1 FROM staff WHERE mobile = ?1)",
         [address],
         |r| r.get(0),
     )?;

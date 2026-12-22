@@ -1,3 +1,5 @@
+pub mod alerts;
+mod alerts_ui;
 pub mod api;
 pub mod assets;
 pub mod auth;
@@ -281,6 +283,10 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route(
             "/settings/texts/remove",
             get(texts_ui::remove_page).post(texts_ui::remove),
+        )
+        .route(
+            "/settings/alerts",
+            get(alerts_ui::page).post(alerts_ui::save),
         )
         .route(
             "/settings/email/remove",

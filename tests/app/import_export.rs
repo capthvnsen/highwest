@@ -1313,6 +1313,7 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         "oauth_clients",
         "oauth_codes",
         "people",
+        "team_alerts",
         "sign_in_links",
         "sessions",
     ] {
@@ -1334,6 +1335,12 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
     for row in after.get_mut("messages").unwrap() {
         let added = row.split_off(row.len() - 16);
         assert!(added.iter().all(|v| v == "Null"), "{added:?}");
+    }
+    // 0061 numbers the staff and appends three columns for a mobile number nobody has saved.
+    for (n, row) in after.get_mut("staff").unwrap().iter_mut().enumerate() {
+        let added = row.split_off(row.len() - 4);
+        assert_eq!(added[0], format!("Integer({})", n + 1));
+        assert!(added[1..].iter().all(|v| v == "Null"), "{added:?}");
     }
     // 0045 appends a count of hard changes to agent calls, none on an old one.
     for row in after.get_mut("agent_calls").unwrap() {

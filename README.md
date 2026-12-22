@@ -120,6 +120,8 @@ Only an admin can publish a workflow or turn it on, and that is the permission t
 
 These wait on Today for a person instead: anything an agent or a key caused, anything more than a day late or from before a restore, and an email to an address nobody has checked. Messages set off by strangers (forms, webhooks, online bookings, replies and missed calls) send by themselves up to 60 an hour; past that they wait on Today, and once 200 messages wait there, more are skipped and Today says so.
 
+An “Alert the team” step emails or texts your own people, never a customer. It names people who have opened HighWest, or the contact's owner; an admin saves their mobile numbers in Settings, Texts, Team mobile numbers. Alerts go by themselves at any hour, whatever set them off, and don't use up the limits on messages to customers. One person gets at most 60 an hour and 300 a day by email, and the same by text; of those, strangers can cause 30 an hour and 150 a day, and agents and keys 10 and 50. More are dropped, and the run and Today say so.
+
 Importing contacts starts no workflows and sends nothing.
 
 ## Moving contacts in
@@ -136,7 +138,7 @@ Export contacts writes the same columns, so an export can be imported again.
 
 ## Custom fields
 
-An admin adds fields to contacts in Settings, Custom fields: short text, long text, number, date, choice or yes/no, up to 100. Each gets a fixed key from its first name, and archiving one keeps every value. Fields show on the contact's page and can be shown on forms, filled from a file, read and written over the API, and used in workflows: in conditions, in the Update field step, and in messages, tasks, notes and deal titles as `{field.<key>}`.
+An admin adds fields to contacts in Settings, Custom fields: short text, long text, number, date, choice or yes/no, up to 100. Each gets a fixed key from its first name, and archiving one keeps every value. Fields show on the contact's page and can be shown on forms, filled from a file, read and written over the API, and used in workflows: in conditions, in the Update field step, and in messages, team alerts, tasks, notes and deal titles as `{field.<key>}`.
 
 A form or an import never overwrites a value a contact already has. A message keeps the links and line breaks in a value only when a person, or a key an admin made by hand, wrote it. What came from a form, a webhook, an import or an agent goes in as one line of up to 60 characters, and not at all if it holds a link.
 

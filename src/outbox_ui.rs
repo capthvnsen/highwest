@@ -61,6 +61,8 @@ pub struct TodayMail {
     pub limit_hit: i64,
     pub texts_limit_hit: i64,
     pub flood: bool,
+    /// The newest run in the last day whose team alert didn't reach everyone.
+    pub alert_missed: Option<i64>,
     pub catching_up: bool,
     pub attention: bool,
     pub texts_attention: bool,
@@ -88,6 +90,7 @@ impl TodayMail {
             && self.limit_hit == 0
             && self.texts_limit_hit == 0
             && !self.flood
+            && self.alert_missed.is_none()
             && !self.catching_up
             && !self.attention
             && !self.texts_attention
@@ -207,7 +210,8 @@ pub fn today(c: &Connection, from: Option<i64>, now: i64) -> rusqlite::Result<To
     )?;
     let queued = |channel: &str| -> rusqlite::Result<bool> {
         c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM messages WHERE state = 'queued' AND channel = ?1)",
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE state = 'queued' AND channel = ?1)
+               OR EXISTS (SELECT 1 FROM team_alerts WHERE state = 'queued' AND channel = ?1)",
             [channel],
             |r| r.get(0),
         )
@@ -262,6 +266,7 @@ pub fn today(c: &Connection, from: Option<i64>, now: i64) -> rusqlite::Result<To
         limit_hit,
         texts_limit_hit,
         flood,
+        alert_missed: crate::alerts::missed(c, now)?,
         catching_up,
         attention,
         texts_attention,
@@ -443,6 +448,13 @@ pub fn sections(
         }
         @if let Some(line) = &m.cx_stopped { (notice(line)) }
         @if m.flood { (notice("Some form follow-ups were skipped because of a burst of submissions.")) }
+        @if let Some(run) = m.alert_missed {
+            div.notice.notice-accent role="status" {
+                (icon(ALERT))
+                div.notice-body { span.notice-title { "A team alert didn't reach everyone in the last day." } }
+                a.btn href=(format!("/runs/{run}")) { "See why" }
+            }
+        }
         @if admin {
             @for (agent, on_what) in &m.agent_limits {
                 (notice(&format!(
