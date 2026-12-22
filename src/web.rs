@@ -3306,6 +3306,7 @@ fn task_rows(
                         span.row-title {
                             span class=[task.done_at.is_some().then_some("task-done")] { (task.title) }
                         }
+                        @if !task.body.is_empty() { div.diff-detail { (task.body) } }
                         span.row-sub {
                             @if context {
                                 @if let Some(contact) = task.contact_id {
@@ -3357,6 +3358,7 @@ pub(crate) fn validate_task(f: &TaskForm) -> Result<db::NewTask, Problem> {
         title,
         due_date,
         owner_email,
+        body: String::new(),
     })
 }
 
@@ -3710,6 +3712,8 @@ pub async fn today(
 struct Business {
     name: String,
     review: String,
+    /// The saved values: name and value.
+    values: Vec<(String, String)>,
     time_zone: String,
     from: String,
     until: String,
@@ -3723,6 +3727,7 @@ fn business_of(c: &rusqlite::Connection) -> rusqlite::Result<Business> {
     Ok(Business {
         name: db::setting(c, "business_name")?.unwrap_or_default(),
         review: db::setting(c, "review_link")?.unwrap_or_default(),
+        values: crate::send::business_values(c)?,
         // Empty until someone chooses one.
         time_zone: db::setting(c, "time_zone")?
             .filter(|z| z != time::UNCHOSEN_ZONE)
@@ -3768,6 +3773,18 @@ fn settings_markup(
                     label for="review_link" { "Review link" }
                     input.input id="review_link" name="review_link" type="url" autocomplete="off" maxlength="300" placeholder="https://" value=(b.review) aria-invalid=[bad("review_link")];
                     span.t-meta { "Where happy customers leave a review. Messages use it as {review_link}." }
+                }
+                details.original open[!b.values.is_empty() || bad("values").is_some()] {
+                    summary { "Saved values" }
+                    p.t-meta { "Such as a meeting link. A message uses one as {business.name}, with the name you give it. Empty a row to remove it." }
+                    // Two empty rows at a time: saving brings the next.
+                    @for i in 0..(b.values.len() + 2).min(crate::send::BUSINESS_VALUES).max(b.values.len()) {
+                        @let (name, value) = b.values.get(i).cloned().unwrap_or_default();
+                        div.field { div.form-actions {
+                            input.input type="text" name=(format!("value.{i}.name")) value=(name) maxlength="30" placeholder=[(i == 0).then_some("meeting_link")] autocomplete="off" spellcheck="false" aria-label=(format!("Name {}", i + 1)) aria-invalid=[bad("values")];
+                            input.input type="text" name=(format!("value.{i}.value")) value=(value) maxlength="300" placeholder=[(i == 0).then_some("https://")] autocomplete="off" aria-label=(format!("Value {}", i + 1)) aria-invalid=[bad("values")];
+                        } }
+                    }
                 }
                 div.field {
                     label for="time_zone" { "Time zone" }
@@ -3843,6 +3860,9 @@ pub struct SettingsForm {
     hours_until: Option<String>,
     email_limit: Option<String>,
     text_limit: Option<String>,
+    /// "value.<n>.name" and "value.<n>.value".
+    #[serde(flatten)]
+    more: HashMap<String, String>,
 }
 
 fn settings_refused() -> Response {
@@ -3868,6 +3888,18 @@ pub async fn update_settings(
             .review_link
             .as_deref()
             .map_or(saved.review.clone(), |v| v.trim().to_owned()),
+        // A form without the rows leaves the values as they are.
+        values: if f.more.contains_key("value.0.name") {
+            (0..100)
+                .map_while(|i| {
+                    let part = |p: &str| f.more.get(&format!("value.{i}.{p}")).map(|v| clean(v));
+                    Some((part("name")?, part("value")?))
+                })
+                .filter(|(name, value)| !name.is_empty() || !value.is_empty())
+                .collect()
+        } else {
+            saved.values.clone()
+        },
         time_zone: clean(&f.time_zone),
         from: f.hours_from.clone().unwrap_or(saved.from.clone()),
         until: f.hours_until.clone().unwrap_or(saved.until.clone()),
@@ -3910,6 +3942,9 @@ pub async fn update_settings(
             "review_link",
             "Review link: use a web address starting with https:// and no spaces.",
         ));
+    }
+    if let Some(problem) = crate::send::business_problem(&typed.values) {
+        problems.push(("values", problem));
     }
     if zone.is_none() {
         problems.push(("time_zone", "Choose a time zone from the list."));
@@ -3955,6 +3990,8 @@ pub async fn update_settings(
             db::set_setting(&tx, "time_zone", &zone)?;
             db::set_setting(&tx, "business_name", &typed.name)?;
             db::set_setting(&tx, "review_link", &typed.review)?;
+            let values = serde_json::json!(typed.values).to_string();
+            db::set_setting(&tx, "business_values", &values)?;
             db::set_setting(&tx, "sending_hours", &hours)?;
             db::set_setting(&tx, "email_daily_limit", &limit.to_string())?;
             db::set_setting(&tx, "text_daily_limit", &texts.to_string())?;
@@ -5466,13 +5503,13 @@ pub async fn save_workflow_settings(
     if let Some(refused) = need_admin(&me) {
         return refused;
     }
-    let input = match json_object_input(&body, &["reentry", "stopOnReply"]) {
+    const KEYS: [&str; 3] = ["reentry", "stopOnReply", "stopOnBooking"];
+    let input = match json_object_input(&body, &KEYS) {
         Ok(input) => input,
         Err(message) => return bad_draft(message),
     };
-    let reentry = input.get("reentry").map(Value::as_bool);
-    let stop = input.get("stopOnReply").map(Value::as_bool);
-    if reentry.is_none() && stop.is_none() || reentry == Some(None) || stop == Some(None) {
+    let sent = KEYS.map(|key| (key, input.get(key).map(Value::as_bool)));
+    if sent.iter().all(|(_, on)| on.is_none()) || sent.iter().any(|(_, on)| *on == Some(None)) {
         return bad_draft("Choose whether people can re-enter.");
     }
     let actor = actor_of(&me);
@@ -5482,7 +5519,7 @@ pub async fn save_workflow_settings(
         .call(move |c| {
             use rusqlite::OptionalExtension;
             let mut saved = engine::SettingSaved::Yes;
-            for (key, on) in [("reentry", reentry), ("stopOnReply", stop)] {
+            for (key, on) in sent {
                 if let Some(Some(on)) = on {
                     saved = engine::set_switch(c, id, key, on, &actor, now)?;
                 }
@@ -5501,6 +5538,7 @@ pub async fn save_workflow_settings(
             Json(serde_json::json!({ "settings": {
                 "reentry": v["reentry"] == true,
                 "stopOnReply": engine::stops_on_reply(&settings),
+                "stopOnBooking": engine::stops_on_booking(&settings),
             } }))
             .into_response()
         }

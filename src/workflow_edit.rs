@@ -31,7 +31,7 @@ const LINES: [&str; 7] = [
     "next", "yes", "no", "replied", "happened", "failed", "handoff",
 ];
 
-pub const TRIGGERS: [(&str, &str); 13] = [
+pub const TRIGGERS: [(&str, &str); 14] = [
     ("contact_added", "Contact added"),
     ("started_by_hand", "Started by hand"),
     ("tag_added", "Tag added"),
@@ -39,6 +39,7 @@ pub const TRIGGERS: [(&str, &str); 13] = [
     ("form_submitted", "Form submitted"),
     ("contact_replied", "Contact replied"),
     ("call_missed", "Missed call"),
+    ("call_ended", "Incoming call ended"),
     ("webhook", "Webhook received"),
     ("daily", "Every day"),
     ("booking_made", "Booking made"),
@@ -151,6 +152,42 @@ pub struct Wait {
     pub value: String,
     pub unit: String,
     pub until: String,
+    /// Which days, as the list of choices names them: "" is any day.
+    pub day: String,
+    /// When its window closes, if it has one.
+    pub end: String,
+}
+
+/// Every weekday from Monday to Friday, as one choice.
+pub const WEEKDAYS: &str = "weekdays";
+
+fn shown_day(days: &Value) -> String {
+    let days: Vec<&str> = days
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if days == crate::engine::DAYS[..5] {
+        WEEKDAYS.into()
+    } else {
+        days.join(",")
+    }
+}
+
+/// A time as a time box shows it: nothing for text that is not a time.
+fn shown_time(v: &Value) -> String {
+    v.as_str()
+        .filter(|s| {
+            s.len() == 5
+                && s.split_once(':').is_some_and(|(h, m)| {
+                    h.len() == 2
+                        && h.parse::<u8>().is_ok_and(|h| h < 24)
+                        && m.parse::<u8>().is_ok_and(|m| m < 60)
+                })
+        })
+        .unwrap_or("")
+        .to_owned()
 }
 
 /// Where a kind of wait keeps its length.
@@ -176,24 +213,17 @@ pub fn shown_wait(n: &Value) -> Wait {
         "for"
     };
     let (value, unit) = duration_parts(&n[length_key(kind)]);
-    // A time box shows nothing for text that is not a time.
-    let until = n["until"].as_str().filter(|s| {
-        s.len() == 5
-            && s.split_once(':').is_some_and(|(h, m)| {
-                h.len() == 2
-                    && h.parse::<u8>().is_ok_and(|h| h < 24)
-                    && m.parse::<u8>().is_ok_and(|m| m < 60)
-            })
-    });
     Wait {
         kind,
         value: value.to_string(),
         unit: format!("{unit}s"),
-        until: until.unwrap_or("").to_owned(),
+        until: shown_time(&n["until"]),
+        day: shown_day(&n["days"]),
+        end: shown_time(&n["windowEnd"]),
     }
 }
 
-pub const CONDITION_FIELDS: [(&str, &str); 9] = [
+pub const CONDITION_FIELDS: [(&str, &str); 11] = [
     ("tag", "Tag"),
     ("email", "Email"),
     ("phone", "Phone"),
@@ -201,6 +231,9 @@ pub const CONDITION_FIELDS: [(&str, &str); 9] = [
     ("deal_stage", "Deal stage"),
     ("text_consent", "Text consent"),
     ("reply", "Reply"),
+    ("opted_out", "Opted out"),
+    // Offered only where there is more than one trigger.
+    ("trigger", "What started it"),
     // Offered only once Settings has one.
     ("custom", "A custom field"),
     // Offered only where a step before saves one.
@@ -211,7 +244,15 @@ pub fn operations(field: &str) -> &'static [(&'static str, &'static str)] {
     match field {
         "tag" => &[("has", "has"), ("lacks", "does not have")],
         "email" | "phone" => &[("set", "is set"), ("unset", "is not set")],
-        "owner" | "deal_stage" => &[("is", "is")],
+        "owner" => &[("is", "is"), ("set", "has one"), ("unset", "has none")],
+        "deal_stage" => &[("is", "is")],
+        "opted_out" => &[
+            ("any", "of email or texts"),
+            ("email", "of email"),
+            ("text", "of texts"),
+            ("none", "of neither"),
+        ],
+        "trigger" => &[("is", "is"), ("not", "is not")],
         "text_consent" => &[("yes", "is yes"), ("no", "is no")],
         "reply" => &[("none", "no reply in days:"), ("some", "replied in days:")],
         "value" => &[("is", "is"), ("contains", "contains"), ("set", "is set")],
@@ -244,7 +285,7 @@ pub fn shown_condition(cond: Option<&Value>) -> Condition {
     Condition {
         text: when(matches!(
             field.as_str(),
-            "tag" | "owner" | "value" | "custom" | "reply"
+            "tag" | "owner" | "value" | "custom" | "reply" | "trigger"
         )),
         stage: when(field == "deal_stage"),
         name: line(get("name").unwrap_or("")),
@@ -330,11 +371,29 @@ fn edit_id(
     Ok(())
 }
 
-/// The ids a wait's list may be set to.
+/// A tick box. Its "<key>Shown" says the panel had one: an empty box sends nothing of its own.
+fn edit_switch(n: &mut Value, key: &str, form: &Fields) {
+    let on = form.contains_key(key);
+    if form.contains_key(&format!("{key}Shown")) && on != (n[key] == true) {
+        n[key] = on.into();
+    }
+}
+
+/// A line that is taken away when it is emptied.
+fn edit_optional(n: &mut Value, key: &str, form: &Fields, max: usize) -> Result<(), Refused> {
+    edit_line(n, key, form, max)?;
+    if n[key] == "" {
+        remove(n, key);
+    }
+    Ok(())
+}
+
+/// The ids a list may be set to.
 pub struct Picks<'a> {
     pub stages: &'a [Stage],
     pub forms: &'a [i64],
     pub bookings: &'a [i64],
+    pub workflows: &'a [i64],
 }
 
 fn edit_wait(n: &mut Value, form: &Fields, picks: &Picks) -> Result<(), Refused> {
@@ -376,13 +435,35 @@ fn edit_wait(n: &mut Value, form: &Fields, picks: &Picks) -> Result<(), Refused>
             n[length_key(kind)] = Value::Object(length);
         }
         if kind == "event" {
-            n["event"] = event.unwrap_or_else(|| default_trigger("tag_added"));
+            n["event"] = event.unwrap_or_else(|| default_event("tag_added"));
+        }
+        if kind != "until" {
+            remove(n, "days");
+            remove(n, "windowEnd");
         }
         for (of, line) in [("reply", "replied"), ("event", "happened")] {
             if kind != of {
                 remove(n, line);
             } else if n.get(line).is_none() {
                 n[line] = Value::Null;
+            }
+        }
+    }
+    if kind == "until" {
+        if let Some(sent) = form.get("day").filter(|sent| **sent != shown.day) {
+            let days = &crate::engine::DAYS;
+            match sent.as_str() {
+                "" => remove(n, "days"),
+                WEEKDAYS => n["days"] = json!(days[..5]),
+                day if days.contains(&day) => n["days"] = json!([day]),
+                _ => return Err(UNREADABLE),
+            }
+        }
+        if let Some(sent) = form.get("windowEnd").filter(|sent| **sent != shown.end) {
+            if sent.is_empty() {
+                remove(n, "windowEnd");
+            } else {
+                n["windowEnd"] = cut(sent, 5)?.into();
             }
         }
     }
@@ -402,12 +483,15 @@ fn edit_event(n: &mut Value, form: &Fields, picks: &Picks) -> Result<(), Refused
             return Err(UNREADABLE);
         }
         // The old kind's settings mean nothing to the new one.
-        n["event"] = default_trigger(kind);
+        n["event"] = default_event(kind);
         return Ok(());
     }
     let mut e = n["event"].clone();
     match kind.as_str() {
-        "tag_added" => edit_line(&mut e, "tag", form, 100)?,
+        "tag_added" => {
+            edit_line(&mut e, "tag", form, 100)?;
+            edit_switch(&mut e, "already", form);
+        }
         "deal_moved" => edit_id(&mut e, "stageId", form, |id| {
             picks.stages.iter().any(|s| s.id == id)
         })?,
@@ -428,7 +512,8 @@ fn condition(sent: &Condition) -> Result<Value, Refused> {
     let op = ops.iter().find(|o| o.0 == sent.op).map_or(first.0, |o| o.0);
     let mut out = json!({ "field": sent.field, "op": op });
     match sent.field.as_str() {
-        "tag" | "owner" => out["value"] = cut(&sent.text, 200)?.into(),
+        "owner" if op != "is" => {}
+        "tag" | "owner" | "trigger" => out["value"] = cut(&sent.text, 200)?.into(),
         "reply" => out["value"] = number(&sent.text)?.into(),
         "value" | "custom" => {
             out["name"] = cut(&sent.name, 40)?.into();
@@ -714,6 +799,18 @@ pub fn apply_step(
                     n["dueInDays"] = number(sent)?.into();
                 }
             }
+            edit_area(&mut n, "body", form, crate::db::TASK_BODY)?;
+            if n["body"] == "" {
+                remove(&mut n, "body");
+            }
+            edit_optional(&mut n, "owner", form, 254)?;
+            edit_optional(&mut n, "fallback", form, 254)?;
+        }
+        "opt_out" => edit_line(&mut n, "channel", form, 5)?,
+        "stop_workflow" => {
+            edit_id(&mut n, "workflowId", form, |id| {
+                picks.workflows.contains(&id)
+            })?;
         }
         "add_note" => edit_area(&mut n, "body", form, 5000)?,
         "update_field" => {
@@ -730,6 +827,8 @@ pub fn apply_step(
             edit_id(&mut n, "stageId", form, |id| {
                 stages.iter().any(|s| s.id == id)
             })?;
+            edit_optional(&mut n, "owner", form, 254)?;
+            edit_optional(&mut n, "fallback", form, 254)?;
         }
         "wait" => edit_wait(&mut n, form, picks)?,
         "web_request" => {
@@ -814,7 +913,9 @@ pub fn apply_trigger(was: &Value, form: &Fields, picks: &Picks) -> Result<Value,
                 }
                 t["channel"] = sent.as_str().into();
             }
+            edit_optional(&mut t, "word", form, crate::engine::WORD)?;
         }
+        "call_ended" => edit_switch(&mut t, "voicemail", form),
         "daily" => {
             edit_line(&mut t, "at", form, 5)?;
             if form.contains_key("daysShown") {
@@ -847,6 +948,7 @@ pub fn apply_trigger(was: &Value, form: &Fields, picks: &Picks) -> Result<Value,
             }
             edit_rows(&mut t, "save", form, [("name", 30), ("path", 200)])?;
             add_picked(&mut t, form)?;
+            edit_switch(&mut t, "existingOnly", form);
         }
         _ => {}
     }
@@ -873,6 +975,15 @@ fn default_trigger(kind: &str) -> Value {
         t["when"] = json!({ "all": [{ "field": "tag", "op": "has", "value": "" }] });
     }
     t
+}
+
+/// What a wait starts out waiting for. A tag they have already is as good as one added later.
+fn default_event(kind: &str) -> Value {
+    let mut e = default_trigger(kind);
+    if kind == "tag_added" {
+        e["already"] = true.into();
+    }
+    e
 }
 
 /// A trigger still as it was added.
@@ -928,6 +1039,7 @@ fn default_node(kind: &str, stages: &[Stage]) -> Value {
             n["body"] = "".into();
         }
         "assign_owner" => n["owner"] = "".into(),
+        "opt_out" => n["channel"] = "email".into(),
         "update_field" => {
             n["field"] = "".into();
             n["value"] = "".into();

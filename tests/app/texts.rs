@@ -5179,6 +5179,12 @@ async fn receptionist_needs_an_ai_key_and_keeps_the_saved_copy_when_switching() 
 async fn a_receptionist_call_takes_a_message_and_retries_are_idempotent() {
     let (t, _fake, model) = voice_setup().await;
     receptionist_on(&t, "").await;
+    let voicemail = t
+        .live_workflow(
+            json!({ "v": 1, "triggers": [{ "type": "call_ended", "voicemail": true }], "start": "a",
+                    "nodes": { "a": { "type": "add_tag", "tag": "left a message" } } }),
+        )
+        .await;
     t.run(|c| db::set_setting(c, "business_name", "Lane & Co").unwrap())
         .await;
     let key = t.text_key().await;
@@ -5304,6 +5310,14 @@ async fn a_receptionist_call_takes_a_message_and_retries_are_idempotent() {
         ))
         .await,
         1
+    );
+    // The message started the workflow for voicemails, and the retries started nothing more.
+    assert_eq!(
+        t.sql_text(&format!(
+            "SELECT group_concat(contact_id) FROM runs WHERE workflow_id = {voicemail}"
+        ))
+        .await,
+        contact.to_string()
     );
 }
 

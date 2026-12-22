@@ -126,6 +126,8 @@ fn step_label(kind: &str) -> &'static str {
         "assign_owner" => "Assign owner",
         "update_field" => "Update field",
         "create_deal" => "Create deal",
+        "opt_out" => "Opt out",
+        "stop_workflow" => "Stop a workflow",
         "if" => "If",
         "stop" => "Stop",
         "web_request" => "Web request",
@@ -186,6 +188,17 @@ fn condition_words(cond: &Value, parts: &Parts) -> String {
         ("phone", "set") => "phone is set".into(),
         ("phone", "unset") => "phone is not set".into(),
         ("owner", "is") => format!("owner is {}", value.as_str().unwrap_or("")),
+        ("owner", "set") => "they have an owner".into(),
+        ("owner", "unset") => "they have no owner".into(),
+        ("opted_out", "any") => "opted out of email or texts".into(),
+        ("opted_out", "email") => "opted out of email".into(),
+        ("opted_out", "text") => "opted out of texts".into(),
+        ("opted_out", "none") => "not opted out".into(),
+        ("trigger", op @ ("is" | "not")) => format!(
+            "started {}by {}",
+            if op == "is" { "" } else { "other than " },
+            trigger_label(&json!({ "type": value }))
+        ),
         ("deal_stage", "is") => format!(
             "deal stage is {}",
             stage_name(&parts.stages, value.as_i64().unwrap_or(0))
@@ -224,6 +237,7 @@ fn awaited_words(e: &Value, parts: &Parts) -> String {
     match e["type"].as_str().unwrap_or("") {
         "tag_added" => match txt(e, "tag") {
             tag if tag.is_empty() => "a tag".into(),
+            tag if e["already"] == true => format!("tag {tag}, now or later"),
             tag => format!("tag {tag}"),
         },
         "deal_moved" => match e["stageId"].as_i64() {
@@ -242,6 +256,39 @@ fn awaited_words(e: &Value, parts: &Parts) -> String {
     }
 }
 
+/// "09:00" as it is read.
+fn clock(time: &str) -> String {
+    time.parse::<jiff::civil::Time>().map_or_else(
+        |_| time.to_owned(),
+        |t| t.strftime(crate::time::CLOCK).to_string(),
+    )
+}
+
+const DAY_NAMES: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
+/// Which days a wait names: "" for any day.
+fn days_words(days: &Value) -> String {
+    let rows = days.as_array().map_or(&[][..], Vec::as_slice);
+    if rows.len() == 5 && rows.iter().zip(engine::DAYS).all(|(d, day)| d == day) {
+        return "a weekday".into();
+    }
+    engine::DAYS
+        .iter()
+        .zip(DAY_NAMES)
+        .filter(|(d, _)| rows.iter().any(|row| row == **d))
+        .map(|(_, name)| name)
+        .collect::<Vec<_>>()
+        .join(" or ")
+}
+
 fn step_sentence(n: &Value, parts: &Parts) -> String {
     let stages = &parts.stages;
     match n["type"].as_str().unwrap_or("") {
@@ -252,9 +299,16 @@ fn step_sentence(n: &Value, parts: &Parts) -> String {
             } else if n["until"] == "" {
                 "Wait until a time".into()
             } else if let Some(time) = n["until"].as_str() {
-                let read = time.parse::<jiff::civil::Time>();
-                let read = read.map(|t| t.strftime(crate::time::CLOCK).to_string());
-                format!("Wait until {}", read.as_deref().unwrap_or(time))
+                let day = match days_words(&n["days"]) {
+                    day if day.is_empty() => day,
+                    day => format!("{day} "),
+                };
+                match n["windowEnd"].as_str() {
+                    Some(end) => {
+                        format!("Wait until {day}between {} and {}", clock(time), clock(end))
+                    }
+                    None => format!("Wait until {day}{}", clock(time)),
+                }
             } else if !n["reply"].is_null() {
                 let (value, unit) = duration_parts(&n["reply"]);
                 format!("Wait until they reply, at most {}", plural(value, unit))
@@ -315,7 +369,20 @@ fn step_sentence(n: &Value, parts: &Parts) -> String {
             None => "Web request".into(),
         },
         "ai_reply" => format!("AI reply{}", suffix_text(txt(n, "goal"))),
+        "opt_out" => format!("Opt out of {}", channel_words(&n["channel"])),
+        "stop_workflow" => match edit::shown_id(&n["workflowId"]) {
+            id if id.is_empty() => "Stop a workflow".into(),
+            id => format!("Stop a workflow: {}", parts.workflow_name(&id)),
+        },
         kind => step_label(kind).into(),
+    }
+}
+
+fn channel_words(channel: &Value) -> &'static str {
+    match channel.as_str() {
+        Some("email") => "email",
+        Some("text") => "texts",
+        _ => "email and texts",
     }
 }
 
@@ -441,6 +508,7 @@ fn fixed_at(message: &str) -> Option<&'static str> {
         alerts::NO_MOBILE => Some("/settings/alerts"),
         "Turn on Cx Agent first." => Some("/settings/cx"),
         "Add a custom field first." => Some("/settings/fields"),
+        "Turn on the AI receptionist first: it is what takes a message." => Some("/settings/texts"),
         _ => None,
     }
 }
@@ -543,6 +611,9 @@ fn start_text(run: &Value, staff: &[StaffRow]) -> String {
     }
     if txt(run, "eventType") == "call_missed" {
         return "Started when a call was missed".into();
+    }
+    if txt(run, "eventType") == "call_ended" {
+        return "Started when a call ended".into();
     }
     // Who started it is the start's own cause: a later event can make the run's stricter.
     let cause = txt(run, "eventCause");
@@ -700,6 +771,15 @@ fn seal(v: &Value) -> String {
         .collect()
 }
 
+#[derive(Default, PartialEq, Clone, Copy)]
+enum Calls {
+    #[default]
+    Off,
+    TurnedAway,
+    Forwarded,
+    Receptionist,
+}
+
 #[derive(Default)]
 struct Parts {
     view: Value,
@@ -711,8 +791,14 @@ struct Parts {
     forms: Vec<(String, String)>,
     /// (id, name) of every booking type.
     bookings: Vec<(String, String)>,
+    /// (id, name) of every workflow.
+    workflows: Vec<(String, String)>,
     /// Every custom field, archived ones too.
     fields: Vec<crate::fields::Field>,
+    /// The names of the saved business values.
+    business: Vec<String>,
+    /// How incoming calls are answered.
+    calls: Calls,
     /// People with a run that has not ended.
     partway: i64,
     trigger_problems: Vec<Option<&'static str>>,
@@ -746,6 +832,22 @@ impl Parts {
             .filter(|f| !f.archived)
             .map(|f| (f.key.clone(), f.name.clone()))
             .collect()
+    }
+
+    /// Who a task or a deal may be for.
+    fn people(&self) -> Vec<(String, String)> {
+        self.staff
+            .iter()
+            .filter(|p| !p.email.starts_with("agent:"))
+            .map(|p| (p.email.clone(), p.name.clone()))
+            .collect()
+    }
+
+    fn workflow_name(&self, id: &str) -> String {
+        self.workflows
+            .iter()
+            .find(|(row, _)| row == id)
+            .map_or("one that is gone".into(), |(_, name)| name.clone())
     }
 
     fn field_name(&self, key: &str) -> String {
@@ -795,6 +897,14 @@ fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Part
             .collect(),
         trigger_problems,
         fields: crate::fields::all(c)?,
+        workflows: workflow_names(c)?,
+        business: send::business_values(c)?.into_iter().map(|v| v.0).collect(),
+        calls: match crate::email::active(c, "text")? {
+            Some(x) if crate::texts::receptionist(&x.settings).is_some() => Calls::Receptionist,
+            Some(x) if crate::texts::forwarding(&x.settings).is_some() => Calls::Forwarded,
+            Some(x) if x.provider == "telnyx" => Calls::TurnedAway,
+            _ => Calls::Off,
+        },
         partway: engine::partway(c, id)?,
         bookings: booking_names(c)?,
         form_gone: engine::workflows_missing_a_form(c)?
@@ -814,7 +924,13 @@ fn booking_names(c: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, Stri
         .collect())
 }
 
-/// Only what step sentences name: stages, people, forms and booking types.
+fn workflow_names(c: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    c.prepare_cached("SELECT id, name FROM workflows ORDER BY name, id")?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?.to_string(), r.get(1)?)))?
+        .collect()
+}
+
+/// Only what step sentences name: stages, people, forms, booking types and workflows.
 fn names(c: &rusqlite::Connection) -> rusqlite::Result<Parts> {
     Ok(Parts {
         stages: db::stage_list(c)?,
@@ -823,6 +939,7 @@ fn names(c: &rusqlite::Connection) -> rusqlite::Result<Parts> {
         forms: crate::inbox::form_names(c)?,
         bookings: booking_names(c)?,
         fields: crate::fields::all(c)?,
+        workflows: workflow_names(c)?,
         ..Default::default()
     })
 }
@@ -1117,12 +1234,19 @@ fn trigger_line(t: &Value, parts: &Parts) -> String {
                 .map_or("A form that is gone".into(), |(_, name)| name.clone()),
         },
         "call_missed" => "A call is missed".into(),
-        "contact_replied" => match edit::shown_channel(&t["channel"]).as_str() {
-            "email" => "By email",
-            "text" => "By text",
-            _ => "By email or text",
+        "call_ended" if t["voicemail"] == true => "They left a message".into(),
+        "call_ended" => "Answered or missed".into(),
+        "contact_replied" => {
+            let by = match edit::shown_channel(&t["channel"]).as_str() {
+                "email" => "By email",
+                "text" => "By text",
+                _ => "By email or text",
+            };
+            match txt(t, "word") {
+                word if word.is_empty() => by.into(),
+                word => format!("{by}, says \u{201c}{word}\u{201d}"),
+            }
         }
-        .into(),
         "webhook" => webhook_line(t),
         "daily" => daily_line(t),
         "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended" => {
@@ -1154,10 +1278,12 @@ fn webhook_line(t: &Value) -> String {
         said.push(format!("saves {}", saved.join(" ")));
     }
     if said.is_empty() {
-        "Pick the fields".into()
-    } else {
-        said.join(", ")
+        return "Pick the fields".into();
     }
+    if t["existingOnly"] == true {
+        said.push("only contacts you have".into());
+    }
+    said.join(", ")
 }
 
 fn problem_count(label: &mut String, count: usize) {
@@ -1580,10 +1706,19 @@ fn condition_row(
     cond: Option<&Value>,
     parts: &Parts,
     values: &[&str],
-    deal: bool,
+    // In a run there is a deal and a start to ask about.
+    in_run: bool,
     can_write: bool,
 ) -> Markup {
     let shown = edit::shown_condition(cond);
+    let draft = &parts.view["draft"];
+    let starts: Vec<(&str, &str)> = edit::TRIGGERS
+        .into_iter()
+        .filter(|(kind, _)| {
+            let triggers = draft["triggers"].as_array();
+            triggers.is_some_and(|ts| ts.iter().any(|t| t["type"] == *kind))
+        })
+        .collect();
     let name = |part: &str| format!("cond.{c}.{part}");
     let saved = !values.is_empty() || shown.field == "value";
     let customs = parts.field_rows();
@@ -1592,7 +1727,10 @@ fn condition_row(
         .into_iter()
         .filter(|(field, _)| *field != "value" || saved)
         .filter(|(field, _)| *field != "custom" || custom)
-        .filter(|(field, _)| *field != "deal_stage" || deal)
+        .filter(|(field, _)| *field != "deal_stage" || in_run)
+        .filter(|(field, _)| {
+            *field != "trigger" || in_run && starts.len() > 1 || shown.field == "trigger"
+        })
         .collect();
     let names: Vec<(String, String)> = values
         .iter()
@@ -1607,8 +1745,8 @@ fn condition_row(
     .to_string();
     html! {
         div.condition-row data-condition-field=(shown.field) data-ops=(ops) {
-            // Redrawn when saved values or custom fields are offered: the script knows only the other fields.
-            select.select name=(name("field")) disabled[!can_write] aria-label="Condition field" data-condition-field-select="" data-reload=[(saved || custom).then_some("")] {
+            // Redrawn: the script knows only some of the fields.
+            select.select name=(name("field")) disabled[!can_write] aria-label="Condition field" data-condition-field-select="" data-reload="" {
                 (options(&fields, &shown.field))
             }
             @if shown.field == "value" {
@@ -1621,12 +1759,17 @@ fn condition_row(
                     (choices(&customs, &shown.name, "Choose a field", "A field that isn't in use"))
                 }
             }
-            select.select name=(name("op")) disabled[!can_write] aria-label="Condition" data-condition-op="" {
+            select.select name=(name("op")) disabled[!can_write] aria-label="Condition" data-condition-op="" data-reload=[(shown.field == "owner").then_some("")] {
                 (options(edit::operations(&shown.field), &shown.op))
             }
-            span.condition-value data-condition-text hidden[!matches!(shown.field.as_str(), "tag" | "owner" | "value" | "custom" | "reply")] {
-                input.input type="text" name=(name("valueText")) value=(shown.text) maxlength="200" placeholder="Value" disabled[!can_write] aria-label="Condition value";
+            @if shown.field == "trigger" {
+                span.condition-value {
+                    select.select name=(name("valueText")) disabled[!can_write] aria-label="Which trigger" { (options(&starts, &shown.text)) }
+                }
             }
+            @if shown.field != "trigger" { span.condition-value data-condition-text hidden[!(matches!(shown.field.as_str(), "tag" | "value" | "custom" | "reply") || shown.field == "owner" && shown.op == "is")] {
+                input.input type="text" name=(name("valueText")) value=(shown.text) maxlength="200" placeholder="Value" disabled[!can_write] aria-label="Condition value";
+            } }
             span.condition-value data-condition-stage hidden[shown.field != "deal_stage"] {
                 select.select name=(name("valueStage")) disabled[!can_write] aria-label="Stage" {
                     (choices(&parts.stage_rows(), &shown.stage, "Choose a stage", "A stage that is gone"))
@@ -1675,6 +1818,29 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
             label.field { span.field-label { "Due in days (today if empty)" }
                 input.input type="number" min="0" max="365" name="dueInDays" value=(edit::shown_number(&n["dueInDays"])) disabled[!can_write];
             }
+            (owner_field(n, parts, can_write))
+            (more(!n["body"].is_null() || !n["fallback"].is_null(), html! {
+                (area_field("body", "Description", n["body"].as_str().unwrap_or(""), can_write))
+                (fallback_field(n, parts, can_write))
+            }))
+        }
+        @if kind == "opt_out" {
+            label.field { span.field-label { "Opt them out of" }
+                select.select name="channel" disabled[!can_write] {
+                    (options(&[("email", "Email"), ("text", "Texts"), ("both", "Email and texts")], &edit::shown_text(&n["channel"])))
+                }
+            }
+            p.t-meta { "Nothing in a workflow can opt them back in." }
+        }
+        @if kind == "stop_workflow" {
+            @let own = edit::shown_id(&parts.view["id"]);
+            @let others: Vec<(String, String)> = parts.workflows.iter().filter(|(id, _)| *id != own).cloned().collect();
+            label.field { span.field-label { "Workflow" }
+                select.select name="workflowId" disabled[!can_write] {
+                    (choices(&others, &edit::shown_id(&n["workflowId"]), "Choose a workflow", "A workflow that is gone"))
+                }
+            }
+            p.t-meta { "Stops it for this contact, with any message it still had to send." }
         }
         @if kind == "add_note" {
             (area_field("body", "Note", n["body"].as_str().unwrap_or(""), can_write))
@@ -1700,12 +1866,15 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
                     (choices(&parts.stage_rows(), &edit::shown_id(&n["stageId"]), "Choose a stage", "A stage that is gone"))
                 }
             }
+            (more(!n["owner"].is_null() || !n["fallback"].is_null(), html! {
+                (owner_field(n, parts, can_write))
+                (fallback_field(n, parts, can_write))
+            }))
         }
         @if kind == "assign_owner" {
             label.field { span.field-label { "Owner" }
                 select.select name="owner" disabled[!can_write] {
-                    @let people: Vec<(String, String)> = parts.staff.iter().filter(|p| !p.email.starts_with("agent:")).map(|p| (p.email.clone(), p.name.clone())).collect();
-                    (choices(&people, &edit::shown_text(&n["owner"]), "Choose someone", &edit::shown_text(&n["owner"])))
+                    (choices(&parts.people(), &edit::shown_text(&n["owner"]), "Choose someone", &edit::shown_text(&n["owner"])))
                 }
             }
         }
@@ -1728,8 +1897,20 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
                         (options(&[("minutes", "minutes"), ("hours", "hours"), ("days", "days")], &wait.unit))
                     }
                 }
-                div.wait-fields data-wait-until hidden[wait.kind != "until"] {
-                    input.input type="time" name="until" value=(wait.until) disabled[!can_write] aria-label="Time of day";
+                div data-wait-until hidden[wait.kind != "until"] {
+                    div.wait-fields {
+                        @let days: Vec<(String, String)> = engine::DAYS.into_iter().zip(DAY_NAMES).chain([(edit::WEEKDAYS, "Weekdays")]).map(|(d, name)| (d.into(), name.into())).collect();
+                        select.select name="day" disabled[!can_write] aria-label="Day" {
+                            (choices(&days, &wait.day, "Any day", &days_words(&n["days"])))
+                        }
+                        input.input type="time" name="until" value=(wait.until) disabled[!can_write] aria-label="Time of day";
+                    }
+                    (more(!wait.end.is_empty(), html! {
+                        label.field { span.field-label { "Or any time from then until" }
+                            input.input type="time" name="windowEnd" value=(wait.end) disabled[!can_write];
+                        }
+                        p.t-meta { "Someone who gets here between the two goes straight on. " (time::zone_words(&parts.zone)) "." }
+                    }))
                 }
             }
             @if wait.kind == "event" {
@@ -1764,12 +1945,82 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
         }
         @if matches!(kind, "send_email" | "send_text") {
             p.t-meta.web-note { "Values you can use: " (fillable(&parts.view["draft"], &named)) }
-        } @else if !named.is_empty() && matches!(kind, "add_note" | "add_task" | "create_deal" | "update_field") {
+            @let booked = alerts::booked(&parts.view["draft"]);
+            details.web-answer {
+                summary { "More values" }
+                p.t-meta.web-note { (send::CUSTOMER_FIELDS.iter().filter(|f| booked || !f.starts_with("booking_")).map(|f| format!("{{{f}}}")).collect::<Vec<_>>().join(" ")) }
+                @if booked { p.t-meta { "{booking_link} is where they change or cancel their own booking." } }
+            }
+        } @else if kind == "add_task" {
+            p.t-meta.web-note { "Values you can use: {full_name} {phone} {email} {company} " (named.join(" ")) }
+        } @else if !named.is_empty() && matches!(kind, "add_note" | "create_deal" | "update_field") {
             p.t-meta.web-note { "Saved values you can use: " (named.join(" ")) }
         }
-        @let customs = parts.field_rows();
-        @if !customs.is_empty() && matches!(kind, "send_email" | "send_text" | "alert_team" | "add_note" | "add_task" | "create_deal") {
-            p.t-meta.web-note { "Custom fields you can use: " (customs.iter().map(|(key, _)| format!("{{field.{key}}}")).collect::<Vec<_>>().join(" ")) }
+        @if matches!(kind, "send_email" | "send_text" | "alert_team" | "add_note" | "add_task" | "create_deal") {
+            @let customs = parts.field_rows();
+            @if !customs.is_empty() {
+                p.t-meta.web-note { "Custom fields you can use: " (customs.iter().map(|(key, _)| format!("{{field.{key}}}")).collect::<Vec<_>>().join(" ")) }
+            }
+            @if !parts.business.is_empty() {
+                p.t-meta.web-note { "Business values you can use: " (parts.business.iter().map(|name| format!("{{business.{name}}}")).collect::<Vec<_>>().join(" ")) }
+            }
+        }
+    }
+}
+
+/// The choices few workflows need, closed until one is made.
+fn more(open: bool, body: Markup) -> Markup {
+    html! { details.web-answer open[open] { summary { "More" } (body) } }
+}
+
+/// Who a new task or deal is for.
+fn owner_field(n: &Value, parts: &Parts, can_write: bool) -> Markup {
+    let shown = edit::shown_text(&n["owner"]);
+    html! {
+        label.field { span.field-label { "For" }
+            select.select name="owner" disabled[!can_write] {
+                (choices(&parts.people(), &shown, "The contact's owner", &shown))
+            }
+        }
+    }
+}
+
+fn fallback_field(n: &Value, parts: &Parts, can_write: bool) -> Markup {
+    let shown = edit::shown_text(&n["fallback"]);
+    html! {
+        label.field { span.field-label { "If they have no owner" }
+            select.select name="fallback" disabled[!can_write] {
+                (choices(&parts.people(), &shown, "Nobody", &shown))
+            }
+        }
+    }
+}
+
+/// A tick box, with word that the panel had one.
+fn switch_field(key: &str, label: &str, on: bool, can_write: bool) -> Markup {
+    html! {
+        input type="hidden" name=(format!("{key}Shown")) value="1";
+        label.choice {
+            input.check type="checkbox" name=(key) value="true" checked[on] disabled[!can_write];
+            span { (label) }
+        }
+    }
+}
+
+/// What this number's setup can tell of a call, in words.
+fn call_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
+    html! {
+        // Only the receptionist takes a message, so elsewhere there is nothing to pick.
+        @if t["voicemail"] == true || matches!(parts.calls, Calls::Receptionist) {
+            (switch_field("voicemail", "Only when they left a message", t["voicemail"] == true, can_write))
+        }
+        p.t-meta {
+            @match parts.calls {
+                Calls::Receptionist => "The AI receptionist answers your calls. A message is one it took. Someone who hangs up without a word counts only if you already have them as a contact.",
+                Calls::Forwarded => "Your calls ring your own phone. HighWest can't tell your phone's voicemail from you answering, so both count as answered.",
+                Calls::TurnedAway => "HighWest turns every call to this number away, so each one counts as missed.",
+                Calls::Off => "HighWest doesn't answer this number. It hears of a call once it is over, if the number reports to it, and can't tell a voicemail from you answering.",
+            }
         }
     }
 }
@@ -1795,7 +2046,7 @@ fn field_fields(n: &Value, parts: &Parts, can_write: bool) -> Markup {
         @match field.map(|f| f.kind.as_str()) {
             Some("choice") => p.t-meta.web-note { "One of: " (field.map_or(String::new(), |f| f.options.join(", "))) },
             Some("yesno") => p.t-meta { "yes or no" },
-            Some("date") => p.t-meta { "Like 2026-12-31" },
+            Some("date") => p.t-meta { "Like 2026-12-31. A time after it is dropped." },
             _ => {}
         }
         p.t-meta { "This replaces what the field holds." }
@@ -2054,9 +2305,11 @@ fn webhook_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
         @if can_write && rows.iter().any(|(path, _)| !saved.contains(path.as_str())) {
             (pick_fields("Fields in the post", rows, &saved))
         }
+        (more(t["existingOnly"] == true, switch_field("existingOnly", "Only for contacts you already have", t["existingOnly"] == true, can_write)))
         p.t-meta { "Only what is picked here is kept with a run. The last post is kept for 7 days to pick fields from." }
-        @if unmatched == 1 { p.t-meta { "1 post had no email or phone, so nothing happened." } }
-        @if unmatched > 1 { p.t-meta { (unmatched) " posts had no email or phone, so nothing happened." } }
+        @let why = if t["existingOnly"] == true { "matched no contact" } else { "had no email or phone" };
+        @if unmatched == 1 { p.t-meta { "1 post " (why) ", so nothing happened." } }
+        @if unmatched > 1 { p.t-meta { (unmatched) " posts " (why) ", so nothing happened." } }
     }
 }
 
@@ -2069,7 +2322,10 @@ fn event_fields(e: &Value, parts: &Parts, can_write: bool) -> Markup {
                 (options(&edit::EVENTS, &kind))
             }
         }
-        @if kind == "tag_added" { (line_field("tag", "Tag", &e["tag"], 100, can_write)) }
+        @if kind == "tag_added" {
+            (line_field("tag", "Tag", &e["tag"], 100, can_write))
+            (switch_field("already", "Go straight on if they already have it", e["already"] == true, can_write))
+        }
         @if kind == "deal_moved" {
             label.field { span.field-label { "Stage" }
                 select.select name="stageId" disabled[!can_write] {
@@ -2091,7 +2347,7 @@ fn event_fields(e: &Value, parts: &Parts, can_write: bool) -> Markup {
                 }
             }
         }
-        p.t-meta { "Only what happens after someone reaches this step counts." }
+        @if e["already"] != true { p.t-meta { "Only what happens after someone reaches this step counts." } }
     }
 }
 
@@ -2322,6 +2578,13 @@ fn side_panel(
                             }
                         }
                     }
+                    @if kind == "contact_replied" {
+                        (more(!t["word"].is_null(), html! {
+                            (line_field("word", "Only when they say", &t["word"], engine::WORD, can_write))
+                            p.t-meta { "A word or a phrase, in capitals or not." }
+                        }))
+                    }
+                    @if kind == "call_ended" { (call_fields(t, parts, can_write)) }
                     @if kind == "daily" { (daily_fields(t, parts, can_write)) }
                     @if hook {
                         (address_fields(id, *index, parts, at, is_admin))
@@ -2381,6 +2644,7 @@ fn side_panel(
                         ("remove_tag", "Remove tag", None),
                         ("add_task", "Add task", None),
                         ("add_note", "Add note", None),
+                        ("opt_out", "Opt out", None),
                         ("assign_owner", "Assign owner", None),
                         ("update_field", "Update field", no_fields),
                     ],
@@ -2393,7 +2657,14 @@ fn side_panel(
                     ],
                 ),
                 ("Timing", vec![("wait", "Wait", None)]),
-                ("Logic", vec![("if", "If", None), ("stop", "Stop", None)]),
+                (
+                    "Logic",
+                    vec![
+                        ("if", "If", None),
+                        ("stop", "Stop", None),
+                        ("stop_workflow", "Stop a workflow", None),
+                    ],
+                ),
                 ("Connect", vec![("web_request", "Web request", admins)]),
             ];
             let seen = seal(draft);
@@ -2522,6 +2793,10 @@ fn side_panel(
                     label.choice {
                         input.check type="checkbox" name="stopOnReply" value="true" checked[settings["stopOnReply"] != false] disabled[!is_admin];
                         span { "Stop when they reply" }
+                    }
+                    label.choice {
+                        input.check type="checkbox" name="stopOnBooking" value="true" checked[settings["stopOnBooking"] == true] disabled[!is_admin];
+                        span { "Stop when they book" }
                     }
                     @if is_admin {
                         div.panel-foot {
@@ -3360,6 +3635,14 @@ fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
             format!("Would ask the Cx Agent. Shown: {shown}."),
         );
     }
+    if n["type"] == "stop_workflow" {
+        let name = parts.workflow_name(&edit::shown_id(&n["workflowId"]));
+        return say(
+            "would",
+            "Would stop it",
+            format!("Would stop \u{201c}{name}\u{201d} for them if it is running."),
+        );
+    }
     if n["type"] == "web_request" {
         let to = webstep::host(n).unwrap_or_else(|| "the address".into());
         let (mark, short, shown) = if step.state == "failed" {
@@ -3423,7 +3706,14 @@ fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
         }
         "wait" if !n["event"].is_null() => {
             let (value, unit) = duration_parts(&n["limit"]);
-            let (short, shown) = if step.result == engine::HAPPENED {
+            let (short, shown) = if step.result == engine::HAD_TAG {
+                let has = "They have it already";
+                return say(
+                    "would",
+                    has,
+                    format!("{has}, so they would go straight on."),
+                );
+            } else if step.result == engine::HAPPENED {
                 ("It happens", "it happens")
             } else {
                 ("Time runs out", "time runs out")
@@ -3437,6 +3727,10 @@ fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
                 ),
             )
         }
+        "wait" if step.result == engine::OPEN_NOW => (
+            "Goes straight on".to_owned(),
+            "It is already time, so they would go straight on.".to_owned(),
+        ),
         "wait" => {
             let until = step
                 .until
@@ -3487,6 +3781,10 @@ fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
                 parts.field_name(&txt(n, "field")),
                 first_words(&txt(n, "value"))
             ),
+        ),
+        "opt_out" => (
+            "Would opt them out".into(),
+            format!("Would opt them out of {}.", channel_words(&n["channel"])),
         ),
         "create_deal" => (
             "Would create the deal".into(),
@@ -3975,10 +4273,15 @@ fn save_step(
         .iter()
         .map(|t| t.id)
         .collect();
+    let workflows: Vec<i64> = workflow_names(c)?
+        .iter()
+        .filter_map(|(id, _)| id.parse().ok())
+        .collect();
     let picks = edit::Picks {
         stages: &stages,
         forms: &forms,
         bookings: &bookings,
+        workflows: &workflows,
     };
     // The sealed values are kept only if the step is.
     let tx = db::unit(c)?;
@@ -4090,6 +4393,7 @@ pub async fn save_trigger_page(
             stages: &stages,
             forms: &forms,
             bookings: &bookings,
+            workflows: &[],
         };
         let new = match edit::apply_trigger(&was, &form, &picks) {
             Ok(new) => new,
@@ -4530,6 +4834,9 @@ fn diff_value_text(field: &str, v: &Value, node: &Value, parts: &Parts) -> Strin
             plural(value, unit)
         }
         "event" => awaited_words(v, parts),
+        "days" => days_words(v),
+        "channel" if node["type"] == "opt_out" => channel_words(v).into(),
+        "workflowId" => parts.workflow_name(&edit::shown_id(v)),
         "people" if alerts::chosen(node).is_empty() => "nobody".into(),
         "people" => alert_people(v, parts).join(", "),
         "toOwner" => if v == true { "yes" } else { "no" }.into(),
@@ -4541,7 +4848,7 @@ fn diff_value_text(field: &str, v: &Value, node: &Value, parts: &Parts) -> Strin
         "field" => v
             .as_str()
             .map_or_else(|| value_text(v), |key| parts.field_name(key)),
-        "owner" => v
+        "owner" | "fallback" => v
             .as_str()
             .map_or_else(|| value_text(v), |owner| owner_name(owner, parts)),
         _ => value_text(v),
@@ -4589,10 +4896,17 @@ fn diff_field_label<'a>(field: &'a str, kind: &str) -> &'a str {
         "limit" => "at most",
         "happened" => "if it happens",
         "valueCents" => "value",
+        "channel" if kind == "opt_out" => "out of",
         "channel" => "by",
         "people" => "who gets it",
         "toOwner" => "to the contact's owner",
         "until" => "time",
+        "days" => "days",
+        "windowEnd" => "or any time until",
+        "workflowId" => "workflow",
+        "fallback" => "if they have no owner",
+        "owner" if matches!(kind, "add_task" | "create_deal") => "for",
+        "body" if kind == "add_task" => "description",
         "tag" => "tag",
         "owner" => "owner",
         "subject" => "subject",
@@ -4799,7 +5113,7 @@ fn links_in(v: &Value, out: &mut BTreeSet<String>) {
         // An owner is a team member's address, which publishing checks, not a link anyone is sent.
         Value::Object(o) => o
             .iter()
-            .filter(|(key, _)| *key != "owner")
+            .filter(|(key, _)| !matches!(key.as_str(), "owner" | "fallback"))
             .for_each(|(_, v)| links_in(v, out)),
         _ => {}
     }
@@ -4927,7 +5241,7 @@ fn alerts_section(draft: &Value, parts: &Parts) -> Markup {
                     }
                 }
                 p { "Alerts go only to your own people, by themselves and at any hour, whoever or whatever starts the workflow. They don't count toward the limits on messages to customers." }
-                p.t-meta { "One person gets at most " (hour) " an hour by email and " (hour) " by text: at most " (outside) " of them set off by forms, webhooks and visitors, and " (agents) " by agents and keys. More are dropped, and the run and Today say so." }
+                p.t-meta { "One person gets at most " (hour) " an hour by email and " (hour) " by text: at most " (outside) " of them set off by forms, webhooks, visitors and your own keys, and " (agents) " by agents and connected apps. More are dropped, and the run and Today say so." }
             }
         }
     }
@@ -5174,18 +5488,17 @@ pub async fn save_settings_page(
         return no;
     }
     let reentry = form.get("reentry").is_some_and(|v| v == "true");
-    let stop = form.get("stopOnReply").is_some_and(|v| v == "true");
+    let on = |key: &str| form.get(key).is_some_and(|v| v == "true");
+    let stops = ["stopOnReply", "stopOnBooking"].map(|key| (key, on(key)));
     let actor = format!("person:{}", me.email);
     match s
         .db
         .call(move |c| {
             let now = now_ms();
-            match engine::set_switch(c, id, "reentry", reentry, &actor, now)? {
-                engine::SettingSaved::Yes => {
-                    engine::set_switch(c, id, "stopOnReply", stop, &actor, now)
-                }
-                missing => Ok(missing),
+            for (key, on) in stops {
+                engine::set_switch(c, id, key, on, &actor, now)?;
             }
+            engine::set_switch(c, id, "reentry", reentry, &actor, now)
         })
         .await
     {
@@ -5491,7 +5804,9 @@ fn past_step(run: &Value, node: &str, n: &Value, zone: &str, now: i64) -> Past {
         _ if row["message"].is_object() => message_fate(&row["message"], zone),
         _ => match kind {
             "wait" if result == engine::REPLIED => said("would", engine::REPLIED.into()),
-            "wait" if result == engine::HAPPENED => said("would", engine::HAPPENED.into()),
+            "wait" if result == engine::HAPPENED || result == engine::HAD_TAG => {
+                said("would", result.clone())
+            }
             "wait" if edit::outputs(n).len() > 1 => said("would", "Time ran out".into()),
             "wait" => said("would", "Waited".into()),
             "if" => {
@@ -5511,6 +5826,8 @@ fn past_step(run: &Value, node: &str, n: &Value, zone: &str, now: i64) -> Past {
             "assign_owner" => said("would", "Assigned the owner".into()),
             "update_field" => said("would", "Updated the field".into()),
             "create_deal" => said("would", "Created the deal".into()),
+            "opt_out" => said("would", "Opted them out".into()),
+            "stop_workflow" => said("would", "Stopped the workflow".into()),
             _ if result.is_empty() => said("would", "Done".into()),
             _ => said("would", result.clone()),
         },

@@ -369,7 +369,8 @@ fn apply(
     let saved = webstep::picked(&saves, post, &secrets, MAX_VALUES).unwrap_or_default();
     let actor = format!("hook:{workflow}");
     let said = inbox::posted_fields(said);
-    match inbox::posted_contact(c, said.clone(), &Origin::of(&actor), now)? {
+    let existing_only = trigger["existingOnly"] == true;
+    match inbox::posted_contact(c, said.clone(), &Origin::of(&actor), existing_only, now)? {
         Posted::Nothing => {
             c.execute(
                 "UPDATE workflow_hooks SET unmatched = unmatched + 1 WHERE workflow_id = ?1",
@@ -555,8 +556,11 @@ pub fn resolve(
     let object = match target {
         None => format!("workflow:{workflow}"),
         Some(target) => {
-            if live(&tx, workflow)?.is_none() {
+            let Some(live) = live(&tx, workflow)? else {
                 return Ok(Resolved::Off);
+            };
+            if target.is_none() && live["existingOnly"] == true {
+                return Ok(Resolved::Refused);
             }
             let said = serde_json::from_str(&answers).unwrap_or_default();
             let by = format!("hook:{workflow}");

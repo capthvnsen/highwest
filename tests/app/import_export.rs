@@ -1342,6 +1342,10 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         assert_eq!(added[0], format!("Integer({})", n + 1));
         assert!(added[1..].iter().all(|v| v == "Null"), "{added:?}");
     }
+    // 0062 appends a description to tasks, empty on an old one.
+    for row in after.get_mut("tasks").unwrap() {
+        assert_eq!(row.pop().as_deref(), Some("Text(\"\")"));
+    }
     // 0045 appends a count of hard changes to agent calls, none on an old one.
     for row in after.get_mut("agent_calls").unwrap() {
         assert_eq!(row.pop().as_deref(), Some("Integer(0)"));

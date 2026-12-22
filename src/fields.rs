@@ -15,6 +15,8 @@ pub const SHORT: usize = 200;
 pub const LONG: usize = 5_000;
 /// What a form input, a stored answer and a merge field put before the key.
 pub const PREFIX: &str = "field.";
+/// What comes before a saved business value's name in a template.
+pub const BUSINESS: &str = "business.";
 
 pub const KINDS: [(&str, &str); 6] = [
     ("text", "Short text"),
@@ -448,39 +450,75 @@ pub fn fill(
     Ok(filled)
 }
 
-/// Every field as a merge value, by its name in a template. Archived ones are here too, so a
-/// message written with one never shows its braces to a customer.
-pub fn merged(c: &Connection, contact: i64) -> rusqlite::Result<Vec<(String, String)>> {
-    c.prepare_cached(
-        "SELECT f.key, coalesce(v.value, ''), coalesce(v.trusted, 0) FROM custom_fields f
-         LEFT JOIN contact_fields v ON v.field_id = f.id AND v.contact_id = ?1",
-    )?
-    .query_map([contact], |r| {
-        let (key, value): (String, String) = (r.get(0)?, r.get(1)?);
-        let value = if r.get(2)? {
-            value
-        } else {
-            crate::send::merge_value(&value)
-        };
-        Ok((format!("{PREFIX}{key}"), value))
-    })?
-    .collect()
+/// The day a date field keeps of a full timestamp, as it was written; anything else unchanged.
+pub fn day_of<'a>(field: &Field, value: &'a str) -> &'a str {
+    let v = value.trim();
+    let stamp = field.kind == "date"
+        && (v.parse::<jiff::Timestamp>().is_ok() || v.parse::<jiff::civil::DateTime>().is_ok());
+    if stamp {
+        v.get(..10).unwrap_or(v)
+    } else {
+        value
+    }
 }
 
-/// The names a template may use for the fields in use, read only when a text names any.
+/// Every field as a merge value, by its name in a template, and the saved business values.
+/// Archived fields are here too, so a message written with one never shows its braces to a
+/// customer.
+pub fn merged(c: &Connection, contact: i64) -> rusqlite::Result<Vec<(String, String)>> {
+    let business = crate::send::business_values(c)?;
+    let mut out: Vec<(String, String)> = c
+        .prepare_cached(
+            "SELECT f.key, coalesce(v.value, ''), coalesce(v.trusted, 0) FROM custom_fields f
+         LEFT JOIN contact_fields v ON v.field_id = f.id AND v.contact_id = ?1",
+        )?
+        .query_map([contact], |r| {
+            let (key, value): (String, String) = (r.get(0)?, r.get(1)?);
+            let value = if r.get(2)? {
+                value
+            } else {
+                crate::send::merge_value(&value)
+            };
+            Ok((format!("{PREFIX}{key}"), value))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    out.extend(
+        business
+            .into_iter()
+            .map(|(name, value)| (format!("{BUSINESS}{name}"), value)),
+    );
+    Ok(out)
+}
+
+/// Whether a template names a custom field or a saved business value.
+pub fn names_any(text: &str) -> bool {
+    text.contains("{field.") || text.contains("{business.")
+}
+
+/// The names a template may use for the fields in use and the saved business values, read only
+/// when a text names any.
 pub fn usable(c: &Connection, texts: &[&str]) -> rusqlite::Result<Vec<String>> {
-    if !texts.iter().any(|t| t.contains("{field.")) {
+    if !texts.iter().any(|t| names_any(t)) {
         return Ok(Vec::new());
     }
-    Ok(active(c)?.iter().map(Field::input).collect())
+    let business = crate::send::business_values(c)?;
+    Ok(active(c)?
+        .iter()
+        .map(Field::input)
+        .chain(business.iter().map(|(name, _)| format!("{BUSINESS}{name}")))
+        .collect())
 }
 
-/// Whether a template names a custom field that isn't there or is archived.
+/// Whether a template names a custom field that isn't there or is archived, or a business value
+/// that isn't in Settings.
 pub fn unknown(c: &Connection, texts: &[&str]) -> rusqlite::Result<bool> {
     let usable = usable(c, texts)?;
-    Ok(texts
-        .iter()
-        .any(|t| crate::webstep::filled(t, usable.iter().map(String::as_str)).contains("{field.")))
+    Ok(texts.iter().any(|t| {
+        names_any(&crate::webstep::filled(
+            t,
+            usable.iter().map(String::as_str),
+        ))
+    }))
 }
 
 /// Whether a condition on a contact's field holds: `is`, `contains`, `set` or `unset`, as plain text.

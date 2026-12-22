@@ -348,6 +348,8 @@ const ICONS: &[(&str, &str)] = &[
     ),
     ("update_field", "M4 20h4L19 9l-4-4L4 16v4ZM13 7l4 4"),
     ("create_deal", "M4 7h16v13H4zM9 7V4h6v3M12 10v7M8.5 13.5h7"),
+    ("opt_out", "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM6 6l12 12"),
+    ("stop_workflow", "M4 8h12v12H4zM8 8V4h12v12h-4"),
     ("wait", "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM12 7v5l3 2"),
     ("if", "M4 12h6l5-6h5M10 12l5 6h5"),
     ("stop", "M6 6h12v12H6z"),

@@ -470,7 +470,7 @@ const TOOLS: &[Entry] = &[
 /// Inputs a key may send that a relayed agent may not.
 fn key_takes(name: &str) -> &'static [&'static str] {
     match name {
-        "save_workflow_draft" => &["reentry", "stopOnReply"],
+        "save_workflow_draft" => &["reentry", "stopOnReply", "stopOnBooking"],
         _ => &[],
     }
 }
@@ -1321,7 +1321,7 @@ fn view_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
                 "dueDate": t.due_date,
                 "done": t.done_at.is_some(),
                 "owner": t.owner_email,
-                "untrusted": { "title": t.title },
+                "untrusted": { "title": t.title, "description": t.body },
             })
         })
         .collect();
@@ -1979,10 +1979,11 @@ fn save_workflow_draft(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     if def.to_string().len() > 60_000 {
         return Err(bad(ctx, "That workflow is too long.", home));
     }
-    // Only a key gets this far with either (`key_takes`).
+    // Only a key gets this far with any of them (`key_takes`).
     let settings = [
         ("reentry", flag_of(ctx, i, "reentry", home)?),
         ("stopOnReply", flag_of(ctx, i, "stopOnReply", home)?),
+        ("stopOnBooking", flag_of(ctx, i, "stopOnBooking", home)?),
     ];
     let setting = settings.iter().any(|(_, on)| on.is_some());
     let workflow = opt_id(ctx, i, "workflowId", home)?;
@@ -2284,7 +2285,7 @@ fn list_tasks(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
                 "doneAt": t.done_at.map(when),
                 "owner": t.owner_email,
                 "createdAt": when(t.created_at),
-                "untrusted": { "title": t.title },
+                "untrusted": { "title": t.title, "description": t.body },
             })
         })
         .collect();

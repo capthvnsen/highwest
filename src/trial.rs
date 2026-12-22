@@ -303,9 +303,9 @@ fn scratch(taken: Taken, ask: &Ask, seal: &SealKey) -> rusqlite::Result<(Connect
             .unwrap_or(0);
         let starts = now.saturating_add(before).saturating_add(7 * send::DAY);
         c.execute(
-            "INSERT INTO bookings (kind, type_id, person_email, contact_id, start_at, end_at, source, created_at, updated_at)
-             VALUES ('booking', 0, 'sample@example.com', ?1, ?2, ?2 + 1800000, 'staff', ?3, ?3)",
-            params![contact, starts, now],
+            "INSERT INTO bookings (kind, type_id, person_email, contact_id, start_at, end_at, source, created_at, updated_at, token)
+             VALUES ('booking', 0, 'sample@example.com', ?1, ?2, ?2 + 1800000, 'staff', ?3, ?3, ?4)",
+            params![contact, starts, now, crate::inbox::random_key()],
         )?;
         Some(c.last_insert_rowid())
     } else {
@@ -342,7 +342,7 @@ fn scratch(taken: Taken, ask: &Ask, seal: &SealKey) -> rusqlite::Result<(Connect
     c.execute("UPDATE workflows SET state = 'on', live_version_id = 1", [])?;
     let actor = match ask.trigger {
         "form_submitted" => "form:0",
-        "contact_replied" => "provider",
+        "contact_replied" | "call_ended" => "provider",
         "webhook" => "hook:0",
         "daily" | "booking_ended" => "schedule",
         // A booking a stranger made is the stricter way: their messages are counted.
@@ -768,7 +768,12 @@ mod tests {
     }
 
     fn condition(r: &mut Rng, stages: &[i64]) -> Value {
-        match r.below(6) {
+        match r.below(9) {
+            6 => json!({ "field": "opted_out", "op": r.pick(&["any", "email", "text", "none"]) }),
+            7 => json!({ "field": "owner", "op": r.pick(&["set", "unset"]) }),
+            8 => {
+                json!({ "field": "trigger", "op": r.pick(&["is", "not"]), "value": r.pick(&["tag_added", "started_by_hand"]) })
+            }
             0 => {
                 json!({ "field": "tag", "op": r.pick(&["has", "lacks"]), "value": r.pick(&["a", "b"]) })
             }
@@ -783,7 +788,18 @@ mod tests {
     }
 
     fn step(r: &mut Rng, stages: &[i64]) -> Value {
-        match r.below(22) {
+        match r.below(27) {
+            22 => json!({ "type": "opt_out", "channel": r.pick(&["email", "text", "both"]) }),
+            23 => {
+                json!({ "type": "wait", "until": "09:00", "days": r.pick(&[json!(["tue"]), json!(["mon", "thu"])]) })
+            }
+            24 => json!({ "type": "wait", "until": "09:00", "windowEnd": "18:00" }),
+            25 => {
+                json!({ "type": "wait", "event": { "type": "tag_added", "tag": "a", "already": true }, "limit": { "days": 1 } })
+            }
+            26 => {
+                json!({ "type": "add_task", "title": "Call {full_name}", "body": "On {phone}", "fallback": "o@example.com" })
+            }
             16 => {
                 json!({ "type": "assign_owner", "owner": r.pick(&["o@example.com", "o@example.com", "gone@example.com"]) })
             }

@@ -272,18 +272,77 @@ fn call_done(outcome: &'static str) -> CallDone {
     }
 }
 
-/// Whether a live workflow starts on `call_missed`.
-fn call_missed_workflow_on(c: &Connection) -> rusqlite::Result<bool> {
+/// Whether a live workflow starts on this kind of call. `voicemail`: one with a message counts too.
+fn call_workflow_on(c: &Connection, kind: &str, voicemail: bool) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS (
            SELECT 1 FROM workflows w JOIN workflow_versions v ON v.id = w.live_version_id
            WHERE w.state = 'on' AND EXISTS (
              SELECT 1 FROM json_each(v.definition, '$.triggers') t
-             WHERE json_extract(t.value, '$.type') = 'call_missed'))
+             WHERE json_extract(t.value, '$.type') = ?1
+               AND (?2 OR json_extract(t.value, '$.voicemail') IS NOT 1)))
         ",
-        [],
+        params![kind, voicemail],
         |r| r.get(0),
     )
+}
+
+/// The contact with a caller's number: an unknown caller becomes one, for the signed call itself
+/// is the lead. No consent to texts is recorded.
+fn caller(c: &Connection, phone: &str, by: &Origin, now: i64) -> rusqlite::Result<Option<i64>> {
+    if let Some(id) = contact_with(c, "phone", Some(phone))? {
+        return Ok(Some(id));
+    }
+    let n = NewContact {
+        first_name: String::new(),
+        last_name: String::new(),
+        email: None,
+        phone: Some(phone.to_owned()),
+        company: String::new(),
+    };
+    match db::insert_contact(c, &n, None, "call", by, now)? {
+        Added::Yes(id) => Ok(Some(id)),
+        Added::PhoneTaken => contact_with(c, "phone", Some(phone)),
+        Added::EmailTaken => Ok(None),
+    }
+}
+
+/// Tells workflows that an incoming call is over, once however many reports of it come. With no
+/// workflow to hear it, nothing is kept. `contact` is who the receptionist wrote the call down
+/// for; with no `add`, a caller nobody knows stays unknown.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn call_ended(
+    c: &Connection,
+    connection: i64,
+    call: &str,
+    from: &str,
+    contact: Option<i64>,
+    add: bool,
+    voicemail: bool,
+    now: i64,
+) -> rusqlite::Result<()> {
+    if call.is_empty() || !call_workflow_on(c, "call_ended", voicemail)? {
+        return Ok(());
+    }
+    let by = Origin::of("provider");
+    let phone = address("text", from);
+    let contact = match (contact, &phone) {
+        (Some(id), _) => Some(id),
+        (None, Some(phone)) if add => caller(c, phone, &by, now)?,
+        (None, phone) => contact_with(c, "phone", phone.as_deref())?,
+    };
+    let Some(contact) = contact else {
+        return Ok(());
+    };
+    let fresh = c.execute(
+        "INSERT OR IGNORE INTO seen_hook_tokens (connection_id, token, at) VALUES (?1, ?2, ?3)",
+        params![connection, format!("ended:{call}"), now],
+    )? == 1;
+    if fresh {
+        let data = json!({ "phone": phone, "call": call, "voicemail": voicemail }).to_string();
+        db::event(c, "call_ended", contact, None, data, &by, now)?;
+    }
+    Ok(())
 }
 
 /// Whether the missed-call answer may promise a text: consent for exactly this number,
@@ -306,7 +365,9 @@ fn caller_can_be_told(c: &Connection, from: &str) -> rusqlite::Result<bool> {
         [&phone],
         |r| r.get(0),
     )?;
-    Ok(crate::send::consented(c, id, &phone)? && !opted_out && call_missed_workflow_on(c)?)
+    Ok(crate::send::consented(c, id, &phone)?
+        && !opted_out
+        && call_workflow_on(c, "call_missed", true)?)
 }
 
 fn hook_call_item(
@@ -453,10 +514,24 @@ pub fn apply_incoming(
                     opt_out(c, channel, &a, "provider", *at, now)?;
                 }
             }
-            crate::email::Incoming::MissedCall { from, to, at, .. } => {
-                // A call counts only when it was made to the business's own number. An unknown
-                // caller becomes a contact here because the signed call itself is the lead; no
-                // consent to texts is recorded.
+            crate::email::Incoming::CallEnded {
+                from,
+                to,
+                provider_id,
+            } => {
+                let ours = conn.channel == "text"
+                    && address("text", to).is_some_and(|t| conn.settings["number"] == t.as_str());
+                if ours {
+                    call_ended(c, conn.id, provider_id, from, None, true, false, now)?;
+                }
+            }
+            crate::email::Incoming::MissedCall {
+                from,
+                to,
+                at,
+                provider_id,
+            } => {
+                // A call counts only when it was made to the business's own number.
                 let ours = conn.channel == "text"
                     && address("text", to).is_some_and(|t| conn.settings["number"] == t.as_str());
                 if !ours {
@@ -466,25 +541,8 @@ pub fn apply_incoming(
                     continue;
                 };
                 let by = Origin::of("provider");
-                let id = match contact_with(c, "phone", Some(&phone))? {
-                    Some(id) => id,
-                    None => {
-                        let n = NewContact {
-                            first_name: String::new(),
-                            last_name: String::new(),
-                            email: None,
-                            phone: Some(phone.clone()),
-                            company: String::new(),
-                        };
-                        match db::insert_contact(c, &n, None, "call", &by, now)? {
-                            Added::Yes(id) => id,
-                            Added::PhoneTaken => match contact_with(c, "phone", Some(&phone))? {
-                                Some(id) => id,
-                                None => continue,
-                            },
-                            Added::EmailTaken => continue,
-                        }
-                    }
+                let Some(id) = caller(c, &phone, &by, now)? else {
+                    continue;
                 };
                 db::activity(
                     c,
@@ -498,8 +556,13 @@ pub fn apply_incoming(
                     "UPDATE contacts SET updated_at = ?1 WHERE id = ?2",
                     params![now, id],
                 )?;
-                let data = json!({ "phone": phone }).to_string();
-                db::event(c, "call_missed", id, None, data, &by, now)?;
+                let call = provider_id.as_deref().unwrap_or("");
+                let mut data = json!({ "phone": phone });
+                if !call.is_empty() {
+                    data["call"] = call.into();
+                }
+                db::event(c, "call_missed", id, None, data.to_string(), &by, now)?;
+                call_ended(c, conn.id, call, from, Some(id), true, false, now)?;
             }
             crate::email::Incoming::Reply {
                 from,
@@ -1503,12 +1566,26 @@ fn new_contact(a: &Answers) -> NewContact {
     }
 }
 
+/// What a reply says itself: an email's earlier messages are quoted below that.
+// shortcut: a mail app that quotes with no mark at all is read whole; cut those once one turns up.
+fn unquoted(body: &str) -> String {
+    body.lines()
+        .take_while(|l| {
+            let l = l.trim();
+            !l.starts_with('>') && !l.ends_with("wrote:") && !l.contains("Original Message")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The contact of a webhook post, by a form's own rules: found, created or filled where blank,
-/// and never given an owner, an address or consent.
+/// and never given an owner, an address or consent. With `existing_only`, one matching nobody is
+/// left alone.
 pub(crate) fn posted_contact(
     c: &Connection,
     said: Map<String, Value>,
     by: &Origin,
+    existing_only: bool,
     now: i64,
 ) -> rusqlite::Result<Posted> {
     let mut a = answers_from(said);
@@ -1520,14 +1597,16 @@ pub(crate) fn posted_contact(
     Ok(match match_contacts(c, &a)? {
         // A look-alike email matches nobody; if the phone is taken, a new contact would be
         // refused, so its owner is offered.
-        Match::Review(None, None) => {
-            Posted::Review(None, contact_with(c, "phone", a.phone.as_deref())?)
-        }
+        Match::Review(None, None) => match contact_with(c, "phone", a.phone.as_deref())? {
+            None if existing_only => Posted::Nothing,
+            found => Posted::Review(None, found),
+        },
         Match::Review(x, y) => Posted::Review(x, y),
         Match::One(id) => {
             fill(c, id, &a, &[], by.actor, now)?;
             Posted::Contact(id)
         }
+        Match::New if existing_only => Posted::Nothing,
         Match::New => match db::insert_contact(c, &new_contact(&a), None, "form", by, now)? {
             Added::Yes(id) => Posted::Contact(id),
             _ => Posted::Review(None, None),
@@ -2146,13 +2225,17 @@ pub fn receive_reply(c: &Connection, r: &Reply, now: i64) -> rusqlite::Result<Op
         if r.checked && !keyword && !r.auto_reply {
             // Runs already waiting hear of the reply before it can start new ones.
             crate::engine::replied(c, id, now)?;
-            let data = json!({ "channel": channel }).to_string();
+            let mut data = json!({ "channel": channel });
+            let words = crate::engine::words_in(c, &unquoted(r.body))?;
+            if !words.is_empty() {
+                data["words"] = words.into();
+            }
             db::event(
                 c,
                 "contact_replied",
                 id,
                 None,
-                data,
+                data.to_string(),
                 &Origin::of("provider"),
                 now,
             )?;

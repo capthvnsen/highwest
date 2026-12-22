@@ -74,7 +74,8 @@
 .wait-fields .select,.wait-fields input[type=time]{width:130px}
 .condition-list{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--s3)}
 .condition-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:var(--s2);align-items:center}
-.condition-value{display:grid;grid-column:1/3;grid-row:2}
+.condition-row>:first-child,.condition-row select:nth-of-type(3)~.condition-value{grid-column:1/3}
+.condition-value{display:grid}
 .condition-remove{grid-column:3;grid-row:1}
 .condition-add{justify-self:start}
 .reentry-form{display:grid;justify-items:start;gap:var(--s3)}
@@ -97,8 +98,6 @@
 .web-test,.web-note,.web-pick{overflow-wrap:anywhere}
 .web-test>.field{justify-self:stretch;margin:0}
 .web-answer textarea{margin:var(--s2) 0}
-[data-condition-field=value]>:first-child{grid-column:1/3}
-[data-condition-field=value]>.condition-value{grid-row:3}
 @media (max-width: 960px) {
 .flow-body.has-panel{grid-template-columns:minmax(0,1fr)}
 .panel{grid-row:1;max-height:none}

@@ -12672,7 +12672,7 @@ async fn a_send_step_publishes_only_with_email_connected_and_shows_in_the_picker
         !picker.contains("Connect email first.") && picker.contains("value=\"send_email\""),
         "{picker}"
     );
-    let bad = mailer("go", "Hi {email}", "Hello");
+    let bad = mailer("go", "Hi {secret}", "Hello");
     let (_, v) = t
         .api_post(
             &format!("/api/workflows/{id}/draft"),
@@ -13230,3 +13230,6 @@ mod self_send;
 
 #[path = "app/fields.rs"]
 mod fields;
+
+#[path = "app/moving_in.rs"]
+mod moving_in;

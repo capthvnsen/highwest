@@ -22,7 +22,7 @@ pub const FROM_OUTSIDE: (i64, i64) = (30, 150);
 pub const FROM_AGENTS: (i64, i64) = (10, 50);
 pub const MOST_PEOPLE: usize = 10;
 
-/// What an alert may use beside `send::MERGE_FIELDS`. Never offered to a message to a customer.
+/// What an alert may use beside `send::MERGE_FIELDS`.
 pub const FIELDS: [&str; 3] = ["full_name", "phone", "email"];
 pub const BOOKING_FIELDS: [&str; 5] = [
     "booking_date",
@@ -229,38 +229,45 @@ pub const NO_MOBILE: &str = "Add a mobile number for everyone this texts.";
 
 // ---- The step -------------------------------------------------------------------------------
 
+/// A contact's full name, phone and email as a message may show them (`FIELDS`).
+pub(crate) fn who(contact: &db::Contact) -> [String; 3] {
+    let (first, last) = (
+        send::merge_value(&contact.first_name),
+        send::merge_value(&contact.last_name),
+    );
+    let phone = contact.phone.as_deref().unwrap_or("");
+    let email = contact.email.as_deref().unwrap_or("");
+    [
+        format!("{first} {last}").trim().to_owned(),
+        send::one_line(&shown_phone(phone), 60),
+        if email_ui::plain_address(email) {
+            email.to_owned()
+        } else {
+            String::new()
+        },
+    ]
+}
+
 /// The contact's and the booking's details for an alert. What a stranger may have typed is one
 /// line and never a link; an address or a number is only ever that contact's own.
-fn values(
+pub(crate) fn values(
     c: &Connection,
     run_id: i64,
     contact: &db::Contact,
 ) -> rusqlite::Result<Vec<(&'static str, String)>> {
     let mut out = send::values_for(c, contact)?;
     out.retain(|(name, _)| *name != "booking_time");
-    let (first, last) = (
-        send::merge_value(&contact.first_name),
-        send::merge_value(&contact.last_name),
-    );
-    let name = format!("{first} {last}");
+    let [name, phone, email] = who(contact);
     out.push((
         "full_name",
-        match name.trim() {
-            "" => "No name".into(),
-            name => name.to_owned(),
-        },
-    ));
-    let phone = contact.phone.as_deref().unwrap_or("");
-    out.push(("phone", send::one_line(&shown_phone(phone), 60)));
-    let email = contact.email.as_deref().unwrap_or("");
-    out.push((
-        "email",
-        if email_ui::plain_address(email) {
-            email.to_owned()
+        if name.is_empty() {
+            "No name".into()
         } else {
-            String::new()
+            name
         },
     ));
+    out.push(("phone", phone));
+    out.push(("email", email));
     let booking: Option<(i64, String, String, String)> = c
         .query_row(
             "SELECT b.start_at, coalesce(t.name, ''), coalesce(t.place, ''), coalesce(b.note, '')
@@ -402,13 +409,17 @@ pub fn step(
     if body.is_empty() {
         return Ok(Some("The alert came out empty"));
     }
-    let (held, public): (bool, bool) = c.query_row(
-        "SELECT r.held IS 1, EXISTS (SELECT 1 FROM bookings b WHERE b.id = r.booking_id AND b.source = 'public')
-         FROM runs r WHERE r.id = ?1",
+    let (held, public, released, actor): (bool, bool, bool, String) = c.query_row(
+        "SELECT r.held IS 1, EXISTS (SELECT 1 FROM bookings b WHERE b.id = r.booking_id AND b.source = 'public'),
+                r.drafts_only IS 1, e.actor
+         FROM runs r JOIN events e ON e.id = r.event_id WHERE r.id = ?1",
         [run_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let cause = match cause {
+        // A key an admin made by hand is the business's own system, not an agent: a stranger's
+        // share. Not when something else moved the run on since, for who isn't kept.
+        "agent" if !held && !released && fields::trusted(c, &actor)? => "outside",
         "agent" => "agent",
         _ if held => "agent",
         "form" | "inbound" => "outside",
