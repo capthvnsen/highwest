@@ -3714,6 +3714,10 @@ struct Business {
     review: String,
     /// The saved values: name and value.
     values: Vec<(String, String)>,
+    /// How designed emails look.
+    logo: String,
+    colour: String,
+    footer: String,
     time_zone: String,
     from: String,
     until: String,
@@ -3728,6 +3732,11 @@ fn business_of(c: &rusqlite::Connection) -> rusqlite::Result<Business> {
         name: db::setting(c, "business_name")?.unwrap_or_default(),
         review: db::setting(c, "review_link")?.unwrap_or_default(),
         values: crate::send::business_values(c)?,
+        logo: db::setting(c, "email_logo")?.unwrap_or_default(),
+        colour: db::setting(c, "email_colour")?
+            .filter(|v| crate::design::colour_ok(v))
+            .unwrap_or_else(|| crate::design::COLOUR.into()),
+        footer: db::setting(c, "email_footer")?.unwrap_or_default(),
         // Empty until someone chooses one.
         time_zone: db::setting(c, "time_zone")?
             .filter(|z| z != time::UNCHOSEN_ZONE)
@@ -3784,6 +3793,24 @@ fn settings_markup(
                             input.input type="text" name=(format!("value.{i}.name")) value=(name) maxlength="30" placeholder=[(i == 0).then_some("meeting_link")] autocomplete="off" spellcheck="false" aria-label=(format!("Name {}", i + 1)) aria-invalid=[bad("values")];
                             input.input type="text" name=(format!("value.{i}.value")) value=(value) maxlength="300" placeholder=[(i == 0).then_some("https://")] autocomplete="off" aria-label=(format!("Value {}", i + 1)) aria-invalid=[bad("values")];
                         } }
+                    }
+                }
+                @let look_bad = ["email_logo", "email_colour", "email_footer"].into_iter().any(|k| bad(k).is_some());
+                details.original open[look_bad || !b.logo.is_empty() || !b.footer.is_empty()] {
+                    summary { "Look of designed emails" }
+                    div.field {
+                        label for="email_logo" { "Logo address (optional)" }
+                        input.input id="email_logo" name="email_logo" type="url" autocomplete="off" maxlength="300" placeholder="https://" value=(b.logo) aria-invalid=[bad("email_logo")];
+                        span.t-meta { "The web address of your logo picture. Without one, your business name is at the top." }
+                    }
+                    div.field {
+                        label for="email_colour" { "Colour of buttons and links" }
+                        input.input id="email_colour" name="email_colour" type="color" value=(b.colour) aria-invalid=[bad("email_colour")];
+                    }
+                    div.field {
+                        label for="email_footer" { "Postal address (optional)" }
+                        input.input id="email_footer" name="email_footer" type="text" autocomplete="off" maxlength=(crate::design::FOOTER_MAX) placeholder="Lane Bakery, 1 High Street, Springfield" value=(b.footer) aria-invalid=[bad("email_footer")];
+                        span.t-meta { "Small print at the bottom. Many countries ask for it in marketing email." }
                     }
                 }
                 div.field {
@@ -3856,6 +3883,9 @@ pub struct SettingsForm {
     time_zone: String,
     business_name: Option<String>,
     review_link: Option<String>,
+    email_logo: Option<String>,
+    email_colour: Option<String>,
+    email_footer: Option<String>,
     hours_from: Option<String>,
     hours_until: Option<String>,
     email_limit: Option<String>,
@@ -3900,6 +3930,18 @@ pub async fn update_settings(
         } else {
             saved.values.clone()
         },
+        logo: f
+            .email_logo
+            .as_deref()
+            .map_or(saved.logo.clone(), |v| v.trim().to_owned()),
+        colour: f
+            .email_colour
+            .as_deref()
+            .map_or(saved.colour.clone(), |v| v.trim().to_owned()),
+        footer: f
+            .email_footer
+            .as_deref()
+            .map_or(saved.footer.clone(), clean),
         time_zone: clean(&f.time_zone),
         from: f.hours_from.clone().unwrap_or(saved.from.clone()),
         until: f.hours_until.clone().unwrap_or(saved.until.clone()),
@@ -3945,6 +3987,21 @@ pub async fn update_settings(
     }
     if let Some(problem) = crate::send::business_problem(&typed.values) {
         problems.push(("values", problem));
+    }
+    if !typed.logo.is_empty() && !crate::design::address_ok(&typed.logo) {
+        problems.push((
+            "email_logo",
+            "Logo address: use a web address starting with https:// and no spaces.",
+        ));
+    }
+    if !crate::design::colour_ok(&typed.colour) {
+        problems.push(("email_colour", "Colour: use one like #334155."));
+    }
+    if typed.footer.chars().count() > crate::design::FOOTER_MAX {
+        problems.push((
+            "email_footer",
+            "Postal address: keep it to 200 characters or fewer.",
+        ));
     }
     if zone.is_none() {
         problems.push(("time_zone", "Choose a time zone from the list."));
@@ -3992,6 +4049,9 @@ pub async fn update_settings(
             db::set_setting(&tx, "review_link", &typed.review)?;
             let values = serde_json::json!(typed.values).to_string();
             db::set_setting(&tx, "business_values", &values)?;
+            db::set_setting(&tx, "email_logo", &typed.logo)?;
+            db::set_setting(&tx, "email_colour", &typed.colour)?;
+            db::set_setting(&tx, "email_footer", &typed.footer)?;
             db::set_setting(&tx, "sending_hours", &hours)?;
             db::set_setting(&tx, "email_daily_limit", &limit.to_string())?;
             db::set_setting(&tx, "text_daily_limit", &texts.to_string())?;

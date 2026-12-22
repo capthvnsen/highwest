@@ -75,6 +75,8 @@ pub struct OutEmail<'a> {
     pub to: &'a str,
     pub subject: &'a str,
     pub text: &'a str,
+    /// A designed email's HTML, sent beside the text.
+    pub html: Option<&'a str>,
     pub unsubscribe_url: &'a str,
     pub thread: Option<&'a Thread>,
 }
@@ -908,6 +910,9 @@ impl EmailProvider for Mailgun {
         if m.unsubscribe_url.is_empty() {
             form.retain(|(k, _)| !k.starts_with("h:List-Unsubscribe"));
         }
+        if let Some(html) = m.html {
+            form.push(("html", html));
+        }
         if let Some(r) = m.reply_to {
             form.push(("h:Reply-To", r));
         }
@@ -1276,6 +1281,9 @@ impl EmailProvider for Postmark {
                     .as_str()
                     .is_some_and(|n| n.starts_with("List-Unsubscribe"))
             });
+        }
+        if let Some(html) = m.html {
+            msg["HtmlBody"] = html.into();
         }
         if let Some(r) = m.reply_to {
             msg["ReplyTo"] = r.into();

@@ -2035,7 +2035,9 @@ async fn a_booking_email_step_carries_its_own_contacts_link_and_keeps_it_nowhere
     t.live_workflow(
         json!({ "v": 1, "triggers": [{ "type": "booking_made" }], "start": "a", "nodes": {
         "a": { "type": "send_email", "subject": "Booked for {booking_date}",
-               "body": "At {booking_place}. Change it: {booking_link}", "next": null } } }),
+               "body": "At {booking_place}. Change it: {booking_link}", "next": "b" },
+        "b": { "type": "send_email", "layout": "designed", "subject": "Laid out",
+               "body": "**See you.**\n[Button: Change it]({booking_link})", "next": null } } }),
     )
     .await;
     let start = NOON + 48 * HOUR_MS;
@@ -2072,10 +2074,28 @@ async fn a_booking_email_step_carries_its_own_contacts_link_and_keeps_it_nowhere
             text.starts_with(&format!("At 12 Main Street. Change it: {way}")),
             "{text}"
         );
+        let laid_out = sends
+            .iter()
+            .map(|s| &s["msg"])
+            .find(|m| m["to"] == *email && m["subject"] == "Laid out")
+            .unwrap();
+        let (text, html) = (
+            laid_out["text"].as_str().unwrap(),
+            laid_out["html"].as_str().unwrap(),
+        );
+        assert!(
+            text.starts_with(&format!("See you.\n\nChange it: {way}\n\n--")),
+            "{text}"
+        );
+        assert_eq!(
+            html.contains(&format!("href=\"{way}\"")),
+            token != "-",
+            "{html}"
+        );
         if token != "-" {
             assert_eq!(
                 t.sql_i64(&format!(
-                    "SELECT count(*) FROM messages WHERE body LIKE '%{token}%'"
+                    "SELECT count(*) FROM messages WHERE body || coalesce(design, '') LIKE '%{token}%'"
                 ))
                 .await,
                 0

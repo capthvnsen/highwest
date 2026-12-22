@@ -601,7 +601,7 @@ pub fn validate_for(
         let problem = match n["type"].as_str().unwrap_or("") {
             _ if !joins && needs_version_2(n) => Some("This step needs version 2."),
             "send_email" | "send_text" | "alert_team" | "add_note" | "add_task" | "create_deal"
-                if unset(&["subject", "body", "title"]) =>
+                if unset(&["subject", "body", "title", "preview"]) =>
             {
                 Some(webstep::UNSET)
             }
@@ -762,8 +762,22 @@ pub fn validate_for(
                     Some("Add a subject under 200 characters.")
                 } else if body.is_none() {
                     Some("Write the message.")
+                } else if !(n["layout"].is_null() || n["layout"] == "plain" || crate::design::is(n))
+                {
+                    Some("Pick plain or designed.")
+                } else if !n["preview"].is_null()
+                    && n["preview"]
+                        .as_str()
+                        .is_none_or(|p| p.chars().count() > crate::design::PREVIEW_MAX)
+                {
+                    Some("Keep the preview text to 200 characters.")
+                } else if let Some(p) =
+                    merge_problem(c, def, &[subject, body, n["preview"].as_str()], here)?
+                {
+                    Some(p)
                 } else {
-                    merge_problem(c, def, &[subject, body], here)?
+                    body.filter(|_| crate::design::is(n))
+                        .and_then(crate::design::problem)
                 }
             }
             "send_text" => {

@@ -644,6 +644,7 @@ fn edit_markup(
                     div.field {
                         label for="body" { "Message" (mark(changed[3])) }
                         textarea.textarea id="body" name="body" rows="10" maxlength="10000" { (w.body) }
+                        @if w.designed { span.t-meta { "This is a designed email. If you change the words, it goes as plain text." } }
                     }
                 }
                 div.form-actions {

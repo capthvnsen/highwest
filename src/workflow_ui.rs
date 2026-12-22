@@ -10,9 +10,11 @@ use crate::web::{
     url_encode,
 };
 use crate::workflow_edit::{self as edit, duration_parts};
-use crate::{AppState, alerts, assets, canvas, engine, flowhook, now_ms, send, time, webstep};
+use crate::{
+    AppState, alerts, assets, canvas, design, engine, flowhook, now_ms, send, time, webstep,
+};
 use axum::extract::{Extension, Form, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
 use serde::Deserialize;
@@ -459,6 +461,12 @@ fn message_words(n: &Value, parts: &Parts) -> String {
     }
     if n["type"] == "send_email" || n["type"] == "alert_team" && n["channel"] != "text" {
         said.push(format!("Subject: {}", txt(n, "subject")));
+    }
+    if n["type"] == "send_email" && design::is(n) {
+        said.push("Look: Designed".into());
+        if !txt(n, "preview").is_empty() {
+            said.push(format!("Preview text: {}", txt(n, "preview")));
+        }
     }
     said.push(words);
     said.join("\n")
@@ -1806,9 +1814,20 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
         }
         @if kind == "send_email" {
             (line_field("subject", "Subject", &n["subject"], 200, can_write))
+            label.field { span.field-label { "Look" }
+                select.select name="layout" disabled[!can_write] data-reload="" {
+                    (options(&[("plain", "Plain"), ("designed", "Designed")], if design::is(n) { "designed" } else { "plain" }))
+                }
+            }
+            @if design::is(n) {
+                (line_field("preview", "Preview text (optional)", &n["preview"], design::PREVIEW_MAX, can_write))
+            }
         }
         @if kind == "send_email" || kind == "send_text" {
             (area_field("body", "Message", n["body"].as_str().unwrap_or(""), can_write))
+        }
+        @if kind == "send_email" && design::is(n) {
+            (design_help(&edit::shown_id(&parts.view["id"]), node, can_write))
         }
         @if kind == "alert_team" {
             (alert_fields(n, parts, &named, can_write))
@@ -1965,6 +1984,21 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
                 p.t-meta.web-note { "Business values you can use: " (parts.business.iter().map(|name| format!("{{business.{name}}}")).collect::<Vec<_>>().join(" ")) }
             }
         }
+    }
+}
+
+/// What the box of a designed email understands, and where to see the result.
+fn design_help(id: &str, node: &str, can_write: bool) -> Markup {
+    html! {
+        details.web-answer {
+            summary { "How to add headings, links and pictures" }
+            p.msg-body {
+                "# A heading\n**bold** and *italic*\n[a link](https://example.com)\n- a list\n"
+                "![A loaf of bread](https://example.com/loaf.jpg)\n[Button: Book a table](https://example.com/book)"
+            }
+            p.t-meta { "Put a picture or a button on a line of its own. A link or button can also go to {review_link}, {booking_link} or a saved business value." }
+        }
+        @if can_write { a.btn.panel-add href=(format!("/workflows/{id}/email/{node}")) { "See how it looks" } }
     }
 }
 
@@ -4037,6 +4071,9 @@ fn test_panel(
                                 @if let Some(m) = &step.message {
                                     @if !m.subject.is_empty() { p.test-subject { (m.subject) } }
                                     p.msg-body { (m.body) }
+                                    @if n["type"] == "send_email" && design::is(n) {
+                                        a.btn href=(format!("/workflows/{id}/email/{}{}", step.node, if test.live { "?version=live" } else { "" })) { "See how it looks" }
+                                    }
                                 }
                                 @if n["type"] == "add_note" { p.msg-body { (txt(n, "body")) } }
                                 @if let Some(r) = &step.request {
@@ -4074,6 +4111,123 @@ fn test_panel(
                 p.t-meta { "Nothing was saved or sent." }
             }
         }
+    }
+}
+
+// ---- Seeing a designed email ----------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct PreviewQuery {
+    /// "live" for the published version, else the draft.
+    version: Option<String>,
+}
+
+type Preview = (String, String, Result<design::Email, &'static str>);
+
+/// A step's designed email for a made-up contact: the workflow's name, the subject, the email.
+async fn preview_of(
+    s: &AppState,
+    id: i64,
+    node: String,
+    live: bool,
+) -> Result<Option<Preview>, db::DbError> {
+    s.db.call(move |c| {
+        let Some(view) = engine::view(c, id)? else {
+            return Ok(None);
+        };
+        let def = if live {
+            &view["live"]["definition"]
+        } else {
+            &view["draft"]
+        };
+        let n = &def["nodes"][&node];
+        if n["type"] != "send_email" || !design::is(n) {
+            return Ok(None);
+        }
+        let (subject, email) = design::sample(c, def, n)?;
+        Ok(Some((txt(&view, "name"), subject, email)))
+    })
+    .await
+}
+
+pub async fn email_preview_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path((id, node)): Path<(i64, String)>,
+    Query(q): Query<PreviewQuery>,
+) -> Response {
+    if !me.role.can_write() {
+        return bare(
+            StatusCode::FORBIDDEN,
+            "Only a member or an admin can see this.",
+        );
+    }
+    let live = q.version.as_deref() == Some("live");
+    let (name, subject, email) = match preview_of(&s, id, node.clone(), live).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
+        Err(_) => return oops(),
+    };
+    let here = format!("/workflows/{id}/email/{node}");
+    let frame = format!("{here}/frame{}", if live { "?version=live" } else { "" });
+    let body = html! {
+        main.page {
+            div.page-head {
+                h1.t-page { "How it looks" }
+                a.btn href=(format!("/workflows/{id}?step={node}")) { "Back to the step" }
+            }
+            @if subject.is_empty() { p { "No subject yet" } } @else { p { "Subject: " strong { (subject) } } }
+            p.t-meta { "Shown for a made-up contact. Your logo, colour and address are in " a href="/settings" { "Settings" } "." }
+            @match email {
+                Ok(_) => iframe src=(frame) title="The email" width="100%" height="900" frameborder="0" sandbox="" {},
+                Err(why) => p.step-problem role="alert" { (why) },
+            }
+        }
+    };
+    shell(
+        &me,
+        theme_of(&h),
+        &here,
+        "How it looks",
+        &[
+            ("Workflows", "/workflows"),
+            (&name, &format!("/workflows/{id}")),
+            ("How it looks", ""),
+        ],
+        body,
+    )
+    .into_response()
+}
+
+/// The email itself, exactly as it is sent, shut in: no script, no form, nothing but https
+/// images, and only HighWest's own pages may show it.
+const EMAIL_CSP: &str = "default-src 'none'; img-src https:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'; sandbox";
+
+pub async fn email_preview_frame(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path((id, node)): Path<(i64, String)>,
+    Query(q): Query<PreviewQuery>,
+) -> Response {
+    if !me.role.can_write() {
+        return bare(
+            StatusCode::FORBIDDEN,
+            "Only a member or an admin can see this.",
+        );
+    }
+    let live = q.version.as_deref() == Some("live");
+    match preview_of(&s, id, node, live).await {
+        Ok(Some((_, _, Ok(email)))) => (
+            [(header::CONTENT_SECURITY_POLICY, EMAIL_CSP)],
+            axum::response::Html(email.html(
+                Some(&format!("{}/b/m/sample", s.origin)),
+                &format!("{}/u/sample", s.origin),
+            )),
+        )
+            .into_response(),
+        Ok(_) => bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
+        Err(_) => oops(),
     }
 }
 
@@ -4823,7 +4977,7 @@ fn diff_link_text(
 
 fn diff_value_text(field: &str, v: &Value, node: &Value, parts: &Parts) -> String {
     // Before the rest, which would name a stage or a length of time that is not there.
-    if v.is_null() {
+    if v.is_null() && field != "layout" {
         return value_text(v);
     }
     match field {
@@ -4840,6 +4994,7 @@ fn diff_value_text(field: &str, v: &Value, node: &Value, parts: &Parts) -> Strin
         "people" if alerts::chosen(node).is_empty() => "nobody".into(),
         "people" => alert_people(v, parts).join(", "),
         "toOwner" => if v == true { "yes" } else { "no" }.into(),
+        "layout" => if v == "designed" { "designed" } else { "plain" }.into(),
         "headers" | "send" | "save" => row_words(field, v),
         "valueCents" => v.as_i64().map_or_else(
             || value_text(v),
@@ -4910,6 +5065,8 @@ fn diff_field_label<'a>(field: &'a str, kind: &str) -> &'a str {
         "tag" => "tag",
         "owner" => "owner",
         "subject" => "subject",
+        "layout" => "look",
+        "preview" => "preview text",
         "title" if kind == "create_deal" => "title",
         "title" => "task",
         "body" if kind == "add_note" => "note",

@@ -12,7 +12,7 @@ use crate::db::{self, DbError};
 use crate::email::{self, EmailProvider, Found, ProviderError, SealKey};
 use crate::texts::{self, OutText, TextProvider};
 use crate::web::{clean, clean_note};
-use crate::{AppState, alerts, booking_mail, calendar, inbox, now_ms};
+use crate::{AppState, alerts, booking_mail, calendar, design, inbox, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::sync::Arc;
@@ -46,11 +46,15 @@ pub(crate) const BODY_MAX: usize = 50_000;
 
 /// A business's review link: one https address with a host and no spaces or control characters.
 pub fn review_link_ok(v: &str) -> bool {
+    v.chars().count() <= REVIEW_LINK_MAX && !v.contains('#') && web_address(v)
+}
+
+/// An https address with a host, no spaces or control characters and nothing left to fill in.
+pub fn web_address(v: &str) -> bool {
     let host = v
         .strip_prefix("https://")
-        .and_then(|r| r.split(['/', '?']).next());
-    v.chars().count() <= REVIEW_LINK_MAX
-        && !v.contains(['#', '{', '}'])
+        .and_then(|r| r.split(['/', '?', '#']).next());
+    !v.contains(['{', '}'])
         && !v.chars().any(|c| c.is_whitespace() || c.is_control())
         && host.is_some_and(|h| h.contains('.') && !h.starts_with('.') && !h.contains('@'))
 }
@@ -189,26 +193,35 @@ pub fn unknown_fields(template: &str) -> bool {
 /// `{last_name}.{company}` cannot pull two clean values together into a link.
 pub fn render(template: &str, values: &[(&str, String)]) -> String {
     let mut out = String::with_capacity(template.len());
+    pieces(template, values, |_, text| out.push_str(text));
+    out
+}
+
+/// The pieces of a template in order: its own words, and each value with its name.
+pub fn pieces<'a>(
+    template: &str,
+    values: &'a [(&str, String)],
+    mut piece: impl FnMut(Option<&'a str>, &str),
+) {
     let mut rest = template;
     while let Some(i) = rest.find('{') {
-        out.push_str(&rest[..i]);
+        piece(None, &rest[..i]);
         let after = &rest[i + 1..];
         match values
             .iter()
             .find(|(k, _)| after.strip_prefix(*k).is_some_and(|r| r.starts_with('}')))
         {
             Some((k, v)) => {
-                out.push_str(v);
+                piece(Some(*k), v);
                 rest = &after[k.len() + 1..];
             }
             None => {
-                out.push('{');
+                piece(None, "{");
                 rest = after;
             }
         }
     }
-    out.push_str(rest);
-    out
+    piece(None, rest);
 }
 
 pub fn values_for(
@@ -973,7 +986,13 @@ pub fn step_message(
             .into_iter()
             .zip([name, phone, email, date, place, link]),
     );
-    let uses_link = ["subject", "body"]
+    let designed = !text && design::is(n);
+    let templates: &[&str] = if designed {
+        &["subject", "body", "preview"]
+    } else {
+        &["subject", "body"]
+    };
+    let uses_link = templates
         .iter()
         .any(|k| n[*k].as_str().is_some_and(|t| t.contains("{review_link}")));
     if uses_link
@@ -986,7 +1005,7 @@ pub fn step_message(
     let fields = crate::fields::merged(c, contact.id)?;
     values.extend(fields.iter().map(|(k, v)| (k.as_str(), v.clone())));
     // Taken out of Settings since: its braces are not for a customer to read.
-    let gone = ["subject", "body"].iter().any(|k| {
+    let gone = templates.iter().any(|k| {
         let names = fields.iter().map(|(name, _)| name.as_str());
         crate::webstep::filled(n[*k].as_str().unwrap_or(""), names).contains("{business.")
     });
@@ -994,10 +1013,35 @@ pub fn step_message(
         return Ok(StepOutcome::Skipped("A business value isn't in Settings"));
     }
     let subject = one_line(&render(n["subject"].as_str().unwrap_or(""), &values), 200);
-    let body = clean_note(&render(n["body"].as_str().unwrap_or(""), &values));
+    let laid_out = if designed {
+        // Its saved values come apart from its words (`webstep::with_values`).
+        let saved = n["saved"].as_object().into_iter().flatten();
+        let values: Vec<(&str, String)> = saved
+            .map(|(k, v)| (k.as_str(), v.as_str().unwrap_or("").to_owned()))
+            .chain(values.iter().cloned())
+            .collect();
+        let of = |k: &str| n[k].as_str().unwrap_or("");
+        match design::write(of("body"), of("preview"), &values, design::look(c)?) {
+            Ok(email) => Some(email),
+            Err(why) => return Ok(StepOutcome::Skipped(why)),
+        }
+    } else {
+        None
+    };
+    let body = match &laid_out {
+        Some(email) => email.text(None),
+        None => clean_note(&render(n["body"].as_str().unwrap_or(""), &values)),
+    };
     // Long fields, or one named over and over, can outgrow what a message holds.
     if !text && body.chars().count() > BODY_MAX {
         return Ok(StepOutcome::Skipped("Email is too long"));
+    }
+    if let Some(email) = &laid_out
+        && email.too_big(&db::setting(c, booking_mail::ORIGIN)?.unwrap_or_default())
+    {
+        return Ok(StepOutcome::Skipped(
+            "Email is too big for an inbox to show",
+        ));
     }
     if text && texts::segments(&body).1 > texts::MAX_SEGMENTS {
         return Ok(StepOutcome::Skipped("Text is too long"));
@@ -1020,6 +1064,13 @@ pub fn step_message(
         },
         now,
     )?;
+    if let Some(email) = &laid_out {
+        let kept = serde_json::to_string(email).expect("a designed email is plain values");
+        c.execute(
+            "UPDATE messages SET design = ?1 WHERE id = ?2",
+            params![kept, id],
+        )?;
+    }
     if stranger && !waits {
         c.execute("UPDATE messages SET by_stranger = 1 WHERE id = ?1", [id])?;
     }
@@ -1070,6 +1121,8 @@ pub struct Waiting {
     pub body: String,
     /// Why it waits and who wrote or caused it, in the page's words.
     pub why: String,
+    /// It has a look beside its words.
+    pub designed: bool,
     /// The state of exactly the shown number, repeated beside it.
     pub text_out: bool,
     pub text_consented: bool,
@@ -1138,7 +1191,8 @@ pub fn waiting_list(
                 coalesce(k.text_consent_note, ''),
                 EXISTS (SELECT 1 FROM messages o WHERE o.contact_id = m.contact_id AND o.id > m.id
                   AND o.direction = 'out' AND o.state IN ('queued', 'sending', 'sent', 'delivered', 'unconfirmed')
-                  AND (o.approved_by IS NULL AND substr(o.author, 1, 7) = 'person:' OR substr(o.approved_by, 1, 7) = 'person:'))
+                  AND (o.approved_by IS NULL AND substr(o.author, 1, 7) = 'person:' OR substr(o.approved_by, 1, 7) = 'person:')),
+                m.design IS NOT NULL
          FROM messages m JOIN contacts k ON k.id = m.contact_id
          LEFT JOIN runs r ON r.id = m.run_id LEFT JOIN events e ON e.id = r.event_id
          WHERE m.direction = 'out' AND m.state IN ('waiting', 'unconfirmed') AND m.id > ?1 AND m.id <= ?2
@@ -1177,6 +1231,7 @@ pub fn waiting_list(
             text_out: r.get(14)?,
             text_consented: r.get(15)?,
             text_consent_note: r.get(16)?,
+            designed: r.get(18)?,
         })
     })?
     .collect()
@@ -1237,12 +1292,14 @@ pub fn approve(
     if let Some((subject, body)) = edited
         && (body != w.body || (!text && subject != w.subject))
     {
-        // The words as they were before the first edit stay readable.
+        // The words as they were before the first edit stay readable. Changed words go plain: the
+        // design holds the old ones.
         tx.execute(
             "UPDATE messages SET
                original_subject = CASE WHEN original_body IS NULL THEN subject ELSE original_subject END,
                original_body = coalesce(original_body, body),
                edited_by = ?4, edited_at = ?5,
+               design = CASE WHEN body = ?2 THEN design END,
                subject = CASE WHEN channel = 'text' THEN NULL ELSE ?1 END, body = ?2
              WHERE id = ?3",
             params![subject, body, id, actor, now],
@@ -1355,6 +1412,8 @@ pub struct Job {
     pub to: String,
     pub subject: String,
     pub text: String,
+    /// A designed email's HTML, beside its plain copy.
+    pub html: Option<String>,
     pub unsubscribe_url: String,
     /// Where a text's provider reports its outcome: HighWest's hook address.
     pub hook_url: String,
@@ -1466,6 +1525,15 @@ fn answered(c: &Connection, id: i64) -> rusqlite::Result<Option<email::Thread>> 
     Ok(ids.and_then(|(id, refs)| email::Thread::answering(&id, &refs)))
 }
 
+/// The design a message was written with; None for a plain one.
+fn designed(c: &Connection, id: i64) -> rusqlite::Result<Option<design::Email>> {
+    let kept: Option<String> =
+        c.query_row("SELECT design FROM messages WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })?;
+    Ok(kept.and_then(|d| serde_json::from_str(&d).ok()))
+}
+
 /// Takes the next message on a channel that may go now and marks it `sending`, in one
 /// transaction. Staff booking notices are email like any other. Every check is here, in this order: a connection, the provider
 /// catch-up, a restore pause, lateness, sending hours, the address, an opt-out, consent, the
@@ -1517,6 +1585,7 @@ pub fn take(
             to: next.to,
             subject: next.subject,
             text: next.body,
+            html: None,
             unsubscribe_url: String::new(),
             hook_url: format!("{origin}/h/{}", opened.key),
             thread: None,
@@ -1645,11 +1714,9 @@ pub fn take(
             continue;
         }
         // The booking's private link is written only into what goes to the customer, never kept.
-        let body = match token {
-            Some(token) => body.replace(
-                crate::booking_mail::MANAGE,
-                &format!("{origin}/b/m/{token}"),
-            ),
+        let manage = token.map(|token| format!("{origin}/b/m/{token}"));
+        let body = match &manage {
+            Some(link) => body.replace(crate::booking_mail::MANAGE, link),
             None => body,
         };
         if channel == "text" && texts::segments(&body).1 > texts::MAX_SEGMENTS {
@@ -1692,13 +1759,21 @@ pub fn take(
             ),
             params![now, id],
         )?;
-        let (text, unsubscribe_url) = if channel == "text" {
+        let (text, html, unsubscribe_url) = if channel == "text" {
             // Texts carry no link: the provider answers STOP itself.
-            (body, String::new())
+            (body, None, String::new())
         } else {
             let token = unsubscribe_token(&tx, "email", &to, now)?;
             let url = format!("{origin}/u/{token}");
-            (format!("{body}\n\n--\nUnsubscribe: {url}"), url)
+            let laid_out = if notice { None } else { designed(&tx, id)? };
+            match laid_out {
+                Some(email) => (
+                    email.plain(manage.as_deref(), &url),
+                    Some(email.html(manage.as_deref(), &url)),
+                    url,
+                ),
+                None => (format!("{body}\n\n--\nUnsubscribe: {url}"), None, url),
+            }
         };
         let (our_id, thread) = if notice {
             (email::random_token(), None)
@@ -1711,6 +1786,7 @@ pub fn take(
             queue,
             our_id,
             text,
+            html,
             to,
             subject,
             unsubscribe_url,
@@ -1776,6 +1852,7 @@ pub fn call(job: &Job, sent_at: i64) -> Outcome {
                     to: &job.to,
                     subject: &job.subject,
                     text: &job.text,
+                    html: job.html.as_deref(),
                     unsubscribe_url: &job.unsubscribe_url,
                     thread: job.thread.as_ref(),
                 };
