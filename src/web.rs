@@ -3,7 +3,7 @@ use crate::db::{
     self, Added, Contact, ContactFilter, DealUpdate, DealWrite, MoveResult, NewContact, TaskWrite,
     UpdateResult,
 };
-use crate::{AppState, assets, engine, now_ms, time};
+use crate::{AppState, assets, engine, fields, now_ms, time};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, Form, MatchedPath, Path, Query, Request, State};
@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use maud::{DOCTYPE, Markup, html};
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -1467,8 +1468,85 @@ struct ContactFeedback<'a> {
     consent_back: bool,
     compose_text: bool,
     tag: Option<(&'static str, &'a str)>,
+    /// A refused custom field: the sentence, and every field as typed.
+    fields: Option<(String, &'a HashMap<String, String>)>,
     consent: Option<(&'static str, &'a str, &'a str)>,
     task: Option<(&'static str, &'a str, &'a str, &'a str)>,
+}
+
+/// A custom field's input on the contact page, holding `value`.
+fn field_input(field: &fields::Field, value: &str) -> Markup {
+    let name = field.input();
+    html! {
+        div.field {
+            label for=(name) { (field.name) }
+            @match field.kind.as_str() {
+                "long" => { textarea.textarea id=(name) name=(name) maxlength=(fields::LONG) { (value) } },
+                "choice" | "yesno" => {
+                    @let choices = field.choices();
+                    select.select id=(name) name=(name) {
+                        option value="" { "Not set" }
+                        // One since taken off the list stays until it is changed.
+                        @if !value.is_empty() && choices.iter().all(|(v, _)| *v != value) {
+                            option value=(value) selected { (value) }
+                        }
+                        @for (v, label) in &choices { option value=(v) selected[*v == value] { (label) } }
+                    }
+                },
+                "date" => { input.input id=(name) name=(name) type="date" value=(value); },
+                "number" => { input.input id=(name) name=(name) type="text" inputmode="decimal" autocomplete="off" maxlength=(fields::SHORT) value=(value); },
+                _ => { input.input id=(name) name=(name) type="text" autocomplete="off" maxlength=(fields::SHORT) value=(value); },
+            }
+        }
+    }
+}
+
+fn custom_fields(
+    view: &db::ContactView,
+    can_write: bool,
+    id: i64,
+    refused: Option<&(String, &HashMap<String, String>)>,
+) -> Markup {
+    html! {
+        @if !view.fields.is_empty() {
+            section.card.section {
+                div.section-head { h2.t-section { "Custom fields" } }
+                @if let Some((msg, _)) = refused {
+                    div.notice.notice-danger role="alert" { (icon(ALERT)) div.notice-body { span.notice-title { (msg) } } }
+                }
+                @if view.fields.iter().all(|(_, v)| v.is_empty()) {
+                    div.tertiary { "Nothing yet" }
+                } @else {
+                    dl.answers {
+                        @for (field, value) in view.fields.iter().filter(|(_, v)| !v.is_empty()) {
+                            dt { (field.name) }
+                            dd {
+                                @match long_head(value) {
+                                    Some(head) => details.long-note {
+                                        summary { (head) "\u{2026} " span.link { "Show all" } }
+                                        div { (value) }
+                                    },
+                                    None => (field.choices().iter().find(|(v, _)| v == value).map_or(value.as_str(), |c| c.1)),
+                                }
+                            }
+                        }
+                    }
+                }
+                @if can_write {
+                    details.reveal open[refused.is_some()] {
+                        summary.btn.btn-sm { "Edit fields" }
+                        form.stack-sm method="post" action=(format!("/contacts/{id}/fields")) {
+                            @for (field, value) in &view.fields {
+                                @let typed = refused.and_then(|(_, typed)| typed.get(&field.input()));
+                                (field_input(field, typed.unwrap_or(value)))
+                            }
+                            button.btn.btn-sm type="submit" { "Save" }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The opt-outs on this contact that an agent added. Only these can be removed, and only by an
@@ -1563,6 +1641,7 @@ fn inspector(
                     }
                 }
             }
+            (custom_fields(view, can_write, id, feedback.fields.as_ref()))
             section.card.section {
                 div.section-head {
                     h2.t-section { "Deals" }
@@ -1673,6 +1752,12 @@ fn inspector(
                             @for (field, label) in crate::inbox::FIELDS.iter().zip(["Name", "Email", "Phone", "Company"]) {
                                 @if let Some(v) = answers.get(*field).and_then(Value::as_str) {
                                     dt { (label) }
+                                    dd { (v) }
+                                }
+                            }
+                            @for (field, _) in &view.fields {
+                                @if let Some(v) = answers.get(&field.input()).and_then(Value::as_str) {
+                                    dt { (field.name) }
                                     dd { (v) }
                                 }
                             }
@@ -2336,6 +2421,51 @@ pub struct EmailForm {
     after: Option<i64>,
     #[serde(default)]
     through: i64,
+}
+
+/// Saves the custom fields that changed; one left as it was keeps who wrote it.
+pub async fn save_fields(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Form(typed): Form<HashMap<String, String>>,
+) -> Response {
+    if !me.role.can_write() {
+        return viewer_refused();
+    }
+    let actor = actor_of(&me);
+    let sent = typed.clone();
+    let saved = s.db.call(move |c| {
+        if db::contact(c, id)?.is_none() {
+            return Ok(None);
+        }
+        let mut new = Vec::new();
+        for (field, held) in fields::on_contact(c, id)? {
+            let Some(raw) = sent.get(&field.input()).filter(|raw| **raw != held) else {
+                continue;
+            };
+            match field.read(raw) {
+                Ok(value) => new.push((field, value)),
+                Err(problem) => return Ok(Some(Err(format!("{}: {problem}", field.name)))),
+            }
+        }
+        let trusted = fields::trusted(c, &actor)?;
+        fields::set(c, id, &new, &actor, trusted, now_ms())?;
+        Ok(Some(Ok(())))
+    });
+    match saved.await {
+        Ok(Some(Ok(()))) => Redirect::to(&format!("/contacts/{id}")).into_response(),
+        Ok(Some(Err(problem))) => {
+            let feedback = ContactFeedback {
+                fields: Some((problem, &typed)),
+                ..Default::default()
+            };
+            contact_input_problem(&s, &me, &h, id, StatusCode::UNPROCESSABLE_ENTITY, feedback).await
+        }
+        Ok(None) => not_found().await,
+        Err(_) => oops(),
+    }
 }
 
 /// What is wrong with an email as typed, from the contact page or a conversation: `typed` is the
@@ -3618,6 +3748,7 @@ fn settings_markup(
             div.page-head {
                 h1.t-page { "Settings" }
                 @if me.own_session { a.btn href="/settings/people" { "People" } }
+                a.btn href="/settings/fields" { "Custom fields" }
                 a.btn href="/setup" { "Setup check" }
             }
             (crate::forms_ui::settings_tabs("business"))

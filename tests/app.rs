@@ -7633,6 +7633,7 @@ impl T {
         let edit = inbox::FormEdit {
             name: "Contact us".into(),
             fields: map,
+            custom: Default::default(),
             consent: consent.map(str::to_owned),
             enabled,
         };
@@ -13224,3 +13225,6 @@ mod qa_fixes;
 
 #[path = "app/self_send.rs"]
 mod self_send;
+
+#[path = "app/fields.rs"]
+mod fields;

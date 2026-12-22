@@ -3,6 +3,7 @@
 //! is written with the csv crate and every formula-like cell is made inert.
 
 use crate::db::{self, NewContact};
+use crate::fields::{self, Field};
 use crate::inbox;
 use crate::web::{self, ContactForm};
 use axum::body::Bytes;
@@ -22,7 +23,10 @@ pub const PENDING_MOST: usize = 2;
 
 /// An upload held only in this process between the preview and the second click.
 pub struct PendingImport {
+    pub filename: String,
     pub content: Bytes,
+    /// The custom field each column goes to, as the preview showed.
+    pub custom: HashMap<usize, i64>,
     pub actor: String,
     pub at: i64,
 }
@@ -83,6 +87,8 @@ pub struct ValidRow {
     pub contact: NewContact,
     /// The tags cell as written; `tags_of` reads it.
     tags: String,
+    /// Values for `ParsedImport::custom`, by its index.
+    fields: Vec<(usize, String)>,
     out: Channels,
     consent: bool,
 }
@@ -135,14 +141,56 @@ pub struct ParsedImport {
     pub stopped: Vec<ValidRow>,
     /// Tags that can't be added, each with its row.
     pub bad_tags: Vec<SkippedRow>,
+    /// The custom field each such column goes to.
+    pub custom: Vec<(usize, Field)>,
+    /// Values their field can't hold, each with its row.
+    pub bad_values: Vec<SkippedRow>,
     /// By column and value, as written.
     pub unclear: BTreeMap<(String, String), Unclear>,
     pub unclear_consent: usize,
     /// What the file's opt-out columns speak for, and whether it has a consent column.
     pub outs: Channels,
     pub consent: bool,
-    /// Headers of columns nothing is read from, as written.
-    pub not_imported: Vec<String>,
+    /// The columns nothing is read from, with their headers.
+    pub not_imported: Vec<(usize, String)>,
+}
+
+/// The headers import reads, as `normalized_header` leaves them: full name, first name, last name,
+/// email, phone, company and tags.
+const COLUMNS: [&[&str]; 7] = [
+    &["name", "fullname"],
+    &["firstname", "first", "givenname"],
+    &["lastname", "last", "familyname", "surname"],
+    &["email", "emailaddress"],
+    &["phone", "phonenumber", "mobile"],
+    &[
+        "company",
+        "companyname",
+        "business",
+        "businessname",
+        "organization",
+        "organisation",
+    ],
+    &["tags", "tag", "labels", "label"],
+];
+
+/// What an export writes and no import reads.
+const EXPORT_ONLY: [&str; 6] = [
+    "id",
+    "owneremail",
+    "source",
+    "createdat",
+    "updatedat",
+    "archivedat",
+];
+
+/// Whether a column with this header is never a custom field's.
+pub fn own_column(header: &str) -> bool {
+    let h = normalized_header(header);
+    COLUMNS.concat().contains(&h.as_str())
+        || EXPORT_ONLY.contains(&h.as_str())
+        || out_column(header).is_some()
+        || consent_column(header)
 }
 
 fn normalized_header(s: &str) -> String {
@@ -252,8 +300,12 @@ fn shortened(s: &str) -> String {
 }
 
 fn at(record: &csv::StringRecord, index: Option<usize>) -> String {
-    let v = index.and_then(|i| record.get(i)).unwrap_or("").trim();
-    // Undo export's inert prefix, so an exported file imports back unchanged.
+    written(index.and_then(|i| record.get(i)).unwrap_or(""))
+}
+
+/// Undoes export's inert prefix, so an exported file imports back unchanged.
+fn written(cell: &str) -> String {
+    let v = cell.trim();
     match v.strip_prefix('\'') {
         Some(rest) if formula_like(rest) => rest.to_owned(),
         _ => v.to_owned(),
@@ -268,8 +320,14 @@ fn csv_refusal(err: csv::Error) -> Refusal {
 }
 
 /// Reads and validates the whole upload before anything is staged or written. Row values use
-/// exactly the Add contact form's validation; bad rows are only reported.
-pub fn parse_file(filename: &str, bytes: &[u8]) -> Result<ParsedImport, Refusal> {
+/// exactly the Add contact form's validation; bad rows are only reported. A column goes to the
+/// custom field `chosen` says, or without it to the one it is named after.
+pub fn parse_file(
+    filename: &str,
+    bytes: &[u8],
+    fields: &[Field],
+    chosen: Option<&HashMap<usize, i64>>,
+) -> Result<ParsedImport, Refusal> {
     if bytes.len() > MAX_FILE {
         return Err(Refusal::TooLarge);
     }
@@ -289,22 +347,8 @@ pub fn parse_file(filename: &str, bytes: &[u8]) -> Result<ParsedImport, Refusal>
     if headers.len() > MAX_COLUMNS {
         return Err(Refusal::Columns);
     }
-    let full = column(&headers, &["name", "fullname"]);
-    let first = column(&headers, &["firstname", "first", "givenname"]);
-    let last = column(&headers, &["lastname", "last", "familyname", "surname"]);
-    let email = column(&headers, &["email", "emailaddress"]);
-    let phone = column(&headers, &["phone", "phonenumber", "mobile"]);
-    let company = column(
-        &headers,
-        &[
-            "company",
-            "companyname",
-            "business",
-            "businessname",
-            "organization",
-            "organisation",
-        ],
-    );
+    let [full, first, last, email, phone, company, tags] =
+        COLUMNS.map(|names| column(&headers, names));
     // A full name is read only when the file has no first or last name column.
     let full = full.filter(|_| first.is_none() && last.is_none());
     if [full, first, last, email, phone, company]
@@ -313,7 +357,6 @@ pub fn parse_file(filename: &str, bytes: &[u8]) -> Result<ParsedImport, Refusal>
     {
         return Err(Refusal::MissingHeader);
     }
-    let tags = column(&headers, &["tags", "tag", "labels", "label"]);
     // Every opt-out and consent column counts, however many the file has.
     let outs: Vec<(usize, Channels, String)> = headers
         .iter()
@@ -329,6 +372,22 @@ pub fn parse_file(filename: &str, bytes: &[u8]) -> Result<ParsedImport, Refusal>
         .collect();
     read.extend(outs.iter().map(|o| o.0));
     read.extend(&consents);
+    let mut custom: Vec<(usize, Field)> = Vec::new();
+    for (i, header) in headers.iter().enumerate() {
+        if read.contains(&i) {
+            continue;
+        }
+        let field = match chosen {
+            Some(chosen) => chosen
+                .get(&i)
+                .and_then(|id| fields.iter().find(|f| f.id == *id)),
+            None => fields::named(fields, &written(header)),
+        };
+        if let Some(field) = field.filter(|f| custom.iter().all(|(_, had)| had.id != f.id)) {
+            custom.push((i, field.clone()));
+        }
+    }
+    read.extend(custom.iter().map(|(i, _)| *i));
     let mut parsed = ParsedImport {
         rows: Vec::new(),
         skipped: Vec::new(),
@@ -342,9 +401,11 @@ pub fn parse_file(filename: &str, bytes: &[u8]) -> Result<ParsedImport, Refusal>
             .iter()
             .enumerate()
             .filter(|(i, _)| !read.contains(i))
-            .map(|(_, h)| shortened(h))
-            .filter(|h| !h.is_empty())
+            .map(|(i, h)| (i, web::clean(&written(h))))
+            .filter(|(_, h)| !h.is_empty())
             .collect(),
+        custom,
+        bad_values: Vec::new(),
     };
     for (_, channels, _) in &outs {
         parsed.outs.add(*channels);
@@ -431,10 +492,24 @@ pub fn parse_file(filename: &str, bytes: &[u8]) -> Result<ParsedImport, Refusal>
                             reason,
                         }
                     }));
+                let mut fields = Vec::new();
+                for (n, (i, field)) in parsed.custom.iter().enumerate() {
+                    let raw = at(&record, Some(*i));
+                    match field.read(&raw) {
+                        Ok(value) if value.is_empty() => {}
+                        Ok(value) => fields.push((n, value)),
+                        Err(reason) => parsed.bad_values.push(SkippedRow {
+                            row,
+                            who: format!("{}: {}", field.name, shortened(&raw)),
+                            reason,
+                        }),
+                    }
+                }
                 parsed.rows.push(ValidRow {
                     row,
                     contact,
                     tags,
+                    fields,
                     out,
                     consent: agreed && !other,
                 });
@@ -470,6 +545,7 @@ pub fn parse_file(filename: &str, bytes: &[u8]) -> Result<ParsedImport, Refusal>
                             company: String::new(),
                         },
                         tags: String::new(),
+                        fields: Vec::new(),
                         out,
                         consent: false,
                     });
@@ -707,7 +783,16 @@ impl Planning {
                     tags += usize::from(!has_tag(c, m.id, &tag)?);
                 }
                 plan.tags_matched += tags;
-                plan.updates += usize::from(tags > 0 || filled(&old, n).is_some());
+                let mut fills = filled(&old, n).is_some();
+                if !row.fields.is_empty() {
+                    let held = fields::values(c, m.id)?;
+                    let custom = &self.parsed.custom;
+                    fills |= row
+                        .fields
+                        .iter()
+                        .any(|(n, _)| !held.contains_key(&custom[*n].1.id));
+                }
+                plan.updates += usize::from(tags > 0 || fills);
                 if let Some(phone) = n.phone.as_ref().filter(|_| row.consent)
                     && old.phone.as_ref().is_none_or(|p| p == phone)
                     && may_consent(c, Some(&old), phone)?
@@ -784,6 +869,7 @@ pub enum MatchChoice {
 /// is in before the first consent is. New contacts are source `import`, and `db::event` starts no
 /// workflow for an import's actor.
 pub struct Import {
+    custom: Vec<(usize, Field)>,
     rows: std::vec::IntoIter<ValidRow>,
     stopped: std::vec::IntoIter<ValidRow>,
     /// Contacts whose row says they agreed to texts, and the row's number.
@@ -801,6 +887,7 @@ pub struct Import {
 impl Import {
     pub fn new(parsed: ParsedImport, choice: MatchChoice, vouched: bool, owner: &str) -> Import {
         Import {
+            custom: parsed.custom,
             rows: parsed.rows.into_iter(),
             stopped: parsed.stopped.into_iter(),
             consents: Vec::new().into_iter(),
@@ -875,6 +962,7 @@ impl Import {
                 if self.choice == MatchChoice::UpdateEmpty {
                     written = Some(m.id);
                     let changed = self.fill(c, m.id, n, now)?;
+                    let changed = self.fill_custom(c, m.id, row, now)? || changed;
                     let tagged = self.tag(c, m.id, row, now)?;
                     self.done.updated += usize::from(changed || tagged);
                 } else {
@@ -886,6 +974,7 @@ impl Import {
                     db::Added::Yes(id) => {
                         self.done.added += 1;
                         written = Some(id);
+                        fields::fill(c, id, &self.values(row))?;
                         self.tag(c, id, row, now)?;
                     }
                     // The one writer makes this unreachable after the match check, but a duplicate
@@ -920,6 +1009,28 @@ impl Import {
             db::update_contact(c, id, &merged, owner, &self.actor, now)?,
             db::UpdateResult::Yes
         ))
+    }
+
+    fn values(&self, row: &ValidRow) -> Vec<(Field, String)> {
+        row.fields
+            .iter()
+            .map(|(n, value)| (self.custom[*n].1.clone(), value.clone()))
+            .collect()
+    }
+
+    /// Sets the custom fields the contact has nothing in.
+    fn fill_custom(
+        &self,
+        c: &Connection,
+        id: i64,
+        row: &ValidRow,
+        now: i64,
+    ) -> rusqlite::Result<bool> {
+        let held = fields::values(c, id)?;
+        let mut new = self.values(row);
+        new.retain(|(field, _)| !held.contains_key(&field.id));
+        // Never trusted: the file may hold what strangers wrote elsewhere.
+        fields::set(c, id, &new, &self.actor, false, now)
     }
 
     fn tag(&mut self, c: &Connection, id: i64, row: &ValidRow, now: i64) -> rusqlite::Result<bool> {
@@ -1068,8 +1179,9 @@ pub fn export_csv(c: &Connection) -> rusqlite::Result<(Vec<u8>, usize)> {
             r.get::<_, Option<i64>>(14)?,
         ))
     })?;
+    let custom = fields::active(c)?;
     let mut out = csv::Writer::from_writer(Vec::new());
-    out.write_record([
+    let own = [
         "id",
         "first_name",
         "last_name",
@@ -1085,12 +1197,15 @@ pub fn export_csv(c: &Connection) -> rusqlite::Result<(Vec<u8>, usize)> {
         "created_at",
         "updated_at",
         "archived_at",
-    ])
-    .map_err(csv_sql)?;
+    ];
+    let headers = own.map(str::to_owned).into_iter();
+    out.write_record(headers.chain(custom.iter().map(|f| inert(f.name.clone()))))
+        .map_err(csv_sql)?;
     let mut count = 0;
     for row in rows {
         let r = row?;
-        out.write_record([
+        let mut held = fields::values(c, r.0)?;
+        let own = [
             inert(r.0.to_string()),
             inert(r.1),
             inert(r.2),
@@ -1106,8 +1221,12 @@ pub fn export_csv(c: &Connection) -> rusqlite::Result<(Vec<u8>, usize)> {
             inert(stamp(Some(r.12))),
             inert(stamp(Some(r.13))),
             inert(stamp(r.14)),
-        ])
-        .map_err(csv_sql)?;
+        ];
+        let custom = custom
+            .iter()
+            .map(|f| inert(held.remove(&f.id).unwrap_or_default()));
+        out.write_record(own.into_iter().chain(custom))
+            .map_err(csv_sql)?;
         count += 1;
     }
     let bytes = out.into_inner().expect("writing to memory cannot fail");

@@ -2,6 +2,7 @@
 //! and replies that need a person.
 
 use crate::auth::{Person, Role};
+use crate::fields::{self, Field};
 use crate::inbox::{self, Choice, Form, FormEdit, Resolved};
 use crate::web::{ago, bare, clean, icon, oops, shell, shown_phone, theme_of};
 use crate::{AppState, flowhook, now_ms};
@@ -153,6 +154,7 @@ fn form_tabs(id: i64, active: &str) -> Markup {
 struct Shown {
     name: String,
     fields: Map<String, Value>,
+    custom: Map<String, Value>,
     consent_on: bool,
     consent_text: String,
     enabled: bool,
@@ -162,6 +164,14 @@ fn shown_of(f: &Form) -> Shown {
     Shown {
         name: f.name.clone(),
         fields: f.fields.clone(),
+        custom: f
+            .custom
+            .iter()
+            .map(|(field, required)| {
+                let shown = if *required { "required" } else { "optional" };
+                (field.key.clone(), shown.into())
+            })
+            .collect(),
         consent_on: f.consent.is_some(),
         consent_text: f
             .consent
@@ -179,6 +189,7 @@ fn settings_markup(
     id: i64,
     title: &str,
     v: &Shown,
+    custom: &[Field],
     problem: Option<(&str, &str)>,
     saved: bool,
     new: bool,
@@ -199,8 +210,10 @@ fn settings_markup(
                 }
                 fieldset.form-fields {
                     legend.field-label { "Fields" }
-                    @for (f, label) in inbox::FIELDS.iter().zip(LABELS) {
-                        @let value = v.fields.get(*f).and_then(Value::as_str).unwrap_or("off");
+                    @let fixed = inbox::FIELDS.iter().zip(LABELS).map(|(f, label)| ((*f).to_owned(), label, v.fields.get(*f)));
+                    @let own = custom.iter().map(|f| (f.input(), f.name.as_str(), v.custom.get(&f.key)));
+                    @for (f, label, value) in fixed.chain(own) {
+                        @let value = value.and_then(Value::as_str).unwrap_or("off");
                         div.switch-row {
                             label for=(format!("field_{f}")) { (label) }
                             select.select id=(format!("field_{f}")) name=(format!("field_{f}")) aria-invalid=[bad(&format!("field_{f}"))] {
@@ -210,6 +223,7 @@ fn settings_markup(
                             }
                         }
                     }
+                    p.t-meta { "Anything else to ask for? Add " a href="/settings/fields" { "custom fields" } "." }
                 }
                 label.choice {
                     input.check type="checkbox" name="consent_on" value="yes" checked[v.consent_on];
@@ -266,18 +280,28 @@ pub async fn form_page(
                 |r| r.get::<_, String>(0),
             )
             .optional()?;
-        Ok((inbox::form(c, id)?, last))
+        Ok((inbox::form(c, id)?, last, fields::active(c)?))
     });
     match loaded.await {
-        Ok((Some(f), last)) => {
+        Ok((Some(f), last, custom)) => {
             let mut shown = shown_of(&f);
             if let Some(last) = last.filter(|_| !shown.consent_on) {
                 shown.consent_text = last;
             }
             let new = q.new.is_some();
-            settings_markup(&me, &h, id, &f.name, &shown, None, q.saved.is_some(), new)
+            settings_markup(
+                &me,
+                &h,
+                id,
+                &f.name,
+                &shown,
+                &custom,
+                None,
+                q.saved.is_some(),
+                new,
+            )
         }
-        Ok((None, _)) => bare(StatusCode::NOT_FOUND, "This form doesn't exist."),
+        Ok((None, ..)) => bare(StatusCode::NOT_FOUND, "This form doesn't exist."),
         Err(_) => oops(),
     }
 }
@@ -285,7 +309,11 @@ pub async fn form_page(
 /// Every key a form post may carry; anything else is ignored.
 type FormPost = HashMap<String, String>;
 
-fn read_post(p: &FormPost) -> Result<FormEdit, (Shown, &'static str, &'static str)> {
+#[allow(clippy::result_large_err)]
+fn read_post(
+    p: &FormPost,
+    custom: &[Field],
+) -> Result<FormEdit, (Shown, &'static str, &'static str)> {
     let get = |k: &str| p.get(k).map(String::as_str).unwrap_or("");
     let mut fields = Map::new();
     for f in inbox::FIELDS {
@@ -295,11 +323,19 @@ fn read_post(p: &FormPost) -> Result<FormEdit, (Shown, &'static str, &'static st
         };
         fields.insert(f.into(), v.into());
     }
+    let custom: Map<String, Value> = custom
+        .iter()
+        .filter_map(|f| match get(&format!("field_{}", f.input())) {
+            v @ ("optional" | "required") => Some((f.key.clone(), v.into())),
+            _ => None,
+        })
+        .collect();
     let name = clean(get("name"));
     let consent_text = clean(get("consent_text"));
     let shown = Shown {
         name: name.clone(),
         fields: fields.clone(),
+        custom: custom.clone(),
         consent_on: get("consent_on") == "yes",
         consent_text: consent_text.clone(),
         enabled: get("enabled") == "yes",
@@ -335,6 +371,7 @@ fn read_post(p: &FormPost) -> Result<FormEdit, (Shown, &'static str, &'static st
     Ok(FormEdit {
         name,
         fields,
+        custom,
         consent: shown.consent_on.then_some(consent_text),
         enabled: shown.enabled,
     })
@@ -350,7 +387,10 @@ pub async fn save_form(
     if me.role != Role::Admin {
         return admin_only();
     }
-    let edit = match read_post(&p) {
+    let Ok(custom) = s.db.call(|c| fields::active(c)).await else {
+        return oops();
+    };
+    let edit = match read_post(&p, &custom) {
         Ok(e) => e,
         Err((shown, field, msg)) => {
             let title = match s.db.call(move |c| inbox::form(c, id)).await {
@@ -359,7 +399,8 @@ pub async fn save_form(
                 Err(_) => return oops(),
             };
             let problem = Some((field, msg));
-            let mut res = settings_markup(&me, &h, id, &title, &shown, problem, false, false);
+            let mut res =
+                settings_markup(&me, &h, id, &title, &shown, &custom, problem, false, false);
             *res.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
             return res;
         }
@@ -511,6 +552,24 @@ pub(crate) fn form_fields(f: &Form, typed: Option<&BTreeMap<String, String>>) ->
         (input("company", "Company", "text", "organization", inbox::FIELD_MAX[3]))
         @if message != "off" {
             "\n  " p { label { "Message " textarea name="message" maxlength=(inbox::FIELD_MAX[4]) required[message == "required"] { (typed_in("message").map_or("", String::as_str)) } } }
+        }
+        @for (field, required) in &f.custom {
+            @let name = field.input();
+            @let had = typed_in(&name).map_or("", String::as_str);
+            "\n  " p { label { (field.name) " "
+                @match field.kind.as_str() {
+                    "long" => { textarea name=(name) maxlength=(inbox::FIELD_MAX[4]) required[*required] { (had) } },
+                    "choice" | "yesno" => {
+                        select name=(name) required[*required] {
+                            option value="" { "Choose" }
+                            @for (value, label) in field.choices() { option value=(value) selected[had == value] { (label) } }
+                        }
+                    },
+                    "number" => { input name=(name) type="number" step="any" required[*required] value=[typed_in(&name)]; },
+                    "date" => { input name=(name) type="date" required[*required] value=[typed_in(&name)]; },
+                    _ => { input name=(name) type="text" maxlength=(fields::SHORT) required[*required] value=[typed_in(&name)]; },
+                }
+            } }
         }
         @if let Some((id, text)) = &f.consent {
             "\n  " p { label { input type="checkbox" name="consent" value=(id) checked[typed_in("consent").is_some()]; " " (text) } }

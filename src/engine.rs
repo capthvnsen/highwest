@@ -6,7 +6,7 @@
 //! (`send.rs`), or on Today when an agent or an import is behind the run; the sender does the rest.
 
 use crate::db::{self, DbError, Origin};
-use crate::{now_ms, time, webstep};
+use crate::{fields, now_ms, time, webstep};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use std::collections::hash_map::Entry;
@@ -55,14 +55,53 @@ pub(crate) fn connected(c: &Connection, channel: &str) -> rusqlite::Result<bool>
 }
 
 /// The merge fields and saved values a message step may use, or the sentence saying so.
-fn merge_problem(texts: &[Option<&str>], here: &HashSet<&str>) -> Option<&'static str> {
-    texts
+fn merge_problem(
+    c: &Connection,
+    texts: &[Option<&str>],
+    here: &HashSet<&str>,
+) -> rusqlite::Result<Option<&'static str>> {
+    let texts: Vec<&str> = texts.iter().flatten().copied().collect();
+    let fields = fields::usable(c, &texts)?;
+    let known = || {
+        here.iter()
+            .copied()
+            .chain(fields.iter().map(String::as_str))
+    };
+    Ok(texts
         .iter()
-        .flatten()
-        .any(|t| crate::send::unknown_fields(&webstep::filled(t, here.iter().copied())))
+        .any(|t| crate::send::unknown_fields(&webstep::filled(t, known())))
         .then_some(
-            "Use only {first_name}, {last_name}, {company}, {owner_name}, {business_name} or {review_link}.",
-        )
+            "Use only {first_name}, {last_name}, {company}, {owner_name}, {business_name}, {review_link} or a custom field, like {field.size}.",
+        ))
+}
+
+const NO_FIELD: &str = "This names a custom field that isn't in use.";
+
+/// What is wrong with an "Update field" step. A value with saved values in it is checked when
+/// it is known.
+fn field_problem(
+    c: &Connection,
+    def: &Value,
+    n: &Value,
+    here: &HashSet<&str>,
+) -> rusqlite::Result<Option<&'static str>> {
+    let Some(field) = fields::by_key(c, n["field"].as_str().unwrap_or(""))? else {
+        return Ok(Some("Pick a field."));
+    };
+    let value = n["value"].as_str().unwrap_or("");
+    Ok(if value.trim().is_empty() {
+        Some("Type the value.")
+    } else if crate::send::unknown_fields(&webstep::filled(value, here.iter().copied()))
+        || crate::send::MERGE_FIELDS
+            .iter()
+            .any(|f| value.contains(&format!("{{{f}}}")))
+    {
+        Some("Use only saved values in braces here.")
+    } else if webstep::uses_saved(def, value) {
+        None
+    } else {
+        field.read(value).err()
+    })
 }
 
 pub(crate) fn tag_of(v: &Value) -> Option<String> {
@@ -121,12 +160,13 @@ pub fn outputs(n: &Value) -> &'static [&'static str] {
 /// Whether a step is one only a version 2 definition may hold.
 pub fn needs_version_2(n: &Value) -> bool {
     match n["type"].as_str() {
-        Some("assign_owner" | "create_deal" | "web_request" | "ai_reply") => true,
+        Some("assign_owner" | "create_deal" | "web_request" | "ai_reply" | "update_field") => true,
         Some("wait") => !n["event"].is_null() || !n["before"].is_null(),
         Some("if") => ["all", "any"].iter().any(|k| {
-            n["when"][k]
-                .as_array()
-                .is_some_and(|c| c.iter().any(|c| c["field"] == "value"))
+            n["when"][k].as_array().is_some_and(|c| {
+                c.iter()
+                    .any(|c| c["field"] == "value" || c["field"] == "custom")
+            })
         }),
         _ => false,
     }
@@ -169,6 +209,12 @@ fn condition_ok(c: &Connection, cond: &Value, here: &HashSet<&str>) -> rusqlite:
                 && (op == "set"
                     || matches!(op, "is" | "contains")
                         && text(&cond["value"], webstep::VALUE_CHARS).is_some())
+        }
+        "custom" => {
+            fields::by_key(c, cond["name"].as_str().unwrap_or(""))?.is_some()
+                && (matches!(op, "set" | "unset")
+                    || matches!(op, "is" | "contains")
+                        && text(&cond["value"], fields::SHORT).is_some())
         }
         "tag" => matches!(op, "has" | "lacks") && tag_of(&cond["value"]).is_some(),
         "email" | "phone" => matches!(op, "set" | "unset"),
@@ -438,6 +484,13 @@ pub fn validate_for(
             {
                 Some(webstep::UNSET)
             }
+            "update_field" if unset(&["value"]) => Some(webstep::UNSET),
+            "update_field" => field_problem(c, def, n, here)?,
+            "add_note" | "add_task" | "create_deal"
+                if fields::unknown(c, &["body", "title"].map(|k| n[k].as_str().unwrap_or("")))? =>
+            {
+                Some(NO_FIELD)
+            }
             "web_request" => webstep::problem(c, workflow, def, id, here)?,
             "ai_reply" => {
                 let goal = &n["goal"];
@@ -505,9 +558,10 @@ pub fn validate_for(
                 let mut missing = false;
                 for cond in conds.into_iter().flatten() {
                     ok = ok && condition_ok(c, cond, here)?;
-                    missing |= cond["name"]
-                        .as_str()
-                        .is_some_and(|n| saved.contains(&n) && !here.contains(n));
+                    missing |= cond["field"] == "value"
+                        && cond["name"]
+                            .as_str()
+                            .is_some_and(|n| saved.contains(&n) && !here.contains(n));
                 }
                 if missing {
                     Some(webstep::UNSET)
@@ -563,7 +617,7 @@ pub fn validate_for(
                 } else if body.is_none() {
                     Some("Write the message.")
                 } else {
-                    merge_problem(&[subject, body], here)
+                    merge_problem(c, &[subject, body], here)?
                 }
             }
             "send_text" => {
@@ -579,7 +633,7 @@ pub fn validate_for(
                 {
                     Some("Keep the text to 10 texts or fewer.")
                 } else {
-                    merge_problem(&[body], here)
+                    merge_problem(c, &[body], here)?
                 }
             }
             _ => Some("This step isn't available yet."),
@@ -1261,6 +1315,7 @@ fn holds(
             Some(run) => webstep::holds(c, run.id, cond)?,
             None => false,
         },
+        "custom" => fields::holds(c, contact.id, cond)?,
         // An automatic reply is not one: the same test that keeps it from ending a run.
         "reply" => {
             let since = now - cond["value"].as_i64().unwrap_or(0) * DAY;
@@ -1479,6 +1534,25 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
                     db::UpdateResult::OwnerUnknown => "That person is gone",
                     // Nothing else about the contact changes, so nothing else can refuse it.
                     _ => return Err(rusqlite::Error::InvalidQuery),
+                }
+            };
+            outcome(c, run, n, result, now)
+        }
+        "update_field" => {
+            let field = fields::by_key(c, n["field"].as_str().unwrap_or(""))?;
+            let value = n["value"].as_str().unwrap_or("");
+            let result = match field.map(|f| (f.read(value), f)) {
+                None => "The field is archived",
+                Some((Err(_), _)) => "The field can't hold this value",
+                Some((Ok(v), _)) if v.is_empty() => "The value came out empty",
+                Some((Ok(v), field)) => {
+                    let typed = def["nodes"][&run.node_id]["value"].as_str().unwrap_or("");
+                    let trusted = !webstep::uses_saved(&def, typed);
+                    if fields::set(c, contact.id, &[(field, v)], &actor, trusted, now)? {
+                        ""
+                    } else {
+                        "It already has this value"
+                    }
                 }
             };
             outcome(c, run, n, result, now)
