@@ -944,16 +944,23 @@ async fn the_step_is_added_and_set_without_page_script() {
         .await,
         "gone"
     );
-    // With the agent off it is not offered and cannot be added.
+    // With the agent off it can be drafted, and not published.
     t.sql("UPDATE cx_settings SET mode = 'off'").await;
     let picker = t
         .cx_page("admin", &format!("/workflows/{id}?after=a&key=next"))
         .await;
-    assert!(!picker.contains("value=\"ai_reply\""), "{picker}");
-    assert_ne!(
+    assert!(
+        picker.contains("value=\"ai_reply\"") && picker.contains("Turn on Cx Agent to publish"),
+        "{picker}"
+    );
+    assert_eq!(
         add(t, &admin, id, "a", "next", "ai_reply").await,
         StatusCode::SEE_OTHER
     );
+    let page = t
+        .cx_page("admin", &format!("/workflows/{id}/publish"))
+        .await;
+    assert!(page.contains("Turn on Cx Agent first."), "{page}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -310,17 +310,15 @@ async fn a_message_step_links_to_where_it_is_connected_and_publish_waits() {
         .await;
     let at = format!("/workflows/{}", v["id"].as_i64().unwrap());
     let link = "<a href=\"/settings/email\">Connect email first.</a>";
-    for path in [
-        format!("{at}?after=b&key=next"),
-        format!("{at}?step=a"),
-        format!("{at}/publish"),
-    ] {
+    for path in [format!("{at}?step=a"), format!("{at}/publish")] {
         let seen = page(&t, "admin", &path).await;
         assert!(seen.contains(link), "{path}: {seen}");
     }
     // Only an admin can open Settings, so nobody else is sent there.
-    let member = page(&t, "member", &format!("{at}?after=b&key=next")).await;
+    let member = page(&t, "member", &format!("{at}?step=a")).await;
     assert!(member.contains("Connect email first.") && !member.contains(link));
+    // The picker still marks what only an admin can add.
+    let member = page(&t, "member", &format!("{at}?after=b&key=next")).await;
     let dead = "picker-disabled\" aria-disabled=\"true\"";
     assert!(member.contains(dead), "{member}");
     let picker = page(&t, "admin", &format!("{at}?after=b&key=next")).await;

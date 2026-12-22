@@ -262,12 +262,21 @@ pub fn operations(field: &str) -> &'static [(&'static str, &'static str)] {
         "value" => &[
             ("is", "is"),
             ("not", "is not"),
+            ("one_of", "is one of"),
             ("contains", "contains"),
+            ("set", "is set"),
+        ],
+        // Only a webhook's "Only when" asks about the post itself.
+        "post" => &[
+            ("is", "is"),
+            ("not", "is not"),
+            ("one_of", "is one of"),
             ("set", "is set"),
         ],
         "custom" => &[
             ("is", "is"),
             ("not", "is not"),
+            ("one_of", "is one of"),
             ("contains", "contains"),
             ("set", "is set"),
             ("unset", "is not set"),
@@ -282,7 +291,7 @@ pub struct Condition {
     pub op: String,
     pub text: String,
     pub stage: String,
-    /// Which saved value, or the custom field's key.
+    /// Which saved value, the custom field's key, or where in a post.
     pub name: String,
     /// The saved value a custom field is compared with, instead of `text`.
     pub from: String,
@@ -297,7 +306,7 @@ pub fn shown_condition(cond: Option<&Value>) -> Condition {
     Condition {
         text: when(matches!(
             field.as_str(),
-            "tag" | "owner" | "value" | "custom" | "reply" | "trigger"
+            "tag" | "owner" | "value" | "custom" | "post" | "reply" | "trigger"
         )),
         stage: when(field == "deal_stage"),
         name: line(get("name").unwrap_or("")),
@@ -307,7 +316,7 @@ pub fn shown_condition(cond: Option<&Value>) -> Condition {
     }
 }
 
-/// The condition rows of an If step, and whether all or any of them must hold.
+/// The condition rows of an If step or a trigger, and whether all or any of them must hold.
 pub fn conditions(n: &Value) -> (&'static str, &[Value]) {
     let all = n["when"]["all"].as_array();
     match all.or_else(|| n["when"]["any"].as_array()) {
@@ -528,11 +537,15 @@ fn condition(sent: &Condition) -> Result<Value, Refused> {
         "owner" if op != "is" => {}
         "tag" | "owner" | "trigger" => out["value"] = cut(&sent.text, 200)?.into(),
         "reply" => out["value"] = number(&sent.text)?.into(),
-        "value" | "custom" => {
-            out["name"] = cut(&sent.name, 40)?.into();
+        "value" | "custom" | "post" => {
+            let longest = if sent.field == "post" { 200 } else { 40 };
+            out["name"] = cut(&sent.name, longest)?.into();
             let from = sent.field == "custom" && !sent.from.is_empty();
             match op {
                 "set" | "unset" => {}
+                "one_of" => {
+                    out["value"] = cut(&sent.text, crate::engine::LIST_CHARS)?.into();
+                }
                 _ if from => out["valueFrom"] = cut(&sent.from, 40)?.into(),
                 _ => out["value"] = cut(&sent.text, crate::webstep::VALUE_CHARS)?.into(),
             }
@@ -592,20 +605,22 @@ fn edit_conditions(n: &mut Value, form: &Fields) -> Result<(), Refused> {
 
 /// "Add condition" and the × beside a row.
 fn change_conditions(n: &mut Value, action: &str) -> Result<(), Refused> {
-    if n["type"] != "if" {
-        return Err(UNREADABLE);
-    }
+    let post = n["type"] == "webhook";
+    let empty = || match post {
+        true => json!({ "field": "post", "name": "", "op": "is", "value": "" }),
+        false => json!({ "field": "tag", "op": "has", "value": "" }),
+    };
     let (mode, rows) = conditions(n);
     let mut rows = rows.to_vec();
     if action == "add" {
-        // The one empty row the panel shows for no conditions counts.
-        if rows.is_empty() {
-            rows.push(json!({ "field": "tag", "op": "has", "value": "" }));
+        // The one empty row the panel shows for no conditions counts. "Only when" shows none.
+        if rows.is_empty() && !post {
+            rows.push(empty());
         }
         if rows.len() >= 10 {
             return Err(UNREADABLE);
         }
-        rows.push(json!({ "field": "tag", "op": "has", "value": "" }));
+        rows.push(empty());
     } else {
         let index = action
             .strip_prefix("remove:")
@@ -616,6 +631,10 @@ fn change_conditions(n: &mut Value, action: &str) -> Result<(), Refused> {
         } else if !rows.is_empty() {
             return Err(UNREADABLE);
         }
+    }
+    if post && rows.is_empty() {
+        remove(n, "when");
+        return Ok(());
     }
     let mut when = Map::new();
     when.insert(mode.into(), rows.into());
@@ -740,15 +759,16 @@ pub fn suggested_name(path: &str) -> String {
         .unwrap_or_else(|| "value".into())
 }
 
-/// The fields of the test answer a person ticked, each added as a value to save.
-fn add_picked(n: &mut Value, form: &Fields) -> Result<(), Refused> {
+/// The fields of the test answer a person ticked, each added as a value to save while there is
+/// room for `most`.
+fn add_picked(n: &mut Value, form: &Fields, most: usize) -> Result<(), Refused> {
     let mut rows = n["save"].as_array().cloned().unwrap_or_default();
     let before = rows.len();
     for i in 0..100 {
         let Some(path) = form.get(&format!("pick.{i}")) else {
             continue;
         };
-        if rows.iter().any(|r| r["path"] == path.as_str()) {
+        if rows.len() >= most || rows.iter().any(|r| r["path"] == path.as_str()) {
             continue;
         }
         let typed = form.get(&format!("pickname.{i}")).map_or("", |s| s.trim());
@@ -915,6 +935,8 @@ pub fn apply_step(
             edit_id(&mut n, "stageId", form, |id| {
                 stages.iter().any(|s| s.id == id)
             })?;
+            // An empty choice is the default, as steps from before there was one have it.
+            edit_optional(&mut n, "ifOpen", form, 10)?;
             edit_optional(&mut n, "owner", form, 254)?;
             edit_optional(&mut n, "fallback", form, 254)?;
         }
@@ -925,7 +947,7 @@ pub fn apply_step(
             edit_headers(&mut n, form)?;
             edit_rows(&mut n, "send", form, [("name", 64), ("value", 500)])?;
             edit_rows(&mut n, "save", form, [("name", 30), ("path", 200)])?;
-            add_picked(&mut n, form)?;
+            add_picked(&mut n, form, crate::webstep::MAX_SAVES)?;
         }
         "ai_reply" => {
             edit_line(&mut n, "goal", form, crate::engine::GOAL_MAX)?;
@@ -1035,9 +1057,13 @@ pub fn apply_trigger(was: &Value, form: &Fields, picks: &Picks) -> Result<Value,
                 }
             }
             edit_rows(&mut t, "save", form, [("name", 30), ("path", 200)])?;
-            add_picked(&mut t, form)?;
+            add_picked(&mut t, form, crate::webstep::MAX_POST_SAVES)?;
             edit_links(&mut t, form);
             edit_switch(&mut t, "existingOnly", form);
+            edit_conditions(&mut t, form)?;
+            if let Some(action) = form.get("cond") {
+                change_conditions(&mut t, action)?;
+            }
         }
         _ => {}
     }

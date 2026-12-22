@@ -625,11 +625,11 @@ async fn a_saved_value_is_usable_only_where_every_way_in_sets_it() {
         (json!("order"), "This trigger can't be read."),
         (
             json!(
-                (0..11)
+                (0..21)
                     .map(|i| json!({ "name": format!("v{i}"), "path": "/v" }))
                     .collect::<Vec<_>>()
             ),
-            "Save at most 10 values from the post.",
+            "Save at most 20 values from the post.",
         ),
     ] {
         let mut def = noting();
@@ -643,13 +643,17 @@ async fn a_saved_value_is_usable_only_where_every_way_in_sets_it() {
             .collect::<Vec<_>>()
     };
     let mut many = noting();
+    many["triggers"][0]["save"] = (20..40)
+        .map(|i| json!({ "name": format!("v{i}"), "path": "/v" }))
+        .collect();
     many["nodes"] = json!({
         "a": { "type": "web_request", "method": "GET", "url": "https://good.example/x", "next": "b", "save": ten(0) },
-        "b": { "type": "web_request", "method": "GET", "url": "https://good.example/x", "next": null, "save": ten(10) } });
+        "b": { "type": "web_request", "method": "GET", "url": "https://good.example/x", "next": "c", "save": ten(10) },
+        "c": { "type": "web_request", "method": "GET", "url": "https://good.example/x", "next": null, "save": [{ "name": "one_more", "path": "/v" }] } });
     assert!(
         found(many)
             .await
-            .contains(&"trigger: Keep a workflow to 20 saved values.".to_owned())
+            .contains(&"trigger: Keep a workflow to 40 saved values.".to_owned())
     );
     let mut taken = noting();
     taken["nodes"] = json!({

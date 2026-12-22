@@ -39,6 +39,7 @@ pub mod report;
 pub mod send;
 pub mod setup;
 pub mod sign_in;
+mod stages;
 pub mod texts;
 mod texts_ui;
 pub mod time;
@@ -346,6 +347,16 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/settings/fields/{id}/archive", post(fields_ui::archive))
         .route("/settings/fields/{id}/restore", post(fields_ui::restore))
+        .route(
+            "/settings/stages",
+            get(stages::stages_page).post(stages::add),
+        )
+        .route(
+            "/settings/stages/{id}",
+            get(stages::stage_page).post(stages::save),
+        )
+        .route("/settings/stages/{id}/move", post(stages::shift_page))
+        .route("/settings/stages/{id}/remove", post(stages::remove_page))
         .route(
             "/settings/import-export/fields",
             post(import_ui::map_columns),

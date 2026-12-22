@@ -175,6 +175,22 @@ fn shown_days(v: &Value) -> i64 {
     v.as_i64().unwrap_or(0)
 }
 
+fn op_words(op: &str) -> &str {
+    match op {
+        "not" => "is not",
+        "one_of" => "is one of",
+        "set" => "is set",
+        op => op,
+    }
+}
+
+/// Every condition of an If step or a trigger, as it follows "whether" or "only when".
+fn all_conditions(n: &Value, parts: &Parts) -> String {
+    let (mode, rows) = edit::conditions(n);
+    let words: Vec<String> = rows.iter().map(|c| condition_words(c, parts)).collect();
+    words.join(if mode == "any" { ", or " } else { ", and " })
+}
+
 fn condition_words(cond: &Value, parts: &Parts) -> String {
     let value = &cond["value"];
     match (
@@ -209,23 +225,26 @@ fn condition_words(cond: &Value, parts: &Parts) -> String {
         ("reply", "some") => format!("replied in {} days", shown_days(value)),
         ("custom", "set") => format!("{} is set", parts.field_name(&txt(cond, "name"))),
         ("custom", "unset") => format!("{} is not set", parts.field_name(&txt(cond, "name"))),
-        ("custom", op @ ("is" | "not" | "contains")) => format!(
+        ("custom", op @ ("is" | "not" | "one_of" | "contains")) => format!(
             "{} {} {}",
             parts.field_name(&txt(cond, "name")),
-            if op == "not" { "is not" } else { op },
+            op_words(op),
             match cond["valueFrom"].as_str() {
                 Some(from) => format!("{{{from}}}"),
                 None => value.as_str().unwrap_or("").to_owned(),
             }
         ),
-        ("value", "set") => format!("{} is set", txt(cond, "name")),
-        ("value", op @ ("is" | "not" | "contains")) => {
-            format!(
-                "{} {} {}",
-                txt(cond, "name"),
-                if op == "not" { "is not" } else { op },
-                value.as_str().unwrap_or("")
-            )
+        (field @ ("value" | "post"), op @ ("is" | "not" | "one_of" | "contains" | "set")) => {
+            let name = txt(cond, "name");
+            let name = if field == "post" {
+                readable(&name)
+            } else {
+                name
+            };
+            let value = value.as_str().filter(|_| op != "set").unwrap_or("");
+            format!("{name} {} {value}", op_words(op))
+                .trim_end()
+                .to_owned()
         }
         _ => "a condition is true".into(),
     }
@@ -372,7 +391,20 @@ fn step_sentence(n: &Value, parts: &Parts) -> String {
                 }
             ),
         },
-        "create_deal" => format!("Create deal{}", suffix_text(txt(n, "title"))),
+        // The stage goes first: lists and canvas cards cut the end off a long line.
+        "create_deal" => format!(
+            "Create deal: {}{}{}",
+            stage_name(stages, n["stageId"].as_i64().unwrap_or(0)),
+            if n["ifOpen"] == "move" {
+                " (or move theirs)"
+            } else {
+                ""
+            },
+            match txt(n, "title") {
+                title if title.is_empty() => title,
+                title => format!(", {title}"),
+            }
+        ),
         "web_request" => match webstep::host(n) {
             Some(host) => format!("Web request: {} {host}", txt(n, "method")),
             None => "Web request".into(),
@@ -1270,7 +1302,7 @@ fn trigger_line(t: &Value, parts: &Parts) -> String {
                 word => format!("{by}, says \u{201c}{word}\u{201d}"),
             }
         }
-        "webhook" => webhook_line(t),
+        "webhook" => webhook_line(t, parts),
         "daily" => daily_line(t),
         "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended" => {
             match edit::shown_id(&t["typeId"]) {
@@ -1307,7 +1339,7 @@ fn webhook_count(t: &Value) -> String {
 }
 
 /// Which fields of a post a webhook reads, so a change to any shows before publishing.
-fn webhook_line(t: &Value) -> String {
+fn webhook_line(t: &Value, parts: &Parts) -> String {
     let mut said: Vec<String> = HOOK_FIELDS
         .iter()
         .filter_map(|(field, label)| Some(format!("{label} {}", t[*field].as_str()?)))
@@ -1332,6 +1364,9 @@ fn webhook_line(t: &Value) -> String {
     }
     if t["existingOnly"] == true {
         said.push("only contacts you have".into());
+    }
+    if !t["when"].is_null() {
+        said.push(format!("only when {}", all_conditions(t, parts)));
     }
     said.join(", ")
 }
@@ -1755,6 +1790,62 @@ fn line_field(name: &str, label: &str, value: &Value, max: usize, can_write: boo
     }
 }
 
+const ONE_OF_HINT: &str = "Values, with commas between";
+
+/// One condition of a webhook's "Only when": a place in the post, picked from the example.
+fn post_row(c: usize, cond: &Value, rows: &[(String, String)], can_write: bool) -> Markup {
+    let shown = edit::shown_condition(Some(cond));
+    let name = |part: &str| format!("cond.{c}.{part}");
+    let paths: Vec<(String, String)> = rows
+        .iter()
+        .map(|(path, _)| (path.clone(), readable(path)))
+        .collect();
+    let listed = shown.op == "one_of";
+    html! {
+        div.condition-row {
+            select.select name=(name("name")) disabled[!can_write] aria-label="Field of the post" {
+                (choices(&paths, &shown.name, "Choose a field", &readable(&shown.name)))
+            }
+            input type="hidden" name=(name("field")) value="post";
+            select.select name=(name("op")) disabled[!can_write] aria-label="Condition" data-reload="" {
+                (options(edit::operations("post"), &shown.op))
+            }
+            @if shown.op != "set" {
+                span.condition-value {
+                    input.input type="text" name=(name("valueText")) value=(shown.text) maxlength=(if listed { engine::LIST_CHARS } else { webstep::VALUE_CHARS }) placeholder=(if listed { ONE_OF_HINT } else { "Value" }) disabled[!can_write] aria-label="Condition value";
+                }
+            }
+            @if can_write {
+                button.icon-button.condition-remove type="submit" name="cond" value=(format!("remove:{c}")) aria-label="Remove this condition" { "×" }
+            }
+        }
+    }
+}
+
+/// "Only when": which posts start the workflow at all.
+fn only_when_fields(t: &Value, posted: &[(String, String)], can_write: bool) -> Markup {
+    let (mode, rows) = edit::conditions(t);
+    html! {
+        @if can_write || !rows.is_empty() {
+            span.field-label { "Only when (optional)" }
+            @if rows.len() >= 2 {
+                select.select.when-mode name="whenMode" disabled[!can_write] aria-label="When" {
+                    (options(&[("all", "all of these are true"), ("any", "any of these is true")], mode))
+                }
+            }
+            @if !rows.is_empty() {
+                div.condition-list {
+                    @for (c, cond) in rows.iter().enumerate() { (post_row(c, cond, posted, can_write)) }
+                }
+            }
+            @if can_write && rows.len() < 10 {
+                button.btn.condition-add type="submit" name="cond" value="add" { "Add condition" }
+            }
+            p.t-meta { "Any other post does nothing and makes no contact." }
+        }
+    }
+}
+
 fn condition_row(
     c: usize,
     cond: Option<&Value>,
@@ -1791,7 +1882,9 @@ fn condition_row(
             _ => (field, label),
         })
         .collect();
-    let compares = shown.field == "custom" && !matches!(shown.op.as_str(), "set" | "unset");
+    let listed = shown.op == "one_of";
+    let compares =
+        shown.field == "custom" && !matches!(shown.op.as_str(), "set" | "unset" | "one_of");
     // What a choice or a yes or no field can hold, picked instead of typed.
     let holds: Vec<(String, String)> = parts
         .fields
@@ -1842,7 +1935,7 @@ fn condition_row(
                     (choices(&customs, &shown.name, "Choose a field", "A field that isn't in use"))
                 }
             }
-            select.select name=(name("op")) disabled[!can_write] aria-label="Condition" data-condition-op="" data-reload=[matches!(shown.field.as_str(), "owner" | "custom").then_some("")] {
+            select.select name=(name("op")) disabled[!can_write] aria-label="Condition" data-condition-op="" data-reload=[matches!(shown.field.as_str(), "owner" | "custom" | "value").then_some("")] {
                 (options(edit::operations(&shown.field), &shown.op))
             }
             @if shown.field == "trigger" {
@@ -1864,7 +1957,7 @@ fn condition_row(
                     }
                 }
             } @else if shown.field != "trigger" && shown.from.is_empty() { span.condition-value data-condition-text hidden[!(matches!(shown.field.as_str(), "tag" | "value" | "custom" | "reply") || shown.field == "owner" && shown.op == "is")] {
-                input.input type="text" name=(name("valueText")) value=(shown.text) maxlength="200" placeholder="Value" disabled[!can_write] aria-label="Condition value";
+                input.input type="text" name=(name("valueText")) value=(shown.text) maxlength=(if listed { engine::LIST_CHARS } else { 200 }) placeholder=(if listed { ONE_OF_HINT } else { "Value" }) disabled[!can_write] aria-label="Condition value";
             } }
             span.condition-value data-condition-stage hidden[shown.field != "deal_stage"] {
                 select.select name=(name("valueStage")) disabled[!can_write] aria-label="Stage" {
@@ -2011,6 +2104,15 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
                     (choices(&parts.stage_rows(), &edit::shown_id(&n["stageId"]), "Choose a stage", "A stage that is gone"))
                 }
             }
+            label.field { span.field-label { "If they already have an open deal" }
+                select.select name="ifOpen" disabled[!can_write] data-reload="" {
+                    @let shown = edit::shown_text(&n["ifOpen"]);
+                    // Written out, the default stays written out.
+                    @let another = if shown == "another" { "another" } else { "" };
+                    (options(&[(another, "Make another"), ("move", "Move it to this stage")], &shown))
+                }
+            }
+            @if n["ifOpen"] == "move" { p.t-meta { "Moves the one that changed last, and keeps its title, value and owner." } }
             (owner_field(n, parts, can_write))
             (fallback_field(n, parts, can_write))
         }
@@ -2361,14 +2463,13 @@ fn web_fields(n: &Value, named: &[String], can_write: bool) -> Markup {
 fn test_request_fields(id: i64, node: &str, n: &Value, parts: &Parts, at: At) -> Markup {
     let none = webstep::Example::default();
     let example = parts.examples.get(node).unwrap_or(&none);
-    let saved: HashSet<&str> = webstep::saves(n).map(|(_, path)| path).collect();
     html! {
         div.web-test {
             button.btn type="submit" formaction=(at.post(id, "try-request")) data-first="" { "Send a test request" }
             p.t-meta { "This really calls the address." }
             @if !example.result.is_empty() { p { "Last test: " (example.result) "." } }
             @if !example.rows.is_empty() {
-                (pick_fields("Fields in the answer", &example.rows, &saved))
+                (pick_fields("Fields in the answer", &example.rows, n, webstep::MAX_SAVES))
             }
         }
     }
@@ -2384,14 +2485,17 @@ fn readable(path: &str) -> String {
 }
 
 /// The fields of an example, each to tick and name as a value to save.
-fn pick_fields(title: &str, rows: &[(String, String)], saved: &HashSet<&str>) -> Markup {
+fn pick_fields(title: &str, rows: &[(String, String)], saver: &Value, most: usize) -> Markup {
+    let saved: HashSet<&str> = webstep::saves(saver).map(|(_, path)| path).collect();
+    let kept = saver["save"].as_array().map_or(0, Vec::len);
+    let full = kept >= most;
     html! {
         details.web-answer open[saved.is_empty()] {
-            summary { (title) }
-            p.t-meta { "Tick a field to use it in later steps." }
-            div.web-pick.t-meta aria-hidden="true" { span { "Field" } span { "Save as" } }
+            summary { (title) ", " (kept) " of " (most) " picked" }
+            p.t-meta { (if full { "Empty a row above to pick another." } else { "Tick a field to use it in later steps." }) }
+            @if !full { div.web-pick.t-meta aria-hidden="true" { span { "Field" } span { "Save as" } } }
             @for (i, (path, _)) in rows.iter().enumerate() {
-                @if !saved.contains(path.as_str()) {
+                @if !full && !saved.contains(path.as_str()) {
                     div.web-pick {
                         label.choice { input.check type="checkbox" name=(format!("pick.{i}")) value=(path) data-reload=""; span { (readable(path)) } }
                         input.input type="text" name=(format!("pickname.{i}")) value=(edit::suggested_name(path)) maxlength="30" aria-label=(format!("Save {} as", readable(path))) autocomplete="off" spellcheck="false";
@@ -2491,7 +2595,8 @@ fn webhook_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
                 }
             }
         }
-        (web_rows("Values from the post", "save", t, [("name", "Name", 30), ("path", "Path, like /id", 200)], webstep::MAX_SAVES, can_write))
+        (only_when_fields(t, rows, can_write))
+        (web_rows("Values from the post", "save", t, [("name", "Name", 30), ("path", "Path, like /id", 200)], webstep::MAX_POST_SAVES, can_write))
         // Drawn again after a save, so a value just named gets its box.
         div data-live="links" {
             @let links = webstep::team_links(&parts.view["draft"]);
@@ -2503,11 +2608,12 @@ fn webhook_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
             }
         }
         @if can_write && rows.iter().any(|(path, _)| !saved.contains(path.as_str())) {
-            (pick_fields("Fields in the post", rows, &saved))
+            (pick_fields("Fields in the post", rows, t, webstep::MAX_POST_SAVES))
         }
         (more(t["existingOnly"] == true, switch_field("existingOnly", "Only for contacts you already have", t["existingOnly"] == true, can_write)))
         p.t-meta { "Only what is picked here is kept with a run. The last post is kept for 7 days to pick fields from." }
         @let why = if t["existingOnly"] == true { "matched no contact" } else { "had no email or phone" };
+        @let why = if t["when"].is_null() { why.to_owned() } else { format!("{why}, or failed Only when") };
         @if unmatched == 1 { p.t-meta { "1 post " (why) ", so nothing happened." } }
         @if unmatched > 1 { p.t-meta { (unmatched) " posts " (why) ", so nothing happened." } }
     }
@@ -2635,7 +2741,7 @@ const MENU: &[(&str, &[&str])] = &[
     ("Connect", &["web_request"]),
 ];
 
-/// What a step needs connected before it can be added.
+/// What a step still needs connected before its workflow can be published.
 fn unconnected(kind: &str, email: bool, text: bool, agent: bool) -> Option<&'static str> {
     match kind {
         "send_email" if !email => Some("Connect email first."),
@@ -2860,7 +2966,7 @@ fn side_panel(
                     Some("Add a custom field first.")
                 }
                 "web_request" if !is_admin => Some("Only an admin can add this step."),
-                kind => unconnected(kind, parts.email, parts.text, parts.agent),
+                _ => None,
             };
             let seen = seal(draft);
             // The end of a path may go on to a step that is already there.
@@ -2895,7 +3001,12 @@ fn side_panel(
                                         input type="hidden" name="type" value=(kind);
                                         // Kept over a lost send, or the resend is a second step.
                                         input type="hidden" name="seen" value=(seen) data-keep="";
-                                        button.picker-button type="submit" { span.picker-title { (label) } }
+                                        button.picker-button type="submit" {
+                                            span.picker-title { (label) }
+                                            @if let Some(later) = unconnected(kind, parts.email, parts.text, parts.agent) {
+                                                span.picker-note { (later.trim_end_matches(" first.")) " to publish" }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -3989,6 +4100,13 @@ fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
             "Would opt them out".into(),
             format!("Would opt them out of {}.", channel_words(&n["channel"])),
         ),
+        "create_deal" if step.result == engine::MOVED => (
+            "Would move the deal".into(),
+            format!(
+                "Would move their open deal to {}.",
+                stage_name(stages, n["stageId"].as_i64().unwrap_or(0))
+            ),
+        ),
         "create_deal" => (
             "Would create the deal".into(),
             format!(
@@ -4876,10 +4994,8 @@ pub async fn add_step(
             field(&form, "key"),
             field(&form, "type"),
         );
-        let (email, text) = channels_connected(c)?;
-        let offered = MENU.iter().any(|(_, kinds)| kinds.contains(&kind.as_str()));
-        let ready = offered && unconnected(&kind, email, text, crate::cx::ready(c)?).is_none();
-        if !ready {
+        // What is not connected yet stops Publish, never drafting.
+        if !MENU.iter().any(|(_, kinds)| kinds.contains(&kind.as_str())) {
             return Ok(Change::Refused(
                 "That step is not ready yet.",
                 Panel::Closed,
@@ -5144,11 +5260,13 @@ fn diff_link_text(
 
 fn diff_value_text(field: &str, v: &Value, node: &Value, parts: &Parts) -> String {
     // Before the rest, which would name a stage or a length of time that is not there.
-    if v.is_null() && field != "layout" {
+    if v.is_null() && !matches!(field, "layout" | "ifOpen") {
         return value_text(v);
     }
     match field {
         "stageId" => stage_name(&parts.stages, v.as_i64().unwrap_or(0)),
+        "ifOpen" if v == "move" => "move it to this stage".into(),
+        "ifOpen" => "make another".into(),
         "when" => "the conditions".into(),
         "for" | "reply" | "limit" => {
             let (value, unit) = duration_parts(v);
@@ -5217,6 +5335,7 @@ fn diff_field_label<'a>(field: &'a str, kind: &str) -> &'a str {
         "yes" => "if yes",
         "no" => "if no",
         "stageId" => "stage",
+        "ifOpen" => "if they already have an open deal",
         "dueInDays" => "due in days",
         "when" => "conditions",
         "for" => "wait",
@@ -6017,7 +6136,7 @@ fn message_fate(m: &Value, zone: &str) -> (&'static str, String, String) {
 }
 
 /// What happened at the step `node`, from the run's record of it, if it has one.
-fn past_step(run: &Value, node: &str, n: &Value, zone: &str, now: i64) -> Past {
+fn past_step(run: &Value, node: &str, n: &Value, parts: &Parts, zone: &str, now: i64) -> Past {
     let active = matches!(run["state"].as_str(), Some("running" | "waiting"));
     let here = run["node"] == node;
     let row = run["steps"]
@@ -6149,7 +6268,10 @@ fn past_step(run: &Value, node: &str, n: &Value, zone: &str, now: i64) -> Past {
                 (
                     "would",
                     format!("Took {way}"),
-                    format!("Took the {way} path."),
+                    format!(
+                        "Took the {way} path. It checked whether {}.",
+                        all_conditions(n, parts)
+                    ),
                 )
             }
             "stop" => said("would", "Stopped the run".into()),
@@ -6171,6 +6293,10 @@ fn past_step(run: &Value, node: &str, n: &Value, zone: &str, now: i64) -> Past {
                     _ => "Updated the fields".into(),
                 },
             ),
+            "create_deal" if result == engine::MOVED => {
+                let stage = stage_name(&parts.stages, n["stageId"].as_i64().unwrap_or(0));
+                said("would", format!("{result} to {stage}"))
+            }
             "create_deal" => said("would", "Created the deal".into()),
             "opt_out" => said("would", "Opted them out".into()),
             "stop_workflow" => said("would", "Stopped the workflow".into()),
@@ -6319,7 +6445,7 @@ pub async fn run_page(
     let past: Vec<Past> = f
         .ordered
         .iter()
-        .map(|(node, _, _)| past_step(&run, node, &f.nodes[node], &zone, now))
+        .map(|(node, _, _)| past_step(&run, node, &f.nodes[node], &parts, &zone, now))
         .collect();
     let sentences: Vec<String> = f.steps.iter().map(|card| card.line.clone()).collect();
     for (i, (card, p)) in f.steps.iter_mut().zip(&past).enumerate() {
