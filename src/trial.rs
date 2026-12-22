@@ -206,6 +206,7 @@ pub fn take(real: &ReadOnly, ask: &Ask, start: i64) -> rusqlite::Result<Taken> {
             for (table, column) in [
                 ("contacts", "id"),
                 ("contact_tags", "contact_id"),
+                ("contact_fields", "contact_id"),
                 ("deals", "contact_id"),
             ] {
                 tables.push(read(real, table, &format!("{column} = ?1"), [id])?);
@@ -215,6 +216,7 @@ pub fn take(real: &ReadOnly, ask: &Ask, start: i64) -> rusqlite::Result<Taken> {
         }
         None => (-1, None, None),
     };
+    tables.push(read(real, "custom_fields", "1", [])?);
     tables.push(read(real, "opt_outs", OPT_OUTS, params![email, phone])?);
     tables.push(read(
         real,

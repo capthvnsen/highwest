@@ -11,6 +11,7 @@
 use crate::auth::{Person, Role};
 use crate::booking_ui::midnight;
 use crate::db::{self, Added, MoveResult, TaskWrite, UpdateResult};
+use crate::fields::{self, Field};
 use crate::google::{self, Seen};
 use crate::web::{self, ContactForm, DealForm, TaskForm, clean, clean_note};
 use crate::workflow_ui::{self, Walking};
@@ -220,7 +221,15 @@ const TOOLS: &[Entry] = &[
         "add_contact",
         true,
         "/contacts",
-        &["firstName", "lastName", "email", "phone", "company", "tags"],
+        &[
+            "firstName",
+            "lastName",
+            "email",
+            "phone",
+            "company",
+            "fields",
+            "tags",
+        ],
         add_contact,
     ),
     (
@@ -364,6 +373,13 @@ const TOOLS: &[Entry] = &[
         "/contacts",
         &["limit", "cursor"],
         list_tags,
+    ),
+    (
+        "list_fields",
+        false,
+        "/contacts",
+        &["limit", "cursor"],
+        list_fields,
     ),
     (
         "view_connections",
@@ -1332,6 +1348,7 @@ fn view_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
                 "phone": k.phone,
                 "company": k.company,
                 "tags": v.tags,
+                "fields": custom_values(&v.fields),
             },
         },
         "deals": deals,
@@ -1340,6 +1357,50 @@ fn view_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     }));
     a.contact_rows = 1;
     Ok(a)
+}
+
+/// Custom fields' values by key, those that are empty left out.
+fn custom_values(fields: &[(Field, String)]) -> Map<String, Value> {
+    fields
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(f, v)| (f.key.clone(), v.as_str().into()))
+        .collect()
+}
+
+/// The custom fields an input sets, by key, each as its field keeps it.
+fn custom_of(
+    c: &Connection,
+    ctx: &Ctx,
+    sent: Option<&Value>,
+    home: &str,
+) -> Result<Vec<(Field, String)>, Fail> {
+    let sent = match sent {
+        None => return Ok(Vec::new()),
+        Some(Value::Object(sent)) => sent,
+        Some(_) => return Err(bad(ctx, "Send fields as an object, by key.", home)),
+    };
+    let known = fields::active(c)?;
+    let mut out = Vec::new();
+    for (key, value) in sent {
+        let Some(field) = known.iter().find(|f| f.key == *key) else {
+            let message = "No custom field has that key. Ask list_fields.";
+            return Err(bad(ctx, message, home));
+        };
+        let raw = match value {
+            Value::String(v) => v.clone(),
+            Value::Number(_) | Value::Bool(_) => value.to_string(),
+            _ => {
+                let message = "Send each custom field as text, a number, or true or false.";
+                return Err(bad(ctx, message, home));
+            }
+        };
+        let value = field
+            .read(&raw)
+            .map_err(|m| bad(ctx, &format!("{key}: {m}"), home))?;
+        out.push((field.clone(), value));
+    }
+    Ok(out)
 }
 
 fn contact_input(ctx: &Ctx, i: &Input, home: &str) -> Result<ContactForm, Fail> {
@@ -1360,6 +1421,7 @@ fn contact_input(ctx: &Ctx, i: &Input, home: &str) -> Result<ContactForm, Fail> 
 fn add_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/contacts";
     let tags = tags_of(ctx, i, "tags", home)?;
+    let custom = custom_of(c, ctx, i.get("fields"), home)?;
     let (n, _) =
         web::validate(&contact_input(ctx, i, home)?).map_err(|(_, m, _)| bad(ctx, m, home))?;
     if let Some(existing) = db::contact_with(c, n.email.as_deref(), n.phone.as_deref(), -1)? {
@@ -1380,6 +1442,9 @@ fn add_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             ));
         }
     };
+    // Before the tags: a workflow a tag starts may use them.
+    let trusted = fields::trusted(c, &ctx.actor)?;
+    fields::set(c, id, &custom, &ctx.actor, trusted, ctx.now)?;
     for tag in &tags {
         db::tag_contact(c, id, tag, true, &ctx.actor, ctx.now)?;
     }
@@ -1392,13 +1457,14 @@ fn add_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
 }
 
 /// What `update_contact`'s patch takes.
-const PATCH: [&str; 6] = [
+const PATCH: [&str; 7] = [
     "firstName",
     "lastName",
     "email",
     "phone",
     "company",
     "owner",
+    "fields",
 ];
 
 /// Fields and owner, never consent; a phone change clears consent (db::update_contact).
@@ -1416,7 +1482,8 @@ fn update_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         return Err(missing(ctx, "That contact doesn't exist.", home));
     };
     let mut f = web::contact_as_form(&current);
-    for (key, value) in patch {
+    let custom = custom_of(c, ctx, patch.get("fields"), home)?;
+    for (key, value) in patch.iter().filter(|(k, _)| *k != "fields") {
         let Some(value) = value.as_str() else {
             return Err(bad(ctx, "Send each field as text.", home));
         };
@@ -1444,6 +1511,11 @@ fn update_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     ]
     .iter()
     .any(|(old, new)| !old.is_empty() && new.is_empty());
+    let held = fields::values(c, id)?;
+    let emptied = emptied
+        || custom
+            .iter()
+            .any(|(f, v)| v.is_empty() && held.contains_key(&f.id));
     may_not(
         ctx,
         emptied,
@@ -1452,6 +1524,8 @@ fn update_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     )?;
     match db::update_contact(c, id, &n, owner.as_deref(), &ctx.actor, ctx.now)? {
         UpdateResult::Yes => {
+            let trusted = fields::trusted(c, &ctx.actor)?;
+            fields::set(c, id, &custom, &ctx.actor, trusted, ctx.now)?;
             // Only the fields the patch named, as stored: a write is not a way to read a contact
             // past the daily cap.
             let stored = json!({
@@ -1461,6 +1535,7 @@ fn update_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
                 "phone": n.phone,
                 "company": n.company,
                 "owner": owner,
+                "fields": custom_values(&custom),
             });
             let changed: Map<String, Value> = patch
                 .keys()
@@ -1849,6 +1924,26 @@ fn list_tags(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let next = cut(&mut tags, from, limit);
     Ok(answer(
         json!({ "url": ctx.url(home), "untrusted": { "tags": tags }, "next": next }),
+    ))
+}
+
+/// What custom fields contacts have: the key a value goes by, and what it holds.
+fn list_fields(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
+    let home = "/contacts";
+    let (from, limit) = page_of(ctx, i, home)?;
+    let items = fields::active(c)?
+        .into_iter()
+        .map(|f| {
+            json!({
+                "key": f.key,
+                "type": f.kind,
+                "untrusted": { "name": f.name, "options": f.options },
+            })
+        })
+        .collect();
+    let (fields, next) = paged(items, from, limit);
+    Ok(answer(
+        json!({ "url": ctx.url(home), "fields": fields, "next": next }),
     ))
 }
 
@@ -2933,12 +3028,21 @@ fn view_form(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         .iter()
         .map(|name| ((*name).to_owned(), f.field(name).into()))
         .collect();
+    let custom: Map<String, Value> = f
+        .custom
+        .iter()
+        .map(|(field, required)| {
+            let shown = if *required { "required" } else { "optional" };
+            (field.key.clone(), shown.into())
+        })
+        .collect();
     Ok(answer(json!({
         "url": ctx.url(&format!("/settings/forms/{id}")),
         "form": {
             "id": id,
             "enabled": f.enabled,
             "fields": fields,
+            "customFields": custom,
             "untrusted": {
                 "name": f.name,
                 "consentText": f.consent.as_ref().map(|(_, text)| text),
@@ -3055,7 +3159,9 @@ mod tests {
         c.execute_batch(
             "CREATE TABLE connections (channel TEXT, state TEXT);
              CREATE TABLE stages (id INTEGER, name TEXT, kind TEXT, position INTEGER);
-             CREATE TABLE staff (email TEXT);",
+             CREATE TABLE staff (email TEXT);
+             CREATE TABLE custom_fields (id INTEGER, key TEXT, name TEXT, kind TEXT, options TEXT,
+               archived_at INTEGER);",
         )
         .unwrap();
         let def = &SCHEMAS["save_workflow_draft"]["inputSchema"]["properties"]["definition"];

@@ -6,7 +6,7 @@ use super::*;
 const ADMIN_EMAIL: &str = "admin@example.com";
 
 impl T {
-    async fn shown(&self, path: &str, role: &str) -> String {
+    pub(super) async fn shown(&self, path: &str, role: &str) -> String {
         let (status, _, page) = self.get(path, Some(&self.person(role))).await;
         assert_eq!(status, StatusCode::OK, "{path}: {page}");
         page

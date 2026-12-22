@@ -130,8 +130,15 @@ An admin imports a CSV file in Settings, Import: up to 5 MB, 50,000 rows and 200
 - Tags, split on commas and semicolons.
 - Email opt out, Text opt out (or SMS opt out), and Do not contact, DND or Unsubscribed, which name no channel and so cover both. Yes, true, 1, y, on, x, opted out, unsubscribed and stop mean opted out; no, false, 0, off and empty mean not. Any other value is shown on the preview and taken as opted out. Opt-outs are recorded for every row with a valid address, even one that is skipped, and an import never removes one.
 - Text consent (or SMS consent, SMS opt in). It is recorded only when the admin ticks the box saying the file is the business's record of it, and never for a number that is opted out, already has a consent decision or can't get texts.
+- Custom fields, by name. The preview can also send any other column to one, or add a new field for it. A row that matches a contact fills only the fields that are empty there.
 
 Export contacts writes the same columns, so an export can be imported again.
+
+## Custom fields
+
+An admin adds fields to contacts in Settings, Custom fields: short text, long text, number, date, choice or yes/no, up to 100. Each gets a fixed key from its first name, and archiving one keeps every value. Fields show on the contact's page and can be shown on forms, filled from a file, read and written over the API, and used in workflows: in conditions, in the Update field step, and in messages, tasks, notes and deal titles as `{field.<key>}`.
+
+A form or an import never overwrites a value a contact already has. A message keeps the links and line breaks in a value only when a person, or a key an admin made by hand, wrote it. What came from a form, a webhook, an import or an agent goes in as one line of up to 60 characters, and not at all if it holds a link.
 
 ## Google Calendar
 
