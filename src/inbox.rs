@@ -138,9 +138,7 @@ pub fn apply(
         Class::Unsubscribe => unsubscribe_item(&tx, item, now)?,
         Class::Hook => hook_item(&tx, item, now, hooks)?,
         // Booking pages answer in `booking_ui`, visits in `visits`; they leave nothing here.
-        Class::Booking | Class::Manage | Class::Flow | Class::Call | Class::Visit => {
-            "not_inbox"
-        }
+        Class::Booking | Class::Manage | Class::Flow | Class::Call | Class::Visit => "not_inbox",
     };
     tx.commit()?;
     Ok(outcome)
