@@ -574,6 +574,8 @@ pub(crate) fn form_fields(f: &Form, typed: Option<&BTreeMap<String, String>>) ->
         @if let Some((id, text)) = &f.consent {
             "\n  " p { label { input type="checkbox" name="consent" value=(id) checked[typed_in("consent").is_some()]; " " (text) } }
         }
+        // Only on a form shown again: `visit.js` is not on that page to add it.
+        @if let Some(token) = typed_in(crate::visits::FIELD) { input type="hidden" name=(crate::visits::FIELD) value=(token); }
         "\n  " p hidden { label { "Leave this empty " input name=(inbox::HONEYPOT) tabindex="-1" autocomplete="off"; } }
         "\n  " p { button type="submit" { "Send" } }
     }

@@ -422,3 +422,51 @@ test("a switched kind is reloaded as one nobody has filled in yet", async () => 
   assert.equal(page.seen.reloads, 1);
   assert.match(at, /[?&]added=2/);
 });
+
+// `visit.js` on the business's own page: what it sends and keeps.
+const site = ({ nav = {}, kept = new Map(), storage, fetch } = {}) => {
+  const sent = [];
+  const listeners = {};
+  const page = {
+    navigator: nav, URL, Uint8Array, Array, crypto,
+    document: { currentScript: { src: "https://crm.example/visit.js" }, addEventListener: (type, run) => { listeners[type] = run; } },
+    localStorage: storage ?? { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) },
+    fetch: fetch ?? (async (url, options) => { sent.push({ url, options }); }),
+  };
+  vm.runInNewContext(read("visit.js"), page);
+  const submit = (action) => {
+    const formData = new Map();
+    listeners.formdata?.({ target: { getAttribute: () => action }, formData });
+    return formData.get("hw_visit");
+  };
+  return { sent, kept, listeners, submit };
+};
+
+test("the visit script is silent until a HighWest form is sent, then says only its token", () => {
+  const first = site();
+  assert.equal(first.submit("https://other.example/f/abc"), undefined);
+  assert.equal(first.submit(null), undefined);
+  assert.equal(first.kept.size, 0);
+  const token = first.submit("https://crm.example/f/abc");
+  assert.match(token, /^[0-9a-f]{64}$/);
+  assert.equal(first.submit("https://crm.example/f/abc"), token);
+  assert.equal(first.sent.length, 0);
+  const back = site({ kept: first.kept });
+  assert.equal(back.sent.length, 1);
+  assert.equal(back.sent[0].url, "https://crm.example/visit");
+  const { body, credentials, mode, headers } = back.sent[0].options;
+  assert.deepEqual([body, credentials, mode, headers], [token, "omit", "no-cors", undefined]);
+});
+
+test("the visit script does nothing under a privacy signal and never breaks the page", () => {
+  for (const nav of [{ globalPrivacyControl: true }, { doNotTrack: "1" }]) {
+    const quiet = site({ nav, kept: new Map([["hw_visit", "x"]]) });
+    assert.equal(quiet.sent.length, 0);
+    assert.deepEqual(quiet.listeners, {});
+  }
+  const blocked = { getItem() { throw new Error("denied"); }, setItem() { throw new Error("denied"); } };
+  site({ storage: blocked });
+  const full = site({ storage: { getItem: () => null, setItem() { throw new Error("full"); } } });
+  assert.equal(full.submit("https://crm.example/f/abc"), undefined);
+  site({ kept: new Map([["hw_visit", "x"]]), fetch: () => { throw new Error("blocked"); } });
+});

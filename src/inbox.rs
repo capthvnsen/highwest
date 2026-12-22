@@ -5,6 +5,7 @@
 use crate::db::{self, Added, NewContact, Origin};
 use crate::fields::{self, Field};
 use crate::time;
+use crate::visits;
 use crate::web::{clean, clean_note, e164, typed_phone, valid_email};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -51,6 +52,8 @@ pub enum Class {
     Booking,
     /// `/b/m/<token>`, a booking's manage link.
     Manage,
+    /// `/visit`, a browser that is back on the business's website.
+    Visit,
 }
 
 impl Class {
@@ -58,7 +61,7 @@ impl Class {
     pub fn cap(self) -> usize {
         match self {
             Class::Form => 16 * 1024,
-            Class::Unsubscribe => 1024,
+            Class::Unsubscribe | Class::Visit => 1024,
             Class::Hook | Class::Call => 64 * 1024,
             Class::Flow => crate::flowhook::BODY_CAP,
             Class::Booking | Class::Manage => 4 * 1024,
@@ -134,8 +137,8 @@ pub fn apply(
         }
         Class::Unsubscribe => unsubscribe_item(&tx, item, now)?,
         Class::Hook => hook_item(&tx, item, now, hooks)?,
-        // Booking pages answer in `booking_ui`; they leave nothing here.
-        Class::Booking | Class::Manage | Class::Flow | Class::Call => "not_inbox",
+        // Booking pages answer in `booking_ui`, visits in `visits`; they leave nothing here.
+        Class::Booking | Class::Manage | Class::Flow | Class::Call | Class::Visit => "not_inbox",
     };
     tx.commit()?;
     Ok(outcome)
@@ -272,8 +275,8 @@ fn call_done(outcome: &'static str) -> CallDone {
     }
 }
 
-/// Whether a live workflow starts on this kind of call. `voicemail`: one with a message counts too.
-fn call_workflow_on(c: &Connection, kind: &str, voicemail: bool) -> rusqlite::Result<bool> {
+/// Whether a live workflow has this trigger. `voicemail`: one only for calls with a message counts too.
+pub(crate) fn workflow_on(c: &Connection, kind: &str, voicemail: bool) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS (
            SELECT 1 FROM workflows w JOIN workflow_versions v ON v.id = w.live_version_id
@@ -321,7 +324,7 @@ pub(crate) fn call_ended(
     voicemail: bool,
     now: i64,
 ) -> rusqlite::Result<()> {
-    if call.is_empty() || !call_workflow_on(c, "call_ended", voicemail)? {
+    if call.is_empty() || !workflow_on(c, "call_ended", voicemail)? {
         return Ok(());
     }
     let by = Origin::of("provider");
@@ -365,9 +368,11 @@ fn caller_can_be_told(c: &Connection, from: &str) -> rusqlite::Result<bool> {
         [&phone],
         |r| r.get(0),
     )?;
-    Ok(crate::send::consented(c, id, &phone)?
-        && !opted_out
-        && call_workflow_on(c, "call_missed", true)?)
+    Ok(
+        crate::send::consented(c, id, &phone)?
+            && !opted_out
+            && workflow_on(c, "call_missed", true)?,
+    )
 }
 
 fn hook_call_item(
@@ -1182,6 +1187,7 @@ pub(crate) fn first_values(body: &[u8]) -> BTreeMap<String, String> {
         if (FIELDS.contains(&k.as_ref())
             || k == "consent"
             || k == HONEYPOT
+            || k == visits::FIELD
             || k.starts_with(fields::PREFIX))
             && !out.contains_key(k.as_ref())
         {
@@ -1370,7 +1376,11 @@ fn form_item(c: &Connection, item: &Item, now: i64) -> rusqlite::Result<&'static
         consent,
         received_at: item.received_at,
     };
-    route(c, &sub, now)
+    let outcome = route(c, &sub, now)?;
+    if let Some(token) = posted.get(visits::FIELD) {
+        visits::join(c, token, id, now)?;
+    }
+    Ok(outcome)
 }
 
 /// Matches a stored submission and applies it, or leaves it for a person.

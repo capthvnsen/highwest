@@ -13240,6 +13240,9 @@ mod self_send;
 #[path = "app/fields.rs"]
 mod fields;
 
+#[path = "app/visits.rs"]
+mod visits;
+
 #[path = "app/moving_in.rs"]
 mod moving_in;
 

@@ -112,13 +112,23 @@ Each booking type has a public page at `/b/<key>`, shown on its page under Calen
 
 A workflow with a Webhook received trigger has a secret address, `/h/<key>`, that admins see on the trigger. Anyone who has it can start the workflow, within limits per address and in all, and the messages it leads to send by themselves. A post sent while HighWest is not running is lost unless the sender tries again. A restored backup brings back the address it held, so if you had replaced that address, make a new one again.
 
+A workflow can start when a known contact comes back to your website: pick the trigger Visits the website and paste the line it shows into every page of your site. Mention it in your privacy or cookie notice. What it does:
+
+- A browser becomes known only when it sends a HighWest form from a page with the line on it. The script then keeps a random token in your site's own storage and sends it along with the form. Nothing is stored about anyone else.
+- On later pages it sends the token to HighWest, which keeps no page, address or browser detail, only when the token last counted. A visit counts from 30 minutes after the form, once a day for each contact.
+- Another browser or device, another domain, cleared site data, or an answer that waited on Today is not recognised. Safari may clear the token after 7 days without a visit. With Global Privacy Control or Do Not Track on, the script does nothing.
+- Anyone can type somebody else's email into a form, so a visit is never proof of who came. It is no consent and no reply, and what it sends is held to the limits on strangers.
+- If your site has a content security policy, allow your HighWest address in `script-src` and `connect-src` (and in `form-action`, as any HighWest form needs).
+
 The connection caps stop one address from taking HighWest down, not many. About 12 addresses holding 64 connections each fill the 768, and until some close, every new connection is closed at once: signed-in people, unsubscribes and provider posts among them. Only something in front of HighWest that limits connections covers that.
 
 ## What workflows send
 
 Only an admin can publish a workflow or turn it on, and that is the permission to send: once it is on, its emails and texts go by themselves. Every message still keeps to consent, opt-outs, sending hours and the daily limits. One that meets a daily limit goes when the limit lifts, or waits on Today if that is more than 3 days after it was written.
 
-These wait on Today for a person instead: anything an agent or a key caused, anything more than a day late or from before a restore, and an email to an address nobody has checked. Messages set off by strangers (forms, webhooks, online bookings, replies and calls) send by themselves up to 60 an hour; past that they wait on Today, and once 200 messages wait there, more are skipped and Today says so.
+These wait on Today for a person instead: anything an agent or a key caused, anything more than a day late or from before a restore, and an email to an address nobody has checked. Messages set off by strangers (forms, webhooks, online bookings, website visits, replies and calls) send by themselves up to 60 an hour; past that they wait on Today, and once 200 messages wait there, more are skipped and Today says so.
+
+A “Send email” step can be plain or designed. A designed email has headings, links, lists, pictures and buttons, typed as short marks in the same box, and the step shows how it looks. Your logo, colour and postal address for it are in Settings, Business. HighWest adds no tracking to either.
 
 An “Alert the team” step emails or texts your own people, never a customer. It names people who have opened HighWest, or the contact's owner; an admin saves their mobile numbers in Settings, Texts, Team mobile numbers. Alerts go by themselves at any hour, whatever set them off, and don't use up the limits on messages to customers. One person gets at most 60 an hour and 300 a day by email, and the same by text; of those, strangers and keys an admin made by hand can cause 30 an hour and 150 a day, and agents and connected apps 10 and 50. More are dropped, and the run and Today say so.
 
