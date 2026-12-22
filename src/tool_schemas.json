@@ -186,7 +186,7 @@
         "stopOnReply": { "type": "boolean", "description": "Whether a reply from the contact ends their run, except where a step waits for one. true on a new workflow. Only while never published." },
         "definition": {
           "type": "object",
-          "description": "Workflow definition. start names the first step, each step names the ones after it, no line leads back to an earlier step and every step is reached. Version 1 steps are a tree: no step is led to twice. Version 2 also lets lines join at one step, and has the webhook trigger, assign_owner, create_deal, web_request, ai_reply, a wait with an event and conditions on a saved value; send 2 only when you use one of these.",
+          "description": "Workflow definition. start names the first step, each step names the ones after it, no line leads back to an earlier step and every step is reached. Version 1 steps are a tree: no step is led to twice. Version 2 also lets lines join at one step, and has the webhook trigger, assign_owner, create_deal, web_request, ai_reply, alert_team, a wait with an event and conditions on a saved value; send 2 only when you use one of these.",
           "properties": {
             "v": { "enum": [1, 2] },
             "triggers": {
@@ -230,10 +230,13 @@
               "additionalProperties": {
                 "type": "object",
                 "properties": {
-                  "type": { "enum": ["send_email", "send_text", "add_tag", "remove_tag", "add_task", "add_note", "assign_owner", "create_deal", "move_deal", "wait", "if", "stop", "web_request", "ai_reply"] },
+                  "type": { "enum": ["send_email", "send_text", "add_tag", "remove_tag", "add_task", "add_note", "assign_owner", "create_deal", "move_deal", "wait", "if", "stop", "web_request", "ai_reply", "alert_team"], "description": "alert_team (version 2) emails or texts the business's own people, never the contact: channel, people and toOwner say how and who, and it uses subject (email only) and body. It sends by itself once a person has published the workflow, up to an hourly and a daily limit for each person." },
+                  "channel": { "enum": ["email", "text"], "description": "For alert_team. A text needs a mobile number an admin saved for each person." },
+                  "people": { "type": "array", "maxItems": 10, "items": { "type": "integer", "minimum": 1 }, "description": "For alert_team: who gets it, each by the id list_staff gives. An address or a number is refused." },
+                  "toOwner": { "type": "boolean", "description": "For alert_team: also tell the contact's owner." },
                   "next": { "type": ["string", "null"], "description": "The step after this one, or null to end. Not for if or stop." },
-                  "subject": { "type": "string", "maxLength": 200, "description": "For send_email. May use {first_name}, {last_name}, {company}, {owner_name} and {business_name}." },
-                  "body": { "type": "string", "description": "The words of send_email (up to 10,000 characters), send_text (up to 1,600) or add_note." },
+                  "subject": { "type": "string", "maxLength": 200, "description": "For send_email and alert_team. May use {first_name}, {last_name}, {company}, {owner_name} and {business_name}." },
+                  "body": { "type": "string", "description": "The words of send_email (up to 10,000 characters), send_text (up to 1,600), alert_team (the same for its channel) or add_note. In alert_team only, subject and body may also use {full_name}, {phone} and {email}, and in a workflow a booking starts {booking_date}, {booking_time}, {booking_type}, {booking_place} and {booking_notes}." },
                   "tag": { "type": "string", "maxLength": 100, "description": "For add_tag and remove_tag." },
                   "title": { "type": "string", "maxLength": 200, "description": "For add_task and create_deal." },
                   "owner": { "type": "string", "description": "For assign_owner (version 2): a staff email." },
@@ -486,7 +489,7 @@
     }
   },
   "list_staff": {
-    "description": "Lists the staff, by email and name. The email is what owner fields and conditions take.",
+    "description": "Lists the staff, by id, email and name. The email is what owner fields and conditions take; the id is what an alert_team step's people take.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,

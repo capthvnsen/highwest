@@ -522,8 +522,8 @@ pub fn run_values(c: &Connection, run_id: i64) -> rusqlite::Result<HashMap<Strin
 
 /// A saved value made safe for a message, a note or a title: as a stranger's merge value, and
 /// with no braces, so it is never read as a field itself.
-fn message_value(raw: &str) -> String {
-    send::merge_value(&raw.replace(['{', '}'], ""))
+fn message_value(raw: &str, max: usize) -> String {
+    send::merge_upto(&raw.replace(['{', '}'], ""), max)
 }
 
 /// The step as it reads for this run: saved values put into the text of a message, task, note or
@@ -535,7 +535,7 @@ pub fn with_values<'a>(
     n: &'a Value,
 ) -> rusqlite::Result<Cow<'a, Value>> {
     let keys: &[(&str, usize)] = match n["type"].as_str() {
-        Some("send_email") => &[("subject", 10_000), ("body", 20_000)],
+        Some("send_email" | "alert_team") => &[("subject", 10_000), ("body", 20_000)],
         Some("send_text") => &[("body", 20_000)],
         Some("add_note") => &[("body", 10_000)],
         Some("add_task" | "create_deal") => &[("title", 200)],
@@ -546,11 +546,17 @@ pub fn with_values<'a>(
         return Ok(Cow::Borrowed(n));
     }
     let saved = run_values(c, run_id)?;
+    // The team reads a saved value whole; a customer gets no more of one than of a name.
+    let max = if n["type"] == "alert_team" {
+        VALUE_CHARS
+    } else {
+        60
+    };
     let values: Vec<(&str, String)> = names
         .iter()
         .map(|name| {
             let raw = saved.get(*name).map_or("", String::as_str);
-            (*name, message_value(raw))
+            (*name, message_value(raw, max))
         })
         .collect();
     let mut out = n.clone();

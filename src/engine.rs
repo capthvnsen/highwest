@@ -121,7 +121,7 @@ pub fn outputs(n: &Value) -> &'static [&'static str] {
 /// Whether a step is one only a version 2 definition may hold.
 pub fn needs_version_2(n: &Value) -> bool {
     match n["type"].as_str() {
-        Some("assign_owner" | "create_deal" | "web_request" | "ai_reply") => true,
+        Some("assign_owner" | "create_deal" | "web_request" | "ai_reply" | "alert_team") => true,
         Some("wait") => !n["event"].is_null() || !n["before"].is_null(),
         Some("if") => ["all", "any"].iter().any(|k| {
             n["when"][k]
@@ -433,12 +433,13 @@ pub fn validate_for(
         };
         let problem = match n["type"].as_str().unwrap_or("") {
             _ if !joins && needs_version_2(n) => Some("This step needs version 2."),
-            "send_email" | "send_text" | "add_note" | "add_task" | "create_deal"
+            "send_email" | "send_text" | "alert_team" | "add_note" | "add_task" | "create_deal"
                 if unset(&["subject", "body", "title"]) =>
             {
                 Some(webstep::UNSET)
             }
             "web_request" => webstep::problem(c, workflow, def, id, here)?,
+            "alert_team" => crate::alerts::problem(c, def, n, here)?,
             "ai_reply" => {
                 let goal = &n["goal"];
                 if !crate::cx::ready(c)? {
@@ -1038,6 +1039,10 @@ pub fn followed(kind: &str, state: &str, result: &str) -> Option<&'static str> {
     if kind == "web_request" && state == "failed" {
         return Some("failed");
     }
+    // An alert that didn't reach someone holds up nothing.
+    if kind == "alert_team" && state == "failed" {
+        return Some("next");
+    }
     if !matches!(state, "done" | "skipped") || kind == "stop" {
         return None;
     }
@@ -1502,6 +1507,23 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
             outcome(c, run, n, result, now)
+        }
+        "alert_team" => {
+            let why = crate::alerts::step(
+                c,
+                run.id,
+                &run.node_id,
+                &run.cause,
+                run.due_at,
+                n,
+                &contact,
+                now,
+            )?;
+            outcome(c, run, n, why.unwrap_or(""), now)?;
+            if why.is_none() {
+                crate::alerts::tell(c, run.id, &run.node_id)?;
+            }
+            Ok(())
         }
         kind @ ("send_email" | "send_text") => {
             use crate::send::StepOutcome;
@@ -2046,6 +2068,10 @@ pub fn next_wake(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
             [channel],
             |r| r.get(0),
         )?;
+        due = due
+            .into_iter()
+            .chain(crate::alerts::next_due(c, channel)?)
+            .min();
         if channel == "email" {
             due = due
                 .into_iter()
@@ -2119,6 +2145,7 @@ pub fn pause_if_restored(c: &Connection, marker: &Path, now: i64) -> rusqlite::R
         // Parking them is the restore's doing, not news: no webhook hears of it (owner).
         tx.execute("DELETE FROM webhook_deliveries WHERE id > ?1", [told])?;
         crate::booking_mail::restored(&tx)?;
+        crate::alerts::restored(&tx)?;
         crate::api::revoke_for_restore(&tx, now)?;
         crate::sign_in::forget_after_restore(&tx)?;
         db::activity(
@@ -2435,6 +2462,7 @@ pub fn switch(
                AND run_id IN (SELECT id FROM runs WHERE workflow_id = ?1)",
             [id],
         )?;
+        crate::alerts::stop(&tx, 0, id)?;
     }
     db::activity(
         &tx,
@@ -2540,12 +2568,13 @@ pub fn stop_run(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Res
     else {
         return Ok(RunStopped::Missing);
     };
+    let alerts = crate::alerts::stop(&tx, id, 0)?;
     if state != "running" && state != "waiting" {
         let unsent = tx.execute(
             "UPDATE messages SET state = 'discarded' WHERE run_id = ?1 AND state = 'queued'",
             [id],
         )?;
-        if unsent == 0 {
+        if unsent + alerts == 0 {
             return Ok(RunStopped::AlreadyEnded);
         }
     }

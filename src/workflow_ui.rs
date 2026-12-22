@@ -10,7 +10,7 @@ use crate::web::{
     url_encode,
 };
 use crate::workflow_edit::{self as edit, duration_parts};
-use crate::{AppState, assets, canvas, engine, flowhook, now_ms, send, time, webstep};
+use crate::{AppState, alerts, assets, canvas, engine, flowhook, now_ms, send, time, webstep};
 use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -117,6 +117,7 @@ fn step_label(kind: &str) -> &'static str {
         "send_email" => "Send email",
         "send_text" => "Send text",
         "notify" => "Notify someone",
+        "alert_team" => "Alert the team",
         "add_tag" => "Add a tag",
         "remove_tag" => "Remove a tag",
         "add_task" => "Add a task",
@@ -282,6 +283,7 @@ fn step_sentence(n: &Value, parts: &Parts) -> String {
         "add_task" => format!("Add a task{}", suffix_text(txt(n, "title"))),
         "send_email" => format!("Send email{}", suffix_text(txt(n, "subject"))),
         "send_text" => format!("Send text{}", suffix_text(first_words(&txt(n, "body")))),
+        "alert_team" => format!("Alert the team{}", suffix_text(alerted(n, parts))),
         "add_note" => format!("Add a note{}", suffix_text(first_words(&txt(n, "body")))),
         "move_deal" => format!(
             "Move deal to {}",
@@ -299,6 +301,42 @@ fn step_sentence(n: &Value, parts: &Parts) -> String {
         "ai_reply" => format!("AI reply{}", suffix_text(txt(n, "goal"))),
         kind => step_label(kind).into(),
     }
+}
+
+/// Who an "Alert the team" step tells, and how: "Ada, Bo and the contact's owner, by text".
+fn alerted(n: &Value, parts: &Parts) -> String {
+    let mut who = alert_people(&n["people"], parts);
+    if n["toOwner"] == true {
+        who.push("the contact's owner".into());
+    }
+    let last = who.pop().unwrap_or_default();
+    if last.is_empty() {
+        return String::new();
+    }
+    let by = if n["channel"] == "text" {
+        "text"
+    } else {
+        "email"
+    };
+    if who.is_empty() {
+        format!("{last}, by {by}")
+    } else {
+        format!("{} and {last}, by {by}", who.join(", "))
+    }
+}
+
+fn alert_people(ids: &Value, parts: &Parts) -> Vec<String> {
+    ids.as_array()
+        .into_iter()
+        .flatten()
+        .map(|id| {
+            parts
+                .team
+                .iter()
+                .find(|p| id.as_i64() == Some(p.id) && !p.gone)
+                .map_or("someone who is gone".into(), |p| p.shown().to_owned())
+        })
+        .collect()
 }
 
 fn owner_name(email: &str, parts: &Parts) -> String {
@@ -319,7 +357,7 @@ fn first_words(text: &str) -> String {
 }
 
 /// What an added message says: its subject and first lines.
-fn message_words(n: &Value) -> String {
+fn message_words(n: &Value, parts: &Parts) -> String {
     let body = n["body"].as_str().unwrap_or("").trim();
     let mut lines = body.lines().filter(|l| !l.trim().is_empty());
     let mut said: Vec<String> = lines.by_ref().take(3).map(str::to_owned).collect();
@@ -333,7 +371,10 @@ fn message_words(n: &Value) -> String {
         words.push('\u{2026}');
     }
     said.clear();
-    if n["type"] == "send_email" {
+    if n["type"] == "alert_team" {
+        said.push(format!("To: {}", alerted(n, parts)));
+    }
+    if n["type"] == "send_email" || n["type"] == "alert_team" && n["channel"] != "text" {
         said.push(format!("Subject: {}", txt(n, "subject")));
     }
     said.push(words);
@@ -381,6 +422,7 @@ fn fixed_at(message: &str) -> Option<&'static str> {
     match message {
         "Connect email first." | "Connect email or texts first." => Some("/settings/email"),
         "Connect texts first." => Some("/settings/texts"),
+        alerts::NO_MOBILE => Some("/settings/alerts"),
         "Turn on Cx Agent first." => Some("/settings/cx"),
         _ => None,
     }
@@ -646,6 +688,8 @@ struct Parts {
     view: Value,
     stages: Vec<Stage>,
     staff: Vec<StaffRow>,
+    /// Who an "Alert the team" step may name.
+    team: Vec<alerts::Person>,
     /// (id, name) of every website form.
     forms: Vec<(String, String)>,
     /// (id, name) of every booking type.
@@ -709,6 +753,7 @@ fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Part
         zone: db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into()),
         stages: db::stage_list(c)?,
         staff: db::names_list(c)?,
+        team: alerts::staff(c)?,
         forms: crate::inbox::forms(c)?
             .into_iter()
             .map(|f| (f.id.to_string(), f.name))
@@ -738,6 +783,7 @@ fn names(c: &rusqlite::Connection) -> rusqlite::Result<Parts> {
     Ok(Parts {
         stages: db::stage_list(c)?,
         staff: db::names_list(c)?,
+        team: alerts::staff(c)?,
         forms: crate::inbox::form_names(c)?,
         bookings: booking_names(c)?,
         ..Default::default()
@@ -1576,6 +1622,9 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
         @if kind == "send_email" || kind == "send_text" {
             (area_field("body", "Message", n["body"].as_str().unwrap_or(""), can_write))
         }
+        @if kind == "alert_team" {
+            (alert_fields(n, parts, &named, can_write))
+        }
         @if kind == "add_task" {
             (line_field("title", "Task", &n["title"], 200, can_write))
             label.field { span.field-label { "Due in days (today if empty)" }
@@ -1673,16 +1722,50 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
     }
 }
 
+fn alert_fields(n: &Value, parts: &Parts, named: &[String], can_write: bool) -> Markup {
+    let ids = alerts::chosen(n);
+    let text = n["channel"] == "text";
+    let people: Vec<&alerts::Person> = parts.team.iter().filter(|p| !p.gone).collect();
+    let booked = alerts::booked(&parts.view["draft"]);
+    let extra: Vec<String> = alerts::FIELDS
+        .iter()
+        .chain(alerts::BOOKING_FIELDS.iter().filter(|_| booked))
+        .map(|f| format!("{{{f}}}"))
+        .chain(named.iter().cloned())
+        .collect();
+    html! {
+        label.field { span.field-label { "Send by" }
+            select.select name="channel" disabled[!can_write] data-reload="" {
+                (options(&[("email", "Email"), ("text", "Text")], if text { "text" } else { "email" }))
+            }
+        }
+        div.field role="group" aria-label="Who gets it" {
+            span.field-label { "Who gets it" }
+            input type="hidden" name="peopleShown" value="1";
+            @for p in &people {
+                label.choice {
+                    input.check type="checkbox" name=(format!("person.{}", p.id)) value="true" checked[ids.contains(&p.id)] disabled[!can_write];
+                    span { (p.shown()) @if text && p.mobile.is_none() { span.t-meta { " (no mobile number)" } } }
+                }
+            }
+            label.choice {
+                input.check type="checkbox" name="toOwner" value="true" checked[n["toOwner"] == true] disabled[!can_write];
+                span { "The contact's owner" }
+            }
+        }
+        @if text { p.t-meta { "An admin adds mobile numbers in " a href="/settings/alerts" { "Settings, Team alerts" } "." } }
+        @if !text { (line_field("subject", "Subject", &n["subject"], 200, can_write)) }
+        (area_field("body", "Message", n["body"].as_str().unwrap_or(""), can_write))
+        // A booking's time is listed with its date, the way alerts write it.
+        p.t-meta.web-note { "Values you can use: " (fillable(&json!({}), &extra)) }
+        p.t-meta { "Sends by itself at any hour, with a link to the contact." }
+    }
+}
+
 /// What a message is filled with: the contact's own, a booking's time where a booking starts
 /// it, and the values saved on the way here.
 fn fillable(draft: &Value, named: &[String]) -> String {
-    let booked = draft["triggers"].as_array().is_some_and(|ts| {
-        ts.iter().any(|t| {
-            t["type"]
-                .as_str()
-                .is_some_and(|k| k.starts_with("booking_"))
-        })
-    });
+    let booked = alerts::booked(draft);
     crate::send::MERGE_FIELDS
         .iter()
         .filter(|f| booked || **f != "booking_time")
@@ -2196,12 +2279,14 @@ fn side_panel(
             let text = (!parts.text).then_some("Connect texts first.");
             let agent = (!parts.agent).then_some("Turn on Cx Agent first.");
             let admins = (!is_admin).then_some("Only an admin can add this step.");
+            let either = (!parts.email && !parts.text).then_some("Connect email or texts first.");
             let groups: [(&str, Vec<Pick>); 6] = [
                 (
                     "Messages",
                     vec![
                         ("send_email", "Send email", email),
                         ("send_text", "Send text", text),
+                        ("alert_team", "Alert the team", either),
                         ("ai_reply", "AI reply", agent),
                     ],
                 ),
@@ -3199,6 +3284,25 @@ fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
         };
         return say(mark, short, format!("Would call {to}. Shown: {shown}."));
     }
+    if n["type"] == "alert_team" && step.message.is_some() {
+        // The copy's sender said "Sent"; nothing was.
+        let by = if n["channel"] == "text" {
+            "text"
+        } else {
+            "email"
+        };
+        let mut said = step.result.replace("Sent to", &format!("Would {by}"));
+        if said.contains("Sending to") {
+            said = said.replace("Sending to", &format!("Would {by}"));
+            said += &format!(" once the {by} connection is working again");
+        }
+        let mark = if step.state == "failed" {
+            "fails"
+        } else {
+            "would"
+        };
+        return say(mark, &said, format!("{said}."));
+    }
     if step.state == "failed" {
         return say(
             "fails",
@@ -4052,6 +4156,7 @@ pub async fn add_step(
             | "move_deal" | "wait" | "if" | "stop" | "web_request" => true,
             "send_email" => email,
             "send_text" => text,
+            "alert_team" => email || text,
             "ai_reply" => crate::cx::ready(c)?,
             _ => false,
         };
@@ -4266,7 +4371,10 @@ struct DiffLine {
 }
 
 fn added_step(n: &Value, key: &str, label: String, parts: &Parts) -> DiffLine {
-    let message = matches!(n["type"].as_str(), Some("send_email" | "send_text"));
+    let message = matches!(
+        n["type"].as_str(),
+        Some("send_email" | "send_text" | "alert_team")
+    );
     DiffLine {
         kind: "Added step",
         key: key.to_owned(),
@@ -4276,7 +4384,7 @@ fn added_step(n: &Value, key: &str, label: String, parts: &Parts) -> DiffLine {
             false => step_sentence(n, parts),
         },
         detail: if message {
-            message_words(n)
+            message_words(n, parts)
         } else {
             String::new()
         },
@@ -4328,6 +4436,9 @@ fn diff_value_text(field: &str, v: &Value, node: &Value, parts: &Parts) -> Strin
             plural(value, unit)
         }
         "event" => awaited_words(v, parts),
+        "people" if alerts::chosen(node).is_empty() => "nobody".into(),
+        "people" => alert_people(v, parts).join(", "),
+        "toOwner" => if v == true { "yes" } else { "no" }.into(),
         "headers" | "send" | "save" => row_words(field, v),
         "valueCents" => v.as_i64().map_or_else(
             || value_text(v),
@@ -4382,6 +4493,8 @@ fn diff_field_label<'a>(field: &'a str, kind: &str) -> &'a str {
         "happened" => "if it happens",
         "valueCents" => "value",
         "channel" => "by",
+        "people" => "who gets it",
+        "toOwner" => "to the contact's owner",
         "until" => "time",
         "tag" => "tag",
         "owner" => "owner",
@@ -4694,6 +4807,35 @@ fn ai_replies_section(draft: &Value) -> Markup {
     }
 }
 
+/// Every "Alert the team" step in the draft: who it tells, how, and what holds it back.
+fn alerts_section(draft: &Value, parts: &Parts) -> Markup {
+    let steps: Vec<(usize, &Value)> = ordered_nodes(draft)
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (id, _, _))| {
+            let n = draft["nodes"].get(id)?;
+            (n["type"] == "alert_team").then_some((i + 1, n))
+        })
+        .collect();
+    let (hour, _) = alerts::PER_PERSON;
+    let ((outside, _), (agents, _)) = (alerts::FROM_OUTSIDE, alerts::FROM_AGENTS);
+    html! {
+        @if !steps.is_empty() {
+            section.builder-section {
+                h2.t-section { "Team alerts in this draft" }
+                ul.plain-list {
+                    @for (number, n) in steps {
+                        @let who = alerted(n, parts);
+                        li { p { "Step " (number) ": " @if who.is_empty() { "nobody yet" } @else { (who) } } }
+                    }
+                }
+                p { "Alerts go only to your own people, by themselves and at any hour, whoever or whatever starts the workflow. They don't count toward the limits on messages to customers." }
+                p.t-meta { "One person gets at most " (hour) " an hour by email and " (hour) " by text: at most " (outside) " of them set off by forms, webhooks and visitors, and " (agents) " by agents and keys. More are dropped, and the run and Today say so." }
+            }
+        }
+    }
+}
+
 /// What turning a workflow on lets happen, where one of its steps sends.
 fn sends_itself(def: &Value) -> Markup {
     let sends = def["nodes"].as_object().is_some_and(|nodes| {
@@ -4767,6 +4909,7 @@ fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
         }
         (web_requests_section(draft))
         (ai_replies_section(draft))
+        (alerts_section(draft, parts))
         @if !links.is_empty() {
             section.builder-section {
                 h2.t-section { "Links in this draft" }
@@ -5582,6 +5725,7 @@ mod tests {
             "wait",
             "send_email",
             "send_text",
+            "alert_team",
             "notify",
             "add_tag",
             "remove_tag",

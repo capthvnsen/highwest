@@ -370,7 +370,7 @@ pub async fn ask(State(s): S, h: HeaderMap, Form(f): Form<AskForm>) -> Response 
 async fn mail(opened: send::Opened, to: String, url: String, now: i64) {
     let job = send::Job {
         id: 0,
-        notice: true,
+        queue: send::Queue::Notices,
         our_id: crate::email::random_token(),
         to,
         subject: "Your HighWest sign-in link".into(),

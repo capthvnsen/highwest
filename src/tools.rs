@@ -1835,7 +1835,7 @@ fn list_staff(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let next = cut(&mut rows, from, limit);
     let staff: Vec<Value> = rows
         .into_iter()
-        .map(|s| json!({ "email": s.email, "untrusted": { "name": s.name } }))
+        .map(|(id, s)| json!({ "id": id, "email": s.email, "untrusted": { "name": s.name } }))
         .collect();
     Ok(answer(
         json!({ "url": ctx.url(home), "staff": staff, "next": next }),

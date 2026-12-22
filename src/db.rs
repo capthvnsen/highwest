@@ -56,6 +56,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0057_built_in_sign_in.sql"),
     include_str!("../migrations/0058_ai_receptionist.sql"),
     include_str!("../migrations/0059_workflows_send.sql"),
+    include_str!("../migrations/0061_team_alerts.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;
@@ -407,15 +408,24 @@ pub fn tags_in_use(c: &Connection) -> rusqlite::Result<Vec<String>> {
     st.query_map([], |r| r.get::<_, String>(0))?.collect()
 }
 
-/// One page of `staff_list`, with a row more when there is another page.
-pub fn staff_page(c: &Connection, from: usize, limit: usize) -> rusqlite::Result<Vec<StaffRow>> {
-    let mut st =
-        c.prepare_cached("SELECT email, name FROM staff ORDER BY name, email LIMIT ?1 OFFSET ?2")?;
+/// One page of `staff_list`, each with the number a workflow names them by, and a row more when
+/// there is another page.
+pub fn staff_page(
+    c: &Connection,
+    from: usize,
+    limit: usize,
+) -> rusqlite::Result<Vec<(i64, StaffRow)>> {
+    let mut st = c.prepare_cached(
+        "SELECT id, email, name FROM staff ORDER BY name, email LIMIT ?1 OFFSET ?2",
+    )?;
     st.query_map(params![limit as i64 + 1, from as i64], |r| {
-        Ok(StaffRow {
-            email: r.get(0)?,
-            name: r.get(1)?,
-        })
+        Ok((
+            r.get(0)?,
+            StaffRow {
+                email: r.get(1)?,
+                name: r.get(2)?,
+            },
+        ))
     })?
     .collect()
 }

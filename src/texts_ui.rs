@@ -442,6 +442,11 @@ async fn render(
         @if saved.is_some() && conn.is_some() { p.notice role="status" { "Saved." } }
         @if saved == Some("removed") && conn.is_none() { p.notice role="status" { "Texts removed." } }
         (body)
+        section.card.section {
+            div.section-head { h2.t-section { "Team alerts" } }
+            p { "A workflow can text your own people. Add their mobile numbers first." }
+            div { a.btn href="/settings/alerts" { "Team mobile numbers" } }
+        }
     };
     (status, page(me, h, body)).into_response()
 }
