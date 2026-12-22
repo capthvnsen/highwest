@@ -9,6 +9,7 @@ id=$(printf %s "$PWD" | shasum | cut -c1-8)
 TAG=${1:-highwest-check-$id}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+scripts/prune-builds.sh
 docker build -q --network none -t "$TAG" . >"$tmp/build.log" 2>&1 || { cat "$tmp/build.log"; exit 1; }
 files() {
   c=$(docker create --entrypoint /never-run "$1")  # created only to list files, never started

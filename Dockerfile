@@ -4,6 +4,8 @@
 ARG RUST_IMAGE=rust@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082
 ARG DISTROLESS_IMAGE=gcr.io/distroless/cc-debian12@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 FROM ${RUST_IMAGE} AS build
+# scripts/prune-builds.sh finds this stage's leftovers by the label.
+LABEL highwest.stage=build
 WORKDIR /src
 COPY .cargo-home/registry /fetched/registry
 COPY scripts/verify-crates.sh /verify-crates.sh
