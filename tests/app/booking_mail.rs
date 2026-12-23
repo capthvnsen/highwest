@@ -2672,3 +2672,22 @@ async fn a_booking_that_ended_in_a_pause_starts_nobody_once_a_restore_is_resumed
         other.to_string()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_starter_review_request_skips_a_no_show() {
+    let (t, _fake, kind) = review_ready(Some(REVIEW)).await;
+    let start = NOON + 3 * DAY_MS;
+    let ada = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.staff_booking(kind, "bo@example.com", start + HOUR_MS, NOON)
+        .await;
+    t.missed(ada, true, ADMIN, start + HOUR_MS).await;
+    for hours in [2, 5] {
+        t.drain(start + hours * HOUR_MS).await;
+    }
+    assert_eq!(
+        t.sql_text("SELECT group_concat(to_addr) FROM messages WHERE run_id IS NOT NULL")
+            .await,
+        "bo@example.com"
+    );
+    assert_eq!(t.run_of(ada).await, "done finished");
+}
