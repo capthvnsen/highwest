@@ -451,10 +451,17 @@ pub fn parse_file(
         owner,
         archived,
     ] = COLUMNS.map(|names| column(&headers, names));
-    // With each custom field's own column left out, so none is taken from it.
+    // With each custom field's own column left out, so none is taken from it. Once `chosen`, only
+    // from the column that goes to it on: a field added since the preview takes no address.
     let others: csv::StringRecord = headers
         .iter()
-        .map(|h| fields::named(fields, &written(h)).map_or(h, |_| ""))
+        .enumerate()
+        .map(|(i, h)| {
+            let own = fields::named(fields, &written(h)).is_some_and(|f| {
+                chosen.is_none_or(|c| c.iter().any(|(at, id)| *id == f.id && *at <= i))
+            });
+            if own { "" } else { h }
+        })
         .collect();
     let email = email.or_else(|| column(&others, ALSO_EMAIL));
     let phone = phone.or_else(|| column(&others, ALSO_PHONE));

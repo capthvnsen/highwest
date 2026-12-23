@@ -1,5 +1,6 @@
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -445,6 +446,23 @@ pub fn has_tag(c: &Connection, id: i64, tag: &str) -> rusqlite::Result<bool> {
         "SELECT EXISTS (SELECT 1 FROM contact_tags WHERE contact_id = ?1 AND tag = ?2)",
     )?
     .query_row(params![id, tag], |r| r.get(0))
+}
+
+/// Whether a contact has all of what `tag` names, and any of it. An old tag kept whole with its
+/// comma and the tags it parts into count as the same, on the contact and in `tag`.
+pub fn tags_held(c: &Connection, id: i64, tag: &str) -> rusqlite::Result<(bool, bool)> {
+    let held: HashSet<String> = c
+        .prepare_cached("SELECT tag FROM contact_tags WHERE contact_id = ?1")?
+        .query_map([id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .flat_map(|t| crate::web::tag_parts(t))
+        .collect();
+    let named: Vec<bool> = crate::web::tag_parts(tag)
+        .map(|t| held.contains(&t))
+        .collect();
+    let any = named.contains(&true);
+    Ok((any && !named.contains(&false), any))
 }
 
 /// What `tag` names on a contact: an old one kept whole with its comma, or each tag it parts into.

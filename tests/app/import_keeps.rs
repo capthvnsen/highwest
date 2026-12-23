@@ -309,3 +309,149 @@ async fn a_tag_has_one_limit_and_a_longer_old_one_keeps_working() {
     assert_eq!(status, StatusCode::OK, "{out}");
     assert_eq!(t.sql_i64(&with).await, 1);
 }
+
+// ---- Nobody becomes someone to write to by a tag or a column that went missing -----------------
+
+/// A step from before commas parted tags now adds two, and one an older version kept whole counts
+/// as the tags in it: an "If" about either still finds them, and so do a trigger and a wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_and_a_trigger_find_an_old_tag_with_a_comma() {
+    let t = setup().await;
+    let ada = t.named("ada@example.com", "Ada", 1).await;
+    let bo = t.named("bo@example.com", "Bo", 1).await;
+    let old = "vip, do not text";
+    let note = |body: &str| json!({ "type": "add_note", "body": body, "next": null });
+    let first = t
+        .live_workflow(
+            json!({ "v": 1, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
+                "a": { "type": "add_tag", "tag": old, "next": null } } }),
+        )
+        .await;
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": old }], "start": "a", "nodes": {
+            "a": { "type": "if", "when": { "all": [{ "field": "tag", "op": "lacks", "value": old }] }, "yes": "b", "no": "c" },
+            "b": note("Texted"), "c": note("Left alone") } }),
+    )
+    .await;
+    let waits = t
+        .live_workflow(
+            json!({ "v": 2, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
+                "a": { "type": "wait", "event": { "type": "tag_added", "tag": old }, "limit": { "days": 1 }, "happened": "b", "next": null },
+                "b": note("Waited") } }),
+        )
+        .await;
+    let now = highwest::now_ms();
+    for flow in [waits, first] {
+        t.db.call(move |c| engine::start_by_hand(c, flow, ada, ADMIN, now))
+            .await
+            .unwrap();
+        t.drain(now).await;
+    }
+    let notes =
+        "SELECT coalesce(group_concat(body, '|'), '') FROM (SELECT body FROM notes ORDER BY body)";
+    assert_eq!(t.sql_text(notes).await, "Left alone|Waited");
+
+    // Half of it starts nothing, and is enough not to lack it.
+    t.sql("DELETE FROM notes").await;
+    t.tag_at(bo, "do not text", ADMIN, now).await;
+    t.drain(now).await;
+    assert_eq!(t.sql_text(notes).await, "");
+    let checks = async |op: &str, value: &str, who: i64| {
+        let flow = t
+            .live_workflow(
+                json!({ "v": 1, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
+                    "a": { "type": "if", "when": { "all": [{ "field": "tag", "op": op, "value": value }] }, "yes": "b", "no": null },
+                    "b": note("Yes") } }),
+            )
+            .await;
+        t.sql("DELETE FROM notes").await;
+        t.db.call(move |c| engine::start_by_hand(c, flow, who, ADMIN, now))
+            .await
+            .unwrap();
+        t.drain(now).await;
+        t.sql_text(notes).await == "Yes"
+    };
+    assert!(!checks("lacks", old, bo).await);
+    assert!(!checks("has", old, bo).await);
+    // The other way round: the contact's is the old one.
+    let cy = t.named("cy@example.com", "Cy", 1).await;
+    t.sql(&format!(
+        "INSERT INTO contact_tags (contact_id, tag) VALUES ({cy}, '{old}')"
+    ))
+    .await;
+    assert!(!checks("lacks", "do not text", cy).await);
+    assert!(checks("has", "do not text", cy).await);
+    assert!(checks("has", old, cy).await);
+    assert!(checks("lacks", "text", cy).await);
+}
+
+/// What the preview says is the phone stays the phone, whatever fields are added before the import.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_field_added_after_the_preview_takes_no_phone_and_no_opt_out() {
+    let t = setup().await;
+    let csv = "Name,Mobile phone,Mobile phone,Text opt out\nAda,303-555-0101,303-555-0102,yes\n";
+    let id = super::import_export::hidden_import(&previewed(&t, csv).await);
+    // The second column gets a field of its own name.
+    let (_, page) = t
+        .sends(
+            "/settings/import-export/fields",
+            "admin",
+            &[("import", &id), ("c2", "new-text")],
+        )
+        .await;
+    has(
+        &page,
+        &["Custom fields: Mobile phone", "1 text opt-out to record"],
+    );
+    let id = super::import_export::hidden_import(&page);
+    let (_, result) = t
+        .sends(
+            "/settings/import-export/import",
+            "admin",
+            &[("import", &id)],
+        )
+        .await;
+    has(&result, &["1 text opt-out recorded"]);
+    assert_eq!(t.sql_text(PHONES).await, "-|+13035550101");
+    assert_eq!(
+        t.sql_text("SELECT value FROM contact_fields").await,
+        "303-555-0102"
+    );
+
+    // Or someone adds one elsewhere in between.
+    let t = setup().await;
+    let csv = "Name,Cell,Text opt out\nAda,303-555-0101,yes\n";
+    let id = super::import_export::hidden_import(&previewed(&t, csv).await);
+    t.db.call(|c| highwest::fields::create(c, "Cell", "text", "", ADMIN, 1))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, result) = t
+        .sends(
+            "/settings/import-export/import",
+            "admin",
+            &[("import", &id)],
+        )
+        .await;
+    has(&result, &["1 text opt-out recorded"]);
+    assert_eq!(t.sql_text(PHONES).await, "-|+13035550101");
+}
+
+/// A long tag on many rows is listed once, so it can't push another out of sight, and the result
+/// says it again: a workflow may go by a tag that isn't there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_tag_left_off_is_named_before_and_after() {
+    let t = setup().await;
+    let mut csv = "Name,Tags\n".to_owned();
+    for n in 0..60 {
+        csv.push_str(&format!("P{n},{}\n", "x".repeat(51)));
+    }
+    csv.push_str("Ada,do not text because they asked us not to on the phone\n");
+    let said = [
+        "Row 2 and 59 more",
+        "Row 62",
+        "do not text because they asked us not to",
+    ];
+    has(&previewed(&t, &csv).await, &said);
+    has(&import_csv(&t, &csv).await.1, &said);
+}

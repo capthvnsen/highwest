@@ -125,7 +125,7 @@ fn rows_table(rows: &[ie::SkippedRow], what: &str, why: &str) -> Markup {
                 thead { tr { th { "Row" } th { (what) } th { (why) } } }
                 tbody {
                     @for row in rows.iter().take(50) {
-                        tr { td.num { (row.row) } td { (row.who) } td { (row.reason) } }
+                        tr { td.num { (row.row) } td.diff-text { (row.who) } td { (row.reason) } }
                     }
                 }
             }
@@ -136,6 +136,36 @@ fn rows_table(rows: &[ie::SkippedRow], what: &str, why: &str) -> Markup {
 
 fn skipped_table(skipped: &[ie::SkippedRow]) -> Markup {
     rows_table(skipped, "Name, email or phone", "Why it was skipped")
+}
+
+/// Tags that aren't added, each once with its rows: one on many rows must not hide the others.
+fn bad_tags_table(tags: &[ie::SkippedRow]) -> Markup {
+    let mut each: Vec<(&ie::SkippedRow, usize)> = Vec::new();
+    let mut place: HashMap<&str, usize> = HashMap::new();
+    for tag in tags {
+        let at = *place.entry(&tag.who).or_insert(each.len());
+        match each.get_mut(at) {
+            Some((_, rows)) => *rows += 1,
+            None => each.push((tag, 1)),
+        }
+    }
+    html! {
+        @if !each.is_empty() {
+            table.table {
+                thead { tr { th { "Rows" } th { "Tag" } th { "Why it isn't added" } } }
+                tbody {
+                    @for (tag, rows) in each.iter().take(50) {
+                        tr {
+                            td { "Row " (tag.row) @if *rows > 1 { " and " (rows - 1) " more" } }
+                            td.diff-text { (tag.who) }
+                            td { (tag.reason) }
+                        }
+                    }
+                }
+            }
+            @if each.len() > 50 { p.t-meta { "+" (each.len() - 50) " more" } }
+        }
+    }
 }
 
 /// Says whose contacts go without an owner.
@@ -310,7 +340,7 @@ fn preview_markup(
                 (not_imported(&not_read))
                 (column_fields(id, parsed, all))
                 (rows_table(&parsed.bad_values, "Value", "Why it won't be added"))
-                (rows_table(&parsed.bad_tags, "Tag", "Why it won't be added"))
+                (bad_tags_table(&parsed.bad_tags))
                 (skipped_table(&plan.skipped))
                 @if plan.matched > 0 {
                     // Outside the button row, joined to the import form by its id.
@@ -357,9 +387,11 @@ fn preview_markup(
     }
 }
 
-/// What was done. `outs` and `consent` say which columns the file had.
+/// What was done. `outs` and `consent` say which columns the file had, `bad_values` and `bad_tags`
+/// what of it could not be kept.
 fn result_markup(
     summary: &ImportSummary,
+    (bad_values, bad_tags): &(Vec<ie::SkippedRow>, Vec<ie::SkippedRow>),
     outs: ie::Channels,
     consent: bool,
     vouched: bool,
@@ -395,6 +427,8 @@ fn result_markup(
                 }
                 @if consent && !vouched { p.t-meta { "Consent wasn't imported, because the box wasn't ticked." } }
                 (unowned(&summary.unowned))
+                (rows_table(bad_values, "Value", "Why it wasn't added"))
+                (bad_tags_table(bad_tags))
                 (skipped_table(&summary.skipped))
                 div.form-actions {
                     a.btn.btn-primary href="/contacts" { "Contacts" }
@@ -597,7 +631,7 @@ async fn import_response(
         return oops();
     };
     let chosen = Some(&pending.custom);
-    let parsed = match ie::parse_file("contacts.csv", &pending.content, &all, chosen) {
+    let mut parsed = match ie::parse_file("contacts.csv", &pending.content, &all, chosen) {
         Ok(parsed) => parsed,
         Err(refusal) => {
             return page(&me, &h, "Import", main_markup(Some(refusal.sentence())));
@@ -605,6 +639,10 @@ async fn import_response(
     };
     drop(pending);
     let (outs, consent) = (parsed.outs, parsed.consent);
+    let left_off = (
+        std::mem::take(&mut parsed.bad_values),
+        std::mem::take(&mut parsed.bad_tags),
+    );
     let import = ie::Import::new(parsed, choice, vouched, &me.email);
     // Before the page may answer for it: from here on, whatever stops the import is told.
     let marked = s.db.call(move |c| import.mark(c).map(|()| import)).await;
@@ -631,7 +669,7 @@ async fn import_response(
             &me,
             &h,
             "Import finished",
-            result_markup(&summary, outs, consent, vouched),
+            result_markup(&summary, &left_off, outs, consent, vouched),
         ),
         Ok(_) => bare(
             StatusCode::INTERNAL_SERVER_ERROR,

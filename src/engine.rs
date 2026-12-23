@@ -1082,7 +1082,11 @@ fn matches(t: &Value, workflow_id: i64, kind: &str, data: &Value) -> bool {
             kind == "call_ended" && (t["voicemail"] != true || data["voicemail"] == true)
         }
         "tag_added" => {
-            kind == "tag_added" && tag_of(&t["tag"]).is_some_and(|tag| data["tag"] == tag)
+            kind == "tag_added"
+                && tag_of(&t["tag"]).is_some_and(|tag| {
+                    data["tag"] == tag
+                        || crate::web::tag_parts(&tag).any(|part| data["tag"] == part)
+                })
         }
         "deal_moved" => {
             kind == "deal_moved" && t["stageId"].is_i64() && data["toStage"] == t["stageId"]
@@ -1108,6 +1112,26 @@ fn matches(t: &Value, workflow_id: i64, kind: &str, data: &Value) -> bool {
             kind == booking && (t["typeId"].is_null() || data["typeId"] == t["typeId"])
         }
         _ => false,
+    }
+}
+
+/// `matches`, where a tag with a comma also needs the contact to have all it parts into by now.
+fn happened(
+    c: &Connection,
+    contact_id: i64,
+    t: &Value,
+    workflow_id: i64,
+    kind: &str,
+    data: &Value,
+) -> rusqlite::Result<bool> {
+    if !matches(t, workflow_id, kind, data) {
+        return Ok(false);
+    }
+    match tag_of(&t["tag"]) {
+        Some(tag) if kind == "tag_added" && data["tag"] != tag => {
+            Ok(db::tags_held(c, contact_id, &tag)?.0)
+        }
+        _ => Ok(true),
     }
 }
 
@@ -1169,9 +1193,10 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
     };
     for (workflow_id, version_id, definition, settings) in live {
         let def: Value = serde_json::from_str(&definition).unwrap_or(Value::Null);
-        let hit = def["triggers"]
-            .as_array()
-            .is_some_and(|ts| ts.iter().any(|t| matches(t, workflow_id, &kind, &data)));
+        let mut hit = false;
+        for t in def["triggers"].as_array().into_iter().flatten() {
+            hit = hit || happened(c, contact_id, t, workflow_id, &kind, &data)?;
+        }
         // A workflow never starts itself, whatever its triggers say. A post to its address
         // starts it once, by the post: not also by the contact it made.
         if !hit
@@ -1296,7 +1321,7 @@ fn release_waits(
             }
         };
         let n = &def["nodes"][&node];
-        if n["type"] != "wait" || !matches(&n["event"], workflow_id, kind, data) {
+        if n["type"] != "wait" || !happened(c, contact_id, &n["event"], workflow_id, kind, data)? {
             continue;
         }
         let Some(mut run) = load_run(c, id)? else {
@@ -1640,12 +1665,8 @@ fn holds(
     Ok(match cond["field"].as_str().unwrap_or("") {
         "tag" => {
             let tag = tag_of(&cond["value"]).unwrap_or_default();
-            let has: bool = c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM contact_tags WHERE contact_id = ?1 AND tag = ?2)",
-                params![contact.id, tag],
-                |r| r.get(0),
-            )?;
-            has == (op == "has")
+            let (all, any) = db::tags_held(c, contact.id, &tag)?;
+            if op == "has" { all } else { !any }
         }
         "email" => contact.email.is_some() == (op == "set"),
         "phone" => contact.phone.is_some() == (op == "set"),
