@@ -7,7 +7,7 @@ use crate::auth::{Person, Role};
 use crate::email_ui::admin_only;
 use crate::public::{document, policy};
 use crate::web::{bare, icon, oops, same_origin, shell, theme_of};
-use crate::{AppState, db, now_ms, send, time};
+use crate::{AppState, db, email, now_ms, send, time};
 use axum::extract::{Extension, Form, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -251,7 +251,7 @@ pub async fn person(
 
 static STYLE: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "{}form{{display:grid;gap:12px;text-align:left}}label{{font-weight:500}}input{{font:inherit;padding:10px 12px;min-height:44px;border:1px solid #8c8c8c;border-radius:6px;background:inherit;color:inherit}}input:focus-visible{{outline:2px solid #8a4e00;outline-offset:1px}}p{{margin:16px 0 0}}a{{color:inherit}}",
+        "{}form{{display:grid;gap:12px;text-align:left}}label{{font-weight:500}}input{{font:inherit;padding:10px 12px;min-height:44px;border:1px solid #8c8c8c;border-radius:6px;background:inherit;color:inherit}}input:focus-visible{{outline:2px solid #8a4e00;outline-offset:1px}}p{{margin:16px 0 0}}a{{color:inherit;display:inline-block;padding:10px}}",
         crate::public::STYLE
     )
 });
@@ -401,6 +401,14 @@ fn link_row(c: &Connection, link: &str, now: i64) -> rusqlite::Result<Option<(i6
     .optional()
 }
 
+/// The app's own style files need a session, so this page carries its style with it.
+pub fn signed_out() -> Response {
+    page(
+        StatusCode::UNAUTHORIZED,
+        html! { h1 { "You're signed out." } p { a href="/sign-in" { "Sign in" } } },
+    )
+}
+
 fn gone() -> Response {
     page(
         StatusCode::NOT_FOUND,
@@ -499,7 +507,8 @@ struct Row {
     sessions: Vec<i64>,
 }
 
-fn people(c: &Connection) -> rusqlite::Result<(Vec<Row>, String)> {
+/// Everyone, the time zone, and whether sign-in links can be emailed.
+fn people(c: &Connection) -> rusqlite::Result<(Vec<Row>, String, bool)> {
     let mut rows: Vec<Row> = c
         .prepare(
             "SELECT id, email, role, added_by, added_at FROM people WHERE removed_at IS NULL ORDER BY email",
@@ -524,7 +533,8 @@ fn people(c: &Connection) -> rusqlite::Result<(Vec<Row>, String)> {
             .collect::<rusqlite::Result<_>>()?;
     }
     let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| time::UNCHOSEN_ZONE.into());
-    Ok((rows, zone))
+    let mail = email::active(c, "email")?.is_some_and(|conn| conn.state == "connected");
+    Ok((rows, zone, mail))
 }
 
 const ROLES: [(&str, &str); 3] = [
@@ -548,6 +558,7 @@ fn people_markup(
     h: &HeaderMap,
     rows: &[Row],
     zone: &str,
+    mail: bool,
     note: Option<&str>,
     problem: Option<&str>,
 ) -> Markup {
@@ -557,6 +568,13 @@ fn people_markup(
             @if let Some(note) = note { p.notice role="status" { (note) } }
             @if let Some(msg) = problem {
                 div.notice.notice-danger role="alert" { (icon(crate::web::ALERT)) div.notice-body { span.notice-title { (msg) } } }
+            }
+            @if !mail {
+                div.notice.notice-accent role="status" {
+                    (icon(crate::web::ALERT))
+                    div.notice-body { span.notice-title { "Email isn't connected, so nobody can be sent a sign-in link yet." } }
+                    a.btn href="/settings/email" { "Connect email" }
+                }
             }
             section.section {
                 h2.t-section { "Add a person" }
@@ -580,17 +598,19 @@ fn people_markup(
                         div.row.inbox-row {
                             div.row-main {
                                 span.row-title { span { (p.email) } }
-                                span.row-sub.row-to { "Added by " (p.added_by) " on " (time::moment_label(p.added_at, zone)) }
+                                span.row-sub.row-to {
+                                    @if p.added_by == "HW_ADMIN_EMAIL" { "First admin, added at setup on " } @else { "Added by " (p.added_by) " on " }
+                                    (time::moment_label(p.added_at, zone))
+                                }
                                 @if p.sessions.is_empty() {
                                     span.row-sub.row-to { "Not signed in" }
                                 }
                                 @for at in &p.sessions {
                                     span.row-sub.row-to { "Signed in since " (time::moment_label(*at, zone)) }
                                 }
-                                form.inline method="post" action=(format!("/settings/people/{}", p.id)) {
+                                form.inline-form method="post" action=(format!("/settings/people/{}", p.id)) {
                                     label.sr for=(format!("role-{}", p.id)) { "Role of " (p.email) }
                                     (role_select(&format!("role-{}", p.id), &p.role))
-                                    " "
                                     button.btn.btn-sm type="submit" { "Change role" }
                                 }
                             }
@@ -629,9 +649,11 @@ async fn people_page_with(
     problem: Option<&str>,
 ) -> Response {
     match s.db.call(|c| people(c)).await {
-        Ok((rows, zone)) => {
-            (status, people_markup(me, h, &rows, &zone, note, problem)).into_response()
-        }
+        Ok((rows, zone, mail)) => (
+            status,
+            people_markup(me, h, &rows, &zone, mail, note, problem),
+        )
+            .into_response(),
         Err(_) => oops(),
     }
 }
@@ -651,7 +673,7 @@ pub async fn people_page(
         return admin_only();
     }
     let note = match q.done.as_deref() {
-        Some("added") => Some("Added. They can sign in now."),
+        Some("added") => Some("Added."),
         Some("role") => Some("Role changed."),
         Some("removed") => Some("Removed. They were signed out."),
         Some("signed-out") => Some("Signed out everywhere."),

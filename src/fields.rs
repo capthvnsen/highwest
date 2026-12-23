@@ -60,6 +60,21 @@ impl Field {
             .collect()
     }
 
+    /// A saved value as a person reads it.
+    pub fn shown(&self, value: &str) -> String {
+        let choice = self
+            .choices()
+            .iter()
+            .find(|(v, _)| *v == value)
+            .map(|c| c.1.to_owned());
+        choice
+            .or_else(|| {
+                let date = crate::time::date_from_input(value).ok()?;
+                (self.kind == "date").then(|| date.strftime("%-d %b %Y").to_string())
+            })
+            .unwrap_or_else(|| value.to_owned())
+    }
+
     /// A value as the field keeps it, or why it can't hold it. Empty stays empty.
     pub fn read(&self, raw: &str) -> Result<String, &'static str> {
         if self.kind == "long" {

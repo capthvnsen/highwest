@@ -103,10 +103,14 @@ fn calls_card(conn: &Conn, typed: &Typed, types: &[(i64, String)]) -> Markup {
             forwarding
                 .as_ref()
                 .map_or("20".to_owned(), |f| f.ring_seconds.to_string()),
+            // The only type there is comes picked, as saving with none picked would pick it.
             receptionist
                 .as_ref()
-                .and_then(|r| r.booking_type)
-                .map_or(String::new(), |id| id.to_string()),
+                .map_or(
+                    types.first().filter(|_| types.len() == 1).map(|t| t.0),
+                    |r| r.booking_type,
+                )
+                .map_or("none".to_owned(), |id| id.to_string()),
         )
     };
     let forward = mode_value == "forward";
@@ -157,7 +161,8 @@ fn calls_card(conn: &Conn, typed: &Typed, types: &[(i64, String)]) -> Markup {
                         },
                     }
                 }
-                form.stack-sm method="post" action="/settings/texts/calls" {
+                // Unchecked by the browser: a hidden box it won't take would leave Save dead. The server checks.
+                form.stack-sm method="post" action="/settings/texts/calls" novalidate {
                     fieldset.field {
                         legend.field-label { "Calls mode" }
                         label.choice {
@@ -173,31 +178,31 @@ fn calls_card(conn: &Conn, typed: &Typed, types: &[(i64, String)]) -> Markup {
                             span { "AI receptionist" }
                         }
                     }
-                    div.field {
+                    div.field.for-forward {
                         label for="forward_phone" { "Phone to ring" }
                         input.input.mono id="forward_phone" name="forward_phone" type="tel" autocomplete="off" maxlength="40" value=(phone_value) aria-invalid=[typed.bad("forward_phone")];
                         div.t-meta { "A US or Canadian number, when forwarding." }
                     }
-                    div.field {
+                    div.field.for-forward {
                         label for="ring_seconds" { "Ring time in seconds" }
                         input.input id="ring_seconds" name="ring_seconds" type="number" min="10" max="40" step="1" value=(ring_value) aria-invalid=[typed.bad("ring_seconds")];
                         div.t-meta { "10 to 40 seconds. 20 is the usual choice." }
                     }
-                    div.field {
+                    div.field.for-receptionist {
                         label for="booking_type" { "What the receptionist may book" }
-                        select.input id="booking_type" name="booking_type" aria-invalid=[typed.bad("booking_type")] {
-                            option value="" selected[type_value.is_empty()] { "No booking; messages only" }
+                        select.select id="booking_type" name="booking_type" aria-invalid=[typed.bad("booking_type")] {
+                            option value="none" selected[type_value.is_empty() || type_value == "none"] { "No booking; messages only" }
                             @for (id, name) in types {
                                 option value=(id) selected[type_value == id.to_string()] { (name) }
                             }
                         }
                         div.t-meta { "Only times HighWest itself would offer. Everything else becomes a message." }
                     }
-                    div.notice role="note" {
+                    div.notice.for-forward role="note" {
                         (icon(ALERT))
                         div.notice-body { span.notice-title { "Forward to your phone: HighWest will answer every call to this number and pass it to your phone. Turn this off to put the number back as it was." } }
                     }
-                    div.notice role="note" {
+                    div.notice.for-receptionist role="note" {
                         (icon(ALERT))
                         div.notice-body { span.notice-title { "AI receptionist: HighWest's assistant answers every call to this number. It says it's an automated assistant. Turn this off to put the number back as it was." } }
                     }
@@ -938,7 +943,7 @@ pub async fn save_calls(
         }
         "receptionist" => {
             let raw_type = f.get("booking_type").map_or("", String::as_str).trim();
-            let wanted_type: Option<i64> = if raw_type.is_empty() {
+            let wanted_type: Option<i64> = if matches!(raw_type, "" | "none") {
                 None
             } else {
                 match raw_type.parse() {
@@ -977,8 +982,8 @@ pub async fn save_calls(
                 )
                 .await;
             }
-            // An empty pick is the only booking type when there is just one, messages only
-            // otherwise; a picked type must be one HighWest can still book.
+            // Nothing sent is the only booking type when there is just one, messages only
+            // otherwise; "none" is always messages only. A picked type must be one HighWest can still book.
             let booking_type = match wanted_type {
                 Some(id) if types.iter().any(|t| t.id == id) => Some(id),
                 Some(_) => {
@@ -991,7 +996,7 @@ pub async fn save_calls(
                     )
                     .await;
                 }
-                None if types.len() == 1 => Some(types[0].id),
+                None if raw_type.is_empty() && types.len() == 1 => Some(types[0].id),
                 None => None,
             };
             let mut calls = json!({ "mode": "receptionist" });

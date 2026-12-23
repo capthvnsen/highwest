@@ -145,7 +145,7 @@ fn form_tabs(id: i64, active: &str) -> Markup {
     html! {
         nav.tabs aria-label="Form" {
             a href=(format!("/settings/forms/{id}")) aria-current=[(active == "settings").then_some("page")] { "Settings" }
-            a href=(format!("/settings/forms/{id}/snippet")) aria-current=[(active == "snippet").then_some("page")] { "Snippet" }
+            a href=(format!("/settings/forms/{id}/snippet")) aria-current=[(active == "snippet").then_some("page")] { "Add to your website" }
         }
     }
 }
