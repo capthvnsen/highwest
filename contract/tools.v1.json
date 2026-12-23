@@ -237,28 +237,35 @@
       "name": "list_bookings",
       "input": { "from": "YYYY-MM-DD in the business time zone, default today", "person": "staff email, optional", "contactId": "integer, optional", "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
       "effect": "read; live bookings (not blocked time) ending after the start of from, in the order they end; every row counts toward the daily contact cap",
-      "answer": ["url", "timeZone", "bookings[] {id, url, typeId, contactId, person, start, end, revision, cancelled, untrusted {type, contactName}}", "next"]
+      "answer": ["url", "timeZone", "bookings[] {id, url, typeId, contactId, person, start, end, revision, cancelled, noShow, untrusted {type, contactName}}", "next"]
     },
     {
       "name": "add_booking",
       "input": { "typeId": "integer", "contactId": "integer", "start": "RFC 3339, one of list_free_times", "person": "staff email, default whoever is free" },
       "effect": "write; kept to working hours, notice, days ahead and the people on the type; never over another booking or blocked time; sends nothing by itself: the customer's booking email waits on Today for a person; a contact who already has this type at this start (with this person, if named) gets that booking back with created false",
       "refused": ["a time that isn't offered or free", "a type that is off", "an archived contact", "after a restore, until an admin presses Resume"],
-      "answer": ["url", "booking {id, url, typeId, contactId, person, start, end, revision, cancelled, created}"]
+      "answer": ["url", "booking {id, url, typeId, contactId, person, start, end, revision, cancelled, noShow, created}"]
     },
     {
       "name": "move_booking",
       "input": { "bookingId": "integer", "revision": "integer, as last read", "start": "RFC 3339, an offered time", "person": "staff email, default the same person if free, else whoever is" },
       "effect": "write; the same checks as add_booking; the time it was at is kept on the contact's timeline; sends nothing by itself: the customer's booking email waits on Today for a person; a key, or a relayed agent for one person, has 200 hard-to-undo changes a day (tools.md)",
       "refused": ["a booking that has started", "an old revision (changed), unless the booking is already as asked", "after a restore, until an admin presses Resume"],
-      "answer": ["url", "booking {id, url, typeId, contactId, person, start, end, revision, cancelled}"]
+      "answer": ["url", "booking {id, url, typeId, contactId, person, start, end, revision, cancelled, noShow}"]
     },
     {
       "name": "cancel_booking",
       "input": { "bookingId": "integer", "revision": "integer, as last read" },
       "effect": "write; the booking is kept, marked cancelled, with a line on the contact's timeline; cancelling a cancelled one changes nothing; sends nothing by itself: the customer's booking email waits on Today for a person; a key, or a relayed agent for one person, has 200 hard-to-undo changes a day (tools.md)",
       "refused": ["a booking that has started", "an old revision (changed)", "after a restore, until an admin presses Resume"],
-      "answer": ["url", "booking {id, url, typeId, contactId, person, start, end, revision, cancelled}"]
+      "answer": ["url", "booking {id, url, typeId, contactId, person, start, end, revision, cancelled, noShow}"]
+    },
+    {
+      "name": "mark_no_show",
+      "input": { "bookingId": "integer", "noShow": "true, or false to undo" },
+      "effect": "write; a booking that has started, with a line on the contact's timeline; starts the workflows that start from a no-show, once for each booking and start time, with cause agent, so every message they send waits on Today; undoing starts nothing; marking a marked one changes nothing",
+      "refused": ["a booking that has not started or is cancelled (bad_input)", "undoing a mark whose workflow is still going or has a message waiting", "after a restore, until an admin presses Resume"],
+      "answer": ["url", "booking {id, url, typeId, contactId, person, start, end, revision, cancelled, noShow}"]
     }
   ]
 }

@@ -222,6 +222,8 @@ fn condition_words(cond: &Value, parts: &Parts) -> String {
         ),
         ("text_consent", "yes") => "text consent is yes".into(),
         ("text_consent", "no") => "text consent is no".into(),
+        ("no_show", "yes") => "the booking was a no-show".into(),
+        ("no_show", "no") => "the booking was not a no-show".into(),
         ("reply", "none") if !value.is_null() => format!("no reply in {} days", shown_days(value)),
         ("reply", "some") if !value.is_null() => format!("replied in {} days", shown_days(value)),
         ("custom", "set") => format!("{} is set", parts.field_name(&txt(cond, "name"))),
@@ -711,6 +713,7 @@ fn start_text(run: &Value, staff: &[StaffRow]) -> String {
         "booking_moved" => format!("Started when {person} rescheduled a booking"),
         "booking_cancelled" => format!("Started when {person} cancelled a booking"),
         "booking_ended" => "Started when a booking ended".into(),
+        "booking_no_show" => format!("Started when {person} marked a no-show"),
         _ => "Started by a person".into(),
     }
 }
@@ -1347,18 +1350,17 @@ fn trigger_line(t: &Value, parts: &Parts) -> String {
         }
         "webhook" => webhook_line(t, parts),
         "daily" => daily_line(t),
-        "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended" => {
-            match edit::shown_id(&t["typeId"]) {
-                id if id.is_empty() => "Any booking type".into(),
-                id => parts
-                    .bookings
-                    .iter()
-                    .find(|(b, _)| *b == id)
-                    .map_or("A booking type that is gone".into(), |(_, name)| {
-                        name.clone()
-                    }),
-            }
-        }
+        "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended"
+        | "booking_no_show" => match edit::shown_id(&t["typeId"]) {
+            id if id.is_empty() => "Any booking type".into(),
+            id => parts
+                .bookings
+                .iter()
+                .find(|(b, _)| *b == id)
+                .map_or("A booking type that is gone".into(), |(_, name)| {
+                    name.clone()
+                }),
+        },
         _ => "Pick a trigger".into(),
     }
 }

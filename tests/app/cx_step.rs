@@ -1144,7 +1144,8 @@ async fn a_queued_step_reply_is_held_when_its_run_is_stopped_or_its_workflow_tur
             // As moving or cancelling the booking that started the run does.
             _ => {
                 c.execute("UPDATE runs SET booking_id = 7", [])?;
-                engine::booking_changed(c, 7, "booking cancelled", highwest::now_ms())
+                engine::booking_changed(c, 7, None, "booking cancelled", highwest::now_ms())
+                    .map(|_| ())
             }
         })
         .await
@@ -1189,7 +1190,7 @@ async fn a_reply_a_person_approved_is_not_held_by_a_later_change_to_another_run(
             "UPDATE runs SET booking_id = 7 WHERE state IN ('running', 'waiting')",
             [],
         )?;
-        engine::booking_changed(c, 7, "booking cancelled", highwest::now_ms())
+        engine::booking_changed(c, 7, None, "booking cancelled", highwest::now_ms())
     })
     .await
     .unwrap();

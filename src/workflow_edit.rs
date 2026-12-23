@@ -34,7 +34,7 @@ const LINES: [&str; 7] = [
     "next", "yes", "no", "replied", "happened", "failed", "handoff",
 ];
 
-pub const TRIGGERS: [(&str, &str); 15] = [
+pub const TRIGGERS: [(&str, &str); 16] = [
     ("contact_added", "Contact added"),
     ("started_by_hand", "Started by hand"),
     ("tag_added", "Tag added"),
@@ -50,6 +50,7 @@ pub const TRIGGERS: [(&str, &str); 15] = [
     ("booking_moved", "Booking rescheduled"),
     ("booking_cancelled", "Booking cancelled"),
     ("booking_ended", "Booking ended"),
+    ("booking_no_show", "Booking no-show"),
 ];
 
 /// What a wait can wait for.
@@ -227,7 +228,7 @@ pub fn shown_wait(n: &Value) -> Wait {
     }
 }
 
-pub const CONDITION_FIELDS: [(&str, &str); 11] = [
+pub const CONDITION_FIELDS: [(&str, &str); 12] = [
     ("tag", "Tag"),
     ("email", "Email"),
     ("phone", "Phone"),
@@ -235,6 +236,7 @@ pub const CONDITION_FIELDS: [(&str, &str); 11] = [
     ("deal_stage", "Deal stage"),
     ("text_consent", "Text consent"),
     ("reply", "Reply"),
+    ("no_show", "Booking"),
     ("opted_out", "Opted out"),
     // Offered only where there is more than one trigger.
     ("trigger", "What started it"),
@@ -258,6 +260,7 @@ pub fn operations(field: &str) -> &'static [(&'static str, &'static str)] {
         ],
         "trigger" => &[("is", "is"), ("not", "is not")],
         "text_consent" => &[("yes", "is yes"), ("no", "is no")],
+        "no_show" => &[("yes", "was a no-show"), ("no", "was not a no-show")],
         "reply" => &[("none", "no reply in days:"), ("some", "replied in days:")],
         "value" => &[
             ("is", "is"),
@@ -1025,9 +1028,8 @@ pub fn apply_trigger(was: &Value, form: &Fields, picks: &Picks) -> Result<Value,
             picks.stages.iter().any(|s| s.id == id)
         })?,
         "form_submitted" => edit_id(&mut t, "formId", form, |id| picks.forms.contains(&id))?,
-        "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended" => {
-            edit_id(&mut t, "typeId", form, |id| picks.bookings.contains(&id))?
-        }
+        "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended"
+        | "booking_no_show" => edit_id(&mut t, "typeId", form, |id| picks.bookings.contains(&id))?,
         "contact_replied" => {
             if let Some(sent) = form.get("channel")
                 && *sent != shown_channel(&was["channel"])

@@ -403,6 +403,10 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/calendar/bookings/{id}/cancel", post(calendar_ui::cancel))
         .route(
+            "/calendar/bookings/{id}/no-show",
+            post(calendar_ui::no_show),
+        )
+        .route(
             "/calendar/bookings/{id}/remove",
             post(calendar_ui::remove_block),
         )

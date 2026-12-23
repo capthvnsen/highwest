@@ -379,7 +379,7 @@ fn condition_ok(c: &Connection, cond: &Value, here: &HashSet<&str>) -> rusqlite:
                     .any(|(kind, _)| cond["value"] == *kind)
         }
         "deal_stage" => op == "is" && stage_exists(c, &cond["value"])?,
-        "text_consent" => matches!(op, "yes" | "no"),
+        "text_consent" | "no_show" => matches!(op, "yes" | "no"),
         "reply" => {
             matches!(op, "none" | "some")
                 && cond["value"]
@@ -471,15 +471,16 @@ pub fn trigger_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'s
         },
         Some("webhook") => webhook_problem(t),
         Some("daily") => daily_problem(c, t)?,
-        Some("booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended") => {
-            match &t["typeId"] {
-                Value::Null => None,
-                id => match id.as_i64() {
-                    Some(id) if crate::calendar::booking_type(c, id)?.is_some() => None,
-                    _ => Some("That booking type doesn't exist."),
-                },
-            }
-        }
+        Some(
+            "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended"
+            | "booking_no_show",
+        ) => match &t["typeId"] {
+            Value::Null => None,
+            id => match id.as_i64() {
+                Some(id) if crate::calendar::booking_type(c, id)?.is_some() => None,
+                _ => Some("That booking type doesn't exist."),
+            },
+        },
         _ => Some("Pick a trigger."),
     })
 }
@@ -1101,7 +1102,8 @@ fn matches(t: &Value, workflow_id: i64, kind: &str, data: &Value) -> bool {
                     ch => data["channel"] == ch,
                 }
         }
-        booking @ ("booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended") => {
+        booking @ ("booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended"
+        | "booking_no_show") => {
             kind == booking && (t["typeId"].is_null() || data["typeId"] == t["typeId"])
         }
         _ => false,
@@ -1444,31 +1446,36 @@ fn end(c: &Connection, run_id: i64, state: &str, reason: &str, now: i64) -> rusq
 }
 
 /// Moving or cancelling a booking ends the runs it started, so no follow-up chases a booking
-/// that is no longer so.
+/// that is no longer so. `by`: only the runs this kind of event started. True when it ended a
+/// run or dropped a message.
 pub fn booking_changed(
     c: &Connection,
     booking: i64,
+    by: Option<&str>,
     reason: &str,
     now: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let runs: Vec<i64> = c
         .prepare_cached(
-            "SELECT id FROM runs WHERE booking_id = ?1 AND state IN ('running', 'waiting')",
+            "SELECT id FROM runs WHERE booking_id = ?1 AND state IN ('running', 'waiting')
+               AND (?2 IS NULL OR ?2 = (SELECT type FROM events WHERE id = runs.event_id))",
         )?
-        .query_map([booking], |r| r.get(0))?
+        .query_map(params![booking, by], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    let mut ended = !runs.is_empty();
     for id in runs {
         crate::cx::hold_replies(c, id, 0)?;
         end(c, id, "stopped", reason, now)?;
     }
     // A finished run's unsent message would chase it just the same.
-    c.execute(
+    ended |= c.execute(
         "UPDATE messages INDEXED BY messages_deadline SET state = 'discarded'
          WHERE run_id IS NOT NULL AND state IN ('waiting', 'queued')
-           AND (SELECT booking_id FROM runs WHERE id = messages.run_id) = ?1",
-        [booking],
-    )?;
-    Ok(())
+           AND EXISTS (SELECT 1 FROM runs r JOIN events e ON e.id = r.event_id
+             WHERE r.id = messages.run_id AND r.booking_id = ?1 AND (?2 IS NULL OR e.type = ?2))",
+        params![booking, by],
+    )? > 0;
+    Ok(ended)
 }
 
 /// Whether the contact booking ends this workflow's runs: off unless a person turned it on.
@@ -1686,6 +1693,18 @@ fn holds(
             None => false,
         },
         "text_consent" => (contact.text_consent == "yes") == (op == "yes"),
+        // The run's own booking, else their latest one that has started.
+        "no_show" => {
+            let missed: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM bookings WHERE no_show_at IS NOT NULL AND id = coalesce(
+                   (SELECT booking_id FROM runs WHERE id = ?1),
+                   (SELECT id FROM bookings WHERE contact_id = ?2 AND kind = 'booking'
+                      AND cancelled_at IS NULL AND start_at <= ?3 ORDER BY start_at DESC, id DESC LIMIT 1)))",
+                params![run.map(|r| r.id), contact.id, now],
+                |r| r.get(0),
+            )?;
+            missed == (op == "yes")
+        }
         "value" => match run {
             Some(run) => webstep::holds(c, run.id, cond)?,
             None => false,

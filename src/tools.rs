@@ -478,6 +478,13 @@ const TOOLS: &[Entry] = &[
         &["bookingId", "revision"],
         cancel_booking,
     ),
+    (
+        "mark_no_show",
+        true,
+        "/calendar",
+        &["bookingId", "noShow"],
+        mark_no_show,
+    ),
 ];
 
 /// Inputs a key may send that a relayed agent may not.
@@ -2667,6 +2674,7 @@ fn booking_json(ctx: &Ctx, e: &calendar::Entry, tz: &TimeZone) -> Value {
         "end": local(e.end, tz),
         "revision": e.revision,
         "cancelled": e.cancelled,
+        "noShow": e.no_show,
     })
 }
 
@@ -2902,6 +2910,23 @@ fn cancel_booking(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     hard_room(c, ctx, "/calendar")?;
     match calendar::cancel(c, id, revision, &ctx.actor, ctx.now)? {
         Ok(()) => changed_booking(c, ctx, id, was.revision),
+        Err(why) => Err(refused_by(ctx, why)),
+    }
+}
+
+/// The customer didn't come, or did after all. Whatever it starts is the agent's doing, so its
+/// messages wait for a person.
+fn mark_no_show(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
+    let home = "/calendar";
+    not_paused(c, ctx)?;
+    let id = need_id(ctx, i, "bookingId", home)?;
+    let Some(missed) = i.get("noShow").and_then(Value::as_bool) else {
+        return Err(bad(ctx, "Send noShow as true or false.", home));
+    };
+    booking_of(c, ctx, id)?;
+    match calendar::mark_no_show(c, id, missed, &ctx.actor, ctx.now)? {
+        Ok(()) => written(c, ctx, id),
+        Err(why) if why.field == "undo" => Err(never(ctx, &why.message, "/calendar")),
         Err(why) => Err(refused_by(ctx, why)),
     }
 }

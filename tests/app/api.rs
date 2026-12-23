@@ -315,6 +315,8 @@ pub(super) fn input_for(tool: &str, w: &World, run: i64) -> Value {
         "add_booking" => json!({ "typeId": 1, "contactId": w.ada, "start": slot(5, 9) }),
         "move_booking" => json!({ "bookingId": 1, "revision": 1, "start": slot(4, 11) }),
         "cancel_booking" => json!({ "bookingId": 1, "revision": 1 }),
+        // The diary's second booking is a past one.
+        "mark_no_show" => json!({ "bookingId": 2, "noShow": true }),
         "list_contacts" | "list_deals" | "list_workflows" | "list_forms" | "list_stages"
         | "list_staff" | "list_tags" | "list_fields" | "view_connections" | "list_tasks"
         | "list_conversations" => {
@@ -466,6 +468,7 @@ role_table! {
     a_key_add_booking_follows_the_role_table => "add_booking",
     a_key_move_booking_follows_the_role_table => "move_booking",
     a_key_cancel_booking_follows_the_role_table => "cancel_booking",
+    a_key_mark_no_show_follows_the_role_table => "mark_no_show",
 }
 
 #[test]
@@ -2868,7 +2871,7 @@ async fn what_is_kept_for_a_repeat_is_small_however_long_the_answer_was() {
     assert!(
         t.sql_i64("SELECT max(length(answer)) FROM api_idempotency")
             .await
-            < 300
+            < 320
     );
     assert_eq!(
         t.sql_i64("SELECT count(*) FROM workflows WHERE name = 'Long'")

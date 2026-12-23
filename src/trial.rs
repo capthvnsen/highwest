@@ -215,6 +215,7 @@ pub fn take(real: &ReadOnly, ask: &Ask, start: i64) -> rusqlite::Result<Taken> {
                 ("contact_tags", "contact_id"),
                 ("contact_fields", "contact_id"),
                 ("deals", "contact_id"),
+                ("bookings", "contact_id"),
             ] {
                 tables.push(read(real, table, &format!("{column} = ?1"), [id])?);
             }
@@ -303,9 +304,9 @@ fn scratch(taken: Taken, ask: &Ask, seal: &SealKey) -> rusqlite::Result<(Connect
             .unwrap_or(0);
         let starts = now.saturating_add(before).saturating_add(7 * send::DAY);
         c.execute(
-            "INSERT INTO bookings (kind, type_id, person_email, contact_id, start_at, end_at, source, created_at, updated_at, token)
-             VALUES ('booking', 0, 'sample@example.com', ?1, ?2, ?2 + 1800000, 'staff', ?3, ?3, ?4)",
-            params![contact, starts, now, crate::inbox::random_key()],
+            "INSERT INTO bookings (kind, type_id, person_email, contact_id, start_at, end_at, source, created_at, updated_at, token, no_show_at)
+             VALUES ('booking', 0, 'sample@example.com', ?1, ?2, ?2 + 1800000, 'staff', ?3, ?3, ?4, ?5)",
+            params![contact, starts, now, crate::inbox::random_key(), (ask.trigger == "booking_no_show").then_some(now)],
         )?;
         Some(c.last_insert_rowid())
     } else {
