@@ -1891,13 +1891,12 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
         "wait" if !n["before"].is_null() => wait_before_booking(c, run, n, now),
         "web_request" => {
             record(c, run, n, "waiting", "", now)?;
-            webstep::queue(c, run.id, run.workflow_id, &run.node_id, n, run.due_at, now)?;
             // The worker moves the run on (see `web_done`).
             c.execute(
                 "UPDATE runs SET state = 'waiting', waiting_for = NULL, due_at = NULL, attempt = 0 WHERE id = ?1",
                 [run.id],
             )?;
-            Ok(())
+            webstep::queue(c, run.id, run.workflow_id, &run.node_id, n, run.due_at, now)
         }
         "ai_reply" => {
             record(c, run, n, "waiting", "", now)?;
@@ -2318,6 +2317,35 @@ pub(crate) fn web_done(
         params![state, now, result, output, key, run_id, node],
     )?;
     carry_on(c, run_id, &definition, node, key, last, since, now)
+}
+
+/// A person discarded a held web request: the run goes on, by "failed" where later steps would
+/// want values this one never saved.
+pub(crate) fn web_discarded(
+    c: &Connection,
+    run_id: i64,
+    node: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM step_jobs WHERE run_id = ?1 AND node_id = ?2",
+        params![run_id, node],
+    )?;
+    let Some(definition) = waiting_at(c, run_id, node)? else {
+        return Ok(());
+    };
+    let def: Value = serde_json::from_str(&definition).unwrap_or(Value::Null);
+    let key = match webstep::saves(&def["nodes"][node]).next() {
+        Some(_) => "failed",
+        None => "next",
+    };
+    c.execute(
+        "UPDATE run_steps SET state = 'skipped', ended_at = ?1, result = 'Discarded', took = ?2
+         WHERE run_id = ?3 AND node_id = ?4",
+        params![now, key, run_id, node],
+    )?;
+    let last = ("done", "finished");
+    carry_on(c, run_id, &definition, node, key, last, now, now)
 }
 
 /// Cx Agent is through with an "AI reply" step: record it and follow "replied", or "handed to
@@ -3563,10 +3591,11 @@ fn run_steps_json(c: &Connection, run_id: i64) -> rusqlite::Result<Vec<Value>> {
 }
 
 /// A run's steps for its screen: also the output each followed, and what became of its message.
-/// A run records a step once, so a published version bounds the rows.
+/// A run records a step once, so a published version bounds the rows. The last column is no time
+/// for a request held for a person (`webstep::HELD`).
 pub(crate) const SCREEN_STEPS: &str =
     "SELECT s.node_id, s.state, s.started_at, s.ended_at, s.late_ms, s.result, s.took,
-            m.channel, m.state, m.error_code, m.sent_at, s.output, j.due_at
+            m.channel, m.state, m.error_code, m.sent_at, s.output, nullif(j.due_at, 9223372036854775807)
      FROM run_steps s LEFT JOIN messages m ON m.run_id = s.run_id AND m.node_id = s.node_id
      LEFT JOIN step_jobs j ON j.run_id = s.run_id AND j.node_id = s.node_id
        AND j.state = 'queued' AND j.attempts > 0

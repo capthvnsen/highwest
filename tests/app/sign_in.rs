@@ -901,7 +901,7 @@ async fn every_route_asks_who_is_calling() {
     // Whatever the forms ask for, so that no answer below is only about a missing field.
     let form = "email=x%40example.com&role=admin&title=X&body=X&name=X&channel=email&tag=x\
         &first_name=X&theme=dark&back=%2Ftoday&phone=%2B12025550123&time_zone=Etc%2FUTC&person=1\
-        &import=x&choice=x&contact=1&after=0&through=0&stage_id=1&action=add&consent=email";
+        &import=x&choice=x&contact=1&after=0&through=0&stage_id=1&action=add&consent=email&node=x";
     let mut others: Vec<String> = Vec::new();
     for path in super::public::routes() {
         if highwest::auth::need_for(&path) == highwest::auth::Need::Nothing

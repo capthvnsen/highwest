@@ -7,7 +7,7 @@ use crate::web::{
     actor_label, actor_words, ago, bare, clean_note, email_problem, icon, not_found, oops, shell,
     shown_phone, text_problem, theme_of,
 };
-use crate::{AppState, cx, cx_ui, db, engine, now_ms, time};
+use crate::{AppState, cx, cx_ui, db, engine, now_ms, time, webstep};
 use axum::extract::{Extension, Form, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -51,6 +51,9 @@ pub struct TodayMail {
     pub waiting: Vec<send::Waiting>,
     pub waiting_count: i64,
     pub waiting_next: Option<i64>,
+    /// Web requests held since a restore, the first few, and how many there are.
+    pub requests: Vec<webstep::HeldRequest>,
+    pub request_count: i64,
     pub replies: Vec<ReplyRow>,
     pub reply_count: i64,
     pub trouble: Vec<Trouble>,
@@ -83,6 +86,7 @@ pub struct TodayMail {
 impl TodayMail {
     pub fn is_empty(&self) -> bool {
         self.waiting_count == 0
+            && self.request_count == 0
             && self.reply_count == 0
             && self.trouble.is_empty()
             && self.failed_runs.is_empty()
@@ -129,6 +133,7 @@ pub fn today(c: &Connection, from: Option<i64>, now: i64) -> rusqlite::Result<To
         waiting.truncate(PAGE);
         waiting[PAGE - 1].id
     });
+    let (requests, request_count) = webstep::held(c, PAGE)?;
     // One row for each person, showing their newest message.
     let reply_count: i64 = c.query_row(
         &format!("SELECT count(DISTINCT contact_id) FROM messages WHERE contact_id IS NOT NULL AND {UNANSWERED}"),
@@ -262,6 +267,8 @@ pub fn today(c: &Connection, from: Option<i64>, now: i64) -> rusqlite::Result<To
         waiting,
         waiting_count,
         waiting_next,
+        requests,
+        request_count,
         replies,
         reply_count,
         trouble,
@@ -380,6 +387,39 @@ fn tile(name: &str) -> String {
         .collect()
 }
 
+fn held_request(r: &webstep::HeldRequest, can_write: bool) -> Markup {
+    let to = |what: &str| format!("/runs/{}/request/{what}", r.run);
+    html! {
+        div.row.inbox-row {
+            span.tile { (tile(&r.name)) }
+            div.row-main {
+                span.row-title { a href=(format!("/contacts/{}", r.contact_id)) { (shown_phone(&r.name)) } }
+                span.row-sub.row-to { span.mono { (r.host) } " · After a restore" }
+                span.msg-body {
+                    (r.method) " web request in " a href=(format!("/runs/{}", r.run)) { (r.workflow) }
+                }
+            }
+            @if can_write {
+                div.row-end.row-actions {
+                    form method="post" action=(to("send")) {
+                        input type="hidden" name="node" value=(r.node);
+                        button.btn.btn-sm type="submit" { "Send" }
+                    }
+                    details.actions-menu {
+                        summary.btn.btn-icon.btn-sm aria-label="More actions" { (icon(DOTS)) }
+                        div.menu {
+                            form method="post" action=(to("discard")) {
+                                input type="hidden" name="node" value=(r.node);
+                                button.menu-item type="submit" { "Discard" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The notices and email sections of Today, in order.
 pub fn sections(
     m: &TodayMail,
@@ -467,11 +507,12 @@ pub fn sections(
             }
         }
         // An empty card says nothing: Today only names what needs doing.
-        @if m.waiting_count > 0 || !m.waiting.is_empty() {
+        @let waits = m.waiting_count + m.request_count;
+        @if waits > 0 || !m.waiting.is_empty() {
             section.card.section aria-label="Waiting for you" {
                 div.section-head {
                     h2.t-section { "Waiting for you" }
-                    @if m.waiting_count > 0 { span.t-meta { (m.waiting_count) } }
+                    @if waits > 0 { span.t-meta { (waits) } }
                 }
                 div.rows {
                     @for w in &m.waiting {
@@ -504,6 +545,8 @@ pub fn sections(
                             }
                         }
                     }
+                    // Any more come up as these are settled.
+                    @for r in &m.requests { (held_request(r, can_write)) }
                 }
                 @if m.waiting.iter().any(|w| w.state == "unconfirmed") {
                     div.t-meta { "We couldn't confirm these were sent. Send again or skip?" }
@@ -839,6 +882,49 @@ pub async fn discard_message(
         }
         Err(_) => oops(),
     }
+}
+
+#[derive(Deserialize)]
+pub struct RequestForm {
+    /// The step the page showed: a run that has moved on is left alone.
+    node: String,
+}
+
+async fn settle_request(s: &AppState, me: &Person, run: i64, node: String, send: bool) -> Response {
+    if !me.role.can_write() {
+        return member_only();
+    }
+    let actor = actor_of(me);
+    match s
+        .db
+        .call(move |c| webstep::settle(c, run, &node, send, &actor, now_ms()))
+        .await
+    {
+        Ok(()) => {
+            s.hooks.web.wake.notify_one();
+            s.wake.notify_one();
+            Redirect::to("/today").into_response()
+        }
+        Err(_) => oops(),
+    }
+}
+
+pub async fn send_request(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(run): Path<i64>,
+    Form(f): Form<RequestForm>,
+) -> Response {
+    settle_request(&s, &me, run, f.node, true).await
+}
+
+pub async fn discard_request(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(run): Path<i64>,
+    Form(f): Form<RequestForm>,
+) -> Response {
+    settle_request(&s, &me, run, f.node, false).await
 }
 
 /// A person decides on a text that may mean stop: stop texting this number, or keep texting.

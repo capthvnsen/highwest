@@ -14,6 +14,7 @@ const SECRET: &str = "Bearer sk-live-4f9a8c7d6e5b";
 /// The part of the secret nothing but the service may ever see.
 const KEYPART: &str = "sk-live-4f9a8c7d6e5b";
 const NEVER: &str = "Couldn't confirm it happened";
+const HOUR: i64 = 60 * MIN_MS;
 
 /// A version 2 definition started by hand, from step `a`.
 fn flow(nodes: Value) -> Value {
@@ -1249,13 +1250,127 @@ async fn after_a_restore_nothing_goes_until_resumed_and_no_change_is_sent_again(
         .unwrap();
     work(&t, T0 + 3 * MIN_MS).await;
     assert_eq!(rx.count(), 1, "only the read");
-    assert_eq!(record(&t, posted).await, format!("a failed {NEVER} failed"));
+    assert_eq!(record(&t, posted).await, "a waiting  -");
+    assert!(page(&t, "member", "/today").await.contains("good.example"));
     // What follows stays dated before the restore, so a message there is held as before.
     assert_eq!(
         t.sql_i64(&format!("SELECT due_at FROM runs WHERE id = {read}"))
             .await,
         T0
     );
+}
+
+async fn restored(t: &T, at: i64) {
+    let marker = t.path.with_file_name(".restored-at");
+    std::fs::write(&marker, "x").unwrap();
+    t.db.call(move |c| {
+        engine::pause_if_restored(c, &marker, at)?;
+        engine::resume(c, ADMIN, at + MIN_MS)
+    })
+    .await
+    .unwrap();
+}
+
+/// The time a restore undid may have made these requests already, however many workflows and
+/// waits later they come: a person decides, on Today, as for a message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_that_may_have_gone_before_a_restore_waits_for_a_person() {
+    let (t, _, rx) = world().await;
+    let hour = json!({ "type": "wait", "for": { "minutes": 60 }, "next": "b" });
+    let first = t
+        .live_workflow(flow(json!({
+            "a": hour,
+            "b": { "type": "add_tag", "tag": "go", "next": null },
+        })))
+        .await;
+    let told = |step: Value| {
+        json!({ "v": 2, "triggers": [{ "type": "tag_added", "tag": "go" }], "start": "a",
+            "nodes": { "a": hour, "b": step, "c": note("on") } })
+    };
+    let post = t
+        .live_workflow(told(with(call("POST", ORDERS), "next", json!("c"))))
+        .await;
+    let mut saving = call("POST", ORDERS);
+    saving["save"] = json!([{ "name": "id", "path": "/id" }]);
+    saving["next"] = json!("c");
+    let saves = t.live_workflow(told(saving)).await;
+    let read = t
+        .live_workflow(told(with(call("GET", ORDERS), "next", json!("c"))))
+        .await;
+    // Send and Discard go by the clock on the wall.
+    let from = highwest::now_ms() - 10 * HOUR;
+    let contact = t.contact_at("ada@example.com", ADMIN, from).await;
+    t.db.call(move |c| engine::start_by_hand(c, first, contact, ADMIN, from).map(drop))
+        .await
+        .unwrap();
+    t.drain(from).await;
+    // The first wait ran out before the restore, so all of this may have happened since.
+    restored(&t, from + 2 * HOUR).await;
+    t.drain(from + 3 * HOUR).await;
+    let later = from + 5 * HOUR;
+    t.drain(later).await;
+    work(&t, later).await;
+    t.drain(later + MIN_MS).await;
+    assert_eq!(rx.count(), 1, "only the read");
+    let run_of = async |id: i64| {
+        t.sql_i64(&format!("SELECT id FROM runs WHERE workflow_id = {id}"))
+            .await
+    };
+    let (posts, saver) = (run_of(post).await, run_of(saves).await);
+    assert_eq!(ended(&t, run_of(read).await).await, "done finished");
+
+    // Nothing wakes the app for them, and the run says where they wait.
+    let wake =
+        t.db.call(move |c| engine::next_wake(c, later))
+            .await
+            .unwrap();
+    assert_eq!(wake, None);
+    assert!(
+        page(&t, "member", &format!("/runs/{posts}"))
+            .await
+            .contains("Waits on Today")
+    );
+    let today = page(&t, "member", "/today").await;
+    assert_eq!(today.matches("good.example").count(), 2, "{today}");
+    assert!(today.contains("After a restore"), "{today}");
+    let send = format!("/runs/{posts}/request/send");
+    let discard = format!("/runs/{saver}/request/discard");
+    assert!(today.contains(&send) && today.contains(&discard), "{today}");
+    let viewer = page(&t, "viewer", "/today").await;
+    assert!(viewer.contains("good.example") && !viewer.contains(&send));
+    assert_eq!(
+        t.page_post(&send, "viewer", "node=b").await.0,
+        StatusCode::FORBIDDEN
+    );
+    // A page from before the run moved on decides nothing.
+    t.page_post(&send, "member", "node=a").await;
+    work(&t, highwest::now_ms()).await;
+    assert_eq!(rx.count(), 1);
+
+    assert_eq!(
+        t.page_post(&send, "member", "node=b").await.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        t.page_post(&discard, "member", "node=b").await.0,
+        StatusCode::SEE_OTHER
+    );
+    let now = highwest::now_ms();
+    assert_eq!(work(&t, now).await, 1);
+    t.drain(now + MIN_MS).await;
+    assert_eq!(rx.count(), 2);
+    assert_eq!(
+        record(&t, posts).await,
+        "a done  next; b done Answered 200 next; c done  next"
+    );
+    // Nothing was saved, so it does not go on as if there were.
+    assert_eq!(
+        record(&t, saver).await,
+        "a done  next; b skipped Discarded failed"
+    );
+    assert_eq!(ended(&t, saver).await, "done finished");
+    assert_eq!(notes(&t, contact).await, "on, on");
+    assert!(!page(&t, "member", "/today").await.contains("good.example"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

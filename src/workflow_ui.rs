@@ -6373,7 +6373,7 @@ fn past_step(run: &Value, node: &str, n: &Value, parts: &Parts, zone: &str, now:
             past.took = format!("Waiting {}", lasted(now - started));
             said("waits", "Waiting for the Cx Agent".into())
         }
-        "waiting" if kind == "web_request" => {
+        "waiting" if kind == "web_request" && run["waitingFor"] != "person" => {
             past.took = format!("Waiting {}", lasted(now - started));
             match row["nextTry"].as_i64() {
                 Some(at) => (
