@@ -229,7 +229,7 @@ test("a refused save drawn again closes on escape only once the typing is cleare
   assert.equal(close.clicks, 1);
   // A deal's own saved fields are not typed words.
   const title = input("title", "Roof");
-  title.form = new Node({ is: ["[data-saved]"] });
+  title.closest = (of) => of === "[data-saved]";
   sheet.found["input, select, textarea"] = [title, box];
   await page.fire("keydown", { key: "Escape", target: box });
   assert.equal(close.clicks, 2);

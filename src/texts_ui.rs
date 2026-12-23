@@ -32,7 +32,7 @@ fn provider_name(kind: &str) -> &'static str {
 fn key_field(kind: &str) -> (&'static str, &'static str, &'static str) {
     match kind {
         "telnyx" => ("api_key", "API key", "apiKey"),
-        _ => ("auth_token", "Auth key", "authToken"),
+        _ => ("auth_token", "Auth Token", "authToken"),
     }
 }
 
