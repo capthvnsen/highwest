@@ -1340,7 +1340,7 @@ pub(crate) fn policy(style: &str, script: Option<&str>) -> HeaderValue {
         format!(" script-src 'sha256-{}';", hash(s))
     });
     HeaderValue::from_str(&format!(
-        "default-src 'none'; style-src 'sha256-{}';{script} form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        "default-src 'none'; style-src 'sha256-{}';{script} img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         hash(style)
     ))
     .expect("a policy is printable")
@@ -1363,6 +1363,8 @@ pub(crate) fn document(
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="robots" content="noindex";
                 title { (title) }
+                // An empty icon, or Firefox asks for /favicon.ico and logs that the policy refused it.
+                link rel="icon" href="data:,";
                 style { (PreEscaped(style)) }
             }
             body {

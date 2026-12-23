@@ -1801,3 +1801,44 @@ async fn a_row_matched_by_phone_never_changes_the_phone_consent_or_opt_out() {
         assert_eq!(t.sql_text(kept).await, before, "{spelling:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_list_in_the_preview_starts_closed_and_the_result_shows_it() {
+    let t = setup().await;
+    let admin = t.person("admin");
+    for (bad, folded) in [(5, false), (6, true)] {
+        let mut csv = "first_name,email\nNew,new@example.com\n".to_owned();
+        for n in 0..bad {
+            csv.push_str(&format!("Bad{n},broken-{n}\n"));
+        }
+        let (status, _, preview) = t
+            .post_csv(
+                "/settings/import-export/preview",
+                &admin,
+                Some(ISS),
+                Some("same-origin"),
+                "contacts.csv",
+                csv.as_bytes(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview.contains("Show 6 skipped rows"), folded, "{preview}");
+        assert_eq!(preview.contains("<details class=\"reveal\">"), folded);
+        assert!(preview.contains("broken-0"), "{preview}");
+        if folded {
+            let id = hidden_import(&preview);
+            let (status, _, result) = t
+                .post_form(
+                    "/settings/import-export/import",
+                    &admin,
+                    Some(ISS),
+                    Some("same-origin"),
+                    &form_body(&[("import", &id)]),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert!(result.contains("broken-0"), "{result}");
+            assert!(!result.contains("Show 6 skipped rows"), "{result}");
+        }
+    }
+}

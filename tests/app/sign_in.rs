@@ -267,6 +267,32 @@ async fn the_first_admin_gets_one_setup_link_until_they_use_it() {
     ));
 }
 
+/// The browser drops the first answer and its cookie when the button is clicked twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_click_on_the_same_page_signs_in_too() {
+    let (t, _) = setup_built_in(false).await;
+    let link = setup_link(&t, "boss@example.com").await;
+    let button = async || {
+        let (_, _, page) = t.get(path_of(&link), None).await;
+        let n = page.split("action=\"").nth(1).unwrap();
+        format!("{link}{}", n.split('"').next().unwrap())
+    };
+    let (shown, elsewhere) = (button().await, button().await);
+    assert_ne!(shown, elsewhere);
+
+    let session = t.follow(&shown).await;
+    assert_eq!(t.follow(&shown).await, session);
+    assert_eq!(t.tally("SELECT count(*) FROM sessions").await, 1);
+    assert_eq!(t.open("/today", &session).await.0, StatusCode::OK);
+
+    // The link stays spent for every other page, and for this one once the session ends.
+    let press = async |at: &str| t.send(request("POST", path_of(at), None, Some(""))).await.0;
+    assert_eq!(press(&elsewhere).await, StatusCode::NOT_FOUND);
+    assert_eq!(press(&link).await, StatusCode::NOT_FOUND);
+    t.post_as("/sign-out", &session, "").await;
+    assert_eq!(press(&shown).await, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opening_a_link_uses_nothing_and_its_button_uses_it() {
     let (t, _) = setup_built_in(false).await;

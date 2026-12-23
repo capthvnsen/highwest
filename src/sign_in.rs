@@ -8,7 +8,7 @@ use crate::email_ui::admin_only;
 use crate::public::{document, policy};
 use crate::web::{actor_of, bare, icon, oops, same_origin, shell, theme_of};
 use crate::{AppState, db, email, google, google_ui, now_ms, send, time};
-use axum::extract::{Extension, Form, Path, State};
+use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine;
@@ -424,8 +424,8 @@ pub async fn link_page(State(s): S, Path(link): Path<String>) -> Response {
             StatusCode::OK,
             html! {
                 h1 { "Sign in to HighWest" }
-                // No action: it posts back to this address, so the link is never written out.
-                form method="post" { button type="submit" { "Sign in" } }
+                // It posts back to this address, so the link is never written out.
+                form method="post" action=(format!("?n={}", token())) { button type="submit" { "Sign in" } }
             },
         ),
         Ok(None) => gone(),
@@ -433,7 +433,19 @@ pub async fn link_page(State(s): S, Path(link): Path<String>) -> Response {
     }
 }
 
-pub async fn follow(State(s): S, h: HeaderMap, Path(link): Path<String>) -> Response {
+#[derive(Deserialize)]
+pub struct Showing {
+    /// Random, new each time the page with the button is shown.
+    #[serde(default)]
+    n: String,
+}
+
+pub async fn follow(
+    State(s): S,
+    h: HeaderMap,
+    Path(link): Path<String>,
+    Query(page): Query<Showing>,
+) -> Response {
     if !same_origin(&h, &s.origin) {
         return bare(
             StatusCode::FORBIDDEN,
@@ -441,14 +453,24 @@ pub async fn follow(State(s): S, h: HeaderMap, Path(link): Path<String>) -> Resp
         );
     }
     let now = now_ms();
-    let id = token();
+    // A second click drops the first answer and its cookie, and the link is spent by then. One
+    // showing of the page always makes the same session, so that click gets the cookie again.
+    let id = if crate::inbox::token_ok(&page.n) {
+        B64.encode(hash(&format!("{link}.{}", page.n)))
+    } else {
+        token()
+    };
     let key = hash(&id);
     let made = s
         .db
         .call(move |c| {
             let tx = c.unchecked_transaction()?;
             let Some((person, setup)) = link_row(&tx, &link, now)? else {
-                return Ok(false);
+                return tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sessions WHERE hash = ?1 AND expires_at > ?2)",
+                    params![key.as_slice(), now],
+                    |r| r.get(0),
+                );
             };
             tx.execute(
                 "UPDATE sign_in_links SET used_at = ?1 WHERE hash = ?2",
