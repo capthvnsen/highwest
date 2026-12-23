@@ -140,11 +140,13 @@ Importing contacts starts no workflows and sends nothing.
 
 An admin imports a CSV file in Settings, Import: up to 5 MB, 50,000 rows and 200 columns. Name the columns in the first row. These are read, and the preview lists the rest and counts everything before anything is written:
 
-- Name (or First name and Last name), Email, Phone, Company.
-- Tags, split on commas and semicolons.
+- Name (or First name and Last name), Email, Phone, Company. With no such column, common names for email and phone such as Primary email, Mobile phone and Cell are read too, unless a custom field has that name.
+- Tags, split on commas and semicolons, up to 50 characters each.
+- Owner email. It has to be the email of someone on the team; otherwise the contact gets no owner, and the preview says so. Without this column, new contacts belong to the admin importing them.
+- Archived at. A new contact with anything here but no stays archived. An import never brings an archived contact back.
 - Email opt out, Text opt out (or SMS opt out), and Do not contact, DND or Unsubscribed, which name no channel and so cover both. Yes, true, 1, y, on, x, opted out, unsubscribed and stop mean opted out; no, false, 0, off and empty mean not. Any other value is shown on the preview and taken as opted out. Opt-outs are recorded for every row with a valid address, even one that is skipped, and an import never removes one.
 - Text consent (or SMS consent, SMS opt in). It is recorded only when the admin ticks the box saying the file is the business's record of it, and never for a number that is opted out, already has a consent decision or can't get texts.
-- Custom fields, by name. The preview can also send any other column to one, or add a new field for it. A row that matches a contact fills only the fields that are empty there.
+- Custom fields, by name. The preview can also send any other column to one, or add a new field for it. A row that matches a contact fills only the fields that are empty there. In a file parted by semicolons or tabs, a number such as 1.200 can be a thousand or a fraction: the preview lists it, and the contact is added without it.
 
 Export contacts writes the same columns, so an export can be imported again.
 
