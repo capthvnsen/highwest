@@ -3771,6 +3771,17 @@ pub(crate) fn still_goes(c: &Connection, message: i64, now: i64) -> rusqlite::Re
                 [contact],
                 |r| r.get(0),
             )?;
+            // A workflow's step had it sent, and that workflow is paused since.
+            let held: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM cx_turns t JOIN runs r ON r.contact_id = t.contact_id
+                   JOIN workflows w ON w.id = r.workflow_id
+                 WHERE t.message_id = ?1 AND t.step_auto = 1 AND w.paused_at IS NOT NULL
+                   AND (EXISTS (SELECT 1 FROM step_asks a WHERE a.run_id = r.id AND a.inbound_id = t.inbound_id)
+                     OR EXISTS (SELECT 1 FROM run_steps s WHERE s.run_id = r.id AND s.result = ?2
+                       AND s.ended_at >= t.at)))",
+                params![message, SENT_BY_ITSELF],
+                |r| r.get(0),
+            )?;
             // A hand-off sentence goes with the conversation held; only a person since stops it.
             let ours = if reply {
                 standing(c, contact, s.quiet_days, now)?.is_none()
@@ -3783,6 +3794,7 @@ pub(crate) fn still_goes(c: &Connection, message: i64, now: i64) -> rusqlite::Re
                 && ticked
                 && newest
                 && !waits
+                && !held
                 && ours
                 && now - queued <= OLD_OUT
                 && !crate::engine::paused(c)?

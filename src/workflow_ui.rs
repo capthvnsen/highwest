@@ -879,6 +879,8 @@ struct Parts {
     calls: Calls,
     /// People with a run that has not ended.
     partway: i64,
+    /// Messages of its runs still to go.
+    queued: i64,
     trigger_problems: Vec<Option<&'static str>>,
     email: bool,
     text: bool,
@@ -995,6 +997,7 @@ fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Part
             _ => Calls::Off,
         },
         partway: engine::partway(c, id)?,
+        queued: engine::queued(c, id)?,
         bookings: booking_names(c)?,
         form_gone: engine::workflows_missing_a_form(c)?
             .iter()
@@ -3404,7 +3407,7 @@ fn editor(
                 }
             }
             @if is_admin && has_live && !on { (sends_itself(&view["live"]["definition"])) }
-            @if paused { (paused_notice(parts.partway)) }
+            @if paused { (paused_notice(parts.queued, parts.partway)) }
             @if parts.form_gone {
                 div.notice.notice-danger role="status" {
                     (icon(ALERT))
@@ -3478,13 +3481,18 @@ fn state_of(workflow: &Value) -> &'static str {
 }
 
 /// What a pause holds, and what Resume then does.
-fn paused_notice(partway: i64) -> Markup {
+fn paused_notice(queued: i64, partway: i64) -> Markup {
     html! {
         div.notice role="status" {
             div.notice-body {
                 span.notice-title { "This workflow is paused." }
                 span {
                     "Nobody starts and no messages go. "
+                    @match queued {
+                        0 => {}
+                        1 => { "1 message is held. " }
+                        n => { (n) " messages are held. " }
+                    }
                     @match partway {
                         0 => {}
                         1 => { "1 person keeps their place. " }

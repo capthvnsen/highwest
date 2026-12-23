@@ -2560,3 +2560,115 @@ async fn staff_mark_a_no_show_on_the_booking() {
         "{undone}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undoing_a_no_show_leaves_nothing_that_still_goes() {
+    // `out`: the email was with the provider when it was undone, and came back to be tried again.
+    for out in [false, true] {
+        let (t, fake, kind) = ready().await;
+        let sam = t
+            .sql_i64(&format!("SELECT id FROM staff WHERE email = '{SAM}'"))
+            .await;
+        t.live_workflow(
+            json!({ "v": 2, "triggers": [{ "type": "booking_no_show" }], "start": "a", "nodes": {
+                "a": { "type": "send_email", "subject": "We missed you", "body": "Book again?", "next": "b" },
+                "b": { "type": "alert_team", "channel": "email", "people": [sam], "toOwner": false,
+                       "subject": "Missed", "body": "They missed it", "next": "c" },
+                "c": { "type": "add_tag", "tag": "missed", "next": null } } }),
+        )
+        .await;
+        // What the no-show leads to by way of another workflow is its doing too.
+        t.live_workflow(
+            json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "missed" }], "start": "w", "nodes": {
+                "w": { "type": "wait", "for": { "hours": 1 }, "next": "a" },
+                "a": { "type": "send_email", "subject": "Still there?", "body": "Hi", "next": null } } }),
+        )
+        .await;
+        let start = NOON + DAY_MS;
+        let booking = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+        t.deliver(NOON).await;
+        let after = start + HOUR_MS;
+        t.missed(booking, true, ADMIN, after).await;
+        t.drain(after).await;
+        let now_is = async |state: &str| {
+            t.sql(&format!(
+                "UPDATE messages SET state = '{state}' WHERE run_id IS NOT NULL"
+            ))
+            .await;
+        };
+        if out {
+            now_is("sending").await;
+        }
+        t.missed(booking, false, ADMIN, after).await;
+        if out {
+            now_is("queued").await;
+        }
+        for at in [after, after + 2 * HOUR_MS] {
+            t.drain(at).await;
+            while t.pass(at).await > 0 {}
+        }
+        for sent in fake.sends() {
+            let subject = sent["msg"]["subject"].as_str().unwrap();
+            assert!(
+                !["We missed you", "Missed", "Still there?"].contains(&subject),
+                "{out} {subject}"
+            );
+        }
+        assert_eq!(
+            t.sql_i64("SELECT count(*) FROM runs WHERE state IN ('running', 'waiting')")
+                .await,
+            0
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_no_show_is_no_longer_one_and_can_be_missed_again() {
+    let (t, _fake, kind) = ready().await;
+    chases_no_shows(&t).await;
+    let start = NOON + DAY_MS;
+    let booking = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    let after = start + HOUR_MS;
+    t.missed(booking, true, ADMIN, after).await;
+    t.drain(after).await;
+    let marked = "SELECT count(*) FROM bookings WHERE no_show_at IS NOT NULL";
+    // Someone else at the same time: they still missed it.
+    t.move_to(booking, Some(KIM), start, ADMIN, after).await;
+    assert_eq!(t.sql_i64(marked).await, 1);
+    let again = start + 2 * DAY_MS;
+    t.move_to(booking, Some(KIM), again, ADMIN, after).await;
+    assert_eq!(t.sql_i64(marked).await, 0);
+    assert_eq!(t.run_of(booking).await, "stopped booking moved");
+    assert!(t.missed(booking, true, ADMIN, after).await.is_some());
+    assert_eq!(t.missed(booking, true, ADMIN, again + HOUR_MS).await, None);
+    assert_eq!(t.run_of(booking).await, "running -");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_booking_that_ended_in_a_pause_starts_nobody_once_a_restore_is_resumed_too() {
+    let (t, _fake, kind) = ready().await;
+    let tags = |tag: &str| {
+        json!({ "v": 1, "triggers": [{ "type": "booking_ended" }], "start": "a",
+            "nodes": { "a": { "type": "add_tag", "tag": tag, "next": null } } })
+    };
+    let asks = t.live_workflow(tags("asked")).await;
+    let other = t.live_workflow(tags("other")).await;
+    let start = NOON + 3 * DAY_MS;
+    let end = start + 30 * MIN_MS;
+    t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.hold(asks, true, NOON).await;
+    // Everything waits after a restore: the ends since are only looked at once that is resumed.
+    t.sql(&format!(
+        "INSERT INTO settings (key, value) VALUES ('paused_after_restore', '{NOON}'), ('restored_at', '{NOON}')"
+    ))
+    .await;
+    t.hold(asks, false, end + HOUR_MS).await;
+    t.run(move |c| engine::resume(c, ADMIN, end + 2 * HOUR_MS).unwrap())
+        .await;
+    t.drain(end + 2 * HOUR_MS).await;
+    assert_eq!(
+        t.sql_text("SELECT group_concat(workflow_id) FROM runs")
+            .await,
+        other.to_string()
+    );
+}

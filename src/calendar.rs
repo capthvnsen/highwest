@@ -1279,7 +1279,7 @@ pub fn reschedule(
     let by = Origin::of(actor);
     // A new person at the same time moves nothing the customer or a workflow waits for.
     if start != old.start {
-        crate::engine::booking_changed(&tx, id, None, "booking moved", now)?;
+        crate::engine::booking_changed(&tx, id, "booking moved", now)?;
         happened(
             &tx,
             "booking_moved",
@@ -1348,7 +1348,7 @@ pub fn cancel_telling(
         now,
     )?;
     let by = Origin::of(actor);
-    crate::engine::booking_changed(&tx, id, None, "booking cancelled", now)?;
+    crate::engine::booking_changed(&tx, id, "booking cancelled", now)?;
     happened(
         &tx,
         "booking_cancelled",
@@ -1395,7 +1395,7 @@ pub fn mark_no_show(c: &Connection, id: i64, missed: bool, actor: &str, now: i64
     };
     history(&tx, contact, action, &detail, actor, now)?;
     if !missed {
-        let ended = crate::engine::booking_changed(&tx, id, Some(NO_SHOW), "no-show undone", now)?;
+        let ended = crate::engine::no_show_undone(&tx, id, now)?;
         // As with stopping a run: only a person throws away what waits for one.
         if ended && by.cause == "agent" {
             return refuse(

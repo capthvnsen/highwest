@@ -1158,13 +1158,19 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
         )?;
     let released = release_waits(c, contact_id, &kind, &data, &cause, held, now)?;
     let live: Vec<(i64, i64, String, String)> = {
+        // A booking that ended in a workflow's pause starts nobody there, however late it is told.
         let mut st = c.prepare_cached(
             "SELECT w.id, v.id, v.definition, w.settings FROM workflows w
              JOIN workflow_versions v ON v.id = w.live_version_id
-             WHERE w.state = 'on' AND w.paused_at IS NULL ORDER BY w.id",
+             WHERE w.state = 'on' AND w.paused_at IS NULL
+               AND NOT (?1 = 'booking_ended' AND coalesce(w.resumed_at >=
+                 (SELECT end_at FROM bookings WHERE id = json_extract(?2, '$.bookingId')), 0))
+             ORDER BY w.id",
         )?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<rusqlite::Result<_>>()?
+        st.query_map(params![kind, data.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?
     };
     for (workflow_id, version_id, definition, settings) in live {
         let def: Value = serde_json::from_str(&definition).unwrap_or(Value::Null);
@@ -1446,35 +1452,63 @@ fn end(c: &Connection, run_id: i64, state: &str, reason: &str, now: i64) -> rusq
 }
 
 /// Moving or cancelling a booking ends the runs it started, so no follow-up chases a booking
-/// that is no longer so. `by`: only the runs this kind of event started. True when it ended a
-/// run or dropped a message.
+/// that is no longer so.
 pub fn booking_changed(
     c: &Connection,
     booking: i64,
-    by: Option<&str>,
     reason: &str,
     now: i64,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<()> {
     let runs: Vec<i64> = c
         .prepare_cached(
-            "SELECT id FROM runs WHERE booking_id = ?1 AND state IN ('running', 'waiting')
-               AND (?2 IS NULL OR ?2 = (SELECT type FROM events WHERE id = runs.event_id))",
+            "SELECT id FROM runs WHERE booking_id = ?1 AND state IN ('running', 'waiting')",
         )?
-        .query_map(params![booking, by], |r| r.get(0))?
+        .query_map([booking], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut ended = !runs.is_empty();
     for id in runs {
         crate::cx::hold_replies(c, id, 0)?;
         end(c, id, "stopped", reason, now)?;
     }
     // A finished run's unsent message would chase it just the same.
-    ended |= c.execute(
+    c.execute(
         "UPDATE messages INDEXED BY messages_deadline SET state = 'discarded'
          WHERE run_id IS NOT NULL AND state IN ('waiting', 'queued')
-           AND EXISTS (SELECT 1 FROM runs r JOIN events e ON e.id = r.event_id
-             WHERE r.id = messages.run_id AND r.booking_id = ?1 AND (?2 IS NULL OR e.type = ?2))",
-        params![booking, by],
-    )? > 0;
+           AND (SELECT booking_id FROM runs WHERE id = messages.run_id) = ?1",
+        [booking],
+    )?;
+    Ok(())
+}
+
+/// Ends whatever a no-show mark started, other workflows it set off included, and drops what they
+/// had still to send, team alerts too. True when there was anything to end or drop.
+pub fn no_show_undone(c: &Connection, booking: i64, now: i64) -> rusqlite::Result<bool> {
+    // A finished run whose message is with the provider ends too: given back, it must not go.
+    let runs: Vec<(i64, bool)> = c
+        .prepare_cached(
+            "WITH RECURSIVE led (id) AS (
+               SELECT r.id FROM bookings b JOIN events e ON e.contact_id = b.contact_id
+                 JOIN runs r ON r.event_id = e.id
+               WHERE b.id = ?1 AND e.type = 'booking_no_show' AND json_extract(e.data, '$.bookingId') = ?1
+               UNION
+               SELECT r.id FROM led JOIN events e ON e.cause_run_id = led.id JOIN runs r ON r.event_id = e.id)
+             SELECT r.id, r.state IN ('running', 'waiting')
+                 OR EXISTS (SELECT 1 FROM messages m WHERE m.run_id = r.id AND m.state = 'sending')
+             FROM led JOIN runs r ON r.id = led.id",
+        )?
+        .query_map([booking], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut ended = false;
+    for (id, going) in runs {
+        if going {
+            crate::cx::hold_replies(c, id, 0)?;
+            end(c, id, "stopped", "no-show undone", now)?;
+        }
+        let dropped = c.execute(
+            "UPDATE messages SET state = 'discarded' WHERE run_id = ?1 AND state IN ('waiting', 'queued')",
+            [id],
+        )? + crate::alerts::stop(c, id, 0)?;
+        ended |= going || dropped > 0;
+    }
     Ok(ended)
 }
 
@@ -3133,6 +3167,16 @@ pub fn save_draft(
     Ok(Saved::Yes(validate_for(c, Some(id), def)?))
 }
 
+/// How many of a workflow's messages are queued to go.
+pub fn queued(c: &Connection, id: i64) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT count(*) FROM messages WHERE state = 'queued'
+           AND run_id IN (SELECT id FROM runs WHERE workflow_id = ?1)",
+        [id],
+        |r| r.get(0),
+    )
+}
+
 /// How many people a workflow is partway through right now.
 pub fn partway(c: &Connection, id: i64) -> rusqlite::Result<i64> {
     c.query_row(
@@ -3358,10 +3402,6 @@ pub fn pause(
             params![now, id],
         )?;
     } else {
-        // A booking that ended in the pause has ended by now: it starts nobody later.
-        if !paused(&tx)? {
-            fire_booking_ends(&tx, now)?;
-        }
         tx.execute(
             "UPDATE workflows SET paused_at = NULL, resumed_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![now, id],

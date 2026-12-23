@@ -656,3 +656,89 @@ async fn an_admin_pauses_and_the_pages_say_so() {
         engine::HandStart::Started { .. }
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_keeps_to_the_hours_and_to_what_people_did_meanwhile() {
+    let (t, fake) = mail_setup().await;
+    let id = t.live_workflow(mailer("go", "Hi", "Hello")).await;
+    let now = highwest::now_ms() + 1_000;
+    let mut people = Vec::new();
+    for name in ["ada", "out", "wrote", "gone"] {
+        let who = t
+            .contact_at(&format!("{name}@example.com"), ADMIN, now)
+            .await;
+        t.tag_at(who, "go", ADMIN, now).await;
+        people.push(who);
+    }
+    t.drain(now).await;
+    t.hold(id, true, now).await;
+    let (wrote, gone) = (people[2], people[3]);
+    t.db.call(move |c| {
+        inbox::opt_out(c, "email", "out@example.com", "unsubscribe", now, now)?;
+        engine::replied(c, wrote, now, now)?;
+        db::archive_contact(c, gone, ADMIN, now)
+    })
+    .await
+    .unwrap();
+    t.sql("INSERT OR REPLACE INTO settings (key, value) VALUES ('sending_hours', '00:00-00:01')")
+        .await;
+    t.hold(id, false, now + 2 * MIN_MS).await;
+    let shut =
+        t.db.call(move |c| highwest::send::outside_hours(c, now + 2 * MIN_MS))
+            .await
+            .unwrap();
+    if let Some(opens) = shut {
+        while t.pass(now + 2 * MIN_MS).await > 0 {}
+        assert!(fake.sends().is_empty());
+        while t.pass(opens).await > 0 {}
+    } else {
+        while t.pass(now + 2 * MIN_MS).await > 0 {}
+    }
+    let to: Vec<Value> = fake
+        .sends()
+        .iter()
+        .map(|s| s["msg"]["to"].clone())
+        .collect();
+    assert_eq!(to, ["ada@example.com"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_person_sends_or_the_provider_gives_back_waits_for_resume() {
+    let (t, fake) = mail_setup().await;
+    let id = t.live_workflow(mailer("go", "Hi", "Hello")).await;
+    let now = highwest::now_ms() + 1_000;
+    let ada = t.contact_at("ada@example.com", ADMIN, now).await;
+    let bo = t.contact_at("bo@example.com", ADMIN, now).await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    fake.set(|s| s.send_status = 429);
+    t.pass(now).await;
+    fake.set(|s| s.send_status = 200);
+    t.tag_at(bo, "go", "agent:a1:member@example.com", now).await;
+    t.drain(now).await;
+    assert_eq!(t.outbox().await[1], "waiting agent -");
+    t.hold(id, true, now).await;
+    let today = page(&t, "member", "/today").await;
+    assert!(today.contains("Goes when its workflow resumes"), "{today}");
+    t.db.call(move |c| {
+        let waits = c.query_row("SELECT id FROM messages WHERE state = 'waiting'", [], |r| {
+            r.get(0)
+        })?;
+        let seen = highwest::send::waiting(c, waits)?.unwrap().seen();
+        highwest::send::approve(c, waits, &seen, None, ADMIN, now).map(|_| ())
+    })
+    .await
+    .unwrap();
+    let later = now + 10 * MIN_MS;
+    t.drain(later).await;
+    assert_eq!(t.pass(later).await, 0);
+    assert!(fake.sends().is_empty());
+    let held = page(&t, "admin", &format!("/workflows/{id}")).await;
+    assert!(
+        held.contains("2 messages are held.") && held.contains("1 person keeps their place."),
+        "{held}"
+    );
+    t.hold(id, false, later).await;
+    while t.pass(later).await > 0 {}
+    assert_eq!(fake.sends().len(), 2);
+}
