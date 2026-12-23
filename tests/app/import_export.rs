@@ -1837,7 +1837,7 @@ async fn a_long_list_in_the_preview_starts_closed_and_the_result_shows_it() {
                 )
                 .await;
             assert_eq!(status, StatusCode::OK, "{result}");
-            assert!(result.contains("broken-0"), "{result}");
+            assert!(result.contains("Bad0"), "{result}");
             assert!(!result.contains("Show 6 skipped rows"), "{result}");
         }
     }
