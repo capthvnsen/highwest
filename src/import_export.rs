@@ -99,7 +99,7 @@ impl Channels {
 pub struct ValidRow {
     pub row: usize,
     pub contact: NewContact,
-    /// The tags cell as written; `tags_of` reads it.
+    /// The tags cell as written; `web::split_tags` reads it.
     tags: String,
     /// Values for `ParsedImport::custom`, by its index.
     fields: Vec<(usize, String)>,
@@ -321,16 +321,21 @@ fn out_answer(value: &str) -> Option<bool> {
     }
 }
 
-/// The tags in a cell, each as the app would keep it or with why it can't be added.
-fn tags_of(cell: &str) -> impl Iterator<Item = Result<String, (String, &'static str)>> {
-    cell.split([',', ';'])
-        .map(web::tag_name)
-        .filter(|t| !t.is_empty())
-        .map(|t| web::new_tag(&t).map_err(|why| (t, why)))
+fn good_tags(cell: &str) -> HashSet<String> {
+    web::split_tags(cell).flatten().collect()
 }
 
-fn good_tags(cell: &str) -> HashSet<String> {
-    tags_of(cell).flatten().collect()
+const TWO_WAYS: &str = "This number can be read two ways. Write it like 1200 or 1.2.";
+
+/// Whether a number is a thousand or a fraction depending on who wrote it: 1.200 or 1,200.
+fn two_ways(value: &str) -> bool {
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let value = value.trim_start_matches('-');
+    value.split_once(['.', ',']).is_some_and(|(whole, part)| {
+        (1..=3).contains(&whole.len()) && part.len() == 3 && digits(whole) && digits(part)
+        // Nobody writes a thousand as 0.200.
+            && !value.starts_with("0.")
+    })
 }
 
 fn shortened(s: &str) -> String {
@@ -425,8 +430,9 @@ pub fn parse_file(
         }
         _ => (&*text, 2),
     };
+    let delimiter = delimiter_of(text);
     let mut reader = csv::ReaderBuilder::new()
-        .delimiter(delimiter_of(text))
+        .delimiter(delimiter)
         .flexible(true)
         .trim(csv::Trim::All)
         .from_reader(text.as_bytes().chain(b"\n\x01end".as_slice()));
@@ -595,17 +601,25 @@ pub fn parse_file(
                 let tags = at(&record, tags);
                 parsed
                     .bad_tags
-                    .extend(tags_of(&tags).filter_map(Result::err).map(|(tag, reason)| {
-                        SkippedRow {
-                            row,
-                            who: shortened(&tag),
-                            reason,
-                        }
-                    }));
+                    .extend(
+                        web::split_tags(&tags)
+                            .filter_map(Result::err)
+                            .map(|(tag, reason)| SkippedRow {
+                                row,
+                                who: shortened(&tag),
+                                reason,
+                            }),
+                    );
                 let mut fields = Vec::new();
                 for (n, (i, field)) in parsed.custom.iter().enumerate() {
                     let raw = at(&record, Some(*i));
-                    match field.read(&raw) {
+                    // Where commas don't part the columns, one may be the decimal mark.
+                    let read = if delimiter != b',' && field.kind == "number" && two_ways(&raw) {
+                        Err(TWO_WAYS)
+                    } else {
+                        field.read(&raw)
+                    };
+                    match read {
                         Ok(value) if value.is_empty() => {}
                         Ok(value) => fields.push((n, value)),
                         Err(reason) => parsed.bad_values.push(SkippedRow {
@@ -824,13 +838,6 @@ fn filled(
     (!unchanged).then_some((merged, owner))
 }
 
-fn has_tag(c: &Connection, id: i64, tag: &str) -> rusqlite::Result<bool> {
-    c.prepare_cached(
-        "SELECT EXISTS (SELECT 1 FROM contact_tags WHERE contact_id = ?1 AND tag = ?2)",
-    )?
-    .query_row(params![id, tag], |r| r.get(0))
-}
-
 /// Owners' emails nobody on the team has, each with how many contacts go without an owner for it.
 pub type Unowned = BTreeMap<String, usize>;
 
@@ -930,7 +937,7 @@ impl Planning {
             if let Some(old) = db::contact(c, m.id)? {
                 let mut tags = 0;
                 for tag in good_tags(&row.tags) {
-                    tags += usize::from(!has_tag(c, m.id, &tag)?);
+                    tags += usize::from(!db::has_tag(c, m.id, &tag)?);
                 }
                 plan.tags_matched += tags;
                 let owner = match &old.owner_email {
@@ -1221,7 +1228,7 @@ impl Import {
         let by = db::Origin::of(&self.actor);
         let before = self.done.tags;
         for tag in good_tags(&row.tags) {
-            if !has_tag(c, id, &tag)? && db::tag_contact_in(c, id, &tag, true, &by, now)? {
+            if !db::has_tag(c, id, &tag)? && db::tag_contact_in(c, id, &tag, true, &by, now)? {
                 self.done.tags += 1;
             }
         }

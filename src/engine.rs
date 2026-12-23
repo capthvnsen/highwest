@@ -800,7 +800,7 @@ pub fn validate_for(
                 None => Some("Name the tag."),
                 // One contacts already have, from before the limit, can still be published.
                 Some(tag) if db::tag_in_use(c, &tag)? => None,
-                Some(tag) => crate::web::new_tag(&tag).err(),
+                Some(tag) => crate::web::new_tags(&tag).err(),
             },
             "remove_tag" => tag_of(&n["tag"]).is_none().then_some("Name the tag."),
             "add_task" => {
@@ -1956,8 +1956,17 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
             end(c, run.id, "done", "stopped by a step", now)
         }
         kind @ ("add_tag" | "remove_tag") => {
-            let tag = tag_of(&n["tag"]).unwrap_or_default();
-            db::tag_contact_in(c, contact.id, &tag, kind == "add_tag", &by, now)?;
+            let (tag, add) = (tag_of(&n["tag"]).unwrap_or_default(), kind == "add_tag");
+            let tags = if !add {
+                db::tags_to_remove(c, contact.id, &tag)?
+            } else if db::tag_in_use(c, &tag)? {
+                vec![tag]
+            } else {
+                crate::web::tag_parts(&tag).collect()
+            };
+            for tag in &tags {
+                db::tag_contact_in(c, contact.id, tag, add, &by, now)?;
+            }
             record(c, run, n, "done", "", now)?;
             advance(c, run, &n["next"], now)
         }

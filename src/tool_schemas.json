@@ -35,7 +35,7 @@
         "phone": { "type": "string", "description": "With the country code, like +13125550100." },
         "company": { "type": "string" },
         "fields": { "type": "object", "maxProperties": 100, "additionalProperties": { "type": ["string", "number", "boolean"], "maxLength": 5000 }, "description": "Custom fields by key, as list_fields gives them: a date like 2026-12-31, one of a choice's options, or true or false for yes or no. Kept only when the contact is new." },
-        "tags": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 50, "pattern": "^[^,;]*$" }, "description": "One tag an item, with no commas or semicolons." }
+        "tags": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 200 }, "description": "One tag an item, each up to 50 characters. A comma or semicolon in one parts it into two tags. One that is too long is left off, and message says so." }
       }
     }
   },
@@ -72,7 +72,7 @@
       "additionalProperties": false,
       "properties": {
         "contactId": { "type": "integer", "minimum": 1 },
-        "add": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 50, "pattern": "^[^,;]*$" }, "description": "One tag an item, with no commas or semicolons." },
+        "add": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 200 }, "description": "One tag an item, each up to 50 characters. A comma or semicolon in one parts it into two tags." },
         "remove": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 100 } }
       },
       "required": ["contactId"]
@@ -248,7 +248,7 @@
                   "body": { "type": "string", "description": "The words of send_email (up to 10,000 characters), send_text (up to 1,600), alert_team (the same for its channel) or add_note, or an add_task's description (up to 2,000; version 2). In alert_team, subject and body may in a workflow a booking starts also use {booking_date}, {booking_time}, {booking_type}, {booking_place} and {booking_notes}." },
                   "layout": { "enum": ["plain", "designed"], "description": "For send_email: plain text, as when left out, or designed: sent in the business's look with a plain copy. In a designed body, '# ' starts a heading and '- ' a list line, **bold** and *italic* mark words, and [words](https://...) is a link. Alone on its line, ![description](https://...) is an image and [Button: words](https://...) a button. Anything else shows as typed. A link's or button's address is https and may use {review_link} or {business.<name>}, or be {booking_link} by itself; no other value may be in an address." },
                   "preview": { "type": "string", "maxLength": 200, "description": "For a designed send_email: the line an inbox shows after the subject. May use what the subject may." },
-                  "tag": { "type": "string", "maxLength": 100, "description": "For add_tag, up to 50 characters with no commas or semicolons, and remove_tag." },
+                  "tag": { "type": "string", "maxLength": 100, "description": "For add_tag, up to 50 characters, and remove_tag. A comma or semicolon parts two tags." },
                   "field": { "type": "string", "description": "For update_field (version 2): a custom field's key." },
                   "value": { "type": "string", "maxLength": 5000, "description": "For update_field: what the field is set to, replacing what it holds. May use a saved value as {name}. A date field takes a full timestamp and keeps its day." },
                   "more": { "type": "array", "maxItems": 9, "description": "For update_field: more fields the same step sets, each once.", "items": { "type": "object", "properties": { "field": { "type": "string" }, "value": { "type": "string", "maxLength": 5000 } }, "required": ["field", "value"] } },

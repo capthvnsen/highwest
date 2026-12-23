@@ -210,6 +210,62 @@ async fn a_custom_field_keeps_the_column_named_after_it() {
     assert_eq!(t.sql_text(PHONES).await, "-|- -|+13035550103");
 }
 
+/// In a file parted by semicolons or tabs, 1.200 is a thousand to some and a fraction to others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_number_that_can_be_read_two_ways_is_listed_and_its_contact_kept() {
+    let rows = [
+        ("1.200", None),
+        ("-12,500", None),
+        ("1200", Some("1200")),
+        ("1.5", Some("1.5")),
+        ("0.125", Some("0.125")),
+        ("1200.125", Some("1200.125")),
+        ("1,200,300", Some("1200300")),
+        ("12,5", None),
+    ];
+    for part in [';', '\t'] {
+        let t = setup().await;
+        t.db.call(|c| highwest::fields::create(c, "Budget", "number", "", ADMIN, 1))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut csv = format!("Name{part}Budget\n");
+        for (n, (typed, _)) in rows.iter().enumerate() {
+            csv.push_str(&format!("P{n}{part}{typed}\n"));
+        }
+        let page = previewed(&t, &csv).await;
+        has(
+            &page,
+            &[
+                "8 new contacts",
+                "Budget: 1.200",
+                "Budget: -12,500",
+                "This number can be read two ways. Write it like 1200 or 1.2.",
+            ],
+        );
+        assert!(!page.contains("Budget: 0.125"), "{page}");
+        import_csv(&t, &csv).await;
+        assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 8);
+        let kept: Vec<&str> = rows.iter().filter_map(|r| r.1).collect();
+        assert_eq!(
+            t.sql_text("SELECT group_concat(value, ' ') FROM (SELECT value FROM contact_fields ORDER BY contact_id)")
+                .await,
+            kept.join(" ")
+        );
+    }
+    // Between commas a point can only be the decimal mark, as this app writes it.
+    let t = setup().await;
+    t.db.call(|c| highwest::fields::create(c, "Budget", "number", "", ADMIN, 1))
+        .await
+        .unwrap()
+        .unwrap();
+    import_csv(&t, "Name,Budget\nAda,1.200\n").await;
+    assert_eq!(
+        t.sql_text("SELECT value FROM contact_fields").await,
+        "1.200"
+    );
+}
+
 // ---- One limit on a tag ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -221,14 +277,9 @@ async fn a_tag_has_one_limit_and_a_longer_old_one_keeps_working() {
     let add = |tag: &String| json!({ "contactId": ada, "add": [tag] });
     let (status, out) = t.v1(&key, "tag_contact", add(&fits)).await;
     assert_eq!(status, StatusCode::OK, "{out}");
-    for (tool, input) in [
-        ("tag_contact", add(&long)),
-        ("add_contact", json!({ "firstName": "Bo", "tags": [long] })),
-    ] {
-        let (status, out) = t.v1(&key, tool, input).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
-        assert_eq!(out["message"], "Keep tags to 50 characters.", "{tool}");
-    }
+    let (status, out) = t.v1(&key, "tag_contact", add(&long)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    assert_eq!(out["message"], "Keep tags to 50 characters.");
     let adds = |tag: &String| {
         json!({ "v": 1, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
             "a": { "type": "add_tag", "tag": tag, "next": null } } })

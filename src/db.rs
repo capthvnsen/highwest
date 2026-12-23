@@ -440,6 +440,22 @@ pub fn tag_in_use(c: &Connection, tag: &str) -> rusqlite::Result<bool> {
         .query_row([tag], |r| r.get(0))
 }
 
+pub fn has_tag(c: &Connection, id: i64, tag: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM contact_tags WHERE contact_id = ?1 AND tag = ?2)",
+    )?
+    .query_row(params![id, tag], |r| r.get(0))
+}
+
+/// What `tag` names on a contact: an old one kept whole with its comma, or each tag it parts into.
+pub fn tags_to_remove(c: &Connection, id: i64, tag: &str) -> rusqlite::Result<Vec<String>> {
+    Ok(if has_tag(c, id, tag)? {
+        vec![tag.to_owned()]
+    } else {
+        crate::web::tag_parts(tag).collect()
+    })
+}
+
 pub fn is_staff(c: &Connection, email: &str) -> rusqlite::Result<bool> {
     c.prepare_cached("SELECT EXISTS (SELECT 1 FROM staff WHERE email = ?1)")?
         .query_row([email], |r| r.get(0))

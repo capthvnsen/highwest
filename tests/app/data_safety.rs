@@ -505,49 +505,106 @@ async fn a_tag_is_one_tag_however_it_is_typed_and_is_added_once() {
     assert_eq!(t.sql_text(ALL_TAGS).await, "");
 }
 
+/// A comma or a semicolon parts two tags, whoever sends them and wherever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_agent_cannot_add_a_tag_that_would_come_apart_and_can_take_an_old_one_off() {
+async fn a_comma_parts_two_tags_everywhere_and_an_old_one_kept_whole_still_works() {
     let t = setup().await;
     let ada = world(&t).await.ada;
     let (key, _) = t.key("Writer", true, false).await;
-    for tag in ["website, spring", "website;spring"] {
-        for (tool, input) in [
-            ("tag_contact", json!({ "contactId": ada, "add": [tag] })),
-            ("add_contact", json!({ "firstName": "Bo", "tags": [tag] })),
-        ] {
-            let (status, out) = t.v1(&key, tool, input).await;
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{tool} {out}");
-            assert_eq!(
-                out["message"],
-                "Tags can't have commas or semicolons. Add each tag on its own."
-            );
+    let tags_of = async |id: i64| {
+        t.sql_text(&format!(
+            "SELECT coalesce(group_concat(tag, '|'), '') FROM (SELECT tag FROM contact_tags WHERE contact_id = {id} ORDER BY tag)"
+        ))
+        .await
+    };
+    // A new contact is never lost to its tags: a list, one text, or some that can't be added.
+    let long = "x".repeat(51);
+    for (tags, kept, left_off) in [
+        (json!(["Website, spring"]), "spring|website", false),
+        (json!("Website;spring , website"), "spring|website", false),
+        (json!(["vip", "", long]), "vip", true),
+        (
+            json!(
+                (0..25)
+                    .map(|n| format!("t{n:02}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            "",
+            true,
+        ),
+    ] {
+        let (status, out) = t
+            .v1(
+                &key,
+                "add_contact",
+                json!({ "firstName": "Bo", "tags": tags }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{out}");
+        assert_eq!(out["message"].is_string(), left_off, "{out}");
+        let got = tags_of(out["contact"]["id"].as_i64().unwrap()).await;
+        if kept.is_empty() {
+            assert_eq!(got.split('|').count(), 20, "{got}");
+        } else {
+            assert_eq!(got, kept);
         }
     }
-    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 1);
+    let agent = async |input: Value| {
+        let (status, out) = t.v1(&key, "tag_contact", input).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+    };
+    agent(json!({ "contactId": ada, "add": ["Hot, new"] })).await;
+    assert_eq!(tags_of(ada).await, "hot|new");
+    agent(json!({ "contactId": ada, "remove": ["hot; new"] })).await;
+    assert_eq!(tags_of(ada).await, "");
+    // By hand, each once: one more is added, none again is said.
+    let path = format!("/contacts/{ada}/tags");
+    let typed = async |tag: &str| {
+        t.sends(&path, "member", &[("tag", tag), ("action", "add")])
+            .await
+            .0
+    };
+    assert_eq!(typed("a").await, StatusCode::SEE_OTHER);
+    assert_eq!(typed("a, B").await, StatusCode::SEE_OTHER);
+    assert_eq!(typed("b;a").await, StatusCode::CONFLICT);
+    assert_eq!(tags_of(ada).await, "a|b");
+    // A workflow's steps.
+    let steps = |kind: &str| {
+        json!({ "v": 1, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
+            "a": { "type": kind, "tag": "One, two", "next": null } } })
+    };
+    let run = async |flow: i64| {
+        let now = highwest::now_ms();
+        t.db.call(move |c| engine::start_by_hand(c, flow, ada, ADMIN, now))
+            .await
+            .unwrap();
+        t.drain(now).await;
+    };
+    let adds = t.live_workflow(steps("add_tag")).await;
+    let removes = t.live_workflow(steps("remove_tag")).await;
+    run(adds).await;
+    assert_eq!(tags_of(ada).await, "a|b|one|two");
+    run(removes).await;
+    assert_eq!(tags_of(ada).await, "a|b");
+    // One an older version kept whole goes by itself, and a workflow still adds it whole.
+    for tag in ["one, two", "one", "a, b"] {
+        t.sql(&format!(
+            "INSERT INTO contact_tags (contact_id, tag) VALUES ({ada}, '{tag}')"
+        ))
+        .await;
+    }
+    agent(json!({ "contactId": ada, "remove": ["a, b"] })).await;
+    assert_eq!(tags_of(ada).await, "a|b|one|one, two");
+    run(removes).await;
+    assert_eq!(tags_of(ada).await, "a|b|one");
+    let bo = t.named("cy@example.com", "Cy", 1).await;
     t.sql(&format!(
-        "INSERT INTO contact_tags (contact_id, tag) VALUES ({ada}, 'a, b')"
+        "INSERT INTO contact_tags (contact_id, tag) VALUES ({bo}, 'one, two')"
     ))
     .await;
-    let (status, out) = t
-        .v1(
-            &key,
-            "tag_contact",
-            json!({ "contactId": ada, "remove": ["a, b"] }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{out}");
-    assert_eq!(t.sql_text(ALL_TAGS).await, "");
-    // A workflow's step is held to the same.
-    let step = json!({ "v": 1, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
-        "a": { "type": "add_tag", "tag": "a, b", "next": null } } });
-    let (_, out) = t
-        .v1(
-            &key,
-            "save_workflow_draft",
-            json!({ "name": "Tags", "definition": step }),
-        )
-        .await;
-    assert!(out.to_string().contains("commas or semicolons"), "{out}");
+    run(adds).await;
+    assert_eq!(tags_of(ada).await, "a|b|one|one, two");
 }
 
 // ---- What an agent sends -----------------------------------------------------------------------
