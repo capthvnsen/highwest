@@ -1779,3 +1779,46 @@ async fn a_change_to_knowledge_or_settings_during_the_check_leaves_a_draft() {
         assert_eq!(w.t.sql_i64(WRITTEN).await, 0, "{change}");
     }
 }
+
+/// Postmark and Mailgun name our own id in a report, so one can settle the email before the
+/// provider's answer to the send is written down. The message it answered is answered all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_that_comes_first_still_settles_what_the_agent_answered() {
+    let w = auto_world().await;
+    let t = &w.t;
+    answered(
+        &w,
+        "When do you open?",
+        says("question", &[1], GOOD),
+        Some(ok()),
+    )
+    .await;
+    assert_eq!(t.cx_out().await, ["queued - -"]);
+    let (now, s) = (highwest::now_ms(), t.state.clone());
+    let job =
+        t.db.call(move |c| {
+            highwest::send::take(c, "email", s.seal.as_ref(), &s.endpoints, &s.origin, now)
+        })
+        .await
+        .unwrap();
+    let highwest::send::Take::Send(job) = job else {
+        panic!("nothing to send")
+    };
+    let report = Incoming::Status {
+        provider_id: Some("p-1".into()),
+        our_id: Some(job.our_id.clone()),
+        delivered: true,
+        error_code: None,
+        at: now,
+    };
+    t.db.call(move |c| {
+        let conn = highwest::email::active(c, "email")?.unwrap();
+        highwest::inbox::apply_incoming(c, &conn, &[report], now)?;
+        let sent = highwest::send::Outcome::Sent("p-1".into());
+        highwest::send::record(c, job.id, &sent, now)
+    })
+    .await
+    .unwrap();
+    assert_eq!(t.cx_out().await, ["delivered - -"]);
+    assert_eq!(t.handled().await, 1);
+}
