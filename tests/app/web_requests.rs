@@ -2364,6 +2364,85 @@ async fn the_web_request_panel_saves_as_it_is_filled_in_and_keeps_its_sealed_val
     assert!(!dump(&t).await.contains("hidden-value"));
 }
 
+/// Trying a failed request again, as an owner clicks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_request_is_tried_again_only_where_it_surely_did_nothing_or_said_so() {
+    let dns = Dns::default();
+    let rx = Receiver::start().await;
+    dns.name("good.example", &[&["93.184.215.14"]]);
+    dns.at("93.184.215.14", rx.addr);
+    let t = boot(
+        tmpdir().join("highwest.db"),
+        new_key(),
+        dns.net(Duration::from_millis(400), false),
+        false,
+    )
+    .await;
+    let post = t.live_workflow(one("POST", ORDERS)).await;
+    let read = t.live_workflow(one("GET", ORDERS)).await;
+    let lost = t
+        .live_workflow(one("POST", "https://nowhere.example/"))
+        .await;
+    let again = async |run: i64| {
+        t.page_post(&format!("/runs/{run}/retry"), "member", "")
+            .await
+    };
+    // The service turned it down: asked again, with a key of its own.
+    rx.set(|s| s.status = 422);
+    let (run, _) = begin(&t, post).await;
+    work(&t, T0).await;
+    assert_eq!(ended(&t, run).await, "failed web request failed");
+    rx.set(|s| s.status = 200);
+    assert_eq!(again(run).await.0, StatusCode::SEE_OTHER);
+    let now = highwest::now_ms() + 1_000;
+    t.drain(now).await;
+    assert_eq!(work(&t, now).await, 1);
+    assert_eq!(ended(&t, run).await, "done finished");
+    assert_eq!(rx.count(), 2);
+    assert_ne!(
+        rx.header(0, "idempotency-key"),
+        rx.header(1, "idempotency-key")
+    );
+    // Sent on elsewhere: how many services say it is done.
+    rx.set(|s| s.status = 303);
+    let (run, _) = begin(&t, post).await;
+    work(&t, T0).await;
+    assert_eq!(record(&t, run).await, "a failed Answered 303 failed");
+    assert_eq!(again(run).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // It broke down over it, maybe after doing it.
+    rx.set(|s| s.status = 500);
+    let (run, _) = begin(&t, post).await;
+    work(&t, T0).await;
+    assert_eq!(record(&t, run).await, "a failed Answered 500 failed");
+    assert_eq!(again(run).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    rx.set(|s| s.status = 200);
+    // It took too long, so it may have arrived: a second one could do it twice.
+    rx.set(|s| s.delay = Duration::from_millis(1_500));
+    let (run, _) = begin(&t, post).await;
+    work(&t, T0).await;
+    assert_eq!(record(&t, run).await, "a failed Took too long failed");
+    let (status, why) = again(run).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(why.contains("it could happen twice"), "{why}");
+    // Reading twice changes nothing.
+    let (run, _) = begin(&t, read).await;
+    let mut at = T0;
+    while ended(&t, run).await == "waiting -" {
+        at = due(&t, run).await.max(at);
+        work(&t, at).await;
+    }
+    assert_eq!(again(run).await.0, StatusCode::SEE_OTHER);
+    // It never left, however often it was tried.
+    let (run, _) = begin(&t, lost).await;
+    let mut at = T0;
+    while ended(&t, run).await == "waiting -" {
+        at = due(&t, run).await.max(at);
+        work(&t, at).await;
+    }
+    assert_eq!(ended(&t, run).await, "failed web request failed");
+    assert_eq!(again(run).await.0, StatusCode::SEE_OTHER);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_request_holds_while_its_workflow_is_paused() {
     let (t, _dns, rx) = world().await;
@@ -2431,4 +2510,98 @@ async fn a_held_request_someone_sends_still_waits_for_its_paused_workflow() {
         (rx.count(), ended(&t, run).await),
         (1, "done finished".into())
     );
+}
+
+/// Tried again, a request from before a restore, or one a person let go since, waits for a person
+/// once more. One discarded, or whose contact was archived, never comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trying_again_never_lets_a_held_request_go_or_brings_a_discarded_one_back() {
+    let (t, _dns, rx) = world().await;
+    let post = t
+        .live_workflow(flow(json!({
+            "a": with(call("POST", ORDERS), "next", json!("b")),
+            "b": { "type": "add_task", "title": "Call them", "next": null },
+        })))
+        .await;
+    let from = highwest::now_ms() - 10 * HOUR;
+    let (mut runs, mut people) = (Vec::new(), Vec::new());
+    for who in ["ada@example.com", "bo@example.com", "cy@example.com"] {
+        let contact = t.contact_at(who, ADMIN, from).await;
+        t.db.call(move |c| engine::start_by_hand(c, post, contact, ADMIN, from).map(drop))
+            .await
+            .unwrap();
+        people.push(contact);
+        runs.push(t.sql_i64("SELECT max(id) FROM runs").await);
+    }
+    let press = async |run: i64, what: &str| {
+        t.page_post(&format!("/runs/{run}/{what}"), "member", "node=a")
+            .await
+            .0
+    };
+    // Turned down before the restore, which may have undone a try that worked.
+    rx.set(|s| s.status = 422);
+    t.drain(from).await;
+    for _ in 0..3 {
+        work(&t, from).await;
+    }
+    assert_eq!(rx.count(), 3);
+    restored(&t, from + HOUR).await;
+    for run in &runs {
+        assert_eq!(ended(&t, *run).await, "failed web request failed");
+        assert_eq!(press(*run, "retry").await, StatusCode::SEE_OTHER);
+    }
+    let go = async || {
+        let now = highwest::now_ms() + MIN_MS;
+        t.drain(now).await;
+        for _ in 0..3 {
+            work(&t, now).await;
+        }
+        t.drain(now).await;
+    };
+    let held = "SELECT coalesce(group_concat(id, ' '), '') FROM (SELECT id FROM runs WHERE state = 'waiting' AND waiting_for = 'person' ORDER BY id)";
+    go().await;
+    assert_eq!(rx.count(), 3, "all wait");
+    assert_eq!(
+        t.sql_text(held).await,
+        format!("{} {} {}", runs[0], runs[1], runs[2])
+    );
+    // While it waits there is nothing to try again.
+    assert_eq!(
+        press(runs[0], "retry").await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // Let go by a person and turned down again: the next try waits again.
+    press(runs[0], "request/send").await;
+    go().await;
+    assert_eq!(rx.count(), 4);
+    assert_eq!(press(runs[0], "retry").await, StatusCode::SEE_OTHER);
+    // Discarded, and then the step after it fails and is tried again.
+    t.sql(
+        "CREATE TEMP TRIGGER crash BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT, 'crash'); END",
+    )
+    .await;
+    press(runs[1], "request/discard").await;
+    for minute in 0..4 {
+        t.drain(highwest::now_ms() + minute * 2 * MIN_MS).await;
+    }
+    t.sql("DROP TRIGGER temp.crash").await;
+    assert_eq!(ended(&t, runs[1]).await, "failed step error");
+    assert_eq!(press(runs[1], "retry").await, StatusCode::SEE_OTHER);
+    t.page_post(&format!("/contacts/{}/archive", people[2]), "member", "")
+        .await;
+    press(runs[2], "request/send").await;
+    rx.set(|s| s.status = 200);
+    go().await;
+    assert_eq!(rx.count(), 4, "only the one a person let go");
+    assert_eq!(t.sql_text(held).await, runs[0].to_string());
+    assert_eq!(
+        record(&t, runs[1]).await,
+        "a skipped Discarded next; b done  next"
+    );
+    assert_eq!(
+        press(runs[1], "retry").await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(ended(&t, runs[2]).await, "stopped contact archived");
+    assert_eq!(t.sql_i64("SELECT count(*) FROM step_jobs").await, 1);
 }

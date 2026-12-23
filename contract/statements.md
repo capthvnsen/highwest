@@ -13,7 +13,7 @@ Standard claims on every kind: `iss` = `HW_ISSUER`, `aud` = `HW_INSTALL_ID` (a s
 | `kind` | `typ` | Longest life (`exp - iat`) | Further claims | Accepted on |
 |---|---|---|---|---|
 | `person` | `bw-person+jwt` | 300 s | `email`, `name`, `role` (`viewer`, `member`, `admin`) | every path except `/_bw/*`, `/healthz`, `/api/v1`, `/mcp` and the public paths |
-| `agent` | `bw-agent+jwt` | 60 s | `email` and `name` of the approving person, `role` (`viewer` or `member`), `act` = `{"id", "name"}` (`id` 1 to 128 characters), and for `start_workflow` only `approved` (tools.md) | `/_bw/tools/*` |
+| `agent` | `bw-agent+jwt` | 60 s | `email` and `name` of the approving person, `role` (`viewer` or `member`), `act` = `{"id", "name"}` (`id` 1 to 128 characters), and for `start_workflow` and `retry_workflow_run` only `approved` (tools.md) | `/_bw/tools/*` |
 | `platform` | `bw-platform+jwt` | 60 s | `sub` = `bluewest`, `use` = `wake-at`, `make-key` or `revoke-key`; the key uses have further claims below | the path that use names in platform-calls.md |
 | `visitor` | `bw-visitor+jwt` | 60 s | `bucket` (1 to 128 characters); no `jti` needed | `/f/`, `/u/`, `/h/`, `/c/`, `/b/` and the OAuth public paths only |
 

@@ -773,9 +773,9 @@ pub(crate) fn today_sections(v: &inbox::TodayInbox, can_write: bool, now: i64) -
                 }
             }
         }
-        @if !v.looks.is_empty() || !v.floods.is_empty() || !v.asks.is_empty() || v.hooks.review_count > 0 || !v.hooks.dropped.is_empty() {
+        @if !v.looks.is_empty() || !v.floods.is_empty() || !v.asks.is_empty() || v.hooks.review_count > 0 || !v.hooks.dropped.is_empty() || !v.hooks.unread.is_empty() {
             section.card.section aria-label="Needs a look" {
-                div.section-head { h2.t-section { "Needs a look" } span.t-meta { (v.look_count + v.floods.len() as i64 + v.ask_count + v.hooks.review_count + v.hooks.dropped.len() as i64) } }
+                div.section-head { h2.t-section { "Needs a look" } span.t-meta { (v.look_count + v.floods.len() as i64 + v.ask_count + v.hooks.review_count + (v.hooks.dropped.len() + v.hooks.unread.len()) as i64) } }
                 div.rows.rows-compact {
                     @for a in &v.asks {
                         div.row.row-dense.inbox-row {
@@ -819,6 +819,18 @@ pub(crate) fn today_sections(v: &inbox::TodayInbox, can_write: bool, now: i64) -
                             div.row-main {
                                 span.row-title { (name) " got too many posts." }
                                 span.row-sub { @if *n == 1 { "1 was dropped." } @else { (n) " were dropped." } }
+                            }
+                            div.row-end.inbox-actions {
+                                a.btn.btn-sm href=(format!("/workflows/{workflow}")) { "Open" }
+                            }
+                        }
+                    }
+                    @for (workflow, name, n) in &v.hooks.unread {
+                        div.row.row-dense.inbox-row {
+                            span.tile { (initials(name)) }
+                            div.row-main {
+                                span.row-title { (name) " got posts it couldn't read." }
+                                span.row-sub { @if *n == 1 { "1 was left out." } @else { (n) " were left out." } " A post is JSON or form fields, up to 16 KB." }
                             }
                             div.row-end.inbox-actions {
                                 a.btn.btn-sm href=(format!("/workflows/{workflow}")) { "Open" }

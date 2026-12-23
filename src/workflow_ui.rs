@@ -879,6 +879,8 @@ struct Parts {
     calls: Calls,
     /// People with a run that has not ended.
     partway: i64,
+    /// Whether a daily start has begun and has more people to look at.
+    daily: bool,
     /// Messages of its runs still to go.
     queued: i64,
     trigger_problems: Vec<Option<&'static str>>,
@@ -997,6 +999,7 @@ fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Part
             _ => Calls::Off,
         },
         partway: engine::partway(c, id)?,
+        daily: engine::daily_partway(c, id)?,
         queued: engine::queued(c, id)?,
         bookings: booking_names(c)?,
         form_gone: engine::workflows_missing_a_form(c)?
@@ -3407,7 +3410,7 @@ fn editor(
                 }
             }
             @if is_admin && has_live && !on { (sends_itself(&view["live"]["definition"])) }
-            @if paused { (paused_notice(parts.queued, parts.partway)) }
+            @if paused { (paused_notice(parts)) }
             @if parts.form_gone {
                 div.notice.notice-danger role="status" {
                     (icon(ALERT))
@@ -3481,24 +3484,25 @@ fn state_of(workflow: &Value) -> &'static str {
 }
 
 /// What a pause holds, and what Resume then does.
-fn paused_notice(queued: i64, partway: i64) -> Markup {
+fn paused_notice(parts: &Parts) -> Markup {
     html! {
         div.notice role="status" {
             div.notice-body {
                 span.notice-title { "This workflow is paused." }
                 span {
                     "Nobody starts and no messages go. "
-                    @match queued {
+                    @match parts.queued {
                         0 => {}
                         1 => { "1 message is held. " }
                         n => { (n) " messages are held. " }
                     }
-                    @match partway {
+                    @match parts.partway {
                         0 => {}
                         1 => { "1 person keeps their place. " }
                         n => { (n) " people keep their place. " }
                     }
                     "On Resume, waits that ran out carry on within your sending hours and limits, and booking reminders whose time has passed are skipped. People who would have started during the pause don't start later."
+                    @if parts.daily { " The daily start already under way goes on to the rest of its people." }
                 }
             }
         }
@@ -6288,10 +6292,11 @@ pub async fn run_history_page(
             let page = engine::runs_screen(c, id, state_for_query.as_deref(), before)?;
             let time_zone = db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into());
             let staff = db::names_list(c)?;
-            Ok(Some((view, page, time_zone, staff)))
+            let more = engine::daily_waits(c, id, now_ms())?;
+            Ok(Some((view, page, time_zone, staff, more)))
         })
         .await;
-    let Ok(Some((view, page, time_zone, staff))) = result else {
+    let Ok(Some((view, page, time_zone, staff, more))) = result else {
         return if matches!(result, Ok(None)) {
             bare(StatusCode::NOT_FOUND, "This page doesn't exist.")
         } else {
@@ -6312,6 +6317,7 @@ pub async fn run_history_page(
             }
             (tabs(id, "runs"))
             div.toolbar { (run_filter(id, state_now)) }
+            @if more { p.t-meta { "The daily start has more people to reach. They start as places free up." } }
             @if rows.is_empty() {
                 div.state {
                     h2.t-section { "No runs" }
@@ -6686,7 +6692,7 @@ pub async fn run_page(
     Query(q): Query<PageQuery>,
 ) -> Response {
     // Every read is by key, so a long history costs this page nothing.
-    let (run, parts, zone) = match s
+    let (run, parts, zone, no_retry) = match s
         .db
         .call(move |c| {
             let Some(run) = engine::run_screen(c, id)? else {
@@ -6694,7 +6700,8 @@ pub async fn run_page(
             };
             let parts = names(c)?;
             let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into());
-            Ok(Some((run, parts, zone)))
+            let no_retry = engine::retry_refused(c, id)?;
+            Ok(Some((run, parts, zone, no_retry)))
         })
         .await
     {
@@ -6713,6 +6720,7 @@ pub async fn run_page(
         .is_some_and(|steps| steps.iter().any(|s| s["message"]["state"] == "queued"));
     let can_stop =
         me.role.can_write() && (matches!(state.as_str(), "running" | "waiting") || unsent);
+    let failed = me.role.can_write() && state == "failed";
     let started = run["startedAt"].as_i64().unwrap_or(0);
     let at = At::of(&q);
     let panel = Panel::of(&q);
@@ -6823,6 +6831,11 @@ pub async fn run_page(
                         button.btn type="submit" { "Stop run" }
                     }
                 }
+                @if failed && no_retry.is_none() {
+                    form method="post" action=(format!("/runs/{id}/retry")) {
+                        button.btn type="submit" { "Try again" }
+                    }
+                }
             }
             div.run-summary {
                 span class=(format!("state-chip state-{state}")) { (state_word(&state)) }
@@ -6831,6 +6844,9 @@ pub async fn run_page(
                 span.t-meta { "Version " (run["version"]) }
                 @if let Some(reason) = end_reason(&run) {
                     span.run-reason { (end_reason_text(reason, &parts.staff)) }
+                }
+                @if let Some(why) = no_retry.filter(|_| failed) {
+                    span.t-meta { "Can't try again. " (why) }
                 }
                 @if run["workflowPaused"] == true && matches!(state.as_str(), "running" | "waiting") {
                     span.t-meta { "Its workflow is paused" }
@@ -6892,6 +6908,27 @@ pub async fn stop_run_page(
             "That run has already ended.",
         ),
         Ok(engine::RunStopped::Missing) => bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
+        Err(_) => oops(),
+    }
+}
+
+pub async fn retry_run_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(no) = need_member(&me) {
+        return no;
+    }
+    let actor = format!("person:{}", me.email);
+    match s
+        .db
+        .call(move |c| engine::retry_run(c, id, &actor, now_ms()))
+        .await
+    {
+        Ok(engine::Retried::Yes) => Redirect::to(&format!("/runs/{id}")).into_response(),
+        Ok(engine::Retried::No(why)) => bare(StatusCode::UNPROCESSABLE_ENTITY, why),
+        Ok(engine::Retried::Missing) => bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
         Err(_) => oops(),
     }
 }

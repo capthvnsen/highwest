@@ -660,7 +660,7 @@ async fn mcp_offers_a_key_only_what_it_may_call() {
     }
     let all = highwest::tools::names().count();
     let tools = t.offered(&change).await;
-    assert_eq!(tools.len(), all - 2);
+    assert_eq!(tools.len(), all - 3);
     assert!(!names(&tools).contains(&"start_workflow"));
     for tool in &tools {
         let reads = READS.contains(&tool["name"].as_str().unwrap());
