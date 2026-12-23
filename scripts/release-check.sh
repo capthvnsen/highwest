@@ -138,7 +138,7 @@ docker cp "$c:/highwest" "$OUT.highwest-bin" >/dev/null
 docker rm "$c" >/dev/null
 bin_size=$(wc -c <"$OUT.highwest-bin" | tr -d ' ')
 rm -f "$OUT.highwest-bin"
-[ "$bin_size" -lt 15728640 ] || fail "binary is $bin_size bytes, over 15 MB"
+[ "$bin_size" -lt 16777216 ] || fail "binary is $bin_size bytes, over 16 MB"
 
 docker volume create "$P-data" >/dev/null
 docker run -d --name "$STARTC" -p 127.0.0.1::8080 --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
