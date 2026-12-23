@@ -2132,3 +2132,29 @@ async fn turning_a_booking_ended_workflow_on_asks_nobody_whose_booking_was_alrea
     t.drain(end + 4 * HOUR_MS).await;
     assert_eq!(ended(&t).await, 1);
 }
+
+/// The copy is from before the booking ended: they may have been asked in the time it undid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_booking_that_ended_before_a_restore_is_not_asked_about_again_by_itself() {
+    let (t, _fake, kind) = review_ready(Some(REVIEW)).await;
+    let start = NOON + 3 * DAY_MS;
+    let end = start + 30 * MIN_MS;
+    for (email, start) in [
+        ("ada@example.com", start),
+        ("bo@example.com", start + 6 * HOUR_MS),
+    ] {
+        t.contact_at(email, ADMIN, NOON).await;
+        t.staff_booking(kind, email, start, NOON).await;
+    }
+    t.come_back(end + HOUR_MS, end + 2 * HOUR_MS).await;
+    for hours in [2, 4, 5, 6, 8, 9] {
+        t.drain(end + hours * HOUR_MS).await;
+    }
+    assert_eq!(
+        t.sql_text(
+            "SELECT group_concat(to_addr || ' ' || state, ', ' ORDER BY id) FROM messages WHERE run_id IS NOT NULL"
+        )
+        .await,
+        "ada@example.com waiting, bo@example.com queued"
+    );
+}

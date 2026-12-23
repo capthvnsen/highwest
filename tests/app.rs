@@ -4601,6 +4601,49 @@ async fn a_workflow_never_starts_itself_and_chains_stop_four_deep() {
     assert_eq!(logged, 1);
 }
 
+/// Each takes the other's tag off and puts its own on, and lets people in again: nothing but the
+/// depth ends it, across waits and other people's runs too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_workflows_that_start_each_other_by_tags_stop_and_say_so() {
+    let t = setup().await;
+    let mut both = Vec::new();
+    for (on, next) in [("ping", "pong"), ("pong", "ping")] {
+        let id = t
+            .live_workflow(json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": on }], "start": "a", "nodes": {
+                "a": { "type": "wait", "for": { "minutes": 1 }, "next": "b" },
+                "b": { "type": "remove_tag", "tag": on, "next": "c" },
+                "c": { "type": "add_tag", "tag": next, "next": null } } }))
+            .await;
+        t.db.call(move |c| engine::set_switch(c, id, "reentry", true, ADMIN, T0).map(drop))
+            .await
+            .unwrap();
+        both.push(id);
+    }
+    let count = |id: i64, refused: &str| {
+        format!("SELECT count(*) FROM runs WHERE workflow_id = {id} AND state {refused} 'refused'")
+    };
+    for round in 1..=2 {
+        let start = T0 + round * DAY_MS;
+        let id = t
+            .contact_at(&format!("p{round}@example.com"), ADMIN, start)
+            .await;
+        t.tag_at(id, "ping", ADMIN, start).await;
+        for minute in 0..30 {
+            t.drain(start + minute * MIN_MS).await;
+        }
+        for flow in &both {
+            assert_eq!(t.sql_i64(&count(*flow, "!=")).await, 2 * round);
+        }
+        assert_eq!(t.sql_i64(&count(both[0], "=")).await, round);
+        assert_eq!(t.sql_i64(&count(both[1], "=")).await, 0);
+    }
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM runs WHERE state IN ('running', 'waiting')")
+            .await,
+        0
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn at_most_500_runs_an_hour_and_5000_active() {
     let t = setup().await;
@@ -5192,6 +5235,53 @@ async fn waits_until_a_time_of_day_on_the_business_clock_and_if_takes_one_branch
         .await,
         1
     );
+}
+
+/// A length is time that passes; a time of day is what the clock on the wall says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waits_cross_both_clock_changes() {
+    // New York: the clocks go forward at 07:00 universal on 10 March 2030 and back at 06:00 on
+    // 3 November. Each starts at 20:00 the evening before.
+    for (eve, seven, gap) in [
+        // 07:00 is ten hours on, and 02:30 doesn't come: 03:30 it is.
+        (1_899_334_800_000_i64, 10 * 60, 6 * 60 + 30),
+        // 07:00 is twelve hours on, and 02:30 comes once, after the second 01:30.
+        (1_919_894_400_000, 12 * 60, 7 * 60 + 30),
+    ] {
+        let t = setup().await;
+        t.sql("UPDATE settings SET value = 'America/New_York' WHERE key = 'time_zone'")
+            .await;
+        for (wait, minutes) in [
+            (json!({ "for": { "days": 1 } }), 24 * 60),
+            (json!({ "for": { "hours": 8 } }), 8 * 60),
+            (json!({ "until": "07:00" }), seven),
+            (json!({ "until": "02:30" }), gap),
+            (
+                json!({ "until": "02:30", "days": ["sun"], "windowEnd": "04:00" }),
+                gap,
+            ),
+        ] {
+            let mut n = wait.clone();
+            n["type"] = "wait".into();
+            n["next"] = "b".into();
+            let id = t
+                .live_workflow(json!({ "v": 2, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
+                    "a": n, "b": { "type": "stop" } } }))
+                .await;
+            let contact = t
+                .contact_at(&format!("p{id}@example.com"), ADMIN, eve)
+                .await;
+            t.db.call(move |c| engine::start_by_hand(c, id, contact, ADMIN, eve).map(drop))
+                .await
+                .unwrap();
+            t.drain(eve).await;
+            let left = "SELECT count(*) FROM runs WHERE state = 'waiting'";
+            t.drain(eve + minutes * MIN_MS - 1).await;
+            assert_eq!(t.sql_i64(left).await, 1, "early: {wait} from {eve}");
+            t.drain(eve + minutes * MIN_MS).await;
+            assert_eq!(t.sql_i64(left).await, 0, "late: {wait} from {eve}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

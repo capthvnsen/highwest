@@ -1144,9 +1144,11 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
     // know, however many workflows later.
     let held = cause == "system" && actor != "schedule" && !actor.starts_with("workflow:")
         || c.query_row(
+            // A step due before a restore may have led to this in the time it undid.
             "SELECT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.cause_run_id
-             WHERE e.id = ?1 AND r.held = 1)",
-            [event_id],
+             WHERE e.id = ?1 AND (r.held = 1 OR r.due_at <=
+               (SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?2)))",
+            params![event_id, RESTORED_AT],
             |r| r.get(0),
         )?;
     let released = release_waits(c, contact_id, &kind, &data, &cause, held, now)?;
@@ -1274,7 +1276,7 @@ fn release_waits(
         })?
         .collect::<rusqlite::Result<_>>()?
     };
-    let restored = paused_since(c)?;
+    let undone = undone_since(c, now)?;
     // Many runs may stand on one version: it is read and parsed once.
     let mut versions: HashMap<i64, Value> = HashMap::new();
     for (id, workflow_id, version_id, node) in waiting {
@@ -1313,8 +1315,11 @@ fn release_waits(
         if !matches!(cause, "person" | "inbound") {
             c.execute("UPDATE runs SET drafts_only = 1 WHERE id = ?1", [id])?;
         }
-        run.due_at = restored.map_or(run.due_at, |at| at.min(run.due_at));
+        run.due_at = undone.map_or(run.due_at, |at| at.min(run.due_at));
         advance(c, &run, &n["happened"], now)?;
+        if let Some(at) = undone {
+            hold_undone(c, "id", id, at)?;
+        }
         released.insert(workflow_id);
     }
     Ok(released)
@@ -1913,9 +1918,14 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
             let reply = duration_ms(&n["reply"]);
             // A wait for something to happen gives up at its limit.
             let length = duration_ms(&n["for"]).or_else(|| duration_ms(&n["limit"]));
+            // One due before a restore ends when it did in the time that was undone.
+            let from = match restored_at(c)? {
+                Some(at) if run.due_at <= at => run.due_at,
+                _ => now,
+            };
             let until = match reply.or(length) {
-                Some(ms) => Some(now + ms),
-                None => wait_until(n, &zone, now),
+                Some(ms) => Some(from + ms),
+                None => wait_until(n, &zone, from),
             };
             let Some(until) = until else {
                 record(c, run, n, "failed", "This wait can't be read", now)?;
@@ -2255,8 +2265,7 @@ fn carry_on(
     since: i64,
     now: i64,
 ) -> rusqlite::Result<()> {
-    let restored: Option<i64> = db::setting(c, RESTORED_AT)?.and_then(|at| at.parse().ok());
-    let due = match restored {
+    let due = match restored_at(c)? {
         Some(at) if since <= at => since,
         _ => now,
     };
@@ -2400,7 +2409,8 @@ pub fn release(
 /// A confirmed reply from a contact: a run waiting until they reply takes its
 /// "replied" path now; any other active run of theirs ends when its workflow stops on reply
 /// (the default). Called before the reply's own event, so it never ends a run it starts.
-pub fn replied(c: &Connection, contact_id: i64, now: i64) -> rusqlite::Result<()> {
+/// `at` is when they wrote it.
+pub fn replied(c: &Connection, contact_id: i64, at: i64, now: i64) -> rusqlite::Result<()> {
     let runs: Vec<(i64, String, Option<String>, String, String)> = {
         let mut st = c.prepare_cached(
             "SELECT r.id, r.node_id, r.waiting_for, v.definition, w.settings FROM runs r
@@ -2412,7 +2422,7 @@ pub fn replied(c: &Connection, contact_id: i64, now: i64) -> rusqlite::Result<()
         })?
         .collect::<rusqlite::Result<_>>()?
     };
-    let due = paused_since(c)?.map_or(now, |at| at.min(now));
+    let undone = undone_since(c, at)?;
     for (id, node, waiting_for, definition, settings) in runs {
         if waiting_for.as_deref() == Some("reply") {
             let def: Value = serde_json::from_str(&definition).unwrap_or(Value::Null);
@@ -2426,8 +2436,11 @@ pub fn replied(c: &Connection, contact_id: i64, now: i64) -> rusqlite::Result<()
                     c.execute(
                         "UPDATE runs SET node_id = ?1, state = 'running', waiting_for = NULL, due_at = ?2, attempt = 0
                          WHERE id = ?3",
-                        params![next, due, id],
+                        params![next, now, id],
                     )?;
+                    if let Some(at) = undone {
+                        hold_undone(c, "id", id, at)?;
+                    }
                 }
                 None => end(c, id, "done", "they replied", now)?,
             }
@@ -2503,23 +2516,26 @@ fn live_dailies(c: &Connection) -> rusqlite::Result<Vec<(i64, i64, usize, Value)
 }
 
 /// Each daily trigger of a live workflow whose time today has come: its workflow, its place
-/// among the triggers, itself, and the day.
-fn dailies_due(c: &Connection, now: i64) -> rusqlite::Result<Vec<(i64, usize, Value, String)>> {
+/// among the triggers, itself, the day, and that time.
+#[allow(clippy::type_complexity)]
+fn dailies_due(
+    c: &Connection,
+    now: i64,
+) -> rusqlite::Result<Vec<(i64, usize, Value, String, i64)>> {
     let zone = zone_of(c)?;
     let Ok(date) = time::date_at_ms(now, &zone) else {
         return Ok(Vec::new());
     };
     let day = time::date_string(date);
     let weekday = DAYS[date.weekday().to_monday_zero_offset() as usize];
-    let mut due = live_dailies(c)?;
-    due.retain(|(_, live_at, _, t)| {
-        time_of_day(&t["at"])
-            .and_then(|(h, m)| time::time_on_ms(date, &zone, h, m))
-            .is_some_and(|at| now >= at && *live_at <= at && on_day(&t["days"], weekday))
-    });
-    Ok(due
+    Ok(live_dailies(c)?
         .into_iter()
-        .map(|(id, _, index, t)| (id, index, t, day.clone()))
+        .filter_map(|(id, live_at, index, t)| {
+            let (h, m) = time_of_day(&t["at"])?;
+            let at = time::time_on_ms(date, &zone, h, m)?;
+            (now >= at && live_at <= at && on_day(&t["days"], weekday))
+                .then(|| (id, index, t, day.clone(), at))
+        })
         .collect())
 }
 
@@ -2544,7 +2560,8 @@ fn daily_started(
 /// off is made up the same day; a workflow published or turned on after today's time waits for
 /// tomorrow.
 fn fire_daily(c: &Connection, now: i64) -> rusqlite::Result<()> {
-    for (workflow_id, index, t, day) in dailies_due(c, now)? {
+    let restored = restored_at(c)?;
+    for (workflow_id, index, t, day, at) in dailies_due(c, now)? {
         if !daily_started(c, workflow_id, index, &day, now)? {
             continue;
         }
@@ -2560,15 +2577,11 @@ fn fire_daily(c: &Connection, now: i64) -> rusqlite::Result<()> {
                 continue;
             };
             if when_holds(c, None, &contact, &t["when"], now)? {
-                db::event(
-                    c,
-                    "daily",
-                    id,
-                    None,
-                    data.clone(),
-                    &Origin::of("schedule"),
-                    now,
-                )?;
+                let by = Origin::of("schedule");
+                let event = db::event(c, "daily", id, None, data.clone(), &by, now)?;
+                if restored.is_some_and(|restored| at <= restored) {
+                    hold_undone(c, "event_id", event, at)?;
+                }
             }
         }
     }
@@ -2606,6 +2619,7 @@ fn fire_booking_ends(c: &Connection, now: i64) -> rusqlite::Result<()> {
         })?
         .collect::<rusqlite::Result<_>>()?
     };
+    let restored = restored_at(c)?;
     for (id, contact, kind, end_at) in ended {
         c.execute(
             "INSERT INTO booking_ends (booking_id, end_at, fired_at) VALUES (?1, ?2, ?3)",
@@ -2623,19 +2637,37 @@ fn fire_booking_ends(c: &Connection, now: i64) -> rusqlite::Result<()> {
         if agents {
             by.cause = "agent";
         }
-        db::event(c, "booking_ended", contact, None, data, &by, now)?;
+        let event = db::event(c, "booking_ended", contact, None, data, &by, now)?;
+        if restored.is_some_and(|restored| end_at <= restored) {
+            hold_undone(c, "event_id", event, end_at)?;
+        }
     }
     Ok(())
 }
 
-/// When the restore was, while it still keeps everything paused. What a wait released now leads
-/// to is due then: held like anything due before the restore, for the undone timeline may
-/// already have sent it.
-fn paused_since(c: &Connection) -> rusqlite::Result<Option<i64>> {
-    Ok(match paused(c)? {
-        true => db::setting(c, RESTORED_AT)?.and_then(|at| at.parse().ok()),
-        false => None,
-    })
+/// When this app last came back from a restore.
+fn restored_at(c: &Connection) -> rusqlite::Result<Option<i64>> {
+    Ok(db::setting(c, RESTORED_AT)?.and_then(|at| at.parse().ok()))
+}
+
+/// When the restore was, if something that happened at `at` may already have been acted on in the
+/// time it undid: it had happened by then, or everything is still paused.
+pub(crate) fn undone_since(c: &Connection, at: i64) -> rusqlite::Result<Option<i64>> {
+    let still = paused(c)?;
+    Ok(restored_at(c)?.filter(|restored| still || at <= *restored))
+}
+
+/// Holds the runs whose `column` is `id` like anything due before the restore, at `at`: whatever
+/// they lead to from here on, by themselves or through another workflow, waits for a person.
+pub(crate) fn hold_undone(c: &Connection, column: &str, id: i64, at: i64) -> rusqlite::Result<()> {
+    c.execute(
+        &format!(
+            "UPDATE runs SET held = 1, drafts_only = 1, due_at = min(due_at, ?1)
+             WHERE {column} = ?2 AND due_at IS NOT NULL"
+        ),
+        params![at, id],
+    )?;
+    Ok(())
 }
 
 pub fn paused(c: &Connection) -> rusqlite::Result<bool> {
@@ -3072,6 +3104,14 @@ pub fn publish(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Resu
         "UPDATE workflows SET live_version_id = ?1, updated_at = ?2 WHERE id = ?3",
         params![tx.last_insert_rowid(), now, id],
     )?;
+    // Today's start was let go by when it was turned on late; a time still to come counts again.
+    tx.execute(
+        "DELETE FROM daily_fires WHERE workflow_id = ?1 AND NOT EXISTS (
+           SELECT 1 FROM runs r JOIN events e ON e.id = r.event_id
+           WHERE r.workflow_id = ?1 AND e.type = 'daily'
+             AND json_extract(e.data, '$.day') = daily_fires.day)",
+        [id],
+    )?;
     db::activity(
         &tx,
         actor,
@@ -3121,7 +3161,7 @@ pub fn switch(
     if on && !was_on {
         // What came due while it was off is not made up: today's daily start (one due this very
         // moment still goes), and bookings that ended before any workflow asked about them.
-        for (workflow, index, _, day) in dailies_due(&tx, now - 1)? {
+        for (workflow, index, _, day, _) in dailies_due(&tx, now - 1)? {
             if workflow == id {
                 daily_started(&tx, id, index, &day, now)?;
             }
