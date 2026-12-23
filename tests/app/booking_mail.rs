@@ -2158,3 +2158,54 @@ async fn a_booking_that_ended_before_a_restore_is_not_asked_about_again_by_itsel
         "ada@example.com waiting, bo@example.com queued"
     );
 }
+
+/// The private link is never kept, so the stored words are not the words that went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_after_a_text_with_a_booking_link_is_still_found_at_the_provider() {
+    let (t, fake) = super::texts::text_setup("twilio").await;
+    let kind = shop(&t).await;
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "booking_made" }], "start": "a", "nodes": {
+        "a": { "type": "send_text", "body": "Change it: {booking_link}", "next": null } } }),
+    )
+    .await;
+    let ada = t
+        .texter("ada@example.com", "Ada", super::texts::ADA_PHONE, true)
+        .await;
+    let booking = t
+        .make(
+            ask(
+                kind,
+                SAM,
+                NOON + 48 * HOUR_MS,
+                Customer::Existing(ada),
+                false,
+            ),
+            ADMIN,
+            NOON,
+        )
+        .await;
+    t.sql(&format!(
+        "UPDATE bookings SET token = 'AAAAAAAAAAAAAAAAAAAAAA' WHERE id = {booking}"
+    ))
+    .await;
+    t.drain(NOON).await;
+    assert_eq!(t.pass(NOON).await, 1);
+    let sent = fake.sends();
+    assert_eq!(
+        sent[0]["msg"]["Body"],
+        format!("Change it: {ISS}/b/m/AAAAAAAAAAAAAAAAAAAAAA")
+    );
+    fake.list_sends();
+    let now = highwest::now_ms();
+    t.sql(&format!(
+        "UPDATE messages SET state = 'sending', provider_id = NULL, sent_at = {now} WHERE channel = 'text'"
+    ))
+    .await;
+    send::reconcile(&t.state, now).await.unwrap();
+    assert_eq!(
+        t.sql_text("SELECT state FROM messages WHERE channel = 'text'")
+            .await,
+        "sent"
+    );
+}

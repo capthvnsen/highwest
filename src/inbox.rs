@@ -504,15 +504,35 @@ pub fn apply_incoming(
                 at,
             } => {
                 // Status only moves forward: a sent (or unconfirmed) message becomes delivered
-                // or failed, never back.
+                // or failed, never back. A soft bounce the provider then got past is the one
+                // exception: its later delivery stands.
                 let state = if *delivered { "delivered" } else { "failed" };
-                c.execute(
-                    "UPDATE messages SET state = ?1, error_code = coalesce(?2, error_code), status_at = ?3,
+                let known = c.execute(
+                    "UPDATE messages SET state = ?1, error_code = CASE WHEN ?1 = 'failed' THEN coalesce(?2, error_code) END, status_at = ?3,
                        waiting_reason = nullif(waiting_reason, 'unconfirmed'), provider_id = coalesce(provider_id, ?4)
-                     WHERE direction = 'out' AND channel = ?7 AND state IN ('sent', 'unconfirmed', 'sending')
+                     WHERE direction = 'out' AND channel = ?7
+                       AND (state IN ('sent', 'unconfirmed', 'sending')
+                         OR ?1 = 'delivered' AND state = 'failed' AND error_code = 'bounced' AND status_at < ?3)
                        AND ((?5 IS NOT NULL AND our_id = ?5) OR (?4 IS NOT NULL AND connection_id = ?6 AND provider_id = ?4))",
                     params![state, error_code, at, provider_id, our_id, conn.id, channel],
                 )?;
+                // It can beat the provider's own answer to the send, which carries the id it
+                // names, and it comes once: kept for `send::recorded`.
+                if known == 0
+                    && let Some(pid) = provider_id
+                {
+                    c.execute(
+                        "INSERT OR IGNORE INTO seen_hook_tokens (connection_id, token, at)
+                         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM messages
+                           WHERE state = 'sending' AND connection_id = ?1 AND sent_at > ?4)",
+                        params![
+                            conn.id,
+                            format!("early:{pid}:{state}:{}", error_code.unwrap_or("")),
+                            now,
+                            now - 24 * HOUR
+                        ],
+                    )?;
+                }
             }
             crate::email::Incoming::OptOut { address: a, at } => {
                 if let Some(a) = address(channel, a) {
@@ -2242,7 +2262,11 @@ pub fn receive_reply(c: &Connection, r: &Reply, now: i64) -> rusqlite::Result<Op
             // Runs already waiting hear of the reply before it can start new ones.
             crate::engine::replied(c, id, r.at, now)?;
             let mut data = json!({ "channel": channel });
-            let words = crate::engine::words_in(c, &unquoted(r.body))?;
+            let words = if channel == "text" && crate::texts::WORDLESS.contains(&r.body) {
+                Vec::new()
+            } else {
+                crate::engine::words_in(c, &unquoted(r.body))?
+            };
             if !words.is_empty() {
                 data["words"] = words.into();
             }

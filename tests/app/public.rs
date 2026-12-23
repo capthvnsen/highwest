@@ -1267,7 +1267,7 @@ async fn only_a_hosts_signed_visitor_statement_says_who_a_visitor_is() {
 }
 
 /// Every route the app registers, read from where they are registered.
-fn routes() -> Vec<String> {
+pub(super) fn routes() -> Vec<String> {
     let source = include_str!("../../src/lib.rs");
     source
         .split(".route(")
@@ -1500,12 +1500,14 @@ async fn on_a_real_socket_the_peer_is_the_visitor_and_slow_bodies_hold_nothing_u
     assert_eq!(bot("127.0.0.2").await, "HTTP/1.1 429 Too Many Requests");
     assert_eq!(bot("127.0.0.3").await, "HTTP/1.1 200 OK");
 
-    // Posts whose bodies never come, each from its own visitor, fill every form place.
-    let mut slow = fill(async |n| {
+    // Form posts whose bodies never come, each from its own visitor, hold nobody else's place.
+    let mut slow = Vec::new();
+    for n in 0..60 {
         let extra = format!("x-tent-identity: {}\r\n", visitor(&t, &format!("s{n}")));
-        raw(at, "127.0.0.4", &form, &extra, 100, "").await
-    })
-    .await;
+        slow.push(raw(at, "127.0.0.4", &form, &extra, 100, "").await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(bot("127.0.0.9").await, "HTTP/1.1 200 OK");
     // The database, unsubscribes and webhooks go on.
     assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 0);
     let click = raw(at, "127.0.0.6", &format!("/u/{TOKEN}"), "", 0, "").await;
@@ -1525,7 +1527,7 @@ async fn on_a_real_socket_the_peer_is_the_visitor_and_slow_bodies_hold_nothing_u
     // A slow unsubscribe is cut off too.
     let stalled = raw(at, "127.0.0.7", &format!("/u/{TOKEN}"), "", 100, "").await;
     assert_eq!(answer(stalled).await, "HTTP/1.1 408 Request Timeout");
-    // Fifty of each had a place until their time ran out; the rest were turned away.
+    // Every form post, and the fifty webhooks with a place, ran out of time.
     let mut timed_out = 0;
     for stream in slow {
         match answer(stream).await.as_str() {
@@ -1533,7 +1535,7 @@ async fn on_a_real_socket_the_peer_is_the_visitor_and_slow_bodies_hold_nothing_u
             other => assert_eq!(other, "HTTP/1.1 503 Service Unavailable"),
         }
     }
-    assert_eq!(timed_out, 100);
+    assert_eq!(timed_out, 110);
     assert_eq!(bot("127.0.0.5").await, "HTTP/1.1 200 OK");
 }
 

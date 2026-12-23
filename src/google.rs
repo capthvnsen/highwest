@@ -803,8 +803,8 @@ pub fn needing(c: &Connection, set: bool) -> rusqlite::Result<Vec<(String, bool)
     .collect()
 }
 
-/// An admin saved someone else as not taking bookings, which is all HighWest ever hears of a
-/// person leaving: their token goes. The row stays, needing reconnecting, so switching them on
+/// An admin saved someone else as not taking bookings, or removed them from the people who can
+/// sign in: their token goes. The row stays, needing reconnecting, so switching them on
 /// again never offers a time nobody checked. Answers with the token that was sealed.
 pub fn let_go(
     c: &Connection,

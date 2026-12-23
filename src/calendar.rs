@@ -136,6 +136,18 @@ fn known_person(c: &Connection, email: &str) -> rusqlite::Result<bool> {
     )
 }
 
+/// Removed in Settings, People, and not seen since, as someone is who came back through another
+/// way to sign in.
+fn removed_person(c: &Connection, email: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM people WHERE email = ?1 AND removed_at IS NULL)
+           AND EXISTS (SELECT 1 FROM people p JOIN staff s ON s.email = p.email
+                       WHERE p.email = ?1 AND p.removed_at >= s.last_seen_at)",
+        [email],
+        |r| r.get(0),
+    )
+}
+
 pub fn takes_bookings(c: &Connection, email: &str) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS (SELECT 1 FROM calendar_people WHERE email = ?1 AND takes_bookings = 1)",
@@ -177,7 +189,9 @@ pub fn save_hours(
     now: i64,
 ) -> Checked<()> {
     let tx = c.unchecked_transaction()?;
-    if !known_person(&tx, email)? {
+    // Someone removed can still be switched off, never on: an old tab, or adding them to a
+    // booking type, would have customers booked with them again.
+    if !known_person(&tx, email)? || (takes && removed_person(&tx, email)?) {
         return refuse("who", "Pick someone on your team.");
     }
     for (i, &(day, from, to)) in hours.iter().enumerate() {
@@ -378,7 +392,7 @@ pub fn save_type(
         None => Vec::new(),
     };
     for p in &f.people {
-        if !before.contains(p) && !known_person(&tx, p)? {
+        if !before.contains(p) && (!known_person(&tx, p)? || removed_person(&tx, p)?) {
             return refuse("people", "Pick people on your team.");
         }
     }
