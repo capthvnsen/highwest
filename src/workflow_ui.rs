@@ -221,8 +221,8 @@ fn condition_words(cond: &Value, parts: &Parts) -> String {
         ),
         ("text_consent", "yes") => "text consent is yes".into(),
         ("text_consent", "no") => "text consent is no".into(),
-        ("reply", "none") => format!("no reply in {} days", shown_days(value)),
-        ("reply", "some") => format!("replied in {} days", shown_days(value)),
+        ("reply", "none") if !value.is_null() => format!("no reply in {} days", shown_days(value)),
+        ("reply", "some") if !value.is_null() => format!("replied in {} days", shown_days(value)),
         ("custom", "set") => format!("{} is set", parts.field_name(&txt(cond, "name"))),
         ("custom", "unset") => format!("{} is not set", parts.field_name(&txt(cond, "name"))),
         ("custom", op @ ("is" | "not" | "one_of" | "contains")) => format!(

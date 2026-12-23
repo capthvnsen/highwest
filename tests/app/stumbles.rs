@@ -157,6 +157,7 @@ async fn a_condition_just_picked_or_added_is_not_told_off_yet() {
     let step = format!("/workflows/{id}?step=a");
     let later = seen(&t, "admin", &step).await;
     assert!(later.contains("Finish the condition."), "{later}");
+    assert!(!later.contains("0 days"), "{later}");
     assert!(later.contains("data-condition-field-select=\"\" data-reload=\"blank\""));
 
     let to = another_condition(&t, id, false).await;
