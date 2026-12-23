@@ -1652,7 +1652,9 @@ pub fn take(
                     m.run_id IS NOT NULL AND m.booking_at <= ?1,
                     coalesce(b.token, (SELECT own.token FROM bookings own
                       WHERE own.id = r.booking_id AND own.contact_id = m.contact_id)),
-                    coalesce(m.author, ''), m.approved_by IS NOT NULL, 0, m.booking_mail IS NOT NULL
+                    coalesce(m.author, ''), m.approved_by IS NOT NULL, 0, m.booking_mail IS NOT NULL,
+                    -- What a pause holds comes last, so it never fills the page ahead of the rest.
+                    ?3 AND (m.run_id IS NOT NULL OR coalesce(m.author, '') = '{}')
              FROM messages m JOIN contacts k ON k.id = m.contact_id
              LEFT JOIN runs r ON r.id = m.run_id LEFT JOIN workflows w ON w.id = r.workflow_id
              LEFT JOIN bookings b ON b.id = m.booking_id
@@ -1660,12 +1662,13 @@ pub fn take(
              UNION ALL
              SELECT n.id, NULL, NULL, n.to_addr, n.subject, n.body, n.due_at, '',
                     -- A later change to the booking has its own notice.
-                    n.revision != b.revision, 0, 0, NULL, '', 0, 1, 0
+                    n.revision != b.revision, 0, 0, NULL, '', 0, 1, 0, 0
              FROM booking_notices n JOIN bookings b ON b.id = n.booking_id
              WHERE n.state = 'queued' AND ?2 = 'email' AND n.due_at <= ?1
-             ORDER BY 7, 15, 1 LIMIT 50"
+             ORDER BY 17, 7, 15, 1 LIMIT 50",
+            crate::cx::ACTOR
         ))?;
-        st.query_map(params![now, channel], |r| {
+        st.query_map(params![now, channel, paused], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -1945,7 +1948,19 @@ pub(crate) fn recorded(
         )
         .optional()?;
     let Some((attempt, to, channel)) = row else {
-        return Ok(());
+        // Its report came first and named it: it went all the same.
+        if queue == Queue::Messages && matches!(outcome, Outcome::Sent(_)) {
+            crate::cx::went(&tx, id, now)?;
+        }
+        return tx.commit();
+    };
+    // Twilio is searched by the words alone, so it can answer with an earlier text that said the
+    // same: that one is no proof that this one went.
+    let outcome = match outcome {
+        Outcome::Sent(pid) if queue == Queue::Messages && another_has(&tx, id, pid)? => {
+            &Outcome::Unconfirmed
+        }
+        outcome => outcome,
     };
     match outcome {
         Outcome::Sent(_) if queue != Queue::Messages => {
@@ -2027,6 +2042,16 @@ pub(crate) fn recorded(
         alerts::told(&tx, id)?;
     }
     tx.commit()
+}
+
+/// Whether another message already holds this provider id.
+fn another_has(c: &Connection, id: i64, pid: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE direction = 'out' AND provider_id = ?1 AND id != ?2
+           AND connection_id = (SELECT connection_id FROM messages WHERE id = ?2))",
+        params![pid, id],
+        |r| r.get(0),
+    )
 }
 
 /// Applies a report on this send that came before the provider's answer (`inbox::apply_incoming`).

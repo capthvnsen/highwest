@@ -144,6 +144,81 @@ fn at(utc: &str) -> i64 {
     utc.parse::<jiff::Timestamp>().unwrap().as_millisecond()
 }
 
+/// However many approved workflow messages a restore pause holds, what a person types goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_page_of_held_messages_never_keeps_a_typed_one_waiting() {
+    let (t, fake) = mail_setup().await;
+    let now = highwest::now_ms() + 1_000;
+    t.live_workflow(mailer("go", "Hi", "Hello")).await;
+    let ada = t.named("ada@example.com", "Ada", now).await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    t.sql(
+        "INSERT INTO settings (key, value) VALUES ('paused_after_restore', '1');
+         WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 59)
+         INSERT INTO messages (contact_id, channel, direction, connection_id, our_id, to_addr, subject, body, state, author, approved_by, run_id, node_id, created_at, due_at)
+         SELECT contact_id, channel, direction, connection_id, printf('%022d', i), to_addr, subject, body, state, author, 'person:a', run_id, printf('n%d', i), created_at, due_at
+         FROM messages, n WHERE state = 'queued'",
+    )
+    .await;
+    let bo = t.named("bo@example.com", "Bo", now).await;
+    t.email_post(
+        &format!("/contacts/{bo}/email"),
+        "member",
+        &[("subject", "Typed"), ("body", "Hello")],
+    )
+    .await;
+    t.sql("UPDATE messages SET due_at = due_at + 5000 WHERE run_id IS NULL")
+        .await;
+    assert_eq!(t.pass(now + MIN_MS).await, 1);
+    assert_eq!(fake.sends()[0]["msg"]["subject"], "Typed");
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM messages WHERE state = 'queued'")
+            .await,
+        60
+    );
+}
+
+/// Postmark says a soft bounce is temporary: an email it then delivers did arrive, and "Try again"
+/// would send it twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delivery_after_a_soft_bounce_stands_and_an_older_one_does_not() {
+    let (t, _fake) = mail_setup().await;
+    let ada = t.named("ada@example.com", "Ada", highwest::now_ms()).await;
+    t.email_post(
+        &format!("/contacts/{ada}/email"),
+        "member",
+        &[("subject", "Hi"), ("body", "Hello")],
+    )
+    .await;
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+    let our = t.sql_text("SELECT our_id FROM messages").await;
+    let report = async |delivered: bool, at: i64| {
+        let item = Incoming::Status {
+            provider_id: None,
+            our_id: Some(our.clone()),
+            delivered,
+            error_code: (!delivered).then_some("bounced"),
+            at,
+        };
+        t.db.call(move |c| {
+            let conn = highwest::email::active(c, "email")?.unwrap();
+            inbox::apply_incoming(c, &conn, &[item], at)
+        })
+        .await
+        .unwrap();
+    };
+    let now = highwest::now_ms();
+    report(false, now).await;
+    assert_eq!(t.outbox().await, ["failed - bounced"]);
+    report(true, now - 1).await;
+    assert_eq!(t.outbox().await, ["failed - bounced"]);
+    report(true, now + 1).await;
+    assert_eq!(t.outbox().await, ["delivered - -"]);
+    report(false, now + 2).await;
+    assert_eq!(t.outbox().await, ["delivered - -"]);
+}
+
 /// New York, 2030: 10 March has no 2:00 to 2:59, 3 November has 1:00 to 1:59 twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sending_hours_open_on_the_business_clock_when_the_clocks_change() {

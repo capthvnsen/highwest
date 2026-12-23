@@ -504,12 +504,15 @@ pub fn apply_incoming(
                 at,
             } => {
                 // Status only moves forward: a sent (or unconfirmed) message becomes delivered
-                // or failed, never back.
+                // or failed, never back. A soft bounce the provider then got past is the one
+                // exception: its later delivery stands.
                 let state = if *delivered { "delivered" } else { "failed" };
                 let known = c.execute(
-                    "UPDATE messages SET state = ?1, error_code = coalesce(?2, error_code), status_at = ?3,
+                    "UPDATE messages SET state = ?1, error_code = CASE WHEN ?1 = 'failed' THEN coalesce(?2, error_code) END, status_at = ?3,
                        waiting_reason = nullif(waiting_reason, 'unconfirmed'), provider_id = coalesce(provider_id, ?4)
-                     WHERE direction = 'out' AND channel = ?7 AND state IN ('sent', 'unconfirmed', 'sending')
+                     WHERE direction = 'out' AND channel = ?7
+                       AND (state IN ('sent', 'unconfirmed', 'sending')
+                         OR ?1 = 'delivered' AND state = 'failed' AND error_code = 'bounced' AND status_at < ?3)
                        AND ((?5 IS NOT NULL AND our_id = ?5) OR (?4 IS NOT NULL AND connection_id = ?6 AND provider_id = ?4))",
                     params![state, error_code, at, provider_id, our_id, conn.id, channel],
                 )?;

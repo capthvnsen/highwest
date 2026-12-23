@@ -3594,6 +3594,44 @@ async fn arret_opts_a_number_out_like_stop(provider: &str) {
     assert!(fake.sends().is_empty());
 }
 
+/// Twilio is searched by the words alone. An earlier text that said the same is not proof that
+/// this one went, and naming it twice would leave this one `sending` for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_text_is_never_taken_for_an_earlier_one_with_the_same_words() {
+    let (t, fake) = text_setup("twilio").await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    fake.list_sends();
+    t.text_from_page(ada, "On my way").await;
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+    fake.set(|s| {
+        s.send_status = 502;
+        s.send_body = json!({});
+    });
+    t.sql(
+        "INSERT INTO messages (contact_id, channel, direction, connection_id, our_id, to_addr, body, state, author, created_at, due_at)
+         SELECT contact_id, channel, direction, connection_id, 'BBBBBBBBBBBBBBBBBBBBBB', to_addr, body, 'queued', author, created_at, due_at
+         FROM messages WHERE direction = 'out'",
+    )
+    .await;
+    let passed = highwest::send::pass(&t.state, highwest::now_ms()).await;
+    assert!(
+        passed.is_ok(),
+        "the sender could not write down what happened"
+    );
+    assert_eq!(t.outbox().await, ["sent - -", "unconfirmed unconfirmed -"]);
+    // The crash check meets the same earlier text.
+    t.sql(
+        "UPDATE messages SET state = 'sending', waiting_reason = NULL WHERE state = 'unconfirmed'",
+    )
+    .await;
+    assert!(
+        highwest::send::reconcile(&t.state, highwest::now_ms())
+            .await
+            .is_ok()
+    );
+    assert_eq!(t.outbox().await, ["sent - -", "unconfirmed unconfirmed -"]);
+}
+
 // ---- The builder ---------------------------------------------------------------------------
 
 async fn the_builder_offers_contact_replied_wait_until_they_reply_and_send_text(provider: &str) {
