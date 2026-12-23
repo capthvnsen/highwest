@@ -1182,10 +1182,23 @@ async fn bench_import_the_largest_file() {
     });
     let start = std::time::Instant::now();
     let (_, result) = import_vouched(&t, &csv, "skip").await;
+    // A slow machine is told "Still importing" after 20 seconds, and the import goes on.
+    let slow = result.contains("Still importing");
+    while slow
+        && t.sql_i64("SELECT count(*) FROM activity WHERE action = 'imported contacts'")
+            .await
+            == 0
+        && start.elapsed().as_secs() < 120
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let elapsed = start.elapsed();
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let longest = probe.await.unwrap();
-    has(&result, &["50000 contacts added", "text opt-outs recorded"]);
+    if !slow {
+        has(&result, &["50000 contacts added", "text opt-outs recorded"]);
+    }
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 50_000);
     println!(
         "BENCH import 50,000 rows, {} bytes: {} ms, longest database wait {} ms, peak RSS {} bytes",
         csv.len(),

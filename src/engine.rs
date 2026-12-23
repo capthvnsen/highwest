@@ -3385,9 +3385,10 @@ pub fn save_draft(
 
 /// How many of a workflow's messages are queued to go.
 pub fn queued(c: &Connection, id: i64) -> rusqlite::Result<i64> {
+    // CROSS keeps the few queued messages first: a workflow may have run a hundred thousand times.
     c.query_row(
-        "SELECT count(*) FROM messages WHERE state = 'queued'
-           AND run_id IN (SELECT id FROM runs WHERE workflow_id = ?1)",
+        "SELECT count(*) FROM messages m CROSS JOIN runs r ON r.id = m.run_id
+         WHERE m.state = 'queued' AND r.workflow_id = ?1",
         [id],
         |r| r.get(0),
     )

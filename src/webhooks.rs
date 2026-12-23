@@ -710,17 +710,17 @@ pub fn has_room(c: &Connection, since: i64, now: i64) -> rusqlite::Result<bool> 
 
 /// The newest delivery there is, for `one_each`.
 pub fn newest(c: &Connection) -> rusqlite::Result<i64> {
-    c.query_row(
-        "SELECT coalesce(max(id), 0) FROM webhook_deliveries",
-        [],
-        |r| r.get(0),
-    )
+    c.prepare_cached("SELECT coalesce(max(id), 0) FROM webhook_deliveries")?
+        .query_row([], |r| r.get(0))
 }
 
 /// Of what an imported row queued after `newest`, keeps the first delivery to each webhook about
 /// a contact: its body, built when it is sent, has all the row gave them, tags included. That
 /// they opted out is not in it, so it stays a delivery of its own.
 pub fn one_each(c: &Connection, newest: i64) -> rusqlite::Result<()> {
+    if self::newest(c)? == newest {
+        return Ok(());
+    }
     c.prepare_cached(
         "DELETE FROM webhook_deliveries WHERE id > ?1 AND id NOT IN (
            SELECT min(id) FROM webhook_deliveries WHERE id > ?1
