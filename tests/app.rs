@@ -6078,13 +6078,13 @@ async fn the_builder_numbers_steps_maps_positions_and_shows_branch_problems() {
         .await;
     assert_eq!(status, StatusCode::OK);
     for needle in [
-        "1. If tag warm is there",
+        "1. If they have tag warm",
         "2. Wait 7 days",
         "3. Add a task: Call them",
         "Step 2: Wait",
         "Step 3: Add a task",
         "Stop here",
-        "Step 1, If tag warm is there, Yes: step 2, No: step 3",
+        "Step 1, If they have tag warm, Yes: step 2, No: step 3",
         "aria-label=\"Add a step after step 1, Yes\"",
         "aria-label=\"Add a step before step 1\"",
         "Remove step",
