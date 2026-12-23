@@ -3530,7 +3530,8 @@ fn today_markup(
         && inbox.floods.is_empty()
         && inbox.ask_count == 0
         && inbox.hooks.review_count == 0
-        && inbox.hooks.dropped.is_empty();
+        && inbox.hooks.dropped.is_empty()
+        && inbox.hooks.unread.is_empty();
     let body = html! {
         main.page {
             div.page-head {

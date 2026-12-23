@@ -1708,3 +1708,52 @@ async fn posts_that_fail_only_when_use_up_no_limit_and_full_hours_still_run() {
     assert_eq!(t.sql_i64("SELECT dropped FROM workflow_hooks").await, 1);
     assert_eq!(t.sql_i64("SELECT unmatched FROM workflow_hooks").await, 4);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn posts_nobody_could_read_are_counted_on_today_and_never_kept() {
+    let t = setup().await;
+    let (_, key) = running(&t, noting()).await;
+    let line = "got posts it couldn";
+    assert!(!page(&t, "viewer", "/today").await.contains(line));
+    for (kind, body) in [
+        (JSON, "[{\"email\": \"hidden@example.com\"}]".to_owned()),
+        (JSON, "{hidden@example.com".into()),
+        ("text/plain", "hidden@example.com".into()),
+        (
+            JSON,
+            format!("\"hidden@example.com{}\"", "x".repeat(17_000)),
+        ),
+    ] {
+        assert!(!code(&t, &key, kind, &body).await.is_success());
+    }
+    let today = page(&t, "viewer", "/today").await;
+    assert!(
+        today.contains(line) && today.contains("4 were left out."),
+        "{today}"
+    );
+    let kept =
+        t.db.call(|c| Ok(format!("{:?}", super::import_export::every_table_dump(c))))
+            .await
+            .unwrap();
+    assert!(!kept.contains("hidden@example.com"));
+    // A stranger guessing addresses counts for nobody.
+    assert!(
+        !code(&t, "AAAAAAAAAAAAAAAAAAAAAA", JSON, "[1]")
+            .await
+            .is_success()
+    );
+    assert!(
+        page(&t, "viewer", "/today")
+            .await
+            .contains("4 were left out.")
+    );
+    // The count starts again after a quiet day.
+    t.sql("UPDATE workflow_hooks SET unread_at = 1").await;
+    assert!(!page(&t, "viewer", "/today").await.contains(line));
+    code(&t, &key, JSON, "[1]").await;
+    assert!(
+        page(&t, "viewer", "/today")
+            .await
+            .contains("1 was left out.")
+    );
+}
