@@ -104,6 +104,7 @@ button:not(.btn):is([aria-busy="true"], [aria-disabled="true"]) { opacity: 0.45;
 .deal-sheet { position: fixed; z-index: 30; top: 0; right: 0; bottom: 0; width: min(480px, 100vw); overflow-y: auto; display: grid; align-content: start; gap: var(--s3); padding: var(--s4); background: var(--surface); border-left: 1px solid var(--border); box-shadow: var(--shadow-float); }
 .sheet-head { display: flex; align-items: start; justify-content: space-between; gap: var(--s3); }
 .sheet-head .t-object { overflow-wrap: anywhere; }
+.btn-icon { flex: none; }
 .sheet-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 .sheet-note { display: grid; gap: var(--s1); padding: var(--s2) 0; border-top: 1px solid var(--border); }
 .note-box > summary { cursor: pointer; font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
@@ -203,7 +204,7 @@ button:not(.btn):is([aria-busy="true"], [aria-disabled="true"]) { opacity: 0.45;
 .inbox-row > .row-end { flex-shrink: 1; min-width: 0; margin-left: auto; }
 .form-fields { margin: 0; padding: 0; border: 0; display: grid; gap: var(--s1); }
 .form-fields .select { width: 180px; }
-.answers { display: grid; grid-template-columns: max-content 1fr; gap: var(--s1) var(--s3); margin: var(--s2) 0 var(--s3); }
+.answers { display: grid; grid-template-columns: fit-content(40%) minmax(0, 1fr); gap: var(--s1) var(--s3); margin: var(--s2) 0 var(--s3); }
 .answers dt { color: var(--text-3); }
 .answers dd { margin: 0; overflow-wrap: anywhere; white-space: pre-line; }
 /* A contact's email and number wrap, never cut off. */
@@ -305,6 +306,9 @@ fieldset.field legend { padding: 0; }
 @media (max-width: 899px) {
   /* A contact's owner, tags and tasks come before a long timeline. */
   .split > aside { order: -1; }
+  /* All seven tabs on one line at 360 wide, and beside the sidebar. */
+  .settings-tabs a { padding-inline: 1px; font-size: 13px; }
+  .tabs.settings-tabs { gap: 0; justify-content: space-between; }
   .conv-layout { display: block; }
   .conv-has-thread .conv-listpane { display: none; }
   .conv-no-thread .conv-threadpane { display: none; }
@@ -344,21 +348,19 @@ form.stack { gap: var(--s4); }
 .rows-compact > .row { padding-left: var(--s2); padding-right: var(--s2); }
 .task-row .row-title > span:first-child { white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 639px) {
-  .state-actions .link-quiet, .deal-title, .deal-contact, .row-title a, .row-sub a.link-quiet, .sheet-meta .link-quiet, .answers a.link, .conv-tools .link-quiet, .t-meta > a[href="/settings"], form a[target="_blank"] { display: inline-flex; align-items: center; min-height: 44px; }
+  .state-actions .link-quiet, .deal-title, .deal-contact, .row-title a, .row-sub a.link-quiet, .sheet-meta .link-quiet, .answers a.link, .conv-tools .link-quiet, .t-meta > a[href^="/settings"], .flag a, form a[target="_blank"] { display: inline-flex; align-items: center; min-height: 44px; }
   /* The target reaches past the name without pushing the row apart. */
   .row-title a { position: relative; margin-block: -12px; }
-  /* All seven tabs on one line at 360 wide, in line with the page's edges. */
-  .settings-tabs a { padding-inline: 1px; font-size: 13px; }
-  .tabs.settings-tabs { gap: 0; justify-content: space-between; padding-inline: var(--s4); }
+  .tabs.settings-tabs { padding-inline: var(--s4); }
   /* Address and number each get a line; Edit fills the row up to the "…" menu. */
   .object-sub { flex-direction: column; align-items: flex-start; gap: 2px; }
   .object-actions > a.btn { flex: 1; justify-content: center; }
   .answers a.link, .task-row .row-sub a.link-quiet { position: relative; margin-block: -12px; }
   /* Both names keep a 44px target with no gap: one reaches up, one down. */
   .deal-card-main { gap: 0; }
-  .deal-title { align-items: flex-end; margin-top: -14px; }
-  .deal-contact { position: relative; align-items: flex-start; margin-bottom: -22px; }
-  .choice, .menu-item, .seg button, .seg a { min-height: 44px; }
+  .deal-title { padding-top: 24px; margin-top: -14px; }
+  .deal-contact { position: relative; padding-bottom: 28px; margin-bottom: -22px; }
+  .choice, .menu-item, .seg button, .seg a, .seg label span { min-height: 44px; }
   .note-box > summary, .step-problem a { line-height: 44px; }
   .step-problem a { display: inline-block; }
   /* A 22px circle or cross inside a 44px target. */
@@ -371,7 +373,11 @@ form.stack { gap: var(--s4); }
   .tag-pill { min-height: 32px; padding-left: var(--s3); }
   .tag-remove { margin: -6px -6px -6px -8px; }
 }
-fieldset:not(:has(input[name="booking"]:checked)) > .booking-types { display: none; }
+fieldset:not(:has(input[name="booking"]:checked)) > .booking-types,
+form:has([name="call_mode"]:checked):not(:has([value="forward"]:checked)) .for-forward,
+form:has([name="call_mode"]:checked):not(:has([value="receptionist"]:checked)) .for-receptionist,
+.choice:has([name="everything"]:checked) ~ fieldset,
+form:has(#kind option:checked:not([value="choice"])) .field:has(#options) { display: none; }
 .booking-types { display: grid; gap: var(--s2); padding-left: var(--s5); }
 
 :root { --shadow-float: 0 1px 2px rgb(0 0 0 / 0.04), 0 8px 24px -8px rgb(0 0 0 / 0.12); --quick: 120ms; }
@@ -387,6 +393,7 @@ fieldset:not(:has(input[name="booking"]:checked)) > .booking-types { display: no
 :root .deal-card:hover { border-color: color-mix(in srgb, var(--field-edge) 55%, transparent); }
 .notice-danger { border-color: color-mix(in srgb, var(--danger) 24%, transparent); }
 .notice-accent { border-color: color-mix(in srgb, var(--accent-text) 24%, transparent); }
+.notice:has(> :is(.btn, form)) { align-items: center; }
 .inbox-row { align-items: flex-start; }
 
 @media (min-width: 1100px) {

@@ -217,8 +217,10 @@ test("a refused save drawn again closes on escape only once the typing is cleare
   // Drawn back by the server, so what was typed is each box's default.
   const box = input("title", "Typed before the refusal");
   const hidden = input("key", "abc", { type: "hidden" });
+  // Drawn with a day in it, by nobody's typing.
+  const day = input("date", "2026-12-01", { type: "date" });
   const pick = input("owner", "ada", { type: "select-one" });
-  const sheet = new Node({ found: { "input, select, textarea": [box, hidden, pick] } });
+  const sheet = new Node({ found: { "input, select, textarea": [box, hidden, day, pick] } });
   const page = load({ found: { ".deal-sheet, .panel": sheet, "[data-close]": close } });
   await page.fire("keydown", { key: "Escape", target: box });
   assert.equal(close.clicks, undefined);

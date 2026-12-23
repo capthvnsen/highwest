@@ -211,3 +211,102 @@ async fn every_page_can_be_skipped_to_and_a_dead_end_has_its_icon() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(page.contains("logo-tile.svg"), "{page}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ticked_task_lands_back_on_its_list() {
+    let t = setup().await;
+    let ada = contact(&t, "Ada").await;
+    let (status, to) = t
+        .sends(
+            &format!("/contacts/{ada}/tasks"),
+            "member",
+            &[("title", "Call back"), ("due_date", "2026-01-05")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
+    t.sql(&format!(
+        "INSERT INTO deals (contact_id, stage_id, title, position, created_at, updated_at)
+         SELECT {ada}, min(id), 'Roof', 1, 1, 1 FROM stages"
+    ))
+    .await;
+    for path in [format!("/contacts/{ada}"), "/today".to_owned()] {
+        let page = seen(&t, "member", &path).await;
+        assert!(
+            page.contains("data-land=\"?saved=task#tasks\""),
+            "{path}: {page}"
+        );
+    }
+    // The address it lands on is a page with the list in it.
+    for path in [
+        format!("/contacts/{ada}"),
+        "/today".to_owned(),
+        "/pipeline/deals/1".to_owned(),
+    ] {
+        let page = seen(&t, "member", &format!("{path}?saved=task")).await;
+        assert_eq!(page.matches("id=\"tasks\"").count(), 1, "{path}: {page}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_deal_with_nobody_to_pick_leads_to_adding_a_contact() {
+    let t = setup().await;
+    let hint = "Add a <a href=\"/contacts/new\">contact</a> first.";
+    let page = seen(&t, "member", "/pipeline/deals/new").await;
+    assert!(page.contains(hint), "{page}");
+    // A search that finds nobody is not an empty list of contacts.
+    let page = seen(&t, "member", "/pipeline/deals/new?contact_q=Zed").await;
+    assert!(!page.contains(hint), "{page}");
+    contact(&t, "Ada").await;
+    let page = seen(&t, "member", "/pipeline/deals/new").await;
+    assert!(!page.contains(hint), "{page}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_box_is_marked_so_the_cursor_goes_to_it() {
+    let t = setup().await;
+    let ada = contact(&t, "Ada").await;
+    let marked = |page: &str, name: &str| {
+        page.split('<').any(|tag| {
+            tag.contains(&format!("name=\"{name}\"")) && tag.contains("aria-invalid=\"true\"")
+        })
+    };
+    let (status, page) = t
+        .sends(
+            &format!("/contacts/{ada}/tags"),
+            "member",
+            &[("action", "add"), ("tag", " ")],
+        )
+        .await;
+    assert_ne!(status, StatusCode::SEE_OTHER);
+    assert!(marked(&page, "tag"), "{page}");
+    t.sql(&format!(
+        "INSERT INTO deals (contact_id, stage_id, title, position, created_at, updated_at)
+         SELECT {ada}, min(id), 'Roof', 1, 1, 1 FROM stages"
+    ))
+    .await;
+    for (title, value, bad, good) in [("", "5", "title", "value"), ("Roof", "x", "value", "title")]
+    {
+        let (status, page) = t
+            .sends(
+                "/pipeline/deals/1",
+                "member",
+                &[("title", title), ("value", value), ("owner_email", "")],
+            )
+            .await;
+        assert_ne!(status, StatusCode::SEE_OTHER);
+        assert!(marked(&page, bad) && !marked(&page, good), "{bad}: {page}");
+    }
+}
+
+#[test]
+fn boxes_a_choice_makes_pointless_are_put_away() {
+    let css = include_str!("../../assets/hw.css");
+    for rule in [
+        "form:has([name=\"call_mode\"]:checked):not(:has([value=\"forward\"]:checked)) .for-forward",
+        "form:has([name=\"call_mode\"]:checked):not(:has([value=\"receptionist\"]:checked)) .for-receptionist",
+        ".choice:has([name=\"everything\"]:checked) ~ fieldset",
+        "form:has(#kind option:checked:not([value=\"choice\"])) .field:has(#options) { display: none; }",
+    ] {
+        assert!(css.contains(rule), "{rule}");
+    }
+}

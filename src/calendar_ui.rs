@@ -1406,7 +1406,7 @@ pub async fn types(
             } @else {
                 div.card.rows {
                     @for t in &types {
-                        div.row {
+                        div.row.workflow-row {
                             a.row-main.link-quiet href=(format!("/calendar/types/{}", t.id)) {
                                 span.row-title { span { (t.fields.name) } }
                                 span.row-sub { (t.fields.minutes) " minutes · " (t.fields.people.iter().map(|e| names.get(e.as_str()).copied().unwrap_or(e)).collect::<Vec<_>>().join(", ")) }

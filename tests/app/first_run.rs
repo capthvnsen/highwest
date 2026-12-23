@@ -600,7 +600,7 @@ fn rough_edges_stay_smoothed() {
         ".choice",
         ".menu-item",
         ".seg button",
-        ".t-meta > a[href=\"/settings\"]",
+        ".t-meta > a[href^=\"/settings\"]",
         ".note-box > summary, .step-problem a",
         "min-height: 44px",
     ] {

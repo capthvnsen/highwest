@@ -429,7 +429,7 @@ async fn show(s: &AppState, me: &Person, h: &HeaderMap, q: &HashMap<String, Stri
                 div.toolbar { (who_filter(&v.agents, &by)) }
             }
             @if v.lines.is_empty() {
-                div.state { h3.t-section { "Nothing yet" } p.t-meta { "Nothing has been done by a key or an agent." } }
+                div.state { h2.t-section { "Nothing yet" } p.t-meta { "Nothing has been done by a key or an agent." } }
             } @else {
                 div.rows {
                     @for l in &v.lines {

@@ -357,7 +357,7 @@ fn whole_message(w: &send::Waiting) -> Markup {
         span.row-sub.row-to {
             @if w.to.is_empty() {
                 (if w.channel == "text" { "No phone number" } else { "No email address" })
-            } @else { span.mono { (w.to) } }
+            } @else { span.mono { (shown_phone(&w.to)) } }
             @if w.channel == "text" {
                 " · " (text_consent_words(w.text_out, w.text_consented, &w.text_consent_note))
             }

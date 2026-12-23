@@ -2286,7 +2286,7 @@ async fn stop_in_any_case_opts_out_at_once_and_beats_queued_and_approved_texts(p
         .await;
     let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
     assert!(
-        today.contains(BO_PHONE)
+        today.contains("(415) 555-0124")
             && today.contains("Consented — Said yes at the counter")
             && today.contains("Text, 5 characters, 1 text"),
         "{today}"
@@ -3248,8 +3248,8 @@ async fn agent_caused_texts_wait_and_approval_never_gets_around_the_checks(provi
     assert_eq!(t.pass(highwest::now_ms()).await, 0);
     let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
     assert!(
-        today.contains(ADA_PHONE)
-            && today.contains(BO_PHONE)
+        today.contains("(415) 555-0123")
+            && today.contains("(415) 555-0124")
             && today.contains("From an agent for")
     );
     let (a, b) = (
@@ -5522,6 +5522,33 @@ async fn a_receptionist_call_takes_a_message_and_retries_are_idempotent() {
         .await,
         contact.to_string()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_only_stays_messages_only_with_one_booking_type() {
+    use super::calendar::team_with;
+    let (t, _fake, _model) = voice_setup().await;
+    let kind = team_with(&t, "sam@example.com").await;
+    let picked =
+        |page: &str, value: &str| page.contains(&format!("<option value=\"{value}\" selected>"));
+    let card = || async { t.get("/settings/texts", Some(&t.person("admin"))).await.2 };
+    let kept = || async {
+        let (_, settings, _, _) = t.connection().await.unwrap();
+        serde_json::from_str::<Value>(&settings).unwrap()["calls"]["bookingType"].clone()
+    };
+    // The one type is what a first save would book, so the card says so.
+    let page = card().await;
+    assert!(picked(&page, &kind.to_string()), "{page}");
+    receptionist_on(&t, "none").await;
+    assert!(kept().await.is_null(), "{}", kept().await);
+    let page = card().await;
+    assert!(
+        picked(&page, "none") && !picked(&page, &kind.to_string()),
+        "{page}"
+    );
+    // A caller that says nothing about booking gets the one type, as before.
+    receptionist_on(&t, "").await;
+    assert_eq!(kept().await, kind);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

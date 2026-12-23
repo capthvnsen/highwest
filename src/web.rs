@@ -131,11 +131,7 @@ pub async fn guard(State(s): S, mut req: Request, next: Next) -> Response {
     };
     let Some(checked) = checked else {
         if built_in {
-            return bare_at(
-                StatusCode::UNAUTHORIZED,
-                "You're signed out.",
-                ("Sign in", "/sign-in"),
-            );
+            return crate::sign_in::signed_out();
         }
         return signed_out(need);
     };
@@ -312,10 +308,6 @@ pub(crate) fn bare(status: StatusCode, msg: &str) -> Response {
 }
 
 fn bare_with(status: StatusCode, msg: &str, way: &str) -> Response {
-    bare_at(status, msg, (way, "/today"))
-}
-
-fn bare_at(status: StatusCode, msg: &str, (way, href): (&str, &str)) -> Response {
     let page = html! {
         (DOCTYPE)
         html lang="en" {
@@ -330,7 +322,7 @@ fn bare_at(status: StatusCode, msg: &str, (way, href): (&str, &str)) -> Response
             body {
                 main.state {
                     h1.t-section { (msg) }
-                    div.state-actions { a.btn.btn-primary href=(href) { (way) } }
+                    div.state-actions { a.btn.btn-primary href="/today" { (way) } }
                 }
             }
         }
@@ -1526,7 +1518,7 @@ fn custom_fields(
                                         summary { (head) "\u{2026} " span.link { "Show all" } }
                                         div { (value) }
                                     },
-                                    None => (field.choices().iter().find(|(v, _)| v == value).map_or(value.as_str(), |c| c.1)),
+                                    None => (field.shown(value)),
                                 }
                             }
                         }
@@ -1635,7 +1627,7 @@ fn inspector(
                 }
                 @if can_write {
                     form.inline-form method="post" action=(format!("/contacts/{id}/tags")) {
-                        input.input type="text" name="tag" value=(typed_tag) autocomplete="off" maxlength=(TAG_MAX) aria-label="Tag";
+                        input.input type="text" name="tag" value=(typed_tag) autocomplete="off" maxlength=(TAG_MAX) aria-label="Tag" aria-invalid=[feedback.tag.map(|_| "true")];
                         input type="hidden" name="action" value="add";
                         button.btn.btn-sm type="submit" { "Add tag" }
                     }
@@ -1668,7 +1660,7 @@ fn inspector(
                     div { a.btn.btn-sm href=(format!("/pipeline/deals/new?contact={id}")) { "Add deal" } }
                 }
             }
-            section.card.section {
+            section.card.section id="tasks" {
                 div.section-head {
                     h2.t-section { "Tasks" }
                     @if view.task_count as usize > view.tasks.len() {
@@ -1734,7 +1726,7 @@ fn inspector(
                                 }
                                 div.field {
                                     label for="consent_note" { "Note" }
-                                    input.input id="consent_note" name="note" value=(consent_note) autocomplete="off";
+                                    input.input id="consent_note" name="note" value=(consent_note) autocomplete="off" aria-invalid=[feedback.consent.map(|_| "true")];
                                 }
                                 button.btn.btn-sm type="submit" { "Save" }
                             }
@@ -1758,7 +1750,7 @@ fn inspector(
                             @for (field, _) in &view.fields {
                                 @if let Some(v) = answers.get(&field.input()).and_then(Value::as_str) {
                                     dt { (field.name) }
-                                    dd { (v) }
+                                    dd { (field.shown(v)) }
                                 }
                             }
                         }
@@ -3295,7 +3287,8 @@ fn task_check(task: &db::Task, back: &str, can_write: bool) -> Markup {
         format!("Done {}", task.title)
     };
     html! {
-        form method="post" action=(action) {
+        // Back at the list, not the top of the page. `saved` makes it a new address, so it loads.
+        form method="post" action=(action) data-land="?saved=task#tasks" {
             input type="hidden" name="back" value=(back);
             button.task-check type="submit" aria-label=(label) aria-pressed=(done) {
                 @if done { "✓" }
@@ -3627,7 +3620,7 @@ fn today_markup(
             (crate::forms_ui::today_sections(inbox, can_write, now))
             (crate::calendar_ui::today_section(calendar, can_write))
             @if !view.tasks.is_empty() {
-                section.card.section aria-label="Tasks" {
+                section.card.section id="tasks" aria-label="Tasks" {
                     div.section-head {
                         h2.t-section { "Tasks" }
                         span.t-meta { (view.count) }
@@ -3776,7 +3769,7 @@ fn settings_markup(
     let zones = time::zone_names();
     let body = html! {
         main.page.page-form {
-            div.page-head {
+            div.page-head.cal-head {
                 h1.t-page { "Settings" }
                 div.cal-actions {
                     @if me.own_session { a.btn href="/settings/people" { "People" } }
@@ -4561,6 +4554,7 @@ fn deal_form(
                             option value=(c.id) selected[c.id.to_string() == f.contact_id] { (contact_choice_title(c)) }
                         }
                     }
+                    @if contacts.is_empty() && !*search { span.t-meta { "Add a " a href="/contacts/new" { "contact" } " first." } }
                 }
                 div.field {
                     label for="title" { "Title" }
@@ -4937,11 +4931,11 @@ fn deal_sheet(
                     form.stack-sm method="post" action=(format!("/pipeline/deals/{}", d.id)) data-saved[edit_feedback.is_none()] {
                         div.field {
                             label for="deal-title" { "Title" }
-                            input.input id="deal-title" name="title" type="text" autocomplete="off" value=(title_value);
+                            input.input id="deal-title" name="title" type="text" autocomplete="off" value=(title_value) aria-invalid=[edit_feedback.filter(|(_, msg)| msg.contains("title")).map(|_| "true")];
                         }
                         div.field {
                             label for="deal-value" { "Value" }
-                            input.input id="deal-value" name="value" type="text" inputmode="decimal" autocomplete="off" value=(value_value);
+                            input.input id="deal-value" name="value" type="text" inputmode="decimal" autocomplete="off" value=(value_value) aria-invalid=[edit_feedback.filter(|(_, msg)| msg.contains("number")).map(|_| "true")];
                         }
                         div.field {
                             label for="deal-owner" { "Owner" }
@@ -4964,7 +4958,7 @@ fn deal_sheet(
                     div { (owner_label(d.owner_email.as_deref(), &view.staff)) }
                 }
             }
-            section.card.section {
+            section.card.section id="tasks" {
                 div.section-head {
                     h3.t-section { "Tasks" }
                     @if view.task_count as usize > view.tasks.len() {
