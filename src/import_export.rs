@@ -154,8 +154,11 @@ pub struct Unclear {
 pub struct ParsedImport {
     pub rows: Vec<ValidRow>,
     pub skipped: Vec<SkippedRow>,
-    /// Skipped rows that say stop and hold a valid address: only their opt-outs are recorded.
+    /// Rows that add no contact but say stop and hold a valid address: only their opt-outs are
+    /// recorded.
     pub stopped: Vec<ValidRow>,
+    /// How many of `stopped` are an export's opt-outs with no contact, so not skipped.
+    pub only_outs: usize,
     /// Tags that can't be added, each with its row.
     pub bad_tags: Vec<SkippedRow>,
     /// The custom field each such column goes to.
@@ -193,8 +196,8 @@ const COLUMNS: [&[&str]; 9] = [
     &["archivedat"],
 ];
 
-/// Other spreadsheets' headers for email and phone, read only when no column above is there for it
-/// and no custom field has the name.
+/// Other spreadsheets' headers for email, phone and archived, read only when no column above is
+/// there for it and no custom field has the name.
 const ALSO_EMAIL: &[&str] = &[
     "primaryemail",
     "emailid",
@@ -219,9 +222,14 @@ const ALSO_PHONE: &[&str] = &[
     "workphone",
     "homephone",
 ];
+const ALSO_ARCHIVED: &[&str] = &["archived"];
 
 /// What an export writes and no import reads.
 const EXPORT_ONLY: [&str; 4] = ["id", "source", "createdat", "updatedat"];
+
+/// The source an export gives an opt-out no contact holds. No contact has it, so an import knows
+/// the row from a person's, and to other programs it is one more opted out address.
+const ONLY_OUT: &str = "opt-out only";
 
 /// Whether a column with this header is never a custom field's.
 pub fn own_column(header: &str) -> bool {
@@ -465,6 +473,8 @@ pub fn parse_file(
         .collect();
     let email = email.or_else(|| column(&others, ALSO_EMAIL));
     let phone = phone.or_else(|| column(&others, ALSO_PHONE));
+    let archived = archived.or_else(|| column(&others, ALSO_ARCHIVED));
+    let source = column(&headers, &["source"]);
     // A full name is read only when the file has no first or last name column.
     let full = full.filter(|_| first.is_none() && last.is_none());
     if [full, first, last, email, phone, company]
@@ -510,6 +520,7 @@ pub fn parse_file(
         rows: Vec::new(),
         skipped: Vec::new(),
         stopped: Vec::new(),
+        only_outs: 0,
         bad_tags: Vec::new(),
         unclear: BTreeMap::new(),
         unclear_consent: 0,
@@ -543,7 +554,7 @@ pub fn parse_file(
         if record.iter().all(|v| v.trim().is_empty()) {
             continue;
         }
-        if parsed.rows.len() + parsed.skipped.len() >= MAX_ROWS {
+        if parsed.rows.len() + parsed.skipped.len() + parsed.only_outs >= MAX_ROWS {
             return Err(Refusal::Rows);
         }
         let name = at(&record, full);
@@ -603,8 +614,9 @@ pub fn parse_file(
         if other && let Ok(Some(phone)) = web::typed_phone(&form.phone) {
             unsure.insert(phone);
         }
+        let only_out = at(&record, source).eq_ignore_ascii_case(ONLY_OUT);
         match web::validate(&form) {
-            Ok((contact, _)) => {
+            Ok((contact, _)) if !only_out => {
                 let tags = at(&record, tags);
                 parsed
                     .bad_tags
@@ -648,12 +660,7 @@ pub fn parse_file(
                     consent: agreed && !other,
                 });
             }
-            Err((_, reason, _)) => {
-                parsed.skipped.push(SkippedRow {
-                    row,
-                    who: who(&form.first_name, &form.last_name, &form.email, &form.phone),
-                    reason,
-                });
+            refused => {
                 // The row can't be a contact, but what it says stop for still counts.
                 let address = |email: &str, phone: &str| {
                     let form = ContactForm {
@@ -668,7 +675,21 @@ pub fn parse_file(
                 };
                 let email = address(&form.email, "").and_then(|n| n.email);
                 let phone = address("", &form.phone).and_then(|n| n.phone);
-                if out.any() && (email.is_some() || phone.is_some()) {
+                let stops = out.any() && (email.is_some() || phone.is_some());
+                let reason = match refused {
+                    Err((_, reason, _)) => Some(reason),
+                    Ok(_) if stops => None,
+                    Ok(_) => Some(NO_OUT),
+                };
+                match reason {
+                    Some(reason) => parsed.skipped.push(SkippedRow {
+                        row,
+                        who: who(&form.first_name, &form.last_name, &form.email, &form.phone),
+                        reason,
+                    }),
+                    None => parsed.only_outs += 1,
+                }
+                if stops {
                     parsed.stopped.push(ValidRow {
                         row,
                         contact: NewContact {
@@ -699,12 +720,13 @@ pub fn parse_file(
     if !closed {
         return Err(Refusal::OpenQuote);
     }
-    if parsed.rows.is_empty() && parsed.skipped.is_empty() {
+    if parsed.rows.is_empty() && parsed.skipped.is_empty() && parsed.only_outs == 0 {
         return Err(Refusal::Empty);
     }
     Ok(parsed)
 }
 
+const NO_OUT: &str = "This row is only for an opt-out, and has no opt-out with an email or phone.";
 const REPEATS: &str = "This row repeats an email address or phone number earlier in the file.";
 const AMBIGUOUS: &str = "This row matches more than one contact.";
 const ARCHIVED: &str = "This contact is archived.";
@@ -1384,8 +1406,9 @@ fn csv_sql(_: csv::Error) -> rusqlite::Error {
 }
 
 /// Every contact, with the tags, text consent for the number they have now and opt-outs that import
-/// reads back, as ordinary contact data only: no provider key, token, statement, session or
-/// secret-bearing table is read. Formula-like cells are prefixed with `'`.
+/// reads back, then a row for each opt-out no contact holds, as ordinary contact data only: no
+/// provider key, token, statement, session or secret-bearing table is read. Formula-like
+/// cells are prefixed with `'`.
 pub fn export_csv(c: &Connection) -> rusqlite::Result<(Vec<u8>, usize)> {
     let mut st = c.prepare(
         "SELECT c.id, c.first_name, c.last_name, coalesce(c.email, ''), coalesce(c.phone, ''),
@@ -1443,7 +1466,7 @@ pub fn export_csv(c: &Connection) -> rusqlite::Result<(Vec<u8>, usize)> {
     for row in rows {
         let r = row?;
         let mut held = fields::values(c, r.0)?;
-        let own = [
+        let cells = [
             inert(r.0.to_string()),
             inert(r.1),
             inert(r.2),
@@ -1463,9 +1486,30 @@ pub fn export_csv(c: &Connection) -> rusqlite::Result<(Vec<u8>, usize)> {
         let custom = custom
             .iter()
             .map(|f| inert(held.remove(&f.id).unwrap_or_default()));
-        out.write_record(own.into_iter().chain(custom))
+        out.write_record(cells.into_iter().chain(custom))
             .map_err(csv_sql)?;
         count += 1;
+    }
+    let mut st = c.prepare(
+        "SELECT channel, address FROM opt_outs o WHERE state = 'out' AND iif(channel = 'email',
+           NOT EXISTS (SELECT 1 FROM contacts WHERE email = o.address),
+           NOT EXISTS (SELECT 1 FROM contacts WHERE phone = o.address))
+         ORDER BY channel, address",
+    )?;
+    let mut lone = st.query([])?;
+    while let Some(r) = lone.next()? {
+        let (email, address) = (r.get::<_, String>(0)? == "email", r.get::<_, String>(1)?);
+        let row = own.map(|name| match name {
+            "email" if email => inert(address.clone()),
+            "phone" if !email => inert(sheet_phone(&address)),
+            "source" => ONLY_OUT.to_owned(),
+            "email_opt_out" if email => "yes".to_owned(),
+            "text_opt_out" if !email => "yes".to_owned(),
+            _ => String::new(),
+        });
+        let custom = custom.iter().map(|_| String::new());
+        out.write_record(row.into_iter().chain(custom))
+            .map_err(csv_sql)?;
     }
     let bytes = out.into_inner().expect("writing to memory cannot fail");
     Ok((bytes, count))

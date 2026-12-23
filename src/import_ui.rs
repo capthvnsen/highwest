@@ -74,13 +74,14 @@ fn import_markup(problem: Option<&str>, last: Option<&str>) -> Markup {
                     div.field {
                         label for="file" { "CSV file" }
                         input.input id="file" name="file" type="file" accept=".csv,text/csv" required aria-describedby="columns";
-                        p.t-meta id="columns" { "Columns read: Name (or First name and Last name), Email, Phone, Company, Tags, Owner email, Archived at, Email opt out, Text opt out, Do not contact, Text consent and any custom field by its name. Up to 5 MB and 50,000 rows." }
+                        p.t-meta id="columns" { "Columns read: Name (or First name and Last name), Email, Phone, Company, Tags, Owner email, Archived at (or Archived), Email opt out, Text opt out, Do not contact, Text consent and any custom field by its name. Up to 5 MB and 50,000 rows." }
                     }
                     div.form-actions { button.btn.btn-primary type="submit" { (icon(UPLOAD)) "Preview import" } }
                 }
             }
             section.card.section {
                 div.section-head { h2.t-section { "Export contacts" } }
+                p.t-meta { "Opt-outs of people no longer in Contacts are in the file too, marked opt-out only, so they stay opted out where you import it." }
                 form method="post" action="/settings/import-export/export" data-native {
                     button.btn type="submit" { (icon(DOWNLOAD)) "Export contacts" }
                 }
@@ -313,6 +314,9 @@ fn preview_markup(
                     }
                     @if plan.matched > 0 {
                         (count_row(&plural(plan.matched, "row matches a contact already in Contacts", "rows match contacts already in Contacts")))
+                    }
+                    @if parsed.only_outs > 0 {
+                        (count_row(&plural(parsed.only_outs, "row is only an opt-out and adds no contact", "rows are only opt-outs and add no contacts")))
                     }
                     (count_row(&plural(plan.skipped.len(), "row skipped", "rows skipped")))
                     @if plan.tags_new > 0 {
