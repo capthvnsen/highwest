@@ -8,6 +8,7 @@ use crate::email_ui::admin_only;
 use crate::public::{document, policy};
 use crate::web::{actor_of, bare, icon, oops, same_origin, shell, theme_of};
 use crate::{AppState, db, email, google, google_ui, now_ms, send, time};
+use axum::extract::rejection::FormRejection;
 use axum::extract::{Extension, Form, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -451,7 +452,7 @@ pub async fn follow(
     State(s): S,
     h: HeaderMap,
     Path(link): Path<String>,
-    Form(page): Form<Showing>,
+    page: Result<Form<Showing>, FormRejection>,
 ) -> Response {
     if !same_origin(&h, &s.origin) {
         return bare(
@@ -462,10 +463,11 @@ pub async fn follow(
     let now = now_ms();
     // A second click drops the first answer and its cookie, and the link is spent by then. One
     // showing of the page always makes the same session, so that click, within a minute, gets the cookie again.
-    let id = if crate::inbox::token_ok(&page.n) {
-        B64.encode(hash(&format!("{link}.{}", page.n)))
-    } else {
-        token()
+    let id = match page {
+        Ok(Form(page)) if crate::inbox::token_ok(&page.n) => {
+            B64.encode(hash(&format!("{link}.{}", page.n)))
+        }
+        _ => token(),
     };
     let key = hash(&id);
     let made = s

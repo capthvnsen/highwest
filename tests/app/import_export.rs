@@ -1824,7 +1824,7 @@ async fn a_long_list_in_the_preview_starts_closed_and_the_result_shows_it() {
         assert_eq!(status, StatusCode::OK, "{preview}");
         assert_eq!(preview.contains("Show 6 skipped rows"), folded, "{preview}");
         assert_eq!(preview.contains("<details class=\"reveal\">"), folded);
-        assert!(preview.contains("broken-0"), "{preview}");
+        assert!(preview.contains("Bad0"), "{preview}");
         if folded {
             let id = hidden_import(&preview);
             let (status, _, result) = t
