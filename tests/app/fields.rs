@@ -709,3 +709,27 @@ async fn a_workflow_branches_on_a_field_and_sets_one_from_a_posts_saved_value() 
         .unwrap();
     assert_eq!(problems.len(), 1, "{problems:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_date_reads_as_a_date_and_only_in_a_date_field() {
+    let t = setup().await;
+    field(&t, "Fitting day", "date", "").await;
+    field(&t, "Code", "text", "").await;
+    let ada = t.named("ada@example.com", "Ada", T0).await;
+    let (status, to) = t
+        .sends(
+            &format!("/contacts/{ada}/fields"),
+            "member",
+            &[
+                ("field.fitting_day", "2026-12-01"),
+                ("field.code", "2026-11-05"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
+    // A viewer has no boxes, only the words.
+    let page = t.shown(&format!("/contacts/{ada}"), "viewer").await;
+    assert!(page.contains("1 Dec 2026"), "{page}");
+    assert!(!page.contains("2026-12-01"), "{page}");
+    assert!(page.contains("2026-11-05"), "{page}");
+}

@@ -687,16 +687,19 @@ pub fn holds(c: &Connection, run_id: i64, cond: &Value) -> rusqlite::Result<bool
     Ok(says(have.map_or("", String::as_str), cond))
 }
 
-/// Whether a value passes a condition, compared as plain text whatever its capitals.
+/// Whether a value passes a condition, compared as plain text whatever its capitals. A true or
+/// false answer is kept as yes or no, so a condition may say either.
 fn says(have: &str, cond: &Value) -> bool {
+    use crate::fields::yes_or_no;
     let have = have.trim().to_lowercase();
     let want = cond["value"].as_str().unwrap_or("").trim().to_lowercase();
+    let same = |want: &str| yes_or_no(&have) == yes_or_no(want);
     match cond["op"].as_str().unwrap_or("") {
         "set" => !have.is_empty(),
-        "is" => have == want,
-        "not" => have != want,
+        "is" => same(&want),
+        "not" => !same(&want),
         "contains" => !want.is_empty() && have.contains(&want),
-        "one_of" => engine::listed(&want).any(|want| have == want),
+        "one_of" => engine::listed(&want).any(same),
         _ => false,
     }
 }
@@ -1361,13 +1364,19 @@ fn claim(c: &Connection, busy: &mut Busy, now: i64) -> rusqlite::Result<Vec<Job>
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let lately: HashMap<i64, i64> = tx
+        .prepare_cached("SELECT workflow_id, count(*) FROM web_sends WHERE at > ?1 GROUP BY 1")?
+        .query_map([now - MINUTE], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     let mut jobs: Vec<(Job, (String, i64))> = Vec::new();
     while busy.len() + jobs.len() < IN_FLIGHT {
         let taken = || busy.values().chain(jobs.iter().map(|(_, of)| of));
-        // Places go in turn: next the workflow holding the fewest, then the longest waiting.
-        let Some(next) =
-            (0..due.len()).min_by_key(|&i| taken().filter(|of| of.1 == due[i].2).count())
-        else {
+        // Places go in turn: next the workflow holding the fewest, then the one that sent the
+        // fewest this last minute, then the longest waiting.
+        let Some(next) = (0..due.len()).min_by_key(|&i| {
+            let holds = taken().filter(|of| of.1 == due[i].2).count();
+            (holds, lately.get(&due[i].2).copied().unwrap_or(0))
+        }) else {
             break;
         };
         let (run, node, workflow, host, method, attempts, since) = due.remove(next);
@@ -1496,7 +1505,9 @@ impl Drop for InFlight {
 async fn deliver(s: Arc<AppState>, job: Job, now: i64, flight: InFlight) {
     let started = Instant::now();
     let ticket = job.ticket;
-    let key = format!("hw-{}-{}", ticket.run, ticket.node);
+    // The same for every try of this step. When it began is part of it, for a restore gives out
+    // the same run numbers again.
+    let key = format!("hw-{}-{}-{}", ticket.run, ticket.node, ticket.since);
     let (done, running) = make(&s, job.request, key).await;
     let at = now + started.elapsed().as_millis() as i64;
     // If this fails the job stays marked as sending, and is judged as cut off.

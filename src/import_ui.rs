@@ -76,7 +76,7 @@ fn import_markup(problem: Option<&str>, last: Option<&str>) -> Markup {
                         input.input id="file" name="file" type="file" accept=".csv,text/csv" required aria-describedby="columns";
                         p.t-meta id="columns" { "Columns read: Name (or First name and Last name), Email, Phone, Company, Tags, Owner email, Archived at, Email opt out, Text opt out, Do not contact, Text consent and any custom field by its name. Up to 5 MB and 50,000 rows." }
                     }
-                    button.btn.btn-primary type="submit" { (icon(UPLOAD)) "Preview import" }
+                    div.form-actions { button.btn.btn-primary type="submit" { (icon(UPLOAD)) "Preview import" } }
                 }
             }
             section.card.section {

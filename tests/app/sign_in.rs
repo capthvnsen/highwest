@@ -35,6 +35,8 @@ pub(super) fn built_in(t: &mut T, origin: &str) {
     t.app = app(t.state.clone());
 }
 
+const UNMAILED: &str = "nobody can be sent a sign-in link yet";
+
 /// A built-in install, with Postmark connected first when `email` is set.
 async fn setup_built_in(email: bool) -> (T, Fake) {
     let (mut t, fake) = setup_email().await;
@@ -334,6 +336,8 @@ async fn an_expired_link_or_session_lets_nobody_in_and_is_pruned() {
 async fn asking_for_a_link_never_says_who_can_sign_in() {
     let (t, fake) = setup_built_in(true).await;
     let admin = admin_session(&t).await;
+    let people = t.open("/settings/people", &admin).await.2;
+    assert!(!people.contains(UNMAILED), "{people}");
     let known = t.ask("BOSS@example.com").await;
     let unknown = t.ask("nobody@example.com").await;
     assert_eq!(known, unknown);
@@ -381,7 +385,9 @@ async fn asking_for_a_link_never_says_who_can_sign_in() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_email_the_sign_in_page_points_to_the_admin_and_the_log() {
     let (t, _) = setup_built_in(false).await;
-    admin_session(&t).await;
+    let admin = admin_session(&t).await;
+    let people = t.open("/settings/people", &admin).await.2;
+    assert!(people.contains(UNMAILED), "{people}");
     let (status, h, page) = t.get("/sign-in", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("Email me a link"));
@@ -517,6 +523,13 @@ async fn signing_out_ends_the_session_on_the_server() {
     );
     assert_eq!(t.tally("SELECT count(*) FROM sessions").await, 0);
     assert_eq!(t.open("/today", &session).await.0, StatusCode::UNAUTHORIZED);
+    // The style files need a session too, so the page a stranger meets asks for none of them.
+    let (status, _, page) = t.get("/", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        page.contains("href=\"/sign-in\"") && page.contains("<style>") && !page.contains("/a/"),
+        "{page}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

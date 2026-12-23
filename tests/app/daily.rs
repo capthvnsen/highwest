@@ -243,7 +243,7 @@ async fn a_wait_for_a_reply_goes_on_when_silent_and_takes_its_other_line_when_th
             .unwrap();
     }
     t.drain(T0).await;
-    t.db.call(move |c| engine::replied(c, chatty, T0 + DAY_MS))
+    t.db.call(move |c| engine::replied(c, chatty, T0 + DAY_MS, T0 + DAY_MS))
         .await
         .unwrap();
     t.drain(T0 + DAY_MS).await;
@@ -267,4 +267,133 @@ async fn a_daily_starts_message_sends_by_itself() {
     lead_contact(&t, "yes@example.com", FRI_9 - DAY_MS).await;
     t.drain(FRI_9).await;
     assert_eq!(t.outbox().await, ["queued - -"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turned_on_after_todays_time_it_waits_for_tomorrow() {
+    let t = setup().await;
+    let flow = live_at(&t, daily("09:00", None, lead()), FRI_9 - 5 * DAY_MS).await;
+    lead_contact(&t, "a@example.com", FRI_9 - DAY_MS).await;
+    let switch = |on: bool, at: i64| {
+        t.db.call(move |c| engine::switch(c, flow, on, ADMIN, at).map(drop))
+    };
+    switch(false, FRI_9 - DAY_MS).await.unwrap();
+    // On again an hour after today's 09:00: like a late publish, nothing until tomorrow.
+    switch(true, FRI_9 + 60 * MIN_MS).await.unwrap();
+    t.drain(FRI_9 + 61 * MIN_MS).await;
+    assert_eq!(runs(&t, flow).await, 0);
+    // Turning on what is on already changes nothing: a start HighWest slept through is made up.
+    switch(true, SAT_9 + 60 * MIN_MS).await.unwrap();
+    t.drain(SAT_9 + 61 * MIN_MS).await;
+    assert_eq!(runs(&t, flow).await, 1);
+    // Off and on again before the day's time still starts it that day.
+    switch(false, SAT_9 + 120 * MIN_MS).await.unwrap();
+    switch(true, MON_9 - MIN_MS).await.unwrap();
+    t.drain(MON_9).await;
+    assert_eq!(runs(&t, flow).await, 2);
+}
+
+/// Someone turns it on, sees it start tomorrow, and picks a time still to come instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_time_picked_after_a_late_turn_on_starts_it_the_same_day() {
+    let t = setup().await;
+    let flow = live_at(&t, daily("09:00", None, lead()), FRI_9 - 5 * DAY_MS).await;
+    lead_contact(&t, "a@example.com", FRI_9 - DAY_MS).await;
+    let retimed = |at: &'static str, now: i64| {
+        t.db.call(move |c| {
+            engine::save_draft(c, flow, None, &daily(at, None, lead()), ADMIN, now)?;
+            engine::publish(c, flow, ADMIN, now).map(drop)
+        })
+    };
+    t.db.call(move |c| {
+        engine::switch(c, flow, false, ADMIN, FRI_9 - DAY_MS)?;
+        engine::switch(c, flow, true, ADMIN, FRI_9 + 60 * MIN_MS).map(drop)
+    })
+    .await
+    .unwrap();
+    t.drain(FRI_9 + 61 * MIN_MS).await;
+    retimed("11:00", FRI_9 + 62 * MIN_MS).await.unwrap();
+    t.drain(FRI_9 + 63 * MIN_MS).await;
+    assert_eq!(runs(&t, flow).await, 0, "not before its new time");
+    t.drain(FRI_9 + 120 * MIN_MS).await;
+    assert_eq!(runs(&t, flow).await, 1);
+    // It has started people today: another change of time never starts them again.
+    retimed("12:00", FRI_9 + 121 * MIN_MS).await.unwrap();
+    t.drain(FRI_9 + 180 * MIN_MS).await;
+    assert_eq!(runs(&t, flow).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hour_that_comes_twice_starts_it_once_and_turning_on_inside_it_waits() {
+    let t = setup().await;
+    // 2030-11-03, New York: 01:30 is at 05:30 and again at 06:30 universal.
+    let first: i64 = 1_919_914_200_000;
+    let flow = live_at(&t, daily("01:30", None, lead()), first - 3 * DAY_MS).await;
+    let late = live_at(&t, daily("01:30", None, lead()), first - 3 * DAY_MS).await;
+    lead_contact(&t, "a@example.com", first - 12 * 60 * MIN_MS).await;
+    let switch = |on: bool, at: i64| {
+        t.db.call(move |c| engine::switch(c, late, on, ADMIN, at).map(drop))
+    };
+    // Its time on the two days before went by with nobody to start.
+    t.drain(first - MIN_MS).await;
+    switch(false, first - MIN_MS).await.unwrap();
+    assert_eq!(runs(&t, flow).await, 0);
+    t.drain(first).await;
+    assert_eq!(runs(&t, flow).await, 1);
+    switch(true, first + 30 * MIN_MS).await.unwrap();
+    for later in [31, 60, 61, 600] {
+        t.drain(first + later * MIN_MS).await;
+    }
+    assert_eq!((runs(&t, flow).await, runs(&t, late).await), (1, 0));
+    // The next 01:30 is 25 hours after the first.
+    t.drain(first + 25 * 60 * MIN_MS - 1).await;
+    assert_eq!((runs(&t, flow).await, runs(&t, late).await), (1, 0));
+    t.drain(first + 25 * 60 * MIN_MS).await;
+    assert_eq!((runs(&t, flow).await, runs(&t, late).await), (2, 1));
+}
+
+/// The copy is from before 09:00 and came back at 10:00: the undone hour may have sent today's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_day_already_begun_before_a_restore_sends_nothing_again_by_itself() {
+    let t = setup().await;
+    t.mail_on().await;
+    let mut def = daily("09:00", None, lead());
+    def["nodes"] = json!({
+        "a": { "type": "add_tag", "tag": "chased", "next": "b" },
+        "b": { "type": "wait", "for": { "minutes": 90 }, "next": "c" },
+        "c": { "type": "send_email", "subject": "Daily", "body": "Hello", "next": null } });
+    live_at(&t, def, FRI_9 - DAY_MS).await;
+    let mut later = daily("10:15", None, lead());
+    later["nodes"]["a"] =
+        json!({ "type": "send_email", "subject": "Later", "body": "Hello", "next": null });
+    live_at(&t, later, FRI_9 - DAY_MS).await;
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "chased" }], "start": "a",
+        "nodes": { "a": { "type": "send_email", "subject": "Tagged", "body": "Hello", "next": null } } }),
+    )
+    .await;
+    let ada = lead_contact(&t, "a@example.com", FRI_9 - 60 * MIN_MS).await;
+    t.come_back(FRI_9 + 60 * MIN_MS, FRI_9 + 80 * MIN_MS).await;
+    t.drain(FRI_9 + 80 * MIN_MS).await;
+    t.drain(FRI_9 + 8 * 60 * MIN_MS).await;
+    // 10:15 came after the restore, so it was never sent before.
+    let sent =
+        "SELECT group_concat(subject || ' ' || state, ', ' ORDER BY subject, id) FROM messages";
+    assert_eq!(
+        t.sql_text(sent).await,
+        "Daily waiting, Later queued, Tagged waiting"
+    );
+    // The next day is a day like any other.
+    t.sql("DELETE FROM messages; UPDATE runs SET state = 'done', waiting_for = NULL, due_at = NULL, ended_at = 1").await;
+    t.db.call(move |c| {
+        db::tag_contact(c, ada, "chased", false, ADMIN, FRI_9 + 9 * 60 * MIN_MS).map(drop)
+    })
+    .await
+    .unwrap();
+    t.drain(SAT_9).await;
+    t.drain(SAT_9 + 90 * MIN_MS).await;
+    assert_eq!(
+        t.sql_text(sent).await,
+        "Daily queued, Later queued, Tagged queued"
+    );
 }

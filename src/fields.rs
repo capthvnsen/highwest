@@ -60,6 +60,21 @@ impl Field {
             .collect()
     }
 
+    /// A saved value as a person reads it.
+    pub fn shown(&self, value: &str) -> String {
+        let choice = self
+            .choices()
+            .iter()
+            .find(|(v, _)| *v == value)
+            .map(|c| c.1.to_owned());
+        choice
+            .or_else(|| {
+                let date = crate::time::date_from_input(value).ok()?;
+                (self.kind == "date").then(|| date.strftime("%-d %b %Y").to_string())
+            })
+            .unwrap_or_else(|| value.to_owned())
+    }
+
     /// A value as the field keeps it, or why it can't hold it. Empty stays empty.
     pub fn read(&self, raw: &str) -> Result<String, &'static str> {
         if self.kind == "long" {
@@ -97,6 +112,15 @@ impl Field {
             },
             _ => Ok(v),
         }
+    }
+}
+
+/// Lower-case "true" and "false" as the yes and no they are kept as; anything else as it is.
+pub(crate) fn yes_or_no(v: &str) -> &str {
+    match v {
+        "true" => "yes",
+        "false" => "no",
+        v => v,
     }
 }
 
@@ -542,7 +566,11 @@ pub fn holds(c: &Connection, contact: i64, cond: &Value) -> rusqlite::Result<boo
         let (a, b) = (number(&have)?, number(want)?);
         Some(a.parse::<f64>().ok()? == b.parse::<f64>().ok()?)
     };
-    let same = |want: &str| have == want || kind == "number" && same_number(want) == Some(true);
+    let same = |want: &str| match kind.as_str() {
+        "number" => have == want || same_number(want) == Some(true),
+        "yesno" => have == yes_or_no(want),
+        _ => have == want,
+    };
     Ok(match op {
         "set" => true,
         "is" => same(&want),

@@ -233,7 +233,7 @@ async fn a_published_step_makes_one_request_and_later_steps_use_its_saved_values
         format!("/orders?who=Ada&mail=w0%40example.com")
     );
     assert_eq!(rx.header(0, "authorization"), SECRET);
-    assert_eq!(rx.header(0, "idempotency-key"), format!("hw-{run}-a"));
+    assert_eq!(rx.header(0, "idempotency-key"), format!("hw-{run}-a-{T0}"));
     assert_eq!(rx.header(0, "content-type"), "application/json");
     assert_eq!(rx.body(0)["mail"], "w0@example.com");
     assert!(rx.body(0)["name"].as_str().unwrap().starts_with("Ada of "));
@@ -1074,7 +1074,7 @@ async fn retries_wait_1_5_and_30_minutes_and_then_give_up() {
     assert_eq!(work(&t, last + 400 * DAY_MS).await, 0);
     // Every attempt carries the same key, so the service can tell a repeat.
     for i in 0..4 {
-        assert_eq!(rx.header(i, "idempotency-key"), format!("hw-{run}-a"));
+        assert_eq!(rx.header(i, "idempotency-key"), format!("hw-{run}-a-{T0}"));
     }
 }
 
@@ -2032,6 +2032,79 @@ async fn a_long_queue_never_hides_another_workflows_request_to_the_same_service(
         .sql_text("SELECT group_concat(workflow_id) FROM (SELECT workflow_id FROM web_sends ORDER BY rowid)")
         .await;
     assert_eq!(sent, format!("{busy},{later}"));
+}
+
+/// Two workflows with long queues use up the app's minute between them: each place that comes
+/// free goes to the workflow that has sent least, not to whoever's run is oldest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_minute_never_keeps_a_quiet_workflow_waiting_behind_two_busy_ones() {
+    let dns = Dns::default();
+    let rx = Receiver::start().await;
+    let net = dns.net(Duration::from_secs(30), false);
+    let t = boot(tmpdir().join("highwest.db"), new_key(), net, false).await;
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let (name, ip) = (format!("q{i}.example"), format!("93.184.215.{}", 40 + i));
+        dns.name(&name, &[&[ip.as_str()]]);
+        dns.at(&ip, rx.addr);
+        ids.push(
+            t.live_workflow(one("POST", &format!("https://{name}/")))
+                .await,
+        );
+    }
+    for (id, n) in [(ids[0], 8), (ids[1], 8), (ids[2], 1)] {
+        for _ in 0..n {
+            begin(&t, id).await;
+        }
+    }
+    // The minute is full, half each, one place coming free every half second.
+    t.sql(&format!(
+        "INSERT INTO web_sends (workflow_id, at)
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {})
+         SELECT iif(i % 2, {}, {}), {T0} - 60000 + i * 500 FROM n",
+        webstep::PER_APP_MINUTE,
+        ids[0],
+        ids[1]
+    ))
+    .await;
+    for i in 0..5 {
+        work(&t, T0 + i * 500).await;
+    }
+    let quiet = format!(
+        "SELECT count(*) FROM web_sends WHERE workflow_id = {}",
+        ids[2]
+    );
+    assert_eq!(t.sql_i64(&quiet).await, 1);
+}
+
+/// A restore gives out the same run numbers again, so a run's number alone would make a service
+/// that drops repeats drop a new person's request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_number_used_again_after_a_restore_makes_a_new_request() {
+    let (t, _, rx) = world().await;
+    let id = t.live_workflow(one("POST", ORDERS)).await;
+    begin(&t, id).await;
+    assert_eq!(work(&t, T0).await, 1);
+    // What a copy from before that run holds: neither the run nor that its number was used.
+    t.sql("DELETE FROM run_steps; DELETE FROM step_jobs; DELETE FROM runs; DELETE FROM sqlite_sequence WHERE name = 'runs'")
+        .await;
+    let bo = t.contact_at("bo@example.com", ADMIN, T0).await;
+    let run =
+        t.db.call(
+            move |c| match engine::start_by_hand(c, id, bo, ADMIN, T0 + DAY_MS)? {
+                engine::HandStart::Started { run, .. } => Ok(run),
+                _ => panic!("did not start"),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(run, 1);
+    t.drain(T0 + DAY_MS).await;
+    assert_eq!(work(&t, T0 + DAY_MS).await, 1);
+    assert_ne!(
+        rx.header(0, "idempotency-key"),
+        rx.header(1, "idempotency-key")
+    );
 }
 
 /// Third walk, finding 1: this panel saves as it is filled in, like every other, and a sealed
