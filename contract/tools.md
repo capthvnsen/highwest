@@ -26,7 +26,7 @@ Every answer is JSON with `url`: the absolute address of the HighWest screen for
 
 | Code | Status | When |
 |---|---|---|
-| `not_allowed` | 403 | a write by a viewer's agent; anything that names consent; `start_workflow` without its approval or tick; anything under "What no agent may do" |
+| `not_allowed` | 403 | a write by a viewer's agent; anything that names consent; `start_workflow` or `retry_workflow_run` without its approval or tick; anything under "What no agent may do" |
 | `not_found` | 404 | the contact, deal, task, workflow, run or form does not exist |
 | `bad_input` | 422 | an input the tool does not take, or a value that fails the screen's own check |
 | `no_connection`, `opted_out`, `no_consent`, `asked_stop`, `bad_address` | 422 or 403 | `draft_message` to someone it could not go to |
@@ -97,7 +97,7 @@ Counted in HighWest's database from the record of every call. A call counts for 
 | Contact rows read (`list_contacts`, `list_conversations` and `list_bookings` rows, `view_contact`, `list_messages`, `test_workflow`) | 2,000 | 5,000 |
 | Drafts (`draft_message`) | 50 | 200 |
 
-Apart from these, each key has 200 changes a day that are hard to put back: an `add_opt_out` that adds one, and a `move_booking` or `cancel_booking` that changes a booking. Past that those three tools are `limit_reached` for that key. A relayed agent has the same 200 for each person it acts for (its person approves only `start_workflow`). Nothing a person or a customer does, unsubscribing included, is counted or refused.
+Apart from these, each key has 200 changes a day that are hard to put back: an `add_opt_out` that adds one, and a `move_booking` or `cancel_booking` that changes a booking. Past that those three tools are `limit_reached` for that key. A relayed agent has the same 200 for each person it acts for (its person approves only `start_workflow` and `retry_workflow_run`). Nothing a person or a customer does, unsubscribing included, is counted or refused.
 
 All keys count as one person's agents. A list asked for more rows than are left returns only what is left. At a cap the call is `limit_reached`; admins see "<agent> for <person> reached today's limit for reading contacts" (or "for drafts", or "for opt-outs and booking changes") on Today. The relay's own hourly limits (300 reads and 60 writes an hour per agent connection) come first.
 
@@ -110,7 +110,7 @@ Every call that reaches a tool, refusals included, is kept 90 days in `agent_cal
 1. Mint a fresh `agent` statement for every call (`kind: "agent"`, `typ: "bw-agent+jwt"`, at most 60 s, a new `jti`, `aud` the install found from the workspace, never from the agent's input).
 2. Put the approving person's `email`, `name` and live role in it: the lower of the person's role on that install and `member`, recomputed on this call. A missing role (no grant, removed, suspended) is refused at the relay and never reaches HighWest. A removed person's agent is therefore refused from its next call: HighWest keeps no role, and a used statement cannot be used again.
 3. Put `act: {"id", "name"}`: the agent connection's id (1 to 128 characters, stable) and the name the person sees for it.
-4. For `start_workflow` only, after the person approved this one call (`approvalFor`, one workflow and one contact, never standing): add `approved: {"tool": "start_workflow", "workflowId": <n>, "contactId": <n>}` exactly matching the input. HighWest refuses `start_workflow` without it, or with any other call in it.
+4. For `start_workflow` and `retry_workflow_run` only, after the person approved this one call (`approvalFor`, one workflow and one contact, or one run, never standing): add `approved: {"tool": "start_workflow", "workflowId": <n>, "contactId": <n>}` or `approved: {"tool": "retry_workflow_run", "runId": <n>}`, exactly matching the input. HighWest refuses either without it, or with any other call in it.
 5. Send `x-bw-contract` with the version of the copy of `tools.v1.json` it lists tools from; on `contract_mismatch`, list tools again from a matching copy. The copy's hash must match `SHA256SUMS`.
 6. Forward the input unchanged as the body, and HighWest's answer unchanged to the agent, including `untrusted`, so the agent's host can keep data apart from instructions.
 7. Keep its own hourly limits (300 reads, 60 writes per agent connection) and list HighWest's tools only when the workspace has HighWest and the relay switch is on.

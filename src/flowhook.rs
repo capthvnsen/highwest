@@ -200,6 +200,18 @@ fn dropped(c: &Connection, workflow: i64, n: i64, now: i64) -> rusqlite::Result<
     Ok(())
 }
 
+/// Counts a post that could not be read, and keeps nothing of it. The count starts again after a
+/// quiet day.
+pub fn unread(c: &Connection, key: &str, now: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE workflow_hooks SET
+           unread = CASE WHEN unread_at > ?1 THEN unread ELSE 0 END + 1, unread_at = ?2
+         WHERE key = ?3",
+        params![now - DAY, now, key],
+    )?;
+    Ok(())
+}
+
 /// Counts posts the minute's limit turned away before they were read.
 pub fn turned_away(c: &Connection, key: &str, n: i64, now: i64) -> rusqlite::Result<()> {
     match workflow_of(c, key)? {
@@ -466,18 +478,22 @@ pub struct Today {
     pub review_count: i64,
     /// Workflows that turned posts away in the last day: id, name, how many.
     pub dropped: Vec<(i64, String, i64)>,
+    /// The same of posts that could not be read.
+    pub unread: Vec<(i64, String, i64)>,
     /// Some workflow has a webhook address.
     pub addresses: bool,
 }
 
 pub fn today(c: &Connection, now: i64) -> rusqlite::Result<Today> {
-    let dropped = c
-        .prepare_cached(
-            "SELECT w.id, w.name, h.dropped FROM workflow_hooks h JOIN workflows w ON w.id = h.workflow_id
-             WHERE h.dropped_at > ?1 ORDER BY w.name, w.id",
-        )?
+    let counted = |what: &str| {
+        c.prepare_cached(&format!(
+            "SELECT w.id, w.name, h.{what} FROM workflow_hooks h JOIN workflows w ON w.id = h.workflow_id
+             WHERE h.{what}_at > ?1 ORDER BY w.name, w.id"
+        ))?
         .query_map([now - DAY], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()
+    };
+    let (dropped, unread) = (counted("dropped")?, counted("unread")?);
     let since = now - REVIEWS_KEPT;
     let review_count = c.query_row(
         "SELECT count(*) FROM hook_reviews WHERE received_at > ?1",
@@ -523,6 +539,7 @@ pub fn today(c: &Connection, now: i64) -> rusqlite::Result<Today> {
         reviews,
         review_count,
         dropped,
+        unread,
         addresses,
     })
 }

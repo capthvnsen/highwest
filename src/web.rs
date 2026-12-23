@@ -3545,7 +3545,8 @@ fn today_markup(
         && inbox.floods.is_empty()
         && inbox.ask_count == 0
         && inbox.hooks.review_count == 0
-        && inbox.hooks.dropped.is_empty();
+        && inbox.hooks.dropped.is_empty()
+        && inbox.hooks.unread.is_empty();
     let body = html! {
         main.page {
             div.page-head {
@@ -5848,6 +5849,32 @@ pub async fn stop_workflow_run(
             "already_ended",
             "That run has already ended.",
         ),
+        Err(_) => oops(),
+    }
+}
+
+pub async fn retry_workflow_run(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(refused) = need_member(&me) {
+        return refused;
+    }
+    let actor = actor_of(&me);
+    let now = now_ms();
+    match s
+        .db
+        .call(move |c| engine::retry_run(c, id, &actor, now))
+        .await
+    {
+        Ok(engine::Retried::Yes) => Json(serde_json::json!({ "state": "running" })).into_response(),
+        Ok(engine::Retried::Missing) => api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "That run doesn't exist.",
+        ),
+        Ok(engine::Retried::No(why)) => api_error(StatusCode::CONFLICT, "not_started", why),
         Err(_) => oops(),
     }
 }

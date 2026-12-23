@@ -2393,6 +2393,60 @@ async fn a_no_show_starts_a_workflow_once_and_undoing_it_ends_the_run() {
     );
 }
 
+/// A run that failed is not among those the undoing ends, so trying it again is refused instead,
+/// whether the no-show started it or something that did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_of_an_undone_no_show_is_not_tried_again() {
+    let (t, _fake, kind) = ready().await;
+    let task = json!({ "type": "add_task", "title": "Call them", "next": null });
+    t.live_workflow(
+        json!({ "v": 2, "triggers": [{ "type": "booking_no_show" }], "start": "a", "nodes": {
+            "a": { "type": "add_tag", "tag": "missed", "next": "b" }, "b": task } }),
+    )
+    .await;
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "missed" }], "start": "b",
+            "nodes": { "b": task } }),
+    )
+    .await;
+    let start = NOON + DAY_MS;
+    let booking = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    let after = start + HOUR_MS;
+    t.sql(
+        "CREATE TEMP TRIGGER crash BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT, 'crash'); END",
+    )
+    .await;
+    t.missed(booking, true, ADMIN, after).await;
+    for minute in 0..4 {
+        t.drain(after + minute * MIN_MS).await;
+    }
+    t.sql("DROP TRIGGER temp.crash").await;
+    let states = "SELECT group_concat(state, ', ' ORDER BY id) FROM runs";
+    assert_eq!(t.sql_text(states).await, "failed, failed");
+    let again = async |run: i64| {
+        t.run(
+            move |c| match engine::retry_run(c, run, ADMIN, after).unwrap() {
+                engine::Retried::Yes => "yes",
+                engine::Retried::Missing => "missing",
+                engine::Retried::No(why) => why,
+            },
+        )
+        .await
+    };
+    t.missed(booking, false, ADMIN, after).await;
+    for run in [1, 2] {
+        assert_eq!(again(run).await, "The no-show was undone since.");
+    }
+    // Missed after all, one is; undone once more, that ends it.
+    t.missed(booking, true, ADMIN, after).await;
+    assert_eq!(again(2).await, "yes");
+    t.missed(booking, false, ADMIN, after).await;
+    assert_eq!(t.sql_text(states).await, "failed, stopped");
+    assert_eq!(again(2).await, "That run hasn't failed.");
+    t.drain(after + DAY_MS).await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM tasks").await, 0);
+}
+
 /// A web request the mark led to, held since a restore, goes with it, two workflows on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undoing_a_no_show_drops_the_held_web_request_it_led_to() {

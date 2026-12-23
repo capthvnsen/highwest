@@ -59,6 +59,8 @@ pub struct TodayMail {
     pub trouble: Vec<Trouble>,
     /// Workflow runs that failed in the last day: the run, the contact and the workflow.
     pub failed_runs: Vec<(i64, String, String)>,
+    /// Workflows whose limits turned starts away in the last day: id, name, how many.
+    pub turned_away: Vec<(i64, String, i64)>,
     /// Workflows a key or an agent drafted that wait to be published: id, name and who.
     pub drafts: Vec<(i64, String, String)>,
     pub limit_hit: i64,
@@ -90,6 +92,7 @@ impl TodayMail {
             && self.reply_count == 0
             && self.trouble.is_empty()
             && self.failed_runs.is_empty()
+            && self.turned_away.is_empty()
             && self.drafts.is_empty()
             && self.limit_hit == 0
             && self.texts_limit_hit == 0
@@ -181,6 +184,23 @@ pub fn today(c: &Connection, from: Option<i64>, now: i64) -> rusqlite::Result<To
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let turned_away = c
+        .prepare_cached(
+            "SELECT w.id, w.name, count(*) FROM workflows w
+             JOIN runs r ON r.workflow_id = w.id AND r.state = 'refused' AND r.started_at > ?1
+             WHERE w.deleted_at IS NULL AND r.end_reason IN (?2, ?3, ?4)
+             GROUP BY w.id ORDER BY w.name, w.id LIMIT 10",
+        )?
+        .query_map(
+            params![
+                now - send::DAY,
+                engine::REFUSED_FULL,
+                engine::REFUSED_ACTIVE,
+                engine::REFUSED_HOURLY
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut st = c.prepare_cached(&format!(
         "SELECT m.contact_id, {NAME}, coalesce(m.to_addr, ''), coalesce(m.error_code, ''), m.channel, m.id
          FROM messages m JOIN contacts k ON k.id = m.contact_id
@@ -259,6 +279,7 @@ pub fn today(c: &Connection, from: Option<i64>, now: i64) -> rusqlite::Result<To
         }),
         drafts: engine::agent_drafts(c)?,
         failed_runs,
+        turned_away,
         cx_attention: agent.attention,
         cx_model: agent.model,
         cx_stopped: agent.stopped,
@@ -585,7 +606,7 @@ pub fn sections(
                 }
             }
         }
-        @if !m.trouble.is_empty() || !m.failed_runs.is_empty() {
+        @if !m.trouble.is_empty() || !m.failed_runs.is_empty() || !m.turned_away.is_empty() {
             section.card.section aria-label="Having trouble" {
                 div.section-head { h2.t-section { "Having trouble" } }
                 div.rows {
@@ -595,6 +616,15 @@ pub fn sections(
                             div.row-main {
                                 span.row-title { span { (name) } }
                                 span.row-sub.row-to { (workflow) " \u{00b7} This run needs attention" }
+                            }
+                        }
+                    }
+                    @for (workflow, name, n) in &m.turned_away {
+                        a.row href=(format!("/workflows/{workflow}/runs?state=refused")) {
+                            span.tile { (tile(name)) }
+                            div.row-main {
+                                span.row-title { span { (name) } }
+                                span.row-sub.row-to { "Reached a limit, so it didn't start " @if *n == 1 { "1 time" } @else { (n) " times" } }
                             }
                         }
                     }

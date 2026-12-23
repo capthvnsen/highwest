@@ -63,6 +63,8 @@ const VALUES_KEPT: i64 = 90 * DAY;
 pub const UNCONFIRMED: &str = "Couldn't confirm it happened";
 const BAD_HEADER: &str = "A header value couldn't be used";
 const BAD_ADDRESS: &str = "The address couldn't be used";
+/// Marks a failed step none of whose requests ever left; its words alone can't say so.
+const NEVER_LEFT: &str = "never_left";
 
 /// The names a web request may use besides saved values.
 pub const BUILT_IN: [&str; 7] = [
@@ -1092,12 +1094,33 @@ fn phrase(why: Outcome) -> &'static str {
     }
 }
 
+/// Whether a failed step may be done again without happening twice: it reads, it never reached
+/// the service, or the service turned it down. An error at the service may come after its work, and
+/// a redirect is how many say it is done.
+pub fn may_repeat(n: &Value, result: &str, code: Option<&str>) -> bool {
+    n["method"] == "GET"
+        || code == Some(NEVER_LEFT)
+        || [
+            BAD_HEADER,
+            BAD_ADDRESS,
+            phrase(Outcome::NotPublic),
+            phrase(Outcome::Certificate),
+        ]
+        .contains(&result)
+        || result
+            .strip_prefix("Answered ")
+            .and_then(|status| status.parse::<u16>().ok())
+            .is_some_and(|status| (400..500).contains(&status))
+}
+
 /// How a step stands after an attempt.
 pub struct Done {
     pub ok: bool,
     /// Worth another try, if any are left.
     pub retry: bool,
     pub result: String,
+    /// The request surely never left.
+    unsent: bool,
     answer: Vec<u8>,
     /// The header values sent, so an answer that repeats one is not kept.
     secrets: Vec<String>,
@@ -1109,6 +1132,7 @@ impl Done {
             ok: false,
             retry,
             result: result.to_owned(),
+            unsent: false,
             answer: Vec::new(),
             secrets: Vec::new(),
         }
@@ -1134,10 +1158,14 @@ fn judge(method: &str, reply: Reply) -> Done {
             ok: (200..300).contains(&status),
             retry: status == 429 || (read && status >= 500),
             result: format!("Answered {status}"),
+            unsent: false,
             answer,
             secrets: Vec::new(),
         },
-        Reply::NeverLeft(why) => Done::failed(phrase(why), true),
+        Reply::NeverLeft(why) => Done {
+            unsent: true,
+            ..Done::failed(phrase(why), true)
+        },
         Reply::Failed(why) => Done::failed(
             phrase(why),
             read && matches!(why, Outcome::TooSlow | Outcome::Unreachable),
@@ -1597,6 +1625,13 @@ fn record(c: &Connection, t: &Ticket, done: &Done, now: i64) -> rusqlite::Result
             t.since,
             now,
         )?;
+        // Each try before this one never left either, or was told to slow down (`judge`).
+        if done.unsent {
+            tx.execute(
+                "UPDATE run_steps SET error_code = ?1 WHERE run_id = ?2 AND node_id = ?3 AND state = 'failed'",
+                params![NEVER_LEFT, t.run, t.node],
+            )?;
+        }
     }
     tx.commit()
 }

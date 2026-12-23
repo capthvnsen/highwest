@@ -25,6 +25,19 @@ pub const MAX_DEPTH: i64 = 3;
 /// Runs started in the last hour, across the whole app (one app per workspace).
 pub const RUNS_PER_HOUR: i64 = 500;
 pub const MAX_ACTIVE: i64 = 5_000;
+/// One workflow's share of the active places, so it cannot shut out the others.
+pub const MAX_ACTIVE_WORKFLOW: i64 = MAX_ACTIVE / 2;
+/// A daily start leaves a tenth of the hour to the workflow's other triggers, so a long list
+/// never turns away someone who fills in a form meanwhile.
+const DAILY_PER_HOUR: i64 = RUNS_PER_HOUR / 10 * 9;
+/// The same of the workflow's places.
+const DAILY_ACTIVE: i64 = MAX_ACTIVE_WORKFLOW / 10 * 9;
+/// Contacts one pass looks at for a daily start, so pages never queue long behind it.
+const DAILY_LOOK: usize = 100;
+/// The recorded reason for a start refused because the workflow holds all of its places.
+pub const REFUSED_FULL: &str = "this workflow already has 2,500 people in it";
+/// The recorded reason for a start refused because every place is taken.
+pub const REFUSED_ACTIVE: &str = "too many runs active";
 /// The recorded reason for a start refused by the hourly cap.
 pub const REFUSED_HOURLY: &str = "paused: too many runs this hour";
 /// Due runs taken per scheduler pass; other requests get the database between passes.
@@ -1249,16 +1262,16 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
                 "SELECT count(*) FROM runs WHERE workflow_id = ?1 AND started_at > ?2 AND state != 'refused'",
             )?
             .query_row(params![workflow_id, now - 60 * MINUTE], |r| r.get(0))?;
-        let running: i64 = c
-            .prepare_cached("SELECT count(*) FROM runs WHERE state IN ('running', 'waiting')")?
-            .query_row([], |r| r.get(0))?;
+        let (running, here) = active_runs(c, workflow_id)?;
         // A refused start is kept as a run that never ran, so run history and Today can show it.
         let refused = if depth > MAX_DEPTH {
             Some("too many workflows in a row")
         } else if last_hour >= most {
             Some(REFUSED_HOURLY)
+        } else if here >= MAX_ACTIVE_WORKFLOW {
+            Some(REFUSED_FULL)
         } else if running >= MAX_ACTIVE {
-            Some("too many runs active")
+            Some(REFUSED_ACTIVE)
         } else {
             None
         };
@@ -1276,6 +1289,14 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
         };
     }
     Ok(())
+}
+
+/// The runs going on: of every workflow, and of this one.
+fn active_runs(c: &Connection, workflow: i64) -> rusqlite::Result<(i64, i64)> {
+    c.prepare_cached(
+        "SELECT count(*), coalesce(sum(workflow_id = ?1), 0) FROM runs WHERE state IN ('running', 'waiting')",
+    )?
+    .query_row([workflow], |r| Ok((r.get(0)?, r.get(1)?)))
 }
 
 /// A higher number is held more tightly by the sender: an agent's messages wait for a person, a
@@ -1476,6 +1497,23 @@ fn end(c: &Connection, run_id: i64, state: &str, reason: &str, now: i64) -> rusq
          WHERE id = ?4",
         params![state, reason, now, run_id],
     )?;
+    Ok(())
+}
+
+/// Archiving a contact ends their runs, so they hold no places and no alert goes out about
+/// them. Restoring the contact starts none again.
+pub fn archived(c: &Connection, contact: i64, now: i64) -> rusqlite::Result<()> {
+    let runs: Vec<i64> = c
+        .prepare_cached(
+            "SELECT id FROM runs WHERE contact_id = ?1 AND state IN ('running', 'waiting')",
+        )?
+        .query_map([contact], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in runs {
+        crate::alerts::stop(c, id, 0)?;
+        crate::cx::hold_replies(c, id, 0)?;
+        end(c, id, "stopped", "contact archived", now)?;
+    }
     Ok(())
 }
 
@@ -2692,12 +2730,8 @@ fn live_dailies(c: &Connection) -> rusqlite::Result<Vec<(i64, i64, usize, Value)
 }
 
 /// Each daily trigger of a live workflow whose time today has come: its workflow, its place
-/// among the triggers, itself, the day, and that time.
-#[allow(clippy::type_complexity)]
-fn dailies_due(
-    c: &Connection,
-    now: i64,
-) -> rusqlite::Result<Vec<(i64, usize, Value, String, i64)>> {
+/// among the triggers, and the day.
+fn dailies_due(c: &Connection, now: i64) -> rusqlite::Result<Vec<(i64, i64, String)>> {
     let zone = zone_of(c)?;
     let Ok(date) = time::date_at_ms(now, &zone) else {
         return Ok(Vec::new());
@@ -2710,58 +2744,167 @@ fn dailies_due(
             let (h, m) = time_of_day(&t["at"])?;
             let at = time::time_on_ms(date, &zone, h, m)?;
             (now >= at && live_at <= at && on_day(&t["days"], weekday))
-                .then(|| (id, index, t, day.clone(), at))
+                .then(|| (id, index as i64, day.clone()))
         })
         .collect())
 }
 
-/// Marks a daily trigger as started for the day; whether nobody had yet.
-fn daily_started(
-    c: &Connection,
-    workflow: i64,
-    index: usize,
-    day: &str,
-    now: i64,
-) -> rusqlite::Result<bool> {
-    let fresh = c.execute(
-        "INSERT OR IGNORE INTO daily_fires (workflow_id, trigger, day, fired_at) VALUES (?1, ?2, ?3, ?4)",
-        params![workflow, index as i64, day, now],
-    )?;
-    Ok(fresh == 1)
+/// How many more runs a daily start of this workflow may make now, and, where the hour is what
+/// holds it, when to look again.
+fn daily_room(c: &Connection, workflow: i64, now: i64) -> rusqlite::Result<(i64, Option<i64>)> {
+    let hour = 60 * MINUTE;
+    let (started, first): (i64, Option<i64>) = c
+        .prepare_cached(
+            "SELECT count(*), min(started_at) FROM runs
+             WHERE workflow_id = ?1 AND started_at > ?2 AND state != 'refused'",
+        )?
+        .query_row(params![workflow, now - hour], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let (active, here) = active_runs(c, workflow)?;
+    let places = (MAX_ACTIVE - active).min(DAILY_ACTIVE - here);
+    if places <= 0 {
+        return Ok((0, None));
+    }
+    let left = DAILY_PER_HOUR - started;
+    if left <= 0 {
+        return Ok((0, first.map(|at| at + hour)));
+    }
+    Ok((left.min(places), None))
+}
+
+/// Whether a daily start of this workflow has begun and has more people to look at.
+pub fn daily_partway(c: &Connection, workflow: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM daily_fires WHERE workflow_id = ?1 AND up_to IS NOT NULL)",
+        [workflow],
+        |r| r.get(0),
+    )
+}
+
+/// Whether a daily start of this workflow has more people to start and waits for the limits.
+pub fn daily_waits(c: &Connection, workflow: i64, now: i64) -> rusqlite::Result<bool> {
+    let going = dailies_going(c)?.iter().any(|d| d.0 == workflow);
+    Ok(going && daily_room(c, workflow, now)?.0 == 0)
 }
 
 /// Starts, for each daily trigger whose time today has come, one run per contact it picks. The
-/// (workflow, trigger, local date) row is written in the same transaction as the runs, so a
-/// restart or another pass finds it and starts nothing twice. A start missed while HighWest was
-/// off is made up the same day; a workflow published or turned on after today's time waits for
-/// tomorrow.
-fn fire_daily(c: &Connection, now: i64) -> rusqlite::Result<()> {
+/// list is worked through in order of id, a few at a time and within the limits, for as long as
+/// it takes: `daily_fires` keeps how far it got, written with the runs, so nobody is started
+/// twice or passed over, whatever restarts. A start missed while HighWest was off is made up the
+/// same day; a workflow published or turned on after today's time waits for tomorrow. The next
+/// start takes the place of a list still going, and begins with the people that one had not
+/// reached. One a pause stopped goes on at Resume. Whether it looked at anyone.
+fn fire_daily(c: &Connection, now: i64) -> rusqlite::Result<bool> {
+    for (workflow, index, day) in dailies_due(c, now)? {
+        let fresh = c
+            .prepare_cached(
+                "INSERT OR IGNORE INTO daily_fires (workflow_id, trigger, day, fired_at, up_to, began)
+                 SELECT ?1, ?2, ?3, ?4, got, got FROM (SELECT coalesce(max(up_to), 0) AS got
+                   FROM daily_fires WHERE workflow_id = ?1 AND trigger = ?2 AND up_to IS NOT NULL)",
+            )?
+            .execute(params![workflow, index, day, now])?;
+        if fresh == 1 {
+            c.execute(
+                "UPDATE daily_fires SET up_to = NULL
+                 WHERE workflow_id = ?1 AND trigger = ?2 AND up_to IS NOT NULL AND day != ?3",
+                params![workflow, index, day],
+            )?;
+        }
+    }
     let restored = restored_at(c)?;
-    for (workflow_id, index, t, day, at) in dailies_due(c, now)? {
-        if !daily_started(c, workflow_id, index, &day, now)? {
+    let zone = zone_of(c)?;
+    let mut looked = false;
+    for (workflow, index, t, day, fired_at, up_to, began) in dailies_going(c)? {
+        let (mut room, _) = daily_room(c, workflow, now)?;
+        if room == 0 {
             continue;
         }
-        let ids: Vec<i64> = {
-            let mut st =
-                c.prepare_cached("SELECT id FROM contacts WHERE archived_at IS NULL ORDER BY id")?;
-            st.query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?
+        looked = true;
+        // When it was due, however late it goes on: after a restore, the time it undid may have
+        // started the rest.
+        let at = time::date_from_input(&day)
+            .ok()
+            .zip(time_of_day(&t["at"]))
+            .and_then(|(date, (h, m))| time::time_on_ms(date, &zone, h, m))
+            .map_or(fired_at, |at| at.min(fired_at));
+        // To the last contact, then round from the first to where it began.
+        let round = up_to < began;
+        let last = if round { began } else { i64::MAX };
+        let ids: Vec<i64> = c
+            .prepare_cached(
+                "SELECT id FROM contacts WHERE id > ?1 AND id <= ?2 AND created_at <= ?3
+                   AND archived_at IS NULL ORDER BY id LIMIT ?4",
+            )?
+            .query_map(params![up_to, last, fired_at, DAILY_LOOK as i64], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut reached = match ids.get(DAILY_LOOK - 1) {
+            Some(&id) if id < last => Some(id),
+            _ => (!round && began > 0).then_some(0),
         };
-        let data = json!({ "workflowId": workflow_id, "day": day }).to_string();
+        let data = json!({ "workflowId": workflow, "day": day }).to_string();
+        let by = Origin::of("schedule");
         for id in ids {
+            if room == 0 {
+                reached = Some(id - 1);
+                break;
+            }
             let Some(contact) = db::contact(c, id)? else {
                 continue;
             };
             if when_holds(c, None, &contact, &t["when"], now)? {
-                let by = Origin::of("schedule");
                 let event = db::event(c, "daily", id, None, data.clone(), &by, now)?;
                 if restored.is_some_and(|restored| at <= restored) {
                     hold_undone(c, "event_id", event, at)?;
                 }
+                room -= 1;
             }
         }
+        c.prepare_cached(
+            "UPDATE daily_fires SET up_to = ?1 WHERE workflow_id = ?2 AND trigger = ?3 AND day = ?4",
+        )?
+        .execute(params![reached, workflow, index, day])?;
     }
-    Ok(())
+    Ok(looked)
+}
+
+/// Each daily start still going: its workflow, its place among the triggers, the trigger as
+/// published now, its day, when it began, the last contact it reached and the one it began after.
+#[allow(clippy::type_complexity)]
+fn dailies_going(
+    c: &Connection,
+) -> rusqlite::Result<Vec<(i64, i64, Value, String, i64, i64, i64)>> {
+    let rows: Vec<(i64, i64, String, i64, i64, i64)> = c
+        .prepare_cached(
+            "SELECT workflow_id, trigger, day, fired_at, up_to, began FROM daily_fires
+             WHERE up_to IS NOT NULL ORDER BY workflow_id, trigger",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let live = live_dailies(c)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(workflow, index, day, fired_at, up_to, began)| {
+            let t = live
+                .iter()
+                .find(|(id, _, i, _)| *id == workflow && *i as i64 == index)?;
+            Some((workflow, index, t.3.clone(), day, fired_at, up_to, began))
+        })
+        .collect())
 }
 
 /// When the oldest live "Booking ended" workflow went live, if any is on.
@@ -2860,7 +3003,8 @@ pub fn paused(c: &Connection) -> rusqlite::Result<bool> {
 
 /// One scheduler pass: up to `BATCH` steps of due runs, oldest first, committed once
 /// (one disk sync a pass, not one a step), and no longer than about `PASS_BUDGET` so pages
-/// never queue long behind it. Returns how many steps it ran.
+/// never queue long behind it. Returns how many steps it ran, and never 0 while there is more
+/// to do at once.
 pub fn tick(c: &mut Connection, now: i64) -> rusqlite::Result<usize> {
     tick_within(c, now, PASS_BUDGET, std::time::Instant::now)
 }
@@ -2876,7 +3020,7 @@ fn tick_within(
         return Ok(0);
     }
     drop_late_messages(&tx, now)?;
-    fire_daily(&tx, now)?;
+    let looked = fire_daily(&tx, now)?;
     fire_booking_ends(&tx, now)?;
     let due: Vec<i64> = {
         let mut st = tx.prepare_cached(
@@ -2907,7 +3051,8 @@ fn tick_within(
         }
     }
     tx.commit()?;
-    Ok(ran_steps)
+    // A daily start that looked at people may have more to look at.
+    Ok(ran_steps.max(usize::from(looked)))
 }
 
 /// The run whose turn it is when `run` is due: the earliest one due now of the same workflow and
@@ -2975,6 +3120,15 @@ pub fn next_wake(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
             time::next_time_of_day_ms(now, &zone, h, m)
         })
         .min();
+    // A daily start with more people to reach goes on as soon as the limits let it.
+    let mut going: Option<i64> = None;
+    for (workflow, ..) in dailies_going(c)? {
+        let at = match daily_room(c, workflow, now)? {
+            (0, at) => at,
+            _ => Some(now),
+        };
+        going = going.into_iter().chain(at).min();
+    }
     let ending: Option<i64> = match booking_ended_since(c)? {
         Some(_) => c.query_row(
             "SELECT min(end_at) FROM bookings WHERE kind = 'booking' AND cancelled_at IS NULL AND end_at > ?1",
@@ -3000,6 +3154,7 @@ pub fn next_wake(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
         hooks,
         calls,
         daily,
+        going,
         ending,
         asks.then_some(now + MINUTE),
     ]
@@ -3294,8 +3449,11 @@ pub fn publish(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Resu
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
         )
         .optional()?;
-    if let Some((number, definition)) = live
-        && serde_json::from_str::<Value>(&definition).ok().as_ref() == Some(&def)
+    let was = live.as_ref().map_or(Value::Null, |(_, definition)| {
+        serde_json::from_str(definition).unwrap_or(Value::Null)
+    });
+    if let Some((number, _)) = live
+        && was == def
     {
         return Ok(Published::Yes(number));
     }
@@ -3315,7 +3473,7 @@ pub fn publish(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Resu
     )?;
     // Today's start was let go by when it was turned on late; a time still to come counts again.
     tx.execute(
-        "DELETE FROM daily_fires WHERE workflow_id = ?1 AND NOT EXISTS (
+        "DELETE FROM daily_fires WHERE workflow_id = ?1 AND up_to IS NULL AND NOT EXISTS (
            SELECT 1 FROM runs r JOIN events e ON e.id = r.event_id
            WHERE r.workflow_id = ?1 AND e.type = 'daily'
              AND json_extract(e.data, '$.day') = daily_fires.day)",
@@ -3329,6 +3487,22 @@ pub fn publish(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Resu
         &format!("version {number}"),
         now,
     )?;
+    // A daily start still going goes on with the new version, unless its trigger is gone or
+    // another one has moved into its place.
+    let triggers = |def: &Value| def["triggers"].as_array().cloned().unwrap_or_default();
+    let (before, after) = (triggers(&was), triggers(&def));
+    for (i, old) in before.iter().enumerate() {
+        let goes_on = after
+            .get(i)
+            .is_some_and(|new| new["type"] == "daily" && (new == old || !before.contains(new)));
+        if !goes_on {
+            tx.execute(
+                "UPDATE daily_fires SET up_to = NULL
+                 WHERE workflow_id = ?1 AND trigger = ?2 AND up_to IS NOT NULL",
+                params![id, i as i64],
+            )?;
+        }
+    }
     webstep::drop_replaced(&tx, id)?;
     tx.commit()?;
     Ok(Published::Yes(number))
@@ -3383,11 +3557,19 @@ pub fn switch(
     if on && !was_on {
         // What came due while it was off is not made up: today's daily start (one due this very
         // moment still goes), and bookings that ended before any workflow asked about them.
-        for (workflow, index, _, day, _) in dailies_due(&tx, now - 1)? {
+        for (workflow, index, day) in dailies_due(&tx, now - 1)? {
             if workflow == id {
-                daily_started(&tx, id, index, &day, now)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO daily_fires (workflow_id, trigger, day, fired_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, index, day, now],
+                )?;
             }
         }
+        tx.execute(
+            "UPDATE daily_fires SET up_to = NULL WHERE workflow_id = ?1 AND up_to IS NOT NULL",
+            [id],
+        )?;
         tx.execute(
             "INSERT OR IGNORE INTO booking_ends (booking_id, end_at, fired_at)
              SELECT id, end_at, ?1 FROM bookings
@@ -3727,6 +3909,203 @@ pub fn stop_run(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Res
     )?;
     tx.commit()?;
     Ok(RunStopped::Yes)
+}
+
+pub enum Retried {
+    Yes,
+    Missing,
+    /// Why not, in words for the person who asked.
+    No(&'static str),
+}
+
+/// Why a run can't go on from the step that failed, or None when it can: only where that step
+/// surely did nothing yet, and only where the run could start now. None too when there is no
+/// such run.
+pub fn retry_refused(c: &Connection, id: i64) -> rusqlite::Result<Option<&'static str>> {
+    let Some((state, workflow, contact, node, definition, on, settings, archived, gone, ended)) = c
+        .query_row(
+            "SELECT r.state, r.workflow_id, r.contact_id, r.node_id, v.definition, w.state = 'on',
+                    w.settings, k.archived_at IS NOT NULL, w.deleted_at IS NOT NULL, r.ended_at
+             FROM runs r JOIN workflow_versions v ON v.id = r.version_id
+             JOIN workflows w ON w.id = r.workflow_id JOIN contacts k ON k.id = r.contact_id
+             WHERE r.id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, bool>(7)?,
+                    r.get::<_, bool>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if state != "failed" {
+        return Ok(Some("That run hasn't failed."));
+    }
+    // Whether the step had a record from before it failed, and whether it wrote a message,
+    // whatever became of that.
+    let failed: Option<(String, Option<String>, bool, bool)> = c
+        .query_row(
+            "SELECT coalesce(result, ''), error_code, started_at < ended_at,
+                    EXISTS (SELECT 1 FROM messages WHERE run_id = ?1 AND node_id = ?2)
+             FROM run_steps WHERE run_id = ?1 AND node_id = ?2 AND state = 'failed'",
+            params![id, node],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((result, code, earlier, wrote)) = failed else {
+        return Ok(Some("This run can't go on from where it ended."));
+    };
+    let def: Value = serde_json::from_str(&definition).unwrap_or(Value::Null);
+    let n = &def["nodes"][&node];
+    let undone = match code.as_deref() {
+        // Its change was undone with it, unless the step had ended before.
+        Some("step_error") => !earlier || n["type"] == "wait",
+        code => n["type"] != "web_request" || webstep::may_repeat(n, &result, code),
+    };
+    if wrote || !undone {
+        return Ok(Some(
+            "This step may have gone through already, and it could happen twice.",
+        ));
+    }
+    if gone {
+        return Ok(Some("This workflow was deleted."));
+    }
+    if !on {
+        return Ok(Some("Turn the workflow on first."));
+    }
+    if archived {
+        return Ok(Some("This contact is archived."));
+    }
+    let rebooked: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM runs r JOIN events e ON e.contact_id = r.contact_id AND e.id > r.event_id
+         WHERE r.id = ?1 AND r.booking_id IS NOT NULL AND e.type IN ('booking_moved', 'booking_cancelled')
+           AND json_extract(e.data, '$.bookingId') = r.booking_id)",
+        [id],
+        |r| r.get(0),
+    )?;
+    if rebooked {
+        return Ok(Some("The booking was moved or cancelled since."));
+    }
+    // Undoing a no-show ended whatever it had led to, this run's workflow or one before it.
+    let undone: bool = c.query_row(
+        "WITH RECURSIVE led (event) AS (
+           SELECT event_id FROM runs WHERE id = ?1
+           UNION
+           SELECT r.event_id FROM led JOIN events e ON e.id = led.event JOIN runs r ON r.id = e.cause_run_id)
+         SELECT EXISTS (SELECT 1 FROM led JOIN events e ON e.id = led.event
+           JOIN bookings b ON b.id = json_extract(e.data, '$.bookingId')
+           WHERE e.type = 'booking_no_show'
+             AND (b.no_show_at IS NULL OR b.start_at != json_extract(e.data, '$.startAt')))",
+        [id],
+        |r| r.get(0),
+    )?;
+    if undone {
+        return Ok(Some("The no-show was undone since."));
+    }
+    // Either would have ended the run, had it still been going.
+    let (wrote, booked): (bool, bool) = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE contact_id = ?1 AND direction = 'in'
+             AND state = 'received' AND sender_checked = 1 AND auto_reply IS NULL AND created_at > ?2),
+           EXISTS (SELECT 1 FROM events WHERE contact_id = ?1 AND type = 'booking_made' AND created_at > ?2)",
+        params![contact, ended],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if wrote && stops_on_reply(&settings, &definition) {
+        return Ok(Some("They replied since, and this workflow stops then."));
+    }
+    if booked && stops_on_booking(&settings) {
+        return Ok(Some("They booked since, and this workflow stops then."));
+    }
+    let reentry = serde_json::from_str::<Value>(&settings).is_ok_and(|s| s["reentry"] == true);
+    let already: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM runs WHERE workflow_id = ?1 AND contact_id = ?2
+         AND state IN ('running', 'waiting'))",
+        params![workflow, contact],
+        |r| r.get(0),
+    )?;
+    if already && !reentry {
+        return Ok(Some("This contact is already in the workflow."));
+    }
+    let (running, here) = active_runs(c, workflow)?;
+    if running >= MAX_ACTIVE || here >= MAX_ACTIVE_WORKFLOW {
+        return Ok(Some(
+            "Too many people are in workflows now. Try again later.",
+        ));
+    }
+    Ok(None)
+}
+
+/// Takes a failed run on from the step that failed, on the version it ran on. Steps before it
+/// keep their records, so none runs again. In a paused workflow it goes on at Resume.
+pub fn retry_run(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Result<Retried> {
+    let tx = db::unit(c)?;
+    if let Some(why) = retry_refused(&tx, id)? {
+        return Ok(Retried::No(why));
+    }
+    let Some((workflow, node, cause, ended)) = tx
+        .query_row(
+            "SELECT workflow_id, node_id, cause, ended_at FROM runs WHERE id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(Retried::Missing);
+    };
+    // Only a wait has a record from before it failed (`retry_refused`): it is over, and is not
+    // waited again.
+    tx.execute(
+        "UPDATE run_steps SET state = 'waiting', ended_at = NULL, result = '', error_code = NULL
+         WHERE run_id = ?1 AND node_id = ?2 AND error_code = 'step_error' AND started_at < ended_at",
+        params![id, node],
+    )?;
+    tx.execute(
+        "DELETE FROM run_steps WHERE run_id = ?1 AND node_id = ?2 AND state = 'failed'",
+        params![id, node],
+    )?;
+    let by = db::Origin::of(actor).cause;
+    let cause = if strictness(by) > strictness(&cause) {
+        by
+    } else {
+        &cause
+    };
+    tx.execute(
+        "UPDATE runs SET state = 'running', attempt = 0, due_at = ?1, ended_at = NULL,
+           end_reason = NULL, cause = ?2, drafts_only = max(drafts_only, ?3) WHERE id = ?4",
+        params![now, cause, by != "person", id],
+    )?;
+    // One that failed before a restore may have been tried again in the time the restore undid.
+    if undone_since(&tx, ended)?.is_some() {
+        hold_undone(&tx, "id", id, ended)?;
+    }
+    db::activity(
+        &tx,
+        actor,
+        "tried workflow run again",
+        &format!("run:{id}"),
+        &format!("workflow:{workflow}"),
+        now,
+    )?;
+    tx.commit()?;
+    Ok(Retried::Yes)
 }
 
 pub enum HandStart {

@@ -857,9 +857,14 @@ impl Gate {
             return refuse(class, StatusCode::TOO_MANY_REQUESTS, AGAIN);
         }
         // Read before a place is taken, so posts that arrive slowly hold nobody else's.
-        let item = match self.read(class, key, req).await {
+        let item = match self.read(class, key.clone(), req).await {
             Ok(item) => item,
-            Err(res) => return res,
+            Err(res) => {
+                if res.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    self.unread(key).await;
+                }
+                return res;
+            }
         };
         // A burst waits its turn: many senders never try a refused post again.
         let place = tokio::time::timeout(PLACE_WITHIN, self.flow_places.acquire());
@@ -870,7 +875,10 @@ impl Gate {
         let kind = item.headers.get("content-type").map_or("", String::as_str);
         let post = match flowhook::parse(kind, &item.body) {
             Ok(post) => post,
-            Err(status) => return refuse(class, status, UNREAD),
+            Err(status) => {
+                self.unread(key).await;
+                return refuse(class, status, UNREAD);
+            }
         };
         let lost = self.take_lost(&item.key);
         let key = item.key.clone();
@@ -891,6 +899,14 @@ impl Gate {
             }
             Err(res) => res,
         }
+    }
+
+    /// Today says a workflow gets posts nobody can read; best effort, the sender is told anyway.
+    async fn unread(&self, key: String) {
+        let now = now_ms();
+        let _ = self
+            .job(Class::Flow, false, move |c| flowhook::unread(c, &key, now))
+            .await;
     }
 
     fn take_lost(&self, key: &str) -> i64 {
