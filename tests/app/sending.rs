@@ -139,3 +139,124 @@ async fn a_send_that_could_not_be_written_down_is_looked_up_without_a_restart() 
     .await;
     assert_eq!(fake.sends().len(), 1);
 }
+
+fn at(utc: &str) -> i64 {
+    utc.parse::<jiff::Timestamp>().unwrap().as_millisecond()
+}
+
+/// New York, 2030: 10 March has no 2:00 to 2:59, 3 November has 1:00 to 1:59 twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sending_hours_open_on_the_business_clock_when_the_clocks_change() {
+    let (t, fake) = mail_setup().await;
+    t.sql("UPDATE settings SET value = 'America/New_York' WHERE key = 'time_zone'")
+        .await;
+    for (hours, now, opens) in [
+        // The usual morning is an hour earlier in universal time, then an hour later.
+        (
+            "08:00-20:00",
+            "2030-03-10T06:30:00Z",
+            Some("2030-03-10T12:00:00Z"),
+        ),
+        (
+            "08:00-20:00",
+            "2030-11-03T05:30:00Z",
+            Some("2030-11-03T13:00:00Z"),
+        ),
+        ("08:00-20:00", "2030-03-10T12:00:00Z", None),
+        (
+            "08:00-20:00",
+            "2030-11-03T12:59:59Z",
+            Some("2030-11-03T13:00:00Z"),
+        ),
+        // Hours that start inside the skipped hour open just after it.
+        (
+            "02:30-20:00",
+            "2030-03-10T06:59:00Z",
+            Some("2030-03-10T07:30:00Z"),
+        ),
+        ("02:30-20:00", "2030-03-10T07:00:00Z", None),
+        // Hours all inside it have no such day: the next one.
+        (
+            "02:15-02:45",
+            "2030-03-10T07:30:00Z",
+            Some("2030-03-11T06:15:00Z"),
+        ),
+        // Hours that start inside the repeated hour open in its first round, shut as the clock
+        // goes back, and open again twenty minutes later, not a day later.
+        (
+            "01:30-20:00",
+            "2030-11-03T04:30:00Z",
+            Some("2030-11-03T05:30:00Z"),
+        ),
+        ("01:30-20:00", "2030-11-03T05:45:00Z", None),
+        (
+            "01:30-20:00",
+            "2030-11-03T06:10:00Z",
+            Some("2030-11-03T06:30:00Z"),
+        ),
+        ("01:30-20:00", "2030-11-03T06:30:00Z", None),
+        // Hours that end inside it have shut in both rounds: the next day.
+        (
+            "00:00-01:30",
+            "2030-11-03T06:45:00Z",
+            Some("2030-11-04T05:00:00Z"),
+        ),
+    ] {
+        t.sql(&format!(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('sending_hours', '{hours}')"
+        ))
+        .await;
+        let asked = at(now);
+        let got =
+            t.db.call(move |c| highwest::send::outside_hours(c, asked))
+                .await
+                .unwrap();
+        assert_eq!(got, opens.map(at), "{hours} at {now}");
+    }
+    // A workflow's email caught by the repeated hour goes when it opens again, once.
+    t.sql("UPDATE settings SET value = '01:30-20:00' WHERE key = 'sending_hours'")
+        .await;
+    let now = at("2030-11-03T06:10:00Z");
+    t.live_workflow(mailer("go", "Hi", "Hello")).await;
+    let ada = t.named("ada@example.com", "Ada", now).await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    assert_eq!(t.pass(now).await, 0);
+    assert_eq!(t.pass(at("2030-11-03T06:29:59Z")).await, 0);
+    assert_eq!(t.pass(at("2030-11-03T06:30:00Z")).await, 1);
+    assert_eq!(t.pass(at("2030-11-04T06:30:00Z")).await, 0);
+    assert_eq!(fake.sends().len(), 1);
+}
+
+/// "A day" for the limits is 24 real hours, on the short day and the long one alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daily_limits_lift_after_24_hours_when_the_clocks_change() {
+    for sent in ["2030-03-09T20:00:00Z", "2030-11-02T19:00:00Z"] {
+        for (setting, theirs) in [("300", 3), ("1", 1)] {
+            let (t, fake) = mail_setup().await;
+            t.sql(&format!(
+                "UPDATE settings SET value = 'America/New_York' WHERE key = 'time_zone';
+                 INSERT OR REPLACE INTO settings (key, value) VALUES ('email_daily_limit', '{setting}')"
+            ))
+            .await;
+            let sent = at(sent);
+            t.live_workflow(mailer("go", "Hi", "Hello")).await;
+            let ada = t.named("ada@example.com", "Ada", sent).await;
+            for _ in 0..theirs {
+                t.sql(&format!(
+                    "INSERT INTO messages (contact_id, channel, direction, to_addr, body, state, created_at, sent_at)
+                     VALUES ({ada}, 'email', 'out', 'ada@example.com', 'x', 'sent', {sent}, {sent})"
+                ))
+                .await;
+            }
+            let now = sent + MIN_MS;
+            t.tag_at(ada, "go", ADMIN, now).await;
+            t.drain(now).await;
+            let (none, next) = highwest::send::pass(&t.state, now).await.unwrap();
+            assert_eq!((none, next), (0, Some(sent + DAY_MS)));
+            assert_eq!(t.pass(sent + DAY_MS - 1).await, 0);
+            assert_eq!(t.pass(sent + DAY_MS).await, 1);
+            assert_eq!(fake.sends().len(), 1);
+        }
+    }
+}

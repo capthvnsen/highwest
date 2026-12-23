@@ -510,10 +510,14 @@ pub fn outside_hours(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> 
     if (start..end).contains(&m) {
         return Ok(None);
     }
-    Ok(
-        crate::time::next_time_of_day_ms(now, &zone, (start / 60) as i8, (start % 60) as i8)
-            .or(Some(now + 60 * MINUTE)),
-    )
+    let (h, m) = ((start / 60) as i8, (start % 60) as i8);
+    // The hour a fall-back repeats opens again in its second round, not only the next day.
+    let again = crate::time::last_time_today_ms(now, &zone, h, m).filter(|at| *at > now);
+    Ok(crate::time::next_time_of_day_ms(now, &zone, h, m)
+        .into_iter()
+        .chain(again)
+        .min()
+        .or(Some(now + 60 * MINUTE)))
 }
 
 /// One token per address and channel, made once and reused; 128 random bits, never derived

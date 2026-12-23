@@ -112,6 +112,13 @@ pub fn time_on_ms(date: Date, zone: &str, h: i8, m: i8) -> Option<i64> {
     )
 }
 
+/// `h:m` on today's date of the business clock: the second one where a fall-back repeats it.
+pub fn last_time_today_ms(now: i64, zone: &str, h: i8, m: i8) -> Option<i64> {
+    let tz = jiff::tz::TimeZone::get(zone).ok()?;
+    let at = date_at_ms(now, zone).ok()?.at(h, m, 0, 0);
+    Some(tz.to_ambiguous_timestamp(at).later().ok()?.as_millisecond())
+}
+
 /// When a wait for a time on some weekdays ends. `days` starts on Monday. With `to` it is a window:
 /// `now` when that is inside one, else the next one's start. Without, the next such moment after `now`.
 pub fn next_window_ms(
