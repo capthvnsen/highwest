@@ -1627,7 +1627,7 @@ fn inspector(
                 }
                 @if can_write {
                     form.inline-form method="post" action=(format!("/contacts/{id}/tags")) {
-                        input.input type="text" name="tag" value=(typed_tag) autocomplete="off" maxlength=(TAG_MAX) aria-label="Tag" aria-invalid=[feedback.tag.map(|_| "true")];
+                        input.input type="text" name="tag" value=(typed_tag) autocomplete="off" maxlength="200" aria-label="Tag" aria-invalid=[feedback.tag.map(|_| "true")];
                         input type="hidden" name="action" value="add";
                         button.btn.btn-sm type="submit" { "Add tag" }
                     }
@@ -2736,30 +2736,30 @@ pub async fn tag_contact(
     }
     // Old tags stay removable whatever they hold.
     let adding = f.action == "add";
-    let tag = tag_name(&f.tag);
-    let problem = if adding {
-        new_tag(&f.tag).err()
-    } else if tag.is_empty() {
-        Some("Add a tag.")
-    } else if tag.chars().count() > 100 {
-        Some(LONG_TAG)
+    let tags = if adding {
+        new_tags(&f.tag)
     } else {
-        None
+        Some(vec![tag_name(&f.tag)])
+            .filter(|t| !t[0].is_empty())
+            .ok_or("Add a tag.")
     };
-    if let Some(msg) = problem {
-        return contact_input_problem(
-            &s,
-            &me,
-            &h,
-            id,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            ContactFeedback {
-                tag: Some((msg, &f.tag)),
-                ..Default::default()
-            },
-        )
-        .await;
-    }
+    let tags = match tags {
+        Ok(tags) => tags,
+        Err(msg) => {
+            return contact_input_problem(
+                &s,
+                &me,
+                &h,
+                id,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ContactFeedback {
+                    tag: Some((msg, &f.tag)),
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+    };
     let add = match f.action.as_str() {
         "add" => true,
         "remove" => false,
@@ -2783,19 +2783,14 @@ pub async fn tag_contact(
     match s
         .db
         .call(move |c| {
-            use rusqlite::OptionalExtension;
-            let had = c
-                .query_row(
-                    "SELECT 1 FROM contact_tags WHERE contact_id = ?1 AND tag = ?2",
-                    rusqlite::params![id, tag],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if add && had {
-                return Ok(None);
+            let tx = db::unit(c)?;
+            let (mut had, mut found) = (true, true);
+            for tag in &tags {
+                had &= db::has_tag(&tx, id, tag)?;
+                found &= db::tag_contact(&tx, id, tag, add, &actor, now)?;
             }
-            db::tag_contact(c, id, &tag, add, &actor, now).map(Some)
+            tx.commit()?;
+            Ok((!(add && had)).then_some(found))
         })
         .await
     {
@@ -2832,25 +2827,36 @@ pub(crate) fn tag_name(typed: &str) -> String {
     words.join(" ").to_lowercase()
 }
 
-/// A tag as the app keeps it, or why it is not one tag.
-pub(crate) fn whole_tag(typed: &str) -> Result<String, &'static str> {
-    let tag = tag_name(typed);
-    if tag.is_empty() {
-        Err("Add a tag.")
-    } else if tag.contains([',', ';']) {
-        // The tag filter would show "a,b" as one tag, and an import reads it back as two.
-        Err("Tags can't have commas or semicolons. Add each tag on its own.")
-    } else {
-        Ok(tag)
-    }
+/// The tags in what was typed or sent. A comma or a semicolon parts two, as in a list or a file.
+pub(crate) fn tag_parts(typed: &str) -> impl Iterator<Item = String> {
+    typed
+        .split([',', ';'])
+        .map(tag_name)
+        .filter(|t| !t.is_empty())
 }
 
-/// `whole_tag`, typed or imported.
-pub(crate) fn new_tag(typed: &str) -> Result<String, &'static str> {
-    if tag_name(typed).chars().count() > TAG_MAX {
-        return Err(LONG_TAG);
+/// `tag_parts`, whoever adds them, each with why it can't be added if it can't.
+pub(crate) fn split_tags(
+    typed: &str,
+) -> impl Iterator<Item = Result<String, (String, &'static str)>> {
+    tag_parts(typed).map(|tag| {
+        if tag.chars().count() > TAG_MAX {
+            Err((tag, LONG_TAG))
+        } else {
+            Ok(tag)
+        }
+    })
+}
+
+/// `split_tags` where all have to be fine, and there has to be one.
+pub(crate) fn new_tags(typed: &str) -> Result<Vec<String>, &'static str> {
+    let tags: Vec<String> = split_tags(typed)
+        .collect::<Result<_, _>>()
+        .map_err(|(_, why)| why)?;
+    if tags.is_empty() {
+        return Err("Add a tag.");
     }
-    whole_tag(typed)
+    Ok(tags)
 }
 
 #[derive(Deserialize)]

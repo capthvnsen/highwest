@@ -74,13 +74,14 @@ fn import_markup(problem: Option<&str>, last: Option<&str>) -> Markup {
                     div.field {
                         label for="file" { "CSV file" }
                         input.input id="file" name="file" type="file" accept=".csv,text/csv" required aria-describedby="columns";
-                        p.t-meta id="columns" { "Columns read: Name (or First name and Last name), Email, Phone, Company, Tags, Email opt out, Text opt out, Do not contact, Text consent and any custom field by its name. Up to 5 MB and 50,000 rows." }
+                        p.t-meta id="columns" { "Columns read: Name (or First name and Last name), Email, Phone, Company, Tags, Owner email, Archived at (or Archived), Email opt out, Text opt out, Do not contact, Text consent and any custom field by its name. Up to 5 MB and 50,000 rows." }
                     }
                     div.form-actions { button.btn.btn-primary type="submit" { (icon(UPLOAD)) "Preview import" } }
                 }
             }
             section.card.section {
                 div.section-head { h2.t-section { "Export contacts" } }
+                p.t-meta { "Opt-outs of people no longer in Contacts are in the file too, marked opt-out only, so they stay opted out where you import it." }
                 form method="post" action="/settings/import-export/export" data-native {
                     button.btn type="submit" { (icon(DOWNLOAD)) "Export contacts" }
                 }
@@ -125,7 +126,7 @@ fn rows_table(rows: &[ie::SkippedRow], what: &str, why: &str) -> Markup {
                 thead { tr { th { "Row" } th { (what) } th { (why) } } }
                 tbody {
                     @for row in rows.iter().take(50) {
-                        tr { td.num { (row.row) } td { (row.who) } td { (row.reason) } }
+                        tr { td.num { (row.row) } td.diff-text { (row.who) } td { (row.reason) } }
                     }
                 }
             }
@@ -136,6 +137,53 @@ fn rows_table(rows: &[ie::SkippedRow], what: &str, why: &str) -> Markup {
 
 fn skipped_table(skipped: &[ie::SkippedRow]) -> Markup {
     rows_table(skipped, "Name, email or phone", "Why it was skipped")
+}
+
+/// Tags that aren't added, each once with its rows: one on many rows must not hide the others.
+fn bad_tags_table(tags: &[ie::SkippedRow]) -> Markup {
+    let mut each: Vec<(&ie::SkippedRow, usize)> = Vec::new();
+    let mut place: HashMap<&str, usize> = HashMap::new();
+    for tag in tags {
+        let at = *place.entry(&tag.who).or_insert(each.len());
+        match each.get_mut(at) {
+            Some((_, rows)) => *rows += 1,
+            None => each.push((tag, 1)),
+        }
+    }
+    html! {
+        @if !each.is_empty() {
+            table.table {
+                thead { tr { th { "Rows" } th { "Tag" } th { "Why it isn't added" } } }
+                tbody {
+                    @for (tag, rows) in each.iter().take(50) {
+                        tr {
+                            td { "Row " (tag.row) @if *rows > 1 { " and " (rows - 1) " more" } }
+                            td.diff-text { (tag.who) }
+                            td { (tag.reason) }
+                        }
+                    }
+                }
+            }
+            @if each.len() > 50 { p.t-meta { "+" (each.len() - 50) " more" } }
+        }
+    }
+}
+
+/// Says whose contacts go without an owner.
+fn unowned(emails: &ie::Unowned) -> Markup {
+    let named: Vec<&str> = emails.keys().take(10).map(String::as_str).collect();
+    html! {
+        @if !emails.is_empty() {
+            p {
+                (plural(emails.values().sum(), "contact gets", "contacts get"))
+                " no owner, because nobody on the team has "
+                @if emails.len() == 1 { "this email: " } @else { "these emails: " }
+                (named.join(", "))
+                @if emails.len() > 10 { " and " (emails.len() - 10) " more" }
+                "."
+            }
+        }
+    }
 }
 
 fn count_row(words: &str) -> Markup {
@@ -261,8 +309,14 @@ fn preview_markup(
                 p { "Importing starts no workflows and sends nothing." }
                 div.rows {
                     (count_row(&plural(plan.added, "new contact", "new contacts")))
+                    @if plan.archived > 0 {
+                        (count_row(&plural(plan.archived, "of them stays archived", "of them stay archived")))
+                    }
                     @if plan.matched > 0 {
                         (count_row(&plural(plan.matched, "row matches a contact already in Contacts", "rows match contacts already in Contacts")))
+                    }
+                    @if parsed.only_outs > 0 {
+                        (count_row(&plural(parsed.only_outs, "row is only an opt-out and adds no contact", "rows are only opt-outs and add no contacts")))
                     }
                     (count_row(&plural(plan.skipped.len(), "row skipped", "rows skipped")))
                     @if plan.tags_new > 0 {
@@ -285,11 +339,12 @@ fn preview_markup(
                 @if parsed.unclear_consent > 0 {
                     p { (plural(parsed.unclear_consent, "unclear value in the consent column counts as no consent.", "unclear values in the consent column count as no consent.")) }
                 }
+                (unowned(&plan.unowned))
                 @if !custom.is_empty() { p { "Custom fields: " (custom.join(", ")) } }
                 (not_imported(&not_read))
                 (column_fields(id, parsed, all))
                 (rows_table(&parsed.bad_values, "Value", "Why it won't be added"))
-                (rows_table(&parsed.bad_tags, "Tag", "Why it won't be added"))
+                (bad_tags_table(&parsed.bad_tags))
                 (skipped_table(&plan.skipped))
                 @if plan.matched > 0 {
                     // Outside the button row, joined to the import form by its id.
@@ -336,9 +391,11 @@ fn preview_markup(
     }
 }
 
-/// What was done. `outs` and `consent` say which columns the file had.
+/// What was done. `outs` and `consent` say which columns the file had, `bad_values` and `bad_tags`
+/// what of it could not be kept.
 fn result_markup(
     summary: &ImportSummary,
+    (bad_values, bad_tags): &(Vec<ie::SkippedRow>, Vec<ie::SkippedRow>),
     outs: ie::Channels,
     consent: bool,
     vouched: bool,
@@ -351,6 +408,9 @@ fn result_markup(
                 div.section-head { h2.t-section { "Import finished" } }
                 div.rows {
                     (count_row(&plural(summary.added, "contact added", "contacts added")))
+                    @if summary.archived > 0 {
+                        (count_row(&plural(summary.archived, "of them is archived", "of them are archived")))
+                    }
                     @if summary.matched > 0 {
                         (count_row(&plural(summary.matched, "row matched a contact already in Contacts", "rows matched contacts already in Contacts")))
                     }
@@ -370,6 +430,9 @@ fn result_markup(
                     }
                 }
                 @if consent && !vouched { p.t-meta { "Consent wasn't imported, because the box wasn't ticked." } }
+                (unowned(&summary.unowned))
+                (rows_table(bad_values, "Value", "Why it wasn't added"))
+                (bad_tags_table(bad_tags))
                 (skipped_table(&summary.skipped))
                 div.form-actions {
                     a.btn.btn-primary href="/contacts" { "Contacts" }
@@ -572,7 +635,7 @@ async fn import_response(
         return oops();
     };
     let chosen = Some(&pending.custom);
-    let parsed = match ie::parse_file("contacts.csv", &pending.content, &all, chosen) {
+    let mut parsed = match ie::parse_file("contacts.csv", &pending.content, &all, chosen) {
         Ok(parsed) => parsed,
         Err(refusal) => {
             return page(&me, &h, "Import", main_markup(Some(refusal.sentence())));
@@ -580,6 +643,10 @@ async fn import_response(
     };
     drop(pending);
     let (outs, consent) = (parsed.outs, parsed.consent);
+    let left_off = (
+        std::mem::take(&mut parsed.bad_values),
+        std::mem::take(&mut parsed.bad_tags),
+    );
     let import = ie::Import::new(parsed, choice, vouched, &me.email);
     // Before the page may answer for it: from here on, whatever stops the import is told.
     let marked = s.db.call(move |c| import.mark(c).map(|()| import)).await;
@@ -606,7 +673,7 @@ async fn import_response(
             &me,
             &h,
             "Import finished",
-            result_markup(&summary, outs, consent, vouched),
+            result_markup(&summary, &left_off, outs, consent, vouched),
         ),
         Ok(_) => bare(
             StatusCode::INTERNAL_SERVER_ERROR,

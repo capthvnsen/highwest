@@ -99,10 +99,13 @@ impl Channels {
 pub struct ValidRow {
     pub row: usize,
     pub contact: NewContact,
-    /// The tags cell as written; `tags_of` reads it.
+    /// The tags cell as written; `web::split_tags` reads it.
     tags: String,
     /// Values for `ParsedImport::custom`, by its index.
     fields: Vec<(usize, String)>,
+    /// The owner's email as written, or none when the file has no such column.
+    owner: Option<String>,
+    archived: bool,
     out: Channels,
     consent: bool,
 }
@@ -151,8 +154,11 @@ pub struct Unclear {
 pub struct ParsedImport {
     pub rows: Vec<ValidRow>,
     pub skipped: Vec<SkippedRow>,
-    /// Skipped rows that say stop and hold a valid address: only their opt-outs are recorded.
+    /// Rows that add no contact but say stop and hold a valid address: only their opt-outs are
+    /// recorded.
     pub stopped: Vec<ValidRow>,
+    /// How many of `stopped` are an export's opt-outs with no contact, so not skipped.
+    pub only_outs: usize,
     /// Tags that can't be added, each with its row.
     pub bad_tags: Vec<SkippedRow>,
     /// The custom field each such column goes to.
@@ -170,8 +176,8 @@ pub struct ParsedImport {
 }
 
 /// The headers import reads, as `normalized_header` leaves them: full name, first name, last name,
-/// email, phone, company and tags.
-const COLUMNS: [&[&str]; 7] = [
+/// email, phone, company, tags, owner's email and when archived. Of two, the earlier name is read.
+const COLUMNS: [&[&str]; 9] = [
     &["name", "fullname"],
     &["firstname", "first", "givenname"],
     &["lastname", "last", "familyname", "surname"],
@@ -186,17 +192,44 @@ const COLUMNS: [&[&str]; 7] = [
         "organisation",
     ],
     &["tags", "tag", "labels", "label"],
+    &["owneremail"],
+    &["archivedat"],
 ];
 
-/// What an export writes and no import reads.
-const EXPORT_ONLY: [&str; 6] = [
-    "id",
-    "owneremail",
-    "source",
-    "createdat",
-    "updatedat",
-    "archivedat",
+/// Other spreadsheets' headers for email, phone and archived, read only when no column above is
+/// there for it and no custom field has the name.
+const ALSO_EMAIL: &[&str] = &[
+    "primaryemail",
+    "emailid",
+    "email1",
+    "email1value",
+    "workemail",
 ];
+const ALSO_PHONE: &[&str] = &[
+    "mobilephone",
+    "mobilenumber",
+    "mobilephonenumber",
+    "cell",
+    "cellphone",
+    "cellnumber",
+    "cellphonenumber",
+    "primaryphone",
+    "telephone",
+    "telephonenumber",
+    "tel",
+    "phone1",
+    "phone1value",
+    "workphone",
+    "homephone",
+];
+const ALSO_ARCHIVED: &[&str] = &["archived"];
+
+/// What an export writes and no import reads.
+const EXPORT_ONLY: [&str; 4] = ["id", "source", "createdat", "updatedat"];
+
+/// The source an export gives an opt-out no contact holds. No contact has it, so an import knows
+/// the row from a person's, and to other programs it is one more opted out address.
+const ONLY_OUT: &str = "opt-out only";
 
 /// Whether a column with this header is never a custom field's.
 pub fn own_column(header: &str) -> bool {
@@ -215,10 +248,9 @@ fn normalized_header(s: &str) -> String {
 }
 
 fn column(headers: &csv::StringRecord, names: &[&str]) -> Option<usize> {
-    headers.iter().position(|h| {
-        let h = normalized_header(h);
-        names.iter().any(|n| *n == h)
-    })
+    names
+        .iter()
+        .find_map(|n| headers.iter().position(|h| normalized_header(h) == *n))
 }
 
 /// What an opt-out column speaks for, by its name. One that names no channel covers both.
@@ -297,16 +329,21 @@ fn out_answer(value: &str) -> Option<bool> {
     }
 }
 
-/// The tags in a cell, each as the app would keep it or with why it can't be added.
-fn tags_of(cell: &str) -> impl Iterator<Item = Result<String, (String, &'static str)>> {
-    cell.split([',', ';'])
-        .map(web::tag_name)
-        .filter(|t| !t.is_empty())
-        .map(|t| web::new_tag(&t).map_err(|why| (t, why)))
+fn good_tags(cell: &str) -> HashSet<String> {
+    web::split_tags(cell).flatten().collect()
 }
 
-fn good_tags(cell: &str) -> HashSet<String> {
-    tags_of(cell).flatten().collect()
+const TWO_WAYS: &str = "This number can be read two ways. Write it like 1200 or 1.2.";
+
+/// Whether a number is a thousand or a fraction depending on who wrote it: 1.200 or 1,200.
+fn two_ways(value: &str) -> bool {
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let value = value.trim_start_matches('-');
+    value.split_once(['.', ',']).is_some_and(|(whole, part)| {
+        (1..=3).contains(&whole.len()) && part.len() == 3 && digits(whole) && digits(part)
+        // Nobody writes a thousand as 0.200.
+            && !value.starts_with("0.")
+    })
 }
 
 fn shortened(s: &str) -> String {
@@ -401,8 +438,9 @@ pub fn parse_file(
         }
         _ => (&*text, 2),
     };
+    let delimiter = delimiter_of(text);
     let mut reader = csv::ReaderBuilder::new()
-        .delimiter(delimiter_of(text))
+        .delimiter(delimiter)
         .flexible(true)
         .trim(csv::Trim::All)
         .from_reader(text.as_bytes().chain(b"\n\x01end".as_slice()));
@@ -410,8 +448,33 @@ pub fn parse_file(
     if headers.len() > MAX_COLUMNS {
         return Err(Refusal::Columns);
     }
-    let [full, first, last, email, phone, company, tags] =
-        COLUMNS.map(|names| column(&headers, names));
+    let [
+        full,
+        first,
+        last,
+        email,
+        phone,
+        company,
+        tags,
+        owner,
+        archived,
+    ] = COLUMNS.map(|names| column(&headers, names));
+    // With each custom field's own column left out, so none is taken from it. Once `chosen`, only
+    // from the column that goes to it on: a field added since the preview takes no address.
+    let others: csv::StringRecord = headers
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let own = fields::named(fields, &written(h)).is_some_and(|f| {
+                chosen.is_none_or(|c| c.iter().any(|(at, id)| *id == f.id && *at <= i))
+            });
+            if own { "" } else { h }
+        })
+        .collect();
+    let email = email.or_else(|| column(&others, ALSO_EMAIL));
+    let phone = phone.or_else(|| column(&others, ALSO_PHONE));
+    let archived = archived.or_else(|| column(&others, ALSO_ARCHIVED));
+    let source = column(&headers, &["source"]);
     // A full name is read only when the file has no first or last name column.
     let full = full.filter(|_| first.is_none() && last.is_none());
     if [full, first, last, email, phone, company]
@@ -429,10 +492,12 @@ pub fn parse_file(
     let consents: Vec<usize> = (0..headers.len())
         .filter(|i| consent_column(&headers[*i]))
         .collect();
-    let mut read: HashSet<usize> = [full, first, last, email, phone, company, tags]
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut read: HashSet<usize> = [
+        full, first, last, email, phone, company, tags, owner, archived,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     read.extend(outs.iter().map(|o| o.0));
     read.extend(&consents);
     let mut custom: Vec<(usize, Field)> = Vec::new();
@@ -455,6 +520,7 @@ pub fn parse_file(
         rows: Vec::new(),
         skipped: Vec::new(),
         stopped: Vec::new(),
+        only_outs: 0,
         bad_tags: Vec::new(),
         unclear: BTreeMap::new(),
         unclear_consent: 0,
@@ -488,7 +554,7 @@ pub fn parse_file(
         if record.iter().all(|v| v.trim().is_empty()) {
             continue;
         }
-        if parsed.rows.len() + parsed.skipped.len() >= MAX_ROWS {
+        if parsed.rows.len() + parsed.skipped.len() + parsed.only_outs >= MAX_ROWS {
             return Err(Refusal::Rows);
         }
         let name = at(&record, full);
@@ -548,22 +614,31 @@ pub fn parse_file(
         if other && let Ok(Some(phone)) = web::typed_phone(&form.phone) {
             unsure.insert(phone);
         }
+        let only_out = at(&record, source).eq_ignore_ascii_case(ONLY_OUT);
         match web::validate(&form) {
-            Ok((contact, _)) => {
+            Ok((contact, _)) if !only_out => {
                 let tags = at(&record, tags);
                 parsed
                     .bad_tags
-                    .extend(tags_of(&tags).filter_map(Result::err).map(|(tag, reason)| {
-                        SkippedRow {
-                            row,
-                            who: shortened(&tag),
-                            reason,
-                        }
-                    }));
+                    .extend(
+                        web::split_tags(&tags)
+                            .filter_map(Result::err)
+                            .map(|(tag, reason)| SkippedRow {
+                                row,
+                                who: shortened(&tag),
+                                reason,
+                            }),
+                    );
                 let mut fields = Vec::new();
                 for (n, (i, field)) in parsed.custom.iter().enumerate() {
                     let raw = at(&record, Some(*i));
-                    match field.read(&raw) {
+                    // Where commas don't part the columns, one may be the decimal mark.
+                    let read = if delimiter != b',' && field.kind == "number" && two_ways(&raw) {
+                        Err(TWO_WAYS)
+                    } else {
+                        field.read(&raw)
+                    };
+                    match read {
                         Ok(value) if value.is_empty() => {}
                         Ok(value) => fields.push((n, value)),
                         Err(reason) => parsed.bad_values.push(SkippedRow {
@@ -578,16 +653,14 @@ pub fn parse_file(
                     contact,
                     tags,
                     fields,
+                    owner: owner.map(|_| web::clean(&at(&record, owner)).to_lowercase()),
+                    // A time, as an export writes it. Anything but a no keeps them archived.
+                    archived: answer(&at(&record, archived)) != Some(false),
                     out,
                     consent: agreed && !other,
                 });
             }
-            Err((_, reason, _)) => {
-                parsed.skipped.push(SkippedRow {
-                    row,
-                    who: who(&form.first_name, &form.last_name, &form.email, &form.phone),
-                    reason,
-                });
+            refused => {
                 // The row can't be a contact, but what it says stop for still counts.
                 let address = |email: &str, phone: &str| {
                     let form = ContactForm {
@@ -602,7 +675,21 @@ pub fn parse_file(
                 };
                 let email = address(&form.email, "").and_then(|n| n.email);
                 let phone = address("", &form.phone).and_then(|n| n.phone);
-                if out.any() && (email.is_some() || phone.is_some()) {
+                let stops = out.any() && (email.is_some() || phone.is_some());
+                let reason = match refused {
+                    Err((_, reason, _)) => Some(reason),
+                    Ok(_) if stops => None,
+                    Ok(_) => Some(NO_OUT),
+                };
+                match reason {
+                    Some(reason) => parsed.skipped.push(SkippedRow {
+                        row,
+                        who: who(&form.first_name, &form.last_name, &form.email, &form.phone),
+                        reason,
+                    }),
+                    None => parsed.only_outs += 1,
+                }
+                if stops {
                     parsed.stopped.push(ValidRow {
                         row,
                         contact: NewContact {
@@ -614,6 +701,8 @@ pub fn parse_file(
                         },
                         tags: String::new(),
                         fields: Vec::new(),
+                        owner: None,
+                        archived: false,
                         out,
                         consent: false,
                     });
@@ -631,12 +720,13 @@ pub fn parse_file(
     if !closed {
         return Err(Refusal::OpenQuote);
     }
-    if parsed.rows.is_empty() && parsed.skipped.is_empty() {
+    if parsed.rows.is_empty() && parsed.skipped.is_empty() && parsed.only_outs == 0 {
         return Err(Refusal::Empty);
     }
     Ok(parsed)
 }
 
+const NO_OUT: &str = "This row is only for an opt-out, and has no opt-out with an email or phone.";
 const REPEATS: &str = "This row repeats an email address or phone number earlier in the file.";
 const AMBIGUOUS: &str = "This row matches more than one contact.";
 const ARCHIVED: &str = "This contact is archived.";
@@ -733,8 +823,33 @@ fn may_consent(c: &Connection, held: Option<&db::Contact>, phone: &str) -> rusql
         && !inbox::opted_out(c, "text", phone)?)
 }
 
-/// The contact with its empty fields filled from the row, or none when that changes nothing.
-fn filled(old: &db::Contact, n: &NewContact) -> Option<NewContact> {
+/// The owner a row gives a contact that has none: the one it names, who must be on the team, or
+/// without such a column `importer`. Counts an email nobody on the team has in `unowned`.
+fn owner_of(
+    c: &Connection,
+    row: &ValidRow,
+    importer: Option<&str>,
+    unowned: &mut Unowned,
+) -> rusqlite::Result<Option<String>> {
+    let Some(owner) = &row.owner else {
+        return Ok(importer.map(str::to_owned));
+    };
+    if owner.is_empty() {
+        return Ok(None);
+    }
+    if db::is_staff(c, owner)? {
+        return Ok(Some(owner.clone()));
+    }
+    *unowned.entry(shortened(owner)).or_default() += 1;
+    Ok(None)
+}
+
+/// The contact and its owner with what is empty filled, or none when that changes nothing.
+fn filled(
+    old: &db::Contact,
+    n: &NewContact,
+    owner: Option<String>,
+) -> Option<(NewContact, Option<String>)> {
     let text = |old: &String, new: &String| if old.is_empty() { new } else { old }.clone();
     let merged = NewContact {
         first_name: text(&old.first_name, &n.first_name),
@@ -747,16 +862,13 @@ fn filled(old: &db::Contact, n: &NewContact) -> Option<NewContact> {
         && merged.last_name == old.last_name
         && merged.email == old.email
         && merged.phone == old.phone
-        && merged.company == old.company;
-    (!unchanged).then_some(merged)
+        && merged.company == old.company
+        && owner == old.owner_email;
+    (!unchanged).then_some((merged, owner))
 }
 
-fn has_tag(c: &Connection, id: i64, tag: &str) -> rusqlite::Result<bool> {
-    c.prepare_cached(
-        "SELECT EXISTS (SELECT 1 FROM contact_tags WHERE contact_id = ?1 AND tag = ?2)",
-    )?
-    .query_row(params![id, tag], |r| r.get(0))
-}
+/// Owners' emails nobody on the team has, each with how many contacts go without an owner for it.
+pub type Unowned = BTreeMap<String, usize>;
 
 /// What the file would do. Tags and consents on matching contacts are apart: they happen only if
 /// the person chooses to update those.
@@ -772,6 +884,9 @@ pub struct ImportPlan {
     pub text_outs: usize,
     pub consents_new: usize,
     pub consents_matched: usize,
+    /// How many of `added` stay archived.
+    pub archived: usize,
+    pub unowned: Unowned,
 }
 
 /// Counts what the file would do, 500 rows a step, without writing anything.
@@ -851,10 +966,14 @@ impl Planning {
             if let Some(old) = db::contact(c, m.id)? {
                 let mut tags = 0;
                 for tag in good_tags(&row.tags) {
-                    tags += usize::from(!has_tag(c, m.id, &tag)?);
+                    tags += usize::from(!db::has_tag(c, m.id, &tag)?);
                 }
                 plan.tags_matched += tags;
-                let mut fills = filled(&old, n).is_some();
+                let owner = match &old.owner_email {
+                    Some(owner) => Some(owner.clone()),
+                    None => owner_of(c, row, None, &mut plan.unowned)?,
+                };
+                let mut fills = filled(&old, n, owner).is_some();
                 if !row.fields.is_empty() {
                     let held = fields::values(c, m.id)?;
                     let custom = &self.parsed.custom;
@@ -873,6 +992,8 @@ impl Planning {
             }
         } else {
             plan.added += 1;
+            plan.archived += usize::from(row.archived);
+            owner_of(c, row, None, &mut plan.unowned)?;
             plan.tags_new += good_tags(&row.tags).len();
             if let Some(phone) = n.phone.as_ref().filter(|_| row.consent)
                 && may_consent(c, None, phone)?
@@ -926,6 +1047,8 @@ pub struct ImportSummary {
     pub email_outs: usize,
     pub text_outs: usize,
     pub consents: usize,
+    pub archived: usize,
+    pub unowned: Unowned,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -936,7 +1059,8 @@ pub enum MatchChoice {
 
 /// Applies an already parsed file, at most 500 rows in one transaction and one step. Matching rows
 /// are skipped or fill only empty fields and gain tags, as the person chose; no import overwrites a
-/// value, owner, recorded consent or archived state, or lifts an opt-out. Every opt-out in the file
+/// value, owner, recorded consent or archived state, or lifts an opt-out. A new contact the file
+/// has as archived is archived here too. Every opt-out in the file
 /// is in before the first consent is. New contacts are source `import`, and `db::event` starts no
 /// workflow for an import's actor.
 pub struct Import {
@@ -1014,10 +1138,7 @@ impl Import {
                 let Some(k) = db::contact(&tx, id)? else {
                     continue;
                 };
-                if k.phone.as_ref() == Some(&phone)
-                    && k.archived_at.is_none()
-                    && may_consent(&tx, Some(&k), &phone)?
-                {
+                if k.phone.as_ref() == Some(&phone) && may_consent(&tx, Some(&k), &phone)? {
                     db::set_consent(&tx, id, true, &note, &self.actor, now)?;
                     self.done.consents += 1;
                 }
@@ -1046,7 +1167,7 @@ impl Import {
                 self.done.matched += 1;
                 if self.choice == MatchChoice::UpdateEmpty {
                     written = Some(m.id);
-                    let changed = self.fill(c, m.id, n, now)?;
+                    let changed = self.fill(c, m.id, row, now)?;
                     let changed = self.fill_custom(c, m.id, row, now)? || changed;
                     let tagged = self.tag(c, m.id, row, now)?;
                     self.done.updated += usize::from(changed || tagged);
@@ -1055,12 +1176,17 @@ impl Import {
                 }
             } else {
                 let by = db::Origin::of(&self.actor);
-                match db::insert_contact(c, n, Some(&self.owner), "import", &by, now)? {
+                let owner = owner_of(c, row, Some(&self.owner), &mut self.done.unowned)?;
+                match db::insert_contact(c, n, owner.as_deref(), "import", &by, now)? {
                     db::Added::Yes(id) => {
                         self.done.added += 1;
                         written = Some(id);
                         fields::fill(c, id, &self.values(row))?;
                         self.tag(c, id, row, now)?;
+                        if row.archived {
+                            db::archive_contact(c, id, &self.actor, now)?;
+                            self.done.archived += 1;
+                        }
                     }
                     // The one writer makes this unreachable after the match check, but a duplicate
                     // can still never become a partial overwrite.
@@ -1080,18 +1206,27 @@ impl Import {
         self.stop(c, row, &found, now)
     }
 
-    fn fill(&self, c: &Connection, id: i64, n: &NewContact, now: i64) -> rusqlite::Result<bool> {
+    fn fill(
+        &mut self,
+        c: &Connection,
+        id: i64,
+        row: &ValidRow,
+        now: i64,
+    ) -> rusqlite::Result<bool> {
         let Some(old) = db::contact(c, id)? else {
             return Ok(false);
         };
-        let Some(merged) = filled(&old, n) else {
+        let owner = match &old.owner_email {
+            Some(owner) => Some(owner.clone()),
+            None => owner_of(c, row, None, &mut self.done.unowned)?,
+        };
+        let Some((merged, owner)) = filled(&old, &row.contact, owner) else {
             return Ok(false);
         };
-        let owner = old.owner_email.as_deref();
         // The match check makes another contact taking either address unreachable here; even so,
         // a conflict is never overwritten.
         Ok(matches!(
-            db::update_contact(c, id, &merged, owner, &self.actor, now)?,
+            db::update_contact(c, id, &merged, owner.as_deref(), &self.actor, now)?,
             db::UpdateResult::Yes
         ))
     }
@@ -1122,7 +1257,7 @@ impl Import {
         let by = db::Origin::of(&self.actor);
         let before = self.done.tags;
         for tag in good_tags(&row.tags) {
-            if !has_tag(c, id, &tag)? && db::tag_contact_in(c, id, &tag, true, &by, now)? {
+            if !db::has_tag(c, id, &tag)? && db::tag_contact_in(c, id, &tag, true, &by, now)? {
                 self.done.tags += 1;
             }
         }
@@ -1168,6 +1303,8 @@ impl Import {
             (d.email_outs, "email opt-outs"),
             (d.text_outs, "text opt-outs"),
             (d.consents, "text consents"),
+            (d.archived, "added as archived"),
+            (d.unowned.values().sum(), "left with no owner"),
         ] {
             if count > 0 {
                 detail.push_str(&format!(", {count} {what}"));
@@ -1269,8 +1406,9 @@ fn csv_sql(_: csv::Error) -> rusqlite::Error {
 }
 
 /// Every contact, with the tags, text consent for the number they have now and opt-outs that import
-/// reads back, as ordinary contact data only: no provider key, token, statement, session or
-/// secret-bearing table is read. Formula-like cells are prefixed with `'`.
+/// reads back, then a row for each opt-out no contact holds, as ordinary contact data only: no
+/// provider key, token, statement, session or secret-bearing table is read. Formula-like
+/// cells are prefixed with `'`.
 pub fn export_csv(c: &Connection) -> rusqlite::Result<(Vec<u8>, usize)> {
     let mut st = c.prepare(
         "SELECT c.id, c.first_name, c.last_name, coalesce(c.email, ''), coalesce(c.phone, ''),
@@ -1328,7 +1466,7 @@ pub fn export_csv(c: &Connection) -> rusqlite::Result<(Vec<u8>, usize)> {
     for row in rows {
         let r = row?;
         let mut held = fields::values(c, r.0)?;
-        let own = [
+        let cells = [
             inert(r.0.to_string()),
             inert(r.1),
             inert(r.2),
@@ -1348,9 +1486,30 @@ pub fn export_csv(c: &Connection) -> rusqlite::Result<(Vec<u8>, usize)> {
         let custom = custom
             .iter()
             .map(|f| inert(held.remove(&f.id).unwrap_or_default()));
-        out.write_record(own.into_iter().chain(custom))
+        out.write_record(cells.into_iter().chain(custom))
             .map_err(csv_sql)?;
         count += 1;
+    }
+    let mut st = c.prepare(
+        "SELECT channel, address FROM opt_outs o WHERE state = 'out' AND iif(channel = 'email',
+           NOT EXISTS (SELECT 1 FROM contacts WHERE email = o.address),
+           NOT EXISTS (SELECT 1 FROM contacts WHERE phone = o.address))
+         ORDER BY channel, address",
+    )?;
+    let mut lone = st.query([])?;
+    while let Some(r) = lone.next()? {
+        let (email, address) = (r.get::<_, String>(0)? == "email", r.get::<_, String>(1)?);
+        let row = own.map(|name| match name {
+            "email" if email => inert(address.clone()),
+            "phone" if !email => inert(sheet_phone(&address)),
+            "source" => ONLY_OUT.to_owned(),
+            "email_opt_out" if email => "yes".to_owned(),
+            "text_opt_out" if !email => "yes".to_owned(),
+            _ => String::new(),
+        });
+        let custom = custom.iter().map(|_| String::new());
+        out.write_record(row.into_iter().chain(custom))
+            .map_err(csv_sql)?;
     }
     let bytes = out.into_inner().expect("writing to memory cannot fail");
     Ok((bytes, count))

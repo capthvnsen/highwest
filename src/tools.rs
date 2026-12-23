@@ -1193,36 +1193,14 @@ fn limit_of(ctx: &Ctx, i: &Input, path: &str) -> Result<usize, Fail> {
     }
 }
 
-/// Tags to add, each as the app would keep it.
-fn new_tags_of(ctx: &Ctx, i: &Input, key: &str, path: &str) -> Result<Vec<String>, Fail> {
-    tags_of(ctx, i, key, path)?
-        .iter()
-        .map(|t| web::whole_tag(t).map_err(|m| bad(ctx, m, path)))
-        .collect()
-}
-
-/// Tags as sent: an old one with a comma can still be taken off.
-fn tags_of(ctx: &Ctx, i: &Input, key: &str, path: &str) -> Result<Vec<String>, Fail> {
-    let Some(v) = i.get(key) else {
-        return Ok(Vec::new());
-    };
-    let refused = || {
-        bad(
-            ctx,
-            "Send tags as a list of up to 20, each under 100 characters.",
-            path,
-        )
-    };
-    let list = v.as_array().filter(|a| a.len() <= 20).ok_or_else(refused)?;
-    list.iter()
-        .map(|t| {
-            let tag = web::tag_name(t.as_str().ok_or_else(refused)?);
-            if tag.is_empty() || tag.chars().count() > 100 {
-                return Err(refused());
-            }
-            Ok(tag)
-        })
-        .collect()
+/// What was sent as tags: a list, or one text, which many apps send. Each may still hold several.
+fn tags_sent<'a>(ctx: &Ctx, i: &'a Input, key: &str, path: &str) -> Result<Vec<&'a str>, Fail> {
+    match i.get(key) {
+        None => Some(Vec::new()),
+        Some(Value::Array(list)) => list.iter().map(Value::as_str).collect(),
+        Some(v) => v.as_str().map(|one| vec![one]),
+    }
+    .ok_or_else(|| bad(ctx, "Send tags as a list of texts.", path))
 }
 
 fn when(ms: i64) -> Value {
@@ -1470,13 +1448,22 @@ fn contact_input(ctx: &Ctx, i: &Input, home: &str) -> Result<ContactForm, Fail> 
     })
 }
 
+/// Tags one call adds to a contact, or takes off.
+const MOST_TAGS: usize = 20;
+
 /// Creates a contact, or returns the one that already has this email or number, as the contract
 /// says. A new contact's source is `agent` and its owner the person; the "Contact added" and
 /// "Tag added" events it writes are caused by an agent, so any message a workflow sends for them
 /// waits on Today.
 fn add_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/contacts";
-    let tags = new_tags_of(ctx, i, "tags", home)?;
+    // A tag that can't be added is left off: a refusal would lose the person.
+    let sent: Vec<_> = tags_sent(ctx, i, "tags", home)?
+        .into_iter()
+        .flat_map(web::split_tags)
+        .collect();
+    let tags: BTreeSet<&String> = sent.iter().flatten().collect();
+    let left_off = tags.len() > MOST_TAGS || sent.iter().any(Result::is_err);
     let custom = custom_of(c, ctx, i.get("fields"), home)?;
     let (n, _) =
         web::validate(&contact_input(ctx, i, home)?).map_err(|(_, m, _)| bad(ctx, m, home))?;
@@ -1507,13 +1494,16 @@ fn add_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     // Before the tags: a workflow a tag starts may use them.
     let trusted = fields::trusted(c, &ctx.actor)?;
     fields::set(c, id, &custom, &ctx.actor, trusted, ctx.now)?;
-    for tag in &tags {
+    for tag in tags.into_iter().take(MOST_TAGS) {
         db::tag_contact(c, id, tag, true, &ctx.actor, ctx.now)?;
     }
     let mut a = answer(json!({
         "url": ctx.url(&format!("/contacts/{id}")),
         "contact": { "id": id, "created": true },
     }));
+    if left_off {
+        a.body["message"] = "The contact was added, but some tags were left off. A contact takes up to 20 at once, each up to 50 characters.".into();
+    }
     a.status = StatusCode::CREATED;
     Ok(a)
 }
@@ -1630,10 +1620,14 @@ fn update_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
 fn tag_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/contacts";
     let id = need_id(ctx, i, "contactId", home)?;
-    let (add, remove) = (
-        new_tags_of(ctx, i, "add", home)?,
-        tags_of(ctx, i, "remove", home)?,
-    );
+    let mut add = Vec::new();
+    for sent in tags_sent(ctx, i, "add", home)? {
+        add.extend(web::new_tags(sent).map_err(|m| bad(ctx, m, home))?);
+    }
+    let remove = tags_sent(ctx, i, "remove", home)?;
+    if add.len().max(remove.len()) > MOST_TAGS {
+        return Err(bad(ctx, "Send up to 20 tags at once.", home));
+    }
     if add.is_empty() && remove.is_empty() {
         return Err(bad(ctx, "Send tags to add or remove.", home));
     }
@@ -1645,9 +1639,12 @@ fn tag_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         [],
         |r| r.get(0),
     )?;
-    for (tags, on) in [(&add, true), (&remove, false)] {
-        for tag in tags {
-            db::tag_contact(c, id, tag, on, &ctx.actor, ctx.now)?;
+    for tag in &add {
+        db::tag_contact(c, id, tag, true, &ctx.actor, ctx.now)?;
+    }
+    for sent in remove {
+        for tag in db::tags_to_remove(c, id, &web::tag_name(sent))? {
+            db::tag_contact(c, id, &tag, false, &ctx.actor, ctx.now)?;
         }
     }
     // Each removed tag queued its own `contact.updated`: one call says it once per webhook.
