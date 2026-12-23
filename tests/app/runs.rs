@@ -119,6 +119,19 @@ async fn one_workflow_holds_at_most_half_of_the_active_places_and_says_why() {
         page.contains("This workflow already has 2,500 people in it"),
         "{page}"
     );
+    // Today says so too, while it is news.
+    let line = "Reached a limit, so it didn't start 1 time";
+    t.sql(&format!(
+        "UPDATE runs SET started_at = {} WHERE state = 'refused'",
+        highwest::now_ms()
+    ))
+    .await;
+    let today = t.page_of_admin("/today").await;
+    assert!(today.contains(line), "{today}");
+    assert!(today.contains(&format!("/workflows/{busy}/runs?state=refused")));
+    t.sql("UPDATE runs SET started_at = 1 WHERE state = 'refused'")
+        .await;
+    assert!(!t.page_of_admin("/today").await.contains(line));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -204,6 +217,9 @@ async fn a_failed_run_goes_on_from_the_step_that_failed_and_repeats_none_before_
         .2;
     assert!(!offers(&viewer, run));
     assert_eq!(again(&t, run, "viewer").await.0, StatusCode::FORBIDDEN);
+    let path = format!("/api/runs/{run}/retry");
+    let (status, _) = t.api_post(&path, &t.person("viewer"), json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(stands(&t, run).await, "failed step error");
 
     let (status, to) = again(&t, run, "member").await;
@@ -275,6 +291,50 @@ async fn a_run_is_not_tried_again_where_it_could_not_have_started_or_gone_on() {
         assert_eq!(stands(&t, run).await, "failed step error");
         t.sql(&back).await;
     }
+    // What would have ended the run had it still been going, where the workflow says so.
+    let settings = |on: bool| {
+        format!(
+            "UPDATE workflows SET settings = '{{\"stopOnReply\":{on},\"stopOnBooking\":{on}}}' WHERE id = {wf}"
+        )
+    };
+    let since = now + 60 * MIN_MS;
+    for (change, table, why) in [
+        (
+            format!(
+                "INSERT INTO messages (contact_id, channel, direction, from_addr, body, state, sender_checked, created_at)
+                 VALUES ({ada}, 'email', 'in', 'ada@example.com', 'Hi', 'received', 1, {since})"
+            ),
+            "messages",
+            "They replied since",
+        ),
+        (
+            format!(
+                "INSERT INTO events (type, contact_id, data, actor, cause, created_at)
+                 VALUES ('booking_made', {ada}, '{{}}', 'system', 'person', {since})"
+            ),
+            "events",
+            "They booked since",
+        ),
+    ] {
+        t.sql(&settings(true)).await;
+        t.sql(&change).await;
+        let (status, said) = again(&t, run, "admin").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{why}");
+        assert!(said.contains(why), "{why}: {said}");
+        t.sql(&settings(false)).await;
+        let no = t.db.call(move |c| engine::retry_refused(c, run)).await;
+        assert_eq!(no.unwrap(), None, "{why}");
+        t.sql(&format!("DELETE FROM {table} WHERE created_at = {since}"))
+            .await;
+    }
+    // Full, as for a start. The crowd is one contact many times.
+    t.sql("UPDATE workflows SET settings = '{\"reentry\":true}'")
+        .await;
+    crowd(&t, wf, 2_500).await;
+    let (_, said) = again(&t, run, "admin").await;
+    assert!(said.contains("Too many people are in workflows"), "{said}");
+    t.sql("DELETE FROM runs WHERE state = 'waiting'; UPDATE workflows SET settings = '{\"reentry\":false}'")
+        .await;
     // They have started it again since: two at once is what a start refuses too.
     let newer = start(&t, wf, ada, now + DAY_MS).await;
     let (_, said) = again(&t, run, "admin").await;

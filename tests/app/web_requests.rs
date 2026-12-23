@@ -2223,6 +2223,12 @@ async fn a_failed_request_is_tried_again_only_where_it_surely_did_nothing_or_sai
         rx.header(0, "idempotency-key"),
         rx.header(1, "idempotency-key")
     );
+    // Sent on elsewhere: how many services say it is done.
+    rx.set(|s| s.status = 303);
+    let (run, _) = begin(&t, post).await;
+    work(&t, T0).await;
+    assert_eq!(record(&t, run).await, "a failed Answered 303 failed");
+    assert_eq!(again(run).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     // It broke down over it, maybe after doing it.
     rx.set(|s| s.status = 500);
     let (run, _) = begin(&t, post).await;

@@ -1095,7 +1095,8 @@ fn phrase(why: Outcome) -> &'static str {
 }
 
 /// Whether a failed step may be done again without happening twice: it reads, it never reached
-/// the service, or the service turned it down. An error at the service may come after its work.
+/// the service, or the service turned it down. An error at the service may come after its work, and
+/// a redirect is how many say it is done.
 pub fn may_repeat(n: &Value, result: &str, code: Option<&str>) -> bool {
     n["method"] == "GET"
         || code == Some(NEVER_LEFT)
@@ -1109,7 +1110,7 @@ pub fn may_repeat(n: &Value, result: &str, code: Option<&str>) -> bool {
         || result
             .strip_prefix("Answered ")
             .and_then(|status| status.parse::<u16>().ok())
-            .is_some_and(|status| status < 500)
+            .is_some_and(|status| (400..500).contains(&status))
 }
 
 /// How a step stands after an attempt.

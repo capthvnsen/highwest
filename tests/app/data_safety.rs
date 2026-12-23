@@ -94,6 +94,49 @@ fn an_upgrade_from_v0_2_1_puts_numbers_given_out_twice_right() {
     assert_eq!(c.last_insert_rowid(), 902);
 }
 
+/// More people in one workflow than its share now allows, and a daily start already made today:
+/// everyone in it goes on, and nobody is started again.
+#[test]
+fn an_upgrade_from_v0_2_1_keeps_every_run_under_way() {
+    let (path, mut c) = before_0056();
+    db::migrate(&mut c, &path, &db::MIGRATIONS[..V0_2_1]).unwrap();
+    c.execute_batch(
+        r#"UPDATE workflows SET state = 'off';
+           INSERT INTO settings (key, value) VALUES ('time_zone', 'Etc/UTC') ON CONFLICT (key) DO UPDATE SET value = 'Etc/UTC';
+           INSERT INTO workflows (id, name, draft, created_at, updated_at) VALUES (500, 'Chase', '{}', 1, 1);
+           INSERT INTO workflow_versions (id, workflow_id, number, definition, published_by, published_at)
+             VALUES (500, 500, 1, '{"v":1,"start":"a","triggers":[{"type":"daily","at":"00:00","when":{"all":[{"field":"email","op":"set"}]}}],
+               "nodes":{"a":{"type":"wait","for":{"days":1},"next":"b"},"b":{"type":"add_tag","tag":"done","next":null}}}', 'x', 1);
+           UPDATE workflows SET live_version_id = 500, state = 'on' WHERE id = 500;
+           INSERT INTO contacts (first_name, email, source, created_at, updated_at)
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+             SELECT 'U', 'u' || i || '@example.com', 'manual', 1, 1 FROM n;
+           INSERT INTO events (type, contact_id, data, actor, cause, created_at)
+             SELECT 'daily', id, '{"workflowId":500,"day":"2030-03-08"}', 'schedule', 'system', 1 FROM contacts WHERE first_name = 'U';
+           INSERT INTO runs (workflow_id, version_id, contact_id, event_id, cause, state, node_id, due_at, waiting_for, started_at)
+             SELECT 500, 500, contact_id, id, 'system', 'waiting', 'a', 1899244800000, 'time', 1899158400000 FROM events WHERE type = 'daily';
+           INSERT INTO run_steps (run_id, node_id, state, started_at) SELECT id, 'a', 'waiting', 1899158400000 FROM runs WHERE workflow_id = 500;
+           INSERT INTO daily_fires (workflow_id, trigger, day, fired_at) VALUES (500, 0, '2030-03-08', 1899158400000);"#,
+    )
+    .unwrap();
+    db::migrate(&mut c, &path, db::MIGRATIONS).unwrap();
+    let count = |c: &rusqlite::Connection, of: &str| -> i64 {
+        c.query_row(&format!("SELECT count(*) FROM {of}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    // Later that day: nothing is due, and today's start was made.
+    while engine::tick(&mut c, 1_899_208_800_000).unwrap() > 0 {}
+    assert_eq!(count(&c, "runs WHERE workflow_id = 500"), 3_000);
+    assert_eq!(
+        count(&c, "runs WHERE state = 'waiting' AND workflow_id = 500"),
+        3_000
+    );
+    // The next day the waits are over: all go on, and no start is refused.
+    while engine::tick(&mut c, 1_899_244_800_000).unwrap() > 0 {}
+    assert_eq!(count(&c, "contact_tags WHERE tag = 'done'"), 3_000);
+    assert_eq!(count(&c, "runs WHERE state = 'refused'"), 0);
+}
+
 /// With every contact deleted, 0056 forgot the counter altogether.
 #[test]
 fn an_upgrade_from_v0_2_1_with_no_contacts_left_goes_on_from_the_last_number() {

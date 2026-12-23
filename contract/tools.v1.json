@@ -124,7 +124,7 @@
       "input": { "runId": "integer" },
       "needs": "from the relay, the statement's approved claim naming exactly this call; from a key, the key's Can start workflows tick",
       "effect": "write; a failed run goes on from the step that failed, and no earlier step is repeated; its cause becomes agent, so every message it sends from then on waits on Today; in a paused workflow it goes on once an admin resumes it",
-      "refused": ["a run that has not failed", "a step that may have gone through already", "a run that could not start now: the workflow is off, the contact is archived or already in it, its booking was moved or cancelled, the no-show that led to it was undone, or too many runs are active"],
+      "refused": ["a run that has not failed", "a step that may have gone through already", "a run that could not start now: the workflow is off, the contact is archived or already in it, its booking was moved or cancelled, they replied or booked since in a workflow that stops then, the no-show that led to it was undone, or too many runs are active"],
       "answer": ["url", "run {id, state, cause}"]
     },
     {
