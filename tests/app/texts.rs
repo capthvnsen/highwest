@@ -865,6 +865,7 @@ both!(
     a_merge_value_cannot_put_a_link_the_filter_dropped_into_a_text,
     text_status_moves_forward_and_a_provider_opt_out_is_kept,
     a_report_that_beats_the_providers_own_answer_still_counts,
+    a_picture_with_no_words_says_so_wherever_it_shows,
     arret_opts_a_number_out_like_stop,
     the_builder_offers_contact_replied_wait_until_they_reply_and_send_text,
     review_nothing_goes_to_a_number_while_its_plain_language_stop_waits,
@@ -3481,6 +3482,94 @@ async fn a_report_that_beats_the_providers_own_answer_still_counts(provider: &st
         ]
     );
     assert_eq!(t.opt_state("+14155550125").await, "out");
+}
+
+/// Holds a text in with a file of this kind and `words`, the way `provider` posts one.
+fn hold_media(w: &mut Strangers, provider: &str, key: &str, from: &str, words: &str, kind: &str) {
+    let at = highwest::now_ms() - 1_000;
+    let id = format!("m-{from}-{}", kind.replace('/', "-"));
+    if provider == "telnyx" {
+        let mut payload = telnyx_in(from, words, &id);
+        payload["media"] = json!([{ "url": "https://media.example/1", "content_type": kind }]);
+        let body = telnyx_event("message.received", at, payload, &format!("e-{id}"));
+        hold_telnyx(w, key, at, &body, at / 1000, true);
+    } else {
+        let mut params = twilio_in(from, words, &id);
+        params.push(("NumMedia", "1".into()));
+        params.push(("MediaContentType0", kind.into()));
+        hold_twilio(w, key, at, &params, None);
+    }
+}
+
+async fn a_picture_with_no_words_says_so_wherever_it_shows(provider: &str) {
+    let (t, _fake) = text_setup(provider).await;
+    let key = t.text_key().await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let bo = t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    // HighWest's own words set off nothing.
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "contact_replied", "word": "picture" }], "start": "a",
+                "nodes": { "a": { "type": "add_tag", "tag": "pictured", "next": null } } }),
+    )
+    .await;
+    let mut w = Strangers::new();
+    hold_media(&mut w, provider, &key, ADA_PHONE, "", "image/jpeg");
+    hold_media(&mut w, provider, &key, BO_PHONE, "", "audio/amr");
+    hold_media(&mut w, provider, &key, "+14155550125", "", "image/png");
+    w.arrive(&t).await;
+    t.drain(highwest::now_ms()).await;
+    let member = t.person("member");
+    let (_, _, today) = t.get("/today", Some(&member)).await;
+    assert_eq!(today.matches("Sent a picture").count(), 2, "{today}");
+    assert!(today.contains("Sent a file"), "{today}");
+    for path in ["/conversations".to_owned(), format!("/conversations/{ada}")] {
+        let (_, _, page) = t.get(&path, Some(&member)).await;
+        assert!(page.contains("Sent a picture"), "{path}: {page}");
+    }
+    assert!(t.tags(ada).await.is_empty() && t.tags(bo).await.is_empty());
+    // Words with a picture stay the person's own, and a stop is still a stop.
+    hold_media(
+        &mut w,
+        provider,
+        &key,
+        ADA_PHONE,
+        "My new picture",
+        "image/gif",
+    );
+    hold_media(&mut w, provider, &key, BO_PHONE, "Stop", "image/gif");
+    w.arrive(&t).await;
+    t.drain(highwest::now_ms()).await;
+    assert_eq!(
+        t.sql_text(
+            "SELECT body FROM messages WHERE direction = 'in' ORDER BY id DESC LIMIT 1 OFFSET 1"
+        )
+        .await,
+        "My new picture"
+    );
+    assert_eq!(t.tags(ada).await, ["pictured"]);
+    assert_eq!(t.opt_state(BO_PHONE).await, "out");
+}
+
+/// The start-up look at Twilio's own list finds a picture too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_only_twilios_list_knows_of_says_so_too() {
+    let (t, fake) = text_setup("twilio").await;
+    let now = highwest::now_ms();
+    t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    // The list keeps whole seconds.
+    fake.list_stop("twilio", ADA_PHONE, now + 1_000);
+    fake.set(|s| {
+        s.listed[0]["body"] = "".into();
+        s.listed[0]["num_media"] = "1".into();
+    });
+    t.sql("UPDATE inbox_state SET texts_caught_up_at = NULL")
+        .await;
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(
+        t.sql_text("SELECT body FROM messages WHERE direction = 'in'")
+            .await,
+        "Sent a picture"
+    );
 }
 
 async fn arret_opts_a_number_out_like_stop(provider: &str) {

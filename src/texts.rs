@@ -417,6 +417,21 @@ pub fn asks_to_stop(body: &str) -> bool {
         || phrase("wrong number")
 }
 
+/// What a text in with a picture or another file and no words says instead of nothing. HighWest
+/// wrote these, so they start no workflow by a word and are no question for Cx Agent.
+pub const WORDLESS: [&str; 2] = ["Sent a picture", "Sent a file"];
+
+/// The words of a text in; `media` is the kind of the first file with it, empty when unknown.
+fn words_of(text: &str, media: Option<&str>) -> String {
+    match media {
+        Some(kind) if text.trim().is_empty() => {
+            let file = !kind.is_empty() && !kind.starts_with("image/");
+            WORDLESS[usize::from(file)].to_owned()
+        }
+        _ => text.to_owned(),
+    }
+}
+
 const GSM: &str = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
 const GSM_EXT: &str = "^{}\\[~]|€\u{c}";
 /// The most texts one message may take.
@@ -815,7 +830,13 @@ impl TextProvider for Twilio {
                     name: String::new(),
                     to: get("To").to_owned(),
                     subject: String::new(),
-                    body: get("Body").to_owned(),
+                    body: words_of(
+                        get("Body"),
+                        get("NumMedia")
+                            .parse()
+                            .is_ok_and(|n: u32| n > 0)
+                            .then(|| get("MediaContentType0")),
+                    ),
                     in_reply_to: None,
                     mail_id: None,
                     mail_refs: None,
@@ -994,7 +1015,15 @@ impl TextProvider for Twilio {
                         name: String::new(),
                         to: x["to"].as_str().unwrap_or("").to_owned(),
                         subject: String::new(),
-                        body: x["body"].as_str().unwrap_or("").to_owned(),
+                        body: words_of(
+                            x["body"].as_str().unwrap_or(""),
+                            // The list says how many, not what kind.
+                            x["num_media"]
+                                .as_str()
+                                .and_then(|n| n.parse().ok())
+                                .is_some_and(|n: u32| n > 0)
+                                .then_some(""),
+                        ),
                         in_reply_to: None,
                         mail_id: None,
                         mail_refs: None,
@@ -1260,7 +1289,12 @@ impl TextProvider for Telnyx {
                     name: String::new(),
                     to,
                     subject: String::new(),
-                    body: p["text"].as_str().unwrap_or("").to_owned(),
+                    body: words_of(
+                        p["text"].as_str().unwrap_or(""),
+                        p["media"]
+                            .get(0)
+                            .map(|m| m["content_type"].as_str().unwrap_or("")),
+                    ),
                     in_reply_to: None,
                     mail_id: None,
                     mail_refs: None,

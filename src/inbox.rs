@@ -2259,7 +2259,11 @@ pub fn receive_reply(c: &Connection, r: &Reply, now: i64) -> rusqlite::Result<Op
             // Runs already waiting hear of the reply before it can start new ones.
             crate::engine::replied(c, id, now)?;
             let mut data = json!({ "channel": channel });
-            let words = crate::engine::words_in(c, &unquoted(r.body))?;
+            let words = if channel == "text" && crate::texts::WORDLESS.contains(&r.body) {
+                Vec::new()
+            } else {
+                crate::engine::words_in(c, &unquoted(r.body))?
+            };
             if !words.is_empty() {
                 data["words"] = words.into();
             }
