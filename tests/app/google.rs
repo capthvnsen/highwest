@@ -191,7 +191,7 @@ impl Fake {
     }
 
     /// The bodies of the calls to one path.
-    fn sent(&self, path: &str) -> Vec<String> {
+    pub(super) fn sent(&self, path: &str) -> Vec<String> {
         let s = self.state.lock().unwrap();
         let calls = s.calls.iter().filter(|c| c.path == path);
         calls.map(|c| c.body.clone()).collect()
@@ -274,7 +274,7 @@ pub(super) async fn connect(t: &T, email: &'static str, who: &str) {
         .await;
 }
 
-async fn rig() -> (T, Fake) {
+pub(super) async fn rig() -> (T, Fake) {
     let mut t = setup().await;
     let fake = Fake::start().await;
     install(&mut t, fake.own(), false, offline_cx());

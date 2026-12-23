@@ -928,23 +928,43 @@ async fn a_post_past_the_places_waits_for_one() {
     let (_, key) = running(&t, noting()).await;
     let at = served(&t).await;
     let path = format!("/h/{key}");
-    let mut held = Vec::new();
-    for _ in 0..8 {
-        held.push(raw(at, "127.0.0.2", &path, "", 100, "").await);
+    let order = async |n: i64| {
+        let body = format!("email=late%40example.com&order={n}");
+        raw(at, "127.0.0.3", &path, "", body.len(), &body).await
+    };
+    let first = answer(order(0).await).await;
+    assert!(first.contains("200"), "{first}");
+    // Eight posts hold the places for as long as the database is busy, and a ninth waits, but
+    // not for ever.
+    for (busy, late) in [(1_500, "200"), (7_000, "503")] {
+        let db = t.db.clone();
+        let work = tokio::spawn(async move {
+            db.call(move |_| {
+                std::thread::sleep(Duration::from_millis(busy));
+                Ok(())
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut held = Vec::new();
+        for n in 1..=8 {
+            held.push(order(busy as i64 + n).await);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let ninth = answer(order(busy as i64 + 9).await).await;
+        assert!(ninth.contains(late), "{busy}: {ninth}");
+        for post in held {
+            let post = answer(post).await;
+            assert!(post.contains("200"), "{busy}: {post}");
+        }
+        work.await.unwrap().unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let body = "email=late%40example.com";
-    let late = raw(at, "127.0.0.3", &path, "", body.len(), body).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(count(&t, "contacts").await, 0);
-    drop(held);
-    let late = answer(late).await;
-    assert!(late.contains("200"), "{late}");
-    assert_eq!(count(&t, "contacts").await, 1);
+    // Today hears of the one turned away.
+    assert_eq!(t.sql_i64("SELECT dropped FROM workflow_hooks").await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn posts_whose_bodies_never_come_leave_stop_texts_and_unsubscribes_alone() {
+async fn posts_whose_bodies_never_come_leave_everyone_else_alone() {
     let (t, _fake) = text_setup("twilio").await;
     t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
     let (_, key) = running(&t, noting()).await;
@@ -956,10 +976,10 @@ async fn posts_whose_bodies_never_come_leave_stop_texts_and_unsubscribes_alone()
         held.push(raw(at, "127.0.0.2", &path, "", 100, "").await);
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let ninth = answer(raw(at, "127.0.0.3", &path, "", 100, "").await).await;
-    assert!(ninth.contains("503"), "{ninth}");
-    // Today hears of it.
-    assert_eq!(t.sql_i64("SELECT dropped FROM workflow_hooks").await, 1);
+    // Nor do they hold another sender's place.
+    let body = "email=late%40example.com";
+    let ninth = answer(raw(at, "127.0.0.3", &path, "", body.len(), body).await).await;
+    assert!(ninth.contains("200"), "{ninth}");
     let hook = t.text_key().await;
     let mut w = Strangers::new();
     let stop = twilio_in(ADA_PHONE, "STOP", "SMflood");
