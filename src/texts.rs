@@ -374,15 +374,18 @@ pub enum Keyword {
     Start,
 }
 
-/// A stop or start word, alone, in any case, with any spaces or punctuation around it.
+/// A stop or start word, alone, in any case, with any spaces or punctuation around it. "Opt out"
+/// and "stop all" count in two words as in one, and "arrêt" is the stop word in French.
 pub fn keyword(body: &str) -> Option<Keyword> {
-    let word = body
-        .trim_matches(|c: char| !c.is_alphanumeric())
-        .to_uppercase();
-    match word.as_str() {
-        "STOP" | "STOPALL" | "UNSUBSCRIBE" | "END" | "QUIT" | "CANCEL" | "REVOKE" | "OPTOUT" => {
-            Some(Keyword::Stop)
-        }
+    // Some phones send ê as an e and a separate accent.
+    let body = body.replace('\u{302}', "");
+    let words: Vec<&str> = body
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    match words.join(" ").to_uppercase().as_str() {
+        "STOP" | "STOPALL" | "STOP ALL" | "UNSUBSCRIBE" | "END" | "QUIT" | "CANCEL" | "REVOKE"
+        | "OPTOUT" | "OPT OUT" | "ARRET" | "ARRÊT" => Some(Keyword::Stop),
         "START" | "UNSTOP" | "YES" => Some(Keyword::Start),
         _ => None,
     }
@@ -390,7 +393,9 @@ pub fn keyword(body: &str) -> Option<Keyword> {
 
 /// Words that may mean "stop texting me" without being a stop word: a person decides.
 pub fn asks_to_stop(body: &str) -> bool {
-    let lower = body.to_lowercase().replace(['\u{2019}', '\''], "");
+    let lower = body
+        .to_lowercase()
+        .replace(['\u{2019}', '\'', '\u{302}'], "");
     let words: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -398,6 +403,8 @@ pub fn asks_to_stop(body: &str) -> bool {
     let has = |w: &str| words.contains(&w);
     let phrase = |p: &str| words.join(" ").contains(p);
     has("stop")
+        || has("arret")
+        || has("arrêt")
         || has("unsubscribe")
         || has("optout")
         || phrase("opt out")
@@ -408,6 +415,21 @@ pub fn asks_to_stop(body: &str) -> bool {
         || phrase("no more texts")
         || phrase("leave me alone")
         || phrase("wrong number")
+}
+
+/// What a text in with a picture or another file and no words says instead of nothing. HighWest
+/// wrote these, so they start no workflow by a word and are no question for Cx Agent.
+pub const WORDLESS: [&str; 2] = ["Sent a picture", "Sent a file"];
+
+/// The words of a text in; `media` is the kind of the first file with it, empty when unknown.
+fn words_of(text: &str, media: Option<&str>) -> String {
+    match media {
+        Some(kind) if text.trim().is_empty() => {
+            let file = !kind.is_empty() && !kind.starts_with("image/");
+            WORDLESS[usize::from(file)].to_owned()
+        }
+        _ => text.to_owned(),
+    }
 }
 
 const GSM: &str = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
@@ -636,8 +658,9 @@ impl Twilio {
 fn twilio_code(code: i64) -> &'static str {
     match code {
         21610 => "opted_out_at_provider",
-        21211 | 21614 | 21612 | 21408 => "bad_number",
-        21606 | 21659 | 21660 => "sender_not_ready",
+        21211 | 21614 | 21612 | 21408 | 30006 => "bad_number",
+        // 30032 and 30034: a toll-free or ten-digit number not yet registered for texts.
+        21606 | 21659 | 21660 | 30032 | 30034 => "sender_not_ready",
         _ => "refused",
     }
 }
@@ -807,7 +830,13 @@ impl TextProvider for Twilio {
                     name: String::new(),
                     to: get("To").to_owned(),
                     subject: String::new(),
-                    body: get("Body").to_owned(),
+                    body: words_of(
+                        get("Body"),
+                        get("NumMedia")
+                            .parse()
+                            .is_ok_and(|n: u32| n > 0)
+                            .then(|| get("MediaContentType0")),
+                    ),
                     in_reply_to: None,
                     mail_id: None,
                     mail_refs: None,
@@ -986,7 +1015,15 @@ impl TextProvider for Twilio {
                         name: String::new(),
                         to: x["to"].as_str().unwrap_or("").to_owned(),
                         subject: String::new(),
-                        body: x["body"].as_str().unwrap_or("").to_owned(),
+                        body: words_of(
+                            x["body"].as_str().unwrap_or(""),
+                            // The list says how many, not what kind.
+                            x["num_media"]
+                                .as_str()
+                                .and_then(|n| n.parse().ok())
+                                .is_some_and(|n: u32| n > 0)
+                                .then_some(""),
+                        ),
                         in_reply_to: None,
                         mail_id: None,
                         mail_refs: None,
@@ -1252,7 +1289,12 @@ impl TextProvider for Telnyx {
                     name: String::new(),
                     to,
                     subject: String::new(),
-                    body: p["text"].as_str().unwrap_or("").to_owned(),
+                    body: words_of(
+                        p["text"].as_str().unwrap_or(""),
+                        p["media"]
+                            .get(0)
+                            .map(|m| m["content_type"].as_str().unwrap_or("")),
+                    ),
                     in_reply_to: None,
                     mail_id: None,
                     mail_refs: None,
@@ -1421,6 +1463,12 @@ mod tests {
             "optout",
             "STOPALL",
             "¡stop!",
+            "Opt out",
+            "OPT-OUT.",
+            "stop all",
+            "ARRET",
+            "Arrêt.",
+            "arre\u{302}t",
         ] {
             assert_eq!(keyword(stop), Some(Keyword::Stop), "{stop:?}");
         }
@@ -1434,14 +1482,33 @@ mod tests {
             "stopp",
             "",
             "STOP ME",
+            "opt out of what?",
+            "Stop all that",
+            "I'd like to opt out",
+            "Don't stop, all good",
+            "l'arrêt de bus",
+            "arrête",
         ] {
             assert_eq!(keyword(neither), None, "{neither:?}");
         }
         assert!(asks_to_stop("Please stop texting me"));
+        assert!(asks_to_stop("Arrêt svp"));
         assert!(asks_to_stop("don’t text this number"));
         assert!(asks_to_stop("Remove me from your list"));
         assert!(!asks_to_stop("See you tomorrow at 9"));
         assert!(!asks_to_stop("I'll stopover on Friday"));
+    }
+
+    #[test]
+    fn twilio_codes_say_what_to_put_right() {
+        for (code, said) in [
+            (30034, "sender_not_ready"),
+            (30032, "sender_not_ready"),
+            (30006, "bad_number"),
+            (30003, "refused"),
+        ] {
+            assert_eq!(twilio_code(code), said, "{code}");
+        }
     }
 
     #[test]

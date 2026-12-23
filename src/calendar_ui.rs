@@ -1822,7 +1822,7 @@ fn hours_page(
             form.stack-sm method="post" action="/calendar/hours" {
                 input type="hidden" name="who" value=(who);
                 label.switch-row { span { "Takes bookings" } input.switch type="checkbox" name="takes" checked[b.contains_key("takes")]; }
-                // Nothing tells HighWest when a person leaves the workspace.
+                // With a sign-in service in front, nothing tells HighWest when a person leaves.
                 @if me.role == Role::Admin && who != me.email {
                     p.t-meta {
                         "Turn this off when they leave."

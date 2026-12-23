@@ -42,7 +42,7 @@ const MISSES: u32 = 20;
 /// OAuth discovery a visitor may ask for a minute, and registration or token posts a minute.
 const OAUTH_LOOKUPS: u32 = 60;
 const OAUTH_POSTS: u32 = 30;
-/// Registration and token posts being read or applied at once.
+/// Registration and token posts being applied at once.
 const OAUTH_IN_FLIGHT: usize = 8;
 /// Public-path database jobs waiting at once, apart from unsubscribes by links HighWest issued,
 /// which are always taken.
@@ -51,8 +51,8 @@ const WAITING: usize = 256;
 const OPEN_EACH: u32 = 64;
 /// Connections held open in all, where the process's own limit on open files cannot be read.
 const OPEN_MOST: usize = 768;
-/// Form posts, and apart from them webhooks and booking pages, being read or applied at once. Unsubscribes take
-/// no place in either.
+/// Form posts, and apart from them booking pages, being applied at once, and webhooks being read
+/// or applied. Unsubscribes take no place in either.
 const IN_FLIGHT: usize = 50;
 /// How long a body may take to arrive.
 const BODY_WITHIN: Duration = Duration::from_secs(10);
@@ -474,6 +474,16 @@ pub async fn serve(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> R
             return oauth_busy();
         }
         let posting = matches!(req.uri().path(), "/oauth/register" | "/oauth/token");
+        // Read before a place is taken, so posts that arrive slowly hold nobody else's.
+        let req = if posting {
+            let (parts, body) = req.into_parts();
+            match crate::oauth::limited_body(body).await {
+                Ok(body) => Request::from_parts(parts, Body::from(body)),
+                Err(res) => return res,
+            }
+        } else {
+            req
+        };
         let place = posting.then(|| gate.oauth_places.try_acquire());
         if matches!(place, Some(Err(_))) {
             return oauth_unavailable();
@@ -555,12 +565,13 @@ impl Gate {
         if !self.targets.take(format!("f {}", form.id), FORM_EACH) {
             return refuse(class, StatusCode::TOO_MANY_REQUESTS, BUSY_FORM);
         }
-        let Ok(_place) = self.forms.try_acquire() else {
-            return refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN);
-        };
+        // Read before a place is taken, so posts that arrive slowly hold nobody else's.
         let item = match self.read(class, key, req).await {
             Ok(item) => item,
             Err(res) => return res,
+        };
+        let Ok(_place) = self.forms.try_acquire() else {
+            return refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN);
         };
         let typed = inbox::first_values(&item.body);
         let again = |problem: &str| refill(&form, &business, &typed, problem);
@@ -845,15 +856,16 @@ impl Gate {
             self.turned_away(key).await;
             return refuse(class, StatusCode::TOO_MANY_REQUESTS, AGAIN);
         }
-        // A burst waits its turn: many senders never try a refused post again.
-        let place = tokio::time::timeout(PLACE_WITHIN, self.flow_places.acquire());
-        let Ok(Ok(_place)) = place.await else {
-            self.turned_away(key).await;
-            return refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN);
-        };
+        // Read before a place is taken, so posts that arrive slowly hold nobody else's.
         let item = match self.read(class, key, req).await {
             Ok(item) => item,
             Err(res) => return res,
+        };
+        // A burst waits its turn: many senders never try a refused post again.
+        let place = tokio::time::timeout(PLACE_WITHIN, self.flow_places.acquire());
+        let Ok(Ok(_place)) = place.await else {
+            self.turned_away(item.key).await;
+            return refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN);
         };
         let kind = item.headers.get("content-type").map_or("", String::as_str);
         let post = match flowhook::parse(kind, &item.body) {
