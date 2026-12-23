@@ -215,6 +215,45 @@ async fn a_wait_released_while_paused_after_a_restore_sends_nothing_by_itself() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_while_paused_after_a_restore_sends_nothing_by_itself() {
+    let t = setup().await;
+    t.sql("INSERT INTO connections (channel, provider, key, settings, secret_sealed, state, created_by, created_at, updated_at)
+           VALUES ('email', 'mailgun', 'AAAAAAAAAAAAAAAAAAAAAA', '{}', x'00', 'connected', 'x', 1, 1)").await;
+    let id = t
+        .live_workflow(
+            json!({ "v": 2, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
+            "a": { "type": "wait", "reply": { "days": 2 }, "replied": "b", "next": null },
+            "b": { "type": "send_email", "subject": "Thanks", "body": "Thanks", "next": null } } }),
+        )
+        .await;
+    let ada = t.contact_at("ada@example.com", ADMIN, T0).await;
+    let bo = t.contact_at("bo@example.com", ADMIN, T0).await;
+    for contact in [ada, bo] {
+        t.db.call(move |c| engine::start_by_hand(c, id, contact, ADMIN, T0).map(|_| ()))
+            .await
+            .unwrap();
+    }
+    t.drain(T0).await;
+    let marker = t.path.with_file_name(".restored-at");
+    std::fs::write(&marker, "x").unwrap();
+    t.db.call(move |c| engine::pause_if_restored(c, &marker, T0 + 1))
+        .await
+        .unwrap();
+    t.db.call(move |c| engine::replied(c, ada, T0 + 2))
+        .await
+        .unwrap();
+    t.db.call(|c| engine::resume(c, ADMIN, T0 + 3))
+        .await
+        .unwrap();
+    // A reply once it is running again is answered by itself.
+    t.db.call(move |c| engine::replied(c, bo, T0 + 4))
+        .await
+        .unwrap();
+    t.drain(T0 + 4).await;
+    assert_eq!(t.outbox().await, ["waiting restore -", "queued - -"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_date_is_read_in_one_shape_weekday_first() {
     let t = setup().await;
     let ada = t

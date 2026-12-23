@@ -268,3 +268,27 @@ async fn a_daily_starts_message_sends_by_itself() {
     t.drain(FRI_9).await;
     assert_eq!(t.outbox().await, ["queued - -"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turned_on_after_todays_time_it_waits_for_tomorrow() {
+    let t = setup().await;
+    let flow = live_at(&t, daily("09:00", None, lead()), FRI_9 - 5 * DAY_MS).await;
+    lead_contact(&t, "a@example.com", FRI_9 - DAY_MS).await;
+    let switch = |on: bool, at: i64| {
+        t.db.call(move |c| engine::switch(c, flow, on, ADMIN, at).map(drop))
+    };
+    switch(false, FRI_9 - DAY_MS).await.unwrap();
+    // On again an hour after today's 09:00: like a late publish, nothing until tomorrow.
+    switch(true, FRI_9 + 60 * MIN_MS).await.unwrap();
+    t.drain(FRI_9 + 61 * MIN_MS).await;
+    assert_eq!(runs(&t, flow).await, 0);
+    // Turning on what is on already changes nothing: a start HighWest slept through is made up.
+    switch(true, SAT_9 + 60 * MIN_MS).await.unwrap();
+    t.drain(SAT_9 + 61 * MIN_MS).await;
+    assert_eq!(runs(&t, flow).await, 1);
+    // Off and on again before the day's time still starts it that day.
+    switch(false, SAT_9 + 120 * MIN_MS).await.unwrap();
+    switch(true, MON_9 - MIN_MS).await.unwrap();
+    t.drain(MON_9).await;
+    assert_eq!(runs(&t, flow).await, 2);
+}

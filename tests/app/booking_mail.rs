@@ -2105,3 +2105,30 @@ async fn a_booking_email_step_carries_its_own_contacts_link_and_keeps_it_nowhere
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turning_a_booking_ended_workflow_on_asks_nobody_whose_booking_was_already_over() {
+    let (t, _fake, kind) = review_ready(Some(REVIEW)).await;
+    let asks = t
+        .sql_i64("SELECT id FROM workflows WHERE name = 'Review request'")
+        .await;
+    let switch = |on: bool, at: i64| {
+        t.run(move |c| {
+            engine::switch(c, asks, on, ADMIN, at).unwrap();
+        })
+    };
+    switch(false, NOON).await;
+    let start = NOON + 3 * DAY_MS;
+    let end = start + 30 * MIN_MS;
+    t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.staff_booking(kind, "bo@example.com", start + 4 * HOUR_MS, NOON)
+        .await;
+    t.drain(end).await;
+    switch(true, end + HOUR_MS).await;
+    t.drain(end + HOUR_MS + MIN_MS).await;
+    assert_eq!(ended(&t).await, 0, "it was off when Ada's booking ended");
+    // Turned on while on, and a booking that ends later, both still count.
+    switch(true, end + 4 * HOUR_MS).await;
+    t.drain(end + 4 * HOUR_MS).await;
+    assert_eq!(ended(&t).await, 1);
+}
