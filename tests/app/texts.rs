@@ -2278,7 +2278,7 @@ async fn stop_in_any_case_opts_out_at_once_and_beats_queued_and_approved_texts(p
         .await;
     let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
     assert!(
-        today.contains(BO_PHONE)
+        today.contains("(415) 555-0124")
             && today.contains("Consented — Said yes at the counter")
             && today.contains("Text, 5 characters, 1 text"),
         "{today}"
@@ -3240,8 +3240,8 @@ async fn agent_caused_texts_wait_and_approval_never_gets_around_the_checks(provi
     assert_eq!(t.pass(highwest::now_ms()).await, 0);
     let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
     assert!(
-        today.contains(ADA_PHONE)
-            && today.contains(BO_PHONE)
+        today.contains("(415) 555-0123")
+            && today.contains("(415) 555-0124")
             && today.contains("From an agent for")
     );
     let (a, b) = (
