@@ -1428,6 +1428,23 @@ fn end(c: &Connection, run_id: i64, state: &str, reason: &str, now: i64) -> rusq
     Ok(())
 }
 
+/// Archiving a contact ends their runs, so they hold no places and no alert goes out about
+/// them. Restoring the contact starts none again.
+pub fn archived(c: &Connection, contact: i64, now: i64) -> rusqlite::Result<()> {
+    let runs: Vec<i64> = c
+        .prepare_cached(
+            "SELECT id FROM runs WHERE contact_id = ?1 AND state IN ('running', 'waiting')",
+        )?
+        .query_map([contact], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in runs {
+        crate::alerts::stop(c, id, 0)?;
+        crate::cx::hold_replies(c, id, 0)?;
+        end(c, id, "stopped", "contact archived", now)?;
+    }
+    Ok(())
+}
+
 /// Moving or cancelling a booking ends the runs it started, so no follow-up chases a booking
 /// that is no longer so.
 pub fn booking_changed(

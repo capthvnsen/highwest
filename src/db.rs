@@ -1888,6 +1888,7 @@ pub fn archive_contact(c: &Connection, id: i64, actor: &str, now: i64) -> rusqli
             "UPDATE contacts SET archived_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![now, id],
         )?;
+        crate::engine::archived(&tx, id, now)?;
         // Restored before it was due, the contact must not get it after all.
         tx.execute(
             "UPDATE messages SET state = 'discarded'
