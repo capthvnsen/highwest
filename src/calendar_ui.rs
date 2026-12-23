@@ -392,7 +392,7 @@ fn card(w: &Week, e: &Entry, day: i64, next: i64) -> Markup {
             a.event href=(w.entry_href(e.id)) {
                 span.event-time { (when) }
                 span.event-who { (shown_phone(&e.contact)) }
-                span.t-meta { (e.type_name) " · " (e.person_name) }
+                span.t-meta { @if e.no_show { "No-show · " } (e.type_name) " · " (e.person_name) }
             }
         } @else {
             a.event.event-block href=(w.entry_href(e.id)) {
@@ -973,6 +973,7 @@ fn entry_sheet(
             _ => { (notice(problem)) }
         }
         @if e.cancelled { span.badge { "Cancelled" } }
+        @if e.no_show { span.badge { "No-show" } }
         @if needs {
             div.notice role="status" { (e.person_name) " doesn't take bookings. This booking needs a new person." }
         }
@@ -1018,6 +1019,17 @@ fn entry_sheet(
                     div.form-actions {
                         a.btn href=(format!("{view}&do=reschedule")) { "Reschedule" }
                         a.btn href=(format!("{view}&do=cancel")) { "Cancel booking" }
+                    }
+                    @if e.start <= now_ms() {
+                        form.form-actions method="post" action=(format!("{path}/no-show")) {
+                            input type="hidden" name="missed" value=(if e.no_show { "no" } else { "yes" });
+                            button.btn type="submit" { @if e.no_show { "Undo no-show" } @else { "Mark as no-show" } }
+                        }
+                        @if e.no_show {
+                            p.t-meta { "Undoing it stops any workflow it started." }
+                        } @else if calendar::told_no_show(c, e)? {
+                            p.t-meta { "Marked and undone before. Marking it again won't start a workflow a second time." }
+                        }
                     }
                 }
             }
@@ -1201,6 +1213,35 @@ pub async fn cancel(
                 Err(why) => refused(c, me, id, "cancel", Some(&f), why, now),
             }
         })
+        .await;
+    answer(done, &h)
+}
+
+#[derive(Deserialize)]
+pub struct NoShow {
+    #[serde(default)]
+    missed: String,
+}
+
+pub async fn no_show(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<NoShow>,
+) -> Response {
+    if !me.role.can_write() {
+        return viewer_refused();
+    }
+    let actor = actor_of(&me);
+    let now = now_ms();
+    let done =
+        s.db.call(
+            move |c| match calendar::mark_no_show(c, id, f.missed == "yes", &actor, now)? {
+                Ok(()) => Ok(After::Go(format!("/calendar/bookings/{id}"))),
+                Err(why) => refused(c, me, id, "", None, why, now),
+            },
+        )
         .await;
     answer(done, &h)
 }

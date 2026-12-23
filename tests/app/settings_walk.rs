@@ -216,7 +216,7 @@ async fn setup_check_sits_under_settings_and_says_done_once() {
     assert!(!page.contains("<h3"), "{page}");
     assert_eq!(
         page.matches("<h2 class=\"t-section\">").count(),
-        4,
+        6,
         "{page}"
     );
     // Said through `saved`, which the script takes off the address.

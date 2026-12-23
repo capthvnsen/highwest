@@ -985,8 +985,8 @@ async fn twilio_connects_once_its_key_and_number_work_and_the_key_is_sealed() {
     let (_, _, page) = t.get("/settings/texts", Some(&admin)).await;
     assert!(
         page.contains("Account SID")
-            && page.contains("Auth key")
-            && !page.to_lowercase().contains("auth token")
+            && page.contains("Auth Token")
+            && !page.contains("Auth key")
             && page.contains("Phone number")
             && page.contains("https://console.twilio.com/")
             && page.contains("Connect texts"),

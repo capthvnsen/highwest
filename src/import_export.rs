@@ -1293,7 +1293,7 @@ impl Import {
     }
 }
 
-const IMPORTED: &str = "imported contacts";
+pub(crate) const IMPORTED: &str = "imported contacts";
 
 /// The setting `Import::mark` keeps.
 const PROGRESS: &str = "import_progress";

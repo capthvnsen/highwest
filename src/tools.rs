@@ -61,7 +61,13 @@ const REPEAT_KEPT: i64 = DAY;
 /// The writes that make a second copy when sent again. Without a repeat value, the same call by
 /// the same caller within `SAME_WITHIN` is taken to be a retry (issue 88). Changes need no
 /// memory: one that changes nothing writes nothing, and A, B, A must all happen.
-const COPIES: [&str; 4] = ["add_note", "add_task", "add_deal", "draft_message"];
+const COPIES: [&str; 5] = [
+    "add_note",
+    "add_task",
+    "add_deal",
+    "draft_message",
+    "copy_workflow",
+];
 const SAME_WITHIN: i64 = 5 * 60_000;
 /// Workflow tests one person or key may ask for in a minute, from the editor or a tool.
 const TESTS_A_MINUTE: usize = 60;
@@ -311,6 +317,13 @@ const TOOLS: &[Entry] = &[
         save_workflow_draft,
     ),
     (
+        "copy_workflow",
+        true,
+        "/workflows",
+        &["workflowId"],
+        copy_workflow,
+    ),
+    (
         "start_workflow",
         true,
         "/workflows",
@@ -464,6 +477,13 @@ const TOOLS: &[Entry] = &[
         "/calendar",
         &["bookingId", "revision"],
         cancel_booking,
+    ),
+    (
+        "mark_no_show",
+        true,
+        "/calendar",
+        &["bookingId", "noShow"],
+        mark_no_show,
     ),
 ];
 
@@ -752,7 +772,7 @@ fn repeated(c: &Connection, ctx: &Ctx, tool: &str, r: &Repeat) -> rusqlite::Resu
     a.status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     // What was kept has none of the words, so it says what it is.
     a.body["repeated"] = true.into();
-    if tool == "save_workflow_draft" && a.status.is_success() {
+    if matches!(tool, "save_workflow_draft" | "copy_workflow") && a.status.is_success() {
         a.body["message"] = "This draft was already saved, so nothing was saved again. Read the workflow with view_workflow to see its problems.".into();
     }
     Ok(Some(a))
@@ -1867,6 +1887,7 @@ fn list_workflows(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
                 "id": w["id"],
                 "url": ctx.url(&format!("/workflows/{}", w["id"])),
                 "state": w["state"],
+                "paused": w["paused"],
                 "liveVersion": w["liveVersion"],
                 "draftChangedBy": w["draftChangedBy"],
                 "activeRuns": w["activeRuns"],
@@ -1896,6 +1917,7 @@ fn view_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         "workflow": {
             "id": id,
             "state": v["state"],
+            "paused": v["paused"],
             "settings": v["settings"],
             "draftChangedBy": v["draftChangedBy"],
             "live": v["live"].as_object().map(|l| json!({
@@ -2089,6 +2111,22 @@ fn save_workflow_draft(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     Ok(a)
 }
 
+/// A draft of the agent's own, off and unpublished: an admin publishes it like any other.
+fn copy_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
+    let home = "/workflows";
+    let id = need_id(ctx, i, "workflowId", home)?;
+    // An agent's draft may hold a web request (`save_workflow_draft`).
+    let engine::Copied::Yes(new, problems) = engine::copy(c, id, true, &ctx.actor, ctx.now)? else {
+        return Err(missing(ctx, "That workflow doesn't exist.", home));
+    };
+    let mut a = answer(json!({
+        "url": ctx.url(&format!("/workflows/{new}")),
+        "workflow": { "id": new, "untrusted": { "problems": engine::problems_json(&problems) } },
+    }));
+    a.status = StatusCode::CREATED;
+    Ok(a)
+}
+
 /// One contact in one live workflow, only with the person's approval of exactly this call. The
 /// run's cause is the agent, so every message down that chain waits on Today.
 fn start_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
@@ -2141,6 +2179,13 @@ fn start_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         engine::HandStart::NotOn => Err(bad(
             ctx,
             "Ask an admin to turn this workflow on first.",
+            &path,
+        )),
+        engine::HandStart::Paused => Err(no(
+            ctx,
+            StatusCode::CONFLICT,
+            "paused",
+            "An admin has paused this workflow. Nobody starts until they press Resume.",
             &path,
         )),
         engine::HandStart::WrongTrigger => {
@@ -2626,6 +2671,7 @@ fn booking_json(ctx: &Ctx, e: &calendar::Entry, tz: &TimeZone) -> Value {
         "end": local(e.end, tz),
         "revision": e.revision,
         "cancelled": e.cancelled,
+        "noShow": e.no_show,
     })
 }
 
@@ -2861,6 +2907,23 @@ fn cancel_booking(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     hard_room(c, ctx, "/calendar")?;
     match calendar::cancel(c, id, revision, &ctx.actor, ctx.now)? {
         Ok(()) => changed_booking(c, ctx, id, was.revision),
+        Err(why) => Err(refused_by(ctx, why)),
+    }
+}
+
+/// The customer didn't come, or did after all. Whatever it starts is the agent's doing, so its
+/// messages wait for a person.
+fn mark_no_show(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
+    let home = "/calendar";
+    not_paused(c, ctx)?;
+    let id = need_id(ctx, i, "bookingId", home)?;
+    let Some(missed) = i.get("noShow").and_then(Value::as_bool) else {
+        return Err(bad(ctx, "Send noShow as true or false.", home));
+    };
+    booking_of(c, ctx, id)?;
+    match calendar::mark_no_show(c, id, missed, &ctx.actor, ctx.now)? {
+        Ok(()) => written(c, ctx, id),
+        Err(why) if why.field == "undo" => Err(never(ctx, &why.message, "/calendar")),
         Err(why) => Err(refused_by(ctx, why)),
     }
 }

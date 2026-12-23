@@ -310,3 +310,46 @@ fn boxes_a_choice_makes_pointless_are_put_away() {
         assert!(css.contains(rule), "{rule}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_deal_marks_only_the_boxes_that_hold_the_deals_own_words() {
+    let t = setup().await;
+    let ada = contact(&t, "Ada").await;
+    t.sql(&format!(
+        "INSERT INTO deals (contact_id, stage_id, title, value_cents, position, created_at, updated_at)
+         SELECT {ada}, min(id), 'Roof', 5000, 1, 1, 1 FROM stages"
+    ))
+    .await;
+    // Which of title, value and owner Escape may close over unless they change.
+    let own = |page: &str| {
+        ["deal-title", "deal-value", "deal-owner"].map(|id| {
+            page.contains(&format!(
+                "<div class=\"field\" data-saved><label for=\"{id}\""
+            ))
+        })
+    };
+    assert_eq!(
+        own(&seen(&t, "member", "/pipeline/deals/1").await),
+        [true, true, true]
+    );
+    for (title, value, kept) in [
+        ("", "50.00", [false, true, true]),
+        ("New roof", "x", [false, false, true]),
+    ] {
+        let (status, page) = t
+            .sends(
+                "/pipeline/deals/1",
+                "member",
+                &[("title", title), ("value", value), ("owner_email", "")],
+            )
+            .await;
+        assert_ne!(status, StatusCode::SEE_OTHER);
+        assert_eq!(own(&page), kept, "{page}");
+    }
+}
+
+#[test]
+fn a_contact_reads_in_the_order_it_is_drawn() {
+    let css = include_str!("../../assets/hw.css");
+    assert!(!css.contains("order: -1"));
+}

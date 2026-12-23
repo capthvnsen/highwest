@@ -772,3 +772,24 @@ async fn a_long_field_is_cut_and_never_costs_an_alert_its_link() {
         &sent[sent.len() - 80..]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_alert_holds_while_its_workflow_is_paused() {
+    let (t, fake) = mail_setup().await;
+    staffed(&t).await;
+    let now = highwest::now_ms() + 1_000;
+    let id = t
+        .live_workflow(alert("email", json!([1]), false, "New"))
+        .await;
+    let ada = t.named("ada@example.com", "Ada", now).await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    t.hold(id, true, now).await;
+    t.pass(now).await;
+    assert!(fake.sends().is_empty());
+    let wake = t.db.call(move |c| engine::next_wake(c, now)).await.unwrap();
+    assert_eq!(wake, None);
+    t.hold(id, false, now + MIN_MS).await;
+    t.pass(now + MIN_MS).await;
+    assert_eq!(fake.sends().len(), 1);
+}

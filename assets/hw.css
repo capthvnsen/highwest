@@ -304,8 +304,6 @@ fieldset.field legend { padding: 0; }
 .conv-send output { margin-right: auto; }
 .form-actions output:empty { margin-right: calc(-1 * var(--s2)); }
 @media (max-width: 899px) {
-  /* A contact's owner, tags and tasks come before a long timeline. */
-  .split > aside { order: -1; }
   /* All seven tabs on one line at 360 wide, and beside the sidebar. */
   .settings-tabs a { padding-inline: 1px; font-size: 13px; }
   .tabs.settings-tabs { gap: 0; justify-content: space-between; }

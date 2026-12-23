@@ -1098,7 +1098,7 @@ async fn a_flood_from_a_key_over_its_hour_issues_no_database_job() {
 
 // ---- A write sent again ----------------------------------------------------------------------
 
-const REPEATABLE: [&str; 8] = [
+const REPEATABLE: [&str; 9] = [
     "add_contact",
     "add_note",
     "add_task",
@@ -1106,6 +1106,7 @@ const REPEATABLE: [&str; 8] = [
     "draft_message",
     "start_workflow",
     "save_workflow_draft",
+    "copy_workflow",
     "add_booking",
 ];
 

@@ -13379,3 +13379,6 @@ mod rebuild;
 
 #[path = "app/stages.rs"]
 mod stages;
+
+#[path = "app/controls.rs"]
+mod controls;

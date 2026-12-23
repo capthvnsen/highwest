@@ -43,6 +43,7 @@ const CREATES: &[&str] = &[
     "/today/senders/{id}",
     "/workflows",
     "/workflows/{id}/add",
+    "/workflows/{id}/copy",
     "/workflows/{id}/add-trigger",
     "/workflows/{id}/start",
 ];

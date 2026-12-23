@@ -1,6 +1,6 @@
 //! Setup check: one admin-only page that says whether a new business is ready to work. Email
-//! records, a test text, one booking page and one follow-up workflow, each done, not done or
-//! failed, with a plain fix. Nothing here is automatic: every outside call and every new thing
+//! records, a test text, contacts, a form, one booking page and one follow-up workflow, each done,
+//! not done or failed, with a plain fix. Nothing here is automatic: every outside call and every new thing
 //! is made by a click.
 
 use crate::auth::{Person, Role};
@@ -75,6 +75,8 @@ pub struct Check {
     pub can_check_records: bool,
     pub text: Row,
     pub can_send_text: bool,
+    pub contacts: Row,
+    pub form: Row,
     pub booking: Row,
     pub make_booking: bool,
     pub workflow: Row,
@@ -83,12 +85,13 @@ pub struct Check {
 
 impl Check {
     /// Something a person can still do. A record nothing can check never counts: it would keep
-    /// the reminder on Today forever.
+    /// the reminder on Today forever. Nor does the import: some businesses have nobody to import.
     pub fn undone(&self) -> bool {
         [
             &self.spf,
             &self.dkim,
             &self.text,
+            &self.form,
             &self.booking,
             &self.workflow,
         ]
@@ -233,6 +236,42 @@ fn text_row(c: &Connection) -> rusqlite::Result<(Row, bool)> {
     Ok((r, true))
 }
 
+fn contacts_row(c: &Connection) -> rusqlite::Result<Row> {
+    let imported: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM activity WHERE object = 'settings' AND action = ?1)",
+        [crate::import_export::IMPORTED],
+        |r| r.get(0),
+    )?;
+    Ok(if imported {
+        row(Mark::Done, "Your contacts are imported.").fix("Open contacts", "/contacts")
+    } else {
+        row(
+            Mark::NotDone,
+            "Bring everyone in from a spreadsheet, or skip this if you have no list.",
+        )
+        .fix("Import contacts", "/settings/import-export")
+    })
+}
+
+fn form_row(c: &Connection) -> rusqlite::Result<Row> {
+    use rusqlite::OptionalExtension;
+    let first: Option<String> = c
+        .query_row("SELECT name FROM forms ORDER BY id LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(match first {
+        Some(name) => {
+            row(Mark::Done, format!("{name} is ready.")).fix("Open forms", "/settings/forms")
+        }
+        None => row(
+            Mark::NotDone,
+            "No form yet. Put one on your website and its answers become contacts.",
+        )
+        .fix("Make a form", "/settings/forms"),
+    })
+}
+
 fn booking_row(c: &Connection) -> rusqlite::Result<(Row, bool)> {
     let types = calendar::booking_types(c)?;
     Ok(match types.first() {
@@ -265,7 +304,7 @@ fn workflow_row(c: &Connection) -> rusqlite::Result<(Row, bool)> {
     }
     let draft: Option<i64> = c
         .query_row(
-            "SELECT id FROM workflows WHERE name = ?1 ORDER BY id LIMIT 1",
+            "SELECT id FROM workflows WHERE name = ?1 AND deleted_at IS NULL ORDER BY id LIMIT 1",
             [FOLLOW_UP_NAME],
             |r| r.get(0),
         )
@@ -293,6 +332,8 @@ pub fn check(c: &Connection) -> rusqlite::Result<Check> {
         can_check_records,
         text,
         can_send_text,
+        contacts: contacts_row(c)?,
+        form: form_row(c)?,
         booking,
         make_booking,
         workflow,
@@ -374,6 +415,12 @@ fn view(c: &Check, said: &Said, typed: &str) -> Markup {
                         div.form-actions { button.btn type="submit" { "Send test text" } }
                     }
                 }
+            }
+            section.card.section aria-label="Import your contacts" {
+                (item("Import your contacts", &c.contacts, true))
+            }
+            section.card.section aria-label="Make your first form" {
+                (item("Make your first form", &c.form, true))
             }
             section.card.section aria-label="Booking page" {
                 (item("Booking page", &c.booking, true))

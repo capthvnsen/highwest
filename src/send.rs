@@ -1205,9 +1205,10 @@ pub fn waiting_list(
                 EXISTS (SELECT 1 FROM messages o WHERE o.contact_id = m.contact_id AND o.id > m.id
                   AND o.direction = 'out' AND o.state IN ('queued', 'sending', 'sent', 'delivered', 'unconfirmed')
                   AND (o.approved_by IS NULL AND substr(o.author, 1, 7) = 'person:' OR substr(o.approved_by, 1, 7) = 'person:')),
-                m.design IS NOT NULL
+                m.design IS NOT NULL, w.paused_at IS NOT NULL
          FROM messages m JOIN contacts k ON k.id = m.contact_id
          LEFT JOIN runs r ON r.id = m.run_id LEFT JOIN events e ON e.id = r.event_id
+         LEFT JOIN workflows w ON w.id = r.workflow_id
          WHERE m.direction = 'out' AND m.state IN ('waiting', 'unconfirmed') AND m.id > ?1 AND m.id <= ?2
          ORDER BY m.id LIMIT ?3",
     )?;
@@ -1228,6 +1229,9 @@ pub fn waiting_list(
         // Sending it as well would answer twice. In `seen`, so a page from before the reply refuses.
         if r.get(17)? {
             why += " · Answered since";
+        }
+        if r.get(19)? {
+            why += " · Goes when its workflow resumes";
         }
         Ok(Waiting {
             id: r.get(0)?,
@@ -1658,7 +1662,7 @@ pub fn take(
              FROM messages m JOIN contacts k ON k.id = m.contact_id
              LEFT JOIN runs r ON r.id = m.run_id LEFT JOIN workflows w ON w.id = r.workflow_id
              LEFT JOIN bookings b ON b.id = m.booking_id
-             WHERE m.state = 'queued' AND m.channel = ?2 AND m.due_at <= ?1
+             WHERE m.state = 'queued' AND m.channel = ?2 AND m.due_at <= ?1 AND w.paused_at IS NULL
              UNION ALL
              SELECT n.id, NULL, NULL, n.to_addr, n.subject, n.body, n.due_at, '',
                     -- A later change to the booking has its own notice.
@@ -1837,7 +1841,10 @@ pub fn take(
         }));
     }
     let mut next: Option<i64> = tx.query_row(
-        "SELECT min(due_at) FROM messages WHERE state = 'queued' AND channel = ?1",
+        &format!(
+            "SELECT min(due_at) FROM messages WHERE state = 'queued' AND channel = ?1 AND NOT {}",
+            crate::engine::on_hold("messages.run_id")
+        ),
         [channel],
         |r| r.get(0),
     )?;
