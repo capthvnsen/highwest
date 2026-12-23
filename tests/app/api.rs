@@ -336,6 +336,7 @@ pub(super) fn input_for(tool: &str, w: &World, run: i64) -> Value {
         "move_deal" => json!({ "dealId": w.deal, "stageId": 2 }),
         "save_workflow_draft" => json!({ "name": "From the app", "definition":
             { "v": 1, "triggers": [], "start": "a", "nodes": { "a": { "type": "add_tag", "tag": "x", "next": null } } } }),
+        "copy_workflow" => json!({ "workflowId": w.hand }),
         "start_workflow" => json!({ "workflowId": w.hand, "contactId": w.ada }),
         "stop_workflow_run" => json!({ "runId": run }),
         "draft_message" => {
@@ -441,6 +442,7 @@ role_table! {
     a_key_list_workflows_follows_the_role_table => "list_workflows",
     a_key_view_workflow_follows_the_role_table => "view_workflow",
     a_key_save_workflow_draft_follows_the_role_table => "save_workflow_draft",
+    a_key_copy_workflow_follows_the_role_table => "copy_workflow",
     a_key_start_workflow_follows_the_role_table => "start_workflow",
     a_key_list_workflow_runs_follows_the_role_table => "list_workflow_runs",
     a_key_stop_workflow_run_follows_the_role_table => "stop_workflow_run",

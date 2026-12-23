@@ -104,7 +104,13 @@ impl T {
 
     /// `once` for the form on `page`, then the same words on a freshly opened page, which is
     /// meant, and makes a second.
-    async fn creates_once(&self, page: &str, path: &str, typed: &[(&str, &str)], count: &str) {
+    pub(super) async fn creates_once(
+        &self,
+        page: &str,
+        path: &str,
+        typed: &[(&str, &str)],
+        count: &str,
+    ) {
         let body = filled(&self.page_of_admin(page).await, path, typed);
         self.once(path, &body, count).await;
         self.resent_after_reload(page, path, typed, &body, count)

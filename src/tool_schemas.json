@@ -417,6 +417,17 @@
       "required": ["definition"]
     }
   },
+  "copy_workflow": {
+    "description": "Copies a workflow's draft and settings into a new one with a name of its own. The copy is off and unpublished: a person reads it and publishes it. It gets its own webhook address and never the original's secret headers, runs or people.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workflowId": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["workflowId"]
+    }
+  },
   "start_workflow": {
     "description": "Starts one contact in a workflow that is on and starts by hand. Every message the run would send waits for a person on Today.",
     "inputSchema": {

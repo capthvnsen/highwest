@@ -106,6 +106,13 @@
       "answer": ["url", "workflow {id, untrusted {problems}}"]
     },
     {
+      "name": "copy_workflow",
+      "input": { "workflowId": "integer", "requestId": "relayed agents only, optional: 1 to 200 characters; a different one makes a second copy on purpose" },
+      "effect": "write; a new workflow, off and unpublished, with the original's draft and settings, its own name and addresses, and none of its secret headers or runs; marked as changed by the agent",
+      "refused": [],
+      "answer": ["url", "workflow {id, untrusted {problems}}"]
+    },
+    {
       "name": "start_workflow",
       "input": { "workflowId": "integer", "contactId": "integer" },
       "needs": "from the relay, the statement's approved claim naming exactly this call; from a key, the key's Can start workflows tick",

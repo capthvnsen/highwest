@@ -19,6 +19,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -980,7 +981,7 @@ fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Part
             .collect(),
         trigger_problems,
         fields: crate::fields::all(c)?,
-        workflows: workflow_names(c)?,
+        workflows: workflow_names(c, false)?,
         business: send::business_values(c)?.into_iter().map(|v| v.0).collect(),
         unset,
         added: String::new(),
@@ -1009,10 +1010,18 @@ fn booking_names(c: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, Stri
         .collect())
 }
 
-fn workflow_names(c: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, String)>> {
-    c.prepare_cached("SELECT id, name FROM workflows ORDER BY name, id")?
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?.to_string(), r.get(1)?)))?
-        .collect()
+/// `deleted` ones too for what already happened.
+fn workflow_names(
+    c: &rusqlite::Connection,
+    deleted: bool,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    c.prepare_cached(
+        "SELECT id, name FROM workflows WHERE deleted_at IS NULL OR ?1 ORDER BY name, id",
+    )?
+    .query_map([deleted], |r| {
+        Ok((r.get::<_, i64>(0)?.to_string(), r.get(1)?))
+    })?
+    .collect()
 }
 
 /// Only what step sentences name: stages, people, forms, booking types and workflows.
@@ -1024,7 +1033,7 @@ fn names(c: &rusqlite::Connection) -> rusqlite::Result<Parts> {
         forms: crate::inbox::form_names(c)?,
         bookings: booking_names(c)?,
         fields: crate::fields::all(c)?,
-        workflows: workflow_names(c)?,
+        workflows: workflow_names(c, true)?,
         ..Default::default()
     })
 }
@@ -1080,6 +1089,7 @@ enum Panel {
     Discard,
     /// Asking before turning off with people partway.
     Off,
+    Delete,
     Test(Test),
 }
 
@@ -1146,6 +1156,7 @@ impl Panel {
                 Some("trigger") => Panel::AddTrigger,
                 Some("discard") => Panel::Discard,
                 Some("off") => Panel::Off,
+                Some("delete") => Panel::Delete,
                 Some("test") => Panel::Test(Test {
                     live: q.version.as_deref() == Some("live"),
                     contact: q.contact.clone().unwrap_or_default(),
@@ -1185,6 +1196,7 @@ impl Panel {
             Panel::Settings => "panel=settings".into(),
             Panel::Discard => "panel=discard".into(),
             Panel::Off => "panel=off".into(),
+            Panel::Delete => "panel=delete".into(),
             Panel::Test(test) => test.query(),
         }
     }
@@ -3157,6 +3169,22 @@ fn side_panel(
             };
             ("Turn off?".to_owned(), body)
         }
+        Panel::Delete => {
+            if !is_admin || parts.view["state"] == "on" {
+                return None;
+            }
+            let body = html! {
+                p { "It can't be brought back. Messages it sent, and the runs of people it ran for, still show." }
+                @if parts.hook_key.is_some() { p { "Its webhook address stops working." } }
+                div.panel-foot {
+                    form method="post" action=(at.post(id, "delete")) {
+                        button.btn.btn-danger-solid type="submit" { "Yes, delete" }
+                    }
+                    a.btn href=(close) { "Keep" }
+                }
+            };
+            ("Delete this workflow?".to_owned(), body)
+        }
         Panel::Settings => {
             let settings = &parts.view["settings"];
             let body = html! {
@@ -3186,6 +3214,18 @@ fn side_panel(
                     p { "The published version still starts from a webhook, at this address." }
                     (address_fields(id, 0, parts, at, is_admin))
                 }
+                @if can_write {
+                    div.panel-foot {
+                        form method="post" action=(format!("/workflows/{id}/copy")) {
+                            button.btn type="submit" { "Copy workflow" }
+                        }
+                        @if is_admin && parts.view["state"] != "on" {
+                            a.btn href=(at.page(id, &Panel::Delete)) { "Delete workflow" }
+                        } @else if is_admin {
+                            span.t-meta { "Turn it off to delete it." }
+                        }
+                    }
+                }
             };
             ("Settings".to_owned(), body)
         }
@@ -3209,7 +3249,7 @@ fn panel_frame(title: &str, close: &str, held: bool, body: Markup) -> Markup {
 
 /// A sentence above the workflow: what was saved, or why nothing was.
 struct Notice {
-    text: &'static str,
+    text: Cow<'static, str>,
     refused: bool,
 }
 
@@ -3659,7 +3699,7 @@ pub async fn workflow_page(
         (q.saved.is_some() && q.added.is_none()).then_some("Draft saved.")
     }
     .map(|text| Notice {
-        text,
+        text: text.into(),
         refused: false,
     });
     // "2" is canvas.js after a kind was switched, "cond.N" a new condition: either has fields
@@ -4711,11 +4751,59 @@ async fn answer_change(
         return bare(StatusCode::NOT_FOUND, "This page doesn't exist.");
     };
     let notice = Notice {
-        text,
+        text: text.into(),
         refused: true,
     };
     let page = editor(me, h, id, &parts, &panel, at, Some(notice), false, None);
     (status, page).into_response()
+}
+
+pub async fn copy_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(no) = need_member(&me) {
+        return no;
+    }
+    match crate::web::copied(&s, &me, id).await {
+        Ok(engine::Copied::Yes(new, _)) => {
+            Redirect::to(&format!("/workflows/{new}")).into_response()
+        }
+        Ok(engine::Copied::Missing) => bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
+        Ok(engine::Copied::AdminsStep) => bare(StatusCode::FORBIDDEN, ADMINS_STEP),
+        Err(_) => oops(),
+    }
+}
+
+pub async fn delete_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    if let Some(no) = admin_page(&me) {
+        return no;
+    }
+    let text = match crate::web::deleted(&s, &me, id).await {
+        Ok(engine::Deleted::Yes(_)) => return Redirect::to("/workflows").into_response(),
+        Ok(engine::Deleted::Missing) => {
+            return bare(StatusCode::NOT_FOUND, "This page doesn't exist.");
+        }
+        Ok(refused) => crate::web::kept_because(&refused),
+        Err(_) => return oops(),
+    };
+    let Some(parts) = workflow_parts(&s, id).await else {
+        return bare(StatusCode::NOT_FOUND, "This page doesn't exist.");
+    };
+    let notice = Notice {
+        text: text.into(),
+        refused: true,
+    };
+    let (at, panel) = (At::of(&q), Panel::Closed);
+    let page = editor(&me, &h, id, &parts, &panel, at, Some(notice), false, None);
+    (StatusCode::CONFLICT, page).into_response()
 }
 
 /// A builder tab opened before the canvas still sends to the old addresses.
@@ -4800,7 +4888,7 @@ fn save_step(
         .iter()
         .map(|t| t.id)
         .collect();
-    let workflows: Vec<i64> = workflow_names(c)?
+    let workflows: Vec<i64> = workflow_names(c, false)?
         .iter()
         .filter_map(|(id, _)| id.parse().ok())
         .collect();
@@ -5678,7 +5766,7 @@ fn admin_page(me: &Person) -> Option<Response> {
     (me.role != crate::auth::Role::Admin).then(|| {
         bare(
             StatusCode::FORBIDDEN,
-            "Only an admin can publish or turn workflows on and off.",
+            "Only an admin can publish, pause or delete workflows, or turn them on and off.",
         )
     })
 }
@@ -6621,6 +6709,11 @@ pub async fn run_page(
     }
 
     let close = page(at, &Panel::Closed);
+    // A deleted workflow has no page to go to.
+    let workflow_href = match run["workflowGone"] == true {
+        true => "/workflows".to_owned(),
+        false => format!("/workflows/{workflow_id}"),
+    };
     let side = match &panel {
         Panel::Step { id: node, .. } => f.positions.get(node).map(|&number| {
             let p = &past[number - 1];
@@ -6705,7 +6798,9 @@ pub async fn run_page(
                 }
                 @if let Some(side) = side { (side) }
             }
-            div.pager { a.btn href=(format!("/workflows/{workflow_id}/runs")) { "All runs" } }
+            @if run["workflowGone"] != true {
+                div.pager { a.btn href=(format!("/workflows/{workflow_id}/runs")) { "All runs" } }
+            }
         }
     };
     shell(
@@ -6715,10 +6810,7 @@ pub async fn run_page(
         &workflow_name(&run),
         &[
             ("Workflows", "/workflows"),
-            (
-                &txt(&run, "workflowName"),
-                &format!("/workflows/{workflow_id}"),
-            ),
+            (&txt(&run, "workflowName"), &workflow_href),
             ("Run", ""),
         ],
         body,

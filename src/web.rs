@@ -5296,7 +5296,7 @@ pub async fn add_deal_note(
     }
 }
 
-fn tool_error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+fn tool_error(status: StatusCode, code: &'static str, message: &str) -> Response {
     (
         status,
         Json(serde_json::json!({ "error": code, "message": message })),
@@ -5327,7 +5327,7 @@ pub async fn resume_workflows(State(s): S, Extension(me): Extension<Person>) -> 
 
 // ---- Workflow API (viewers read, members edit drafts, admins publish and switch)
 
-fn api_error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+fn api_error(status: StatusCode, code: &'static str, message: &str) -> Response {
     tool_error(status, code, message)
 }
 
@@ -5358,7 +5358,7 @@ pub(crate) fn need_admin(me: &Person) -> Option<Response> {
         api_error(
             StatusCode::FORBIDDEN,
             "not_allowed",
-            "Only an admin can publish or turn workflows on and off.",
+            "Only an admin can publish, pause or delete workflows, or turn them on and off.",
         )
     })
 }
@@ -5559,6 +5559,85 @@ pub async fn turn_off_workflow(
     switch_workflow(&s, &me, id, false).await
 }
 
+pub(crate) async fn copied(
+    s: &AppState,
+    me: &Person,
+    id: i64,
+) -> Result<engine::Copied, db::DbError> {
+    let (actor, now) = (actor_of(me), now_ms());
+    let admin = me.role == crate::auth::Role::Admin;
+    s.db.call(move |c| engine::copy(c, id, admin, &actor, now))
+        .await
+}
+
+pub async fn copy_workflow(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(refused) = need_member(&me) {
+        return refused;
+    }
+    match copied(&s, &me, id).await {
+        Ok(engine::Copied::Yes(id, problems)) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": id, "problems": engine::problems_json(&problems) })),
+        )
+            .into_response(),
+        Ok(engine::Copied::Missing) => api_found(Ok(None)),
+        Ok(engine::Copied::AdminsStep) => only_admin_changes_web_steps(),
+        Err(_) => oops(),
+    }
+}
+
+/// Deletes a workflow; its webhook address stops answering at once.
+pub(crate) async fn deleted(
+    s: &AppState,
+    me: &Person,
+    id: i64,
+) -> Result<engine::Deleted, db::DbError> {
+    let (actor, now) = (actor_of(me), now_ms());
+    let done =
+        s.db.call(move |c| engine::delete(c, id, &actor, now))
+            .await?;
+    if let engine::Deleted::Yes(Some(address)) = &done {
+        s.known.set(crate::inbox::Class::Flow, address, false);
+    }
+    Ok(done)
+}
+
+/// Why a workflow was not deleted.
+pub(crate) fn kept_because(refused: &engine::Deleted) -> String {
+    match refused {
+        engine::Deleted::Used(name) => format!(
+            "\u{201c}{name}\u{201d} has a step that stops this workflow. Remove that step, and publish if it is published, then delete this one."
+        ),
+        _ => "Turn the workflow off before deleting it.".into(),
+    }
+}
+
+pub async fn delete_workflow(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(refused) = need_admin(&me) {
+        return refused;
+    }
+    match deleted(&s, &me, id).await {
+        Ok(engine::Deleted::Yes(_)) => Json(serde_json::json!({ "deleted": true })).into_response(),
+        Ok(engine::Deleted::Missing) => api_found(Ok(None)),
+        Ok(refused) => {
+            let code = match refused {
+                engine::Deleted::On => "on",
+                _ => "in_use",
+            };
+            api_error(StatusCode::CONFLICT, code, &kept_because(&refused))
+        }
+        Err(_) => oops(),
+    }
+}
+
 fn json_object_input(
     body: &[u8],
     keys: &[&'static str],
@@ -5605,7 +5684,7 @@ pub async fn save_workflow_settings(
             }
             let settings: Option<(String, String)> = c
                 .query_row(
-                    "SELECT settings, draft FROM workflows WHERE id = ?1",
+                    "SELECT settings, draft FROM workflows WHERE id = ?1 AND deleted_at IS NULL",
                     [id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )

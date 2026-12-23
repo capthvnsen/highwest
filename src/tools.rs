@@ -61,7 +61,13 @@ const REPEAT_KEPT: i64 = DAY;
 /// The writes that make a second copy when sent again. Without a repeat value, the same call by
 /// the same caller within `SAME_WITHIN` is taken to be a retry (issue 88). Changes need no
 /// memory: one that changes nothing writes nothing, and A, B, A must all happen.
-const COPIES: [&str; 4] = ["add_note", "add_task", "add_deal", "draft_message"];
+const COPIES: [&str; 5] = [
+    "add_note",
+    "add_task",
+    "add_deal",
+    "draft_message",
+    "copy_workflow",
+];
 const SAME_WITHIN: i64 = 5 * 60_000;
 /// Workflow tests one person or key may ask for in a minute, from the editor or a tool.
 const TESTS_A_MINUTE: usize = 60;
@@ -309,6 +315,13 @@ const TOOLS: &[Entry] = &[
         "/workflows",
         &["workflowId", "name", "definition"],
         save_workflow_draft,
+    ),
+    (
+        "copy_workflow",
+        true,
+        "/workflows",
+        &["workflowId"],
+        copy_workflow,
     ),
     (
         "start_workflow",
@@ -752,7 +765,7 @@ fn repeated(c: &Connection, ctx: &Ctx, tool: &str, r: &Repeat) -> rusqlite::Resu
     a.status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     // What was kept has none of the words, so it says what it is.
     a.body["repeated"] = true.into();
-    if tool == "save_workflow_draft" && a.status.is_success() {
+    if matches!(tool, "save_workflow_draft" | "copy_workflow") && a.status.is_success() {
         a.body["message"] = "This draft was already saved, so nothing was saved again. Read the workflow with view_workflow to see its problems.".into();
     }
     Ok(Some(a))
@@ -2089,6 +2102,22 @@ fn save_workflow_draft(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         "workflow": { "id": id, "untrusted": { "problems": engine::problems_json(&problems) } },
     }));
     a.status = status;
+    Ok(a)
+}
+
+/// A draft of the agent's own, off and unpublished: an admin publishes it like any other.
+fn copy_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
+    let home = "/workflows";
+    let id = need_id(ctx, i, "workflowId", home)?;
+    // An agent's draft may hold a web request (`save_workflow_draft`).
+    let engine::Copied::Yes(new, problems) = engine::copy(c, id, true, &ctx.actor, ctx.now)? else {
+        return Err(missing(ctx, "That workflow doesn't exist.", home));
+    };
+    let mut a = answer(json!({
+        "url": ctx.url(&format!("/workflows/{new}")),
+        "workflow": { "id": new, "untrusted": { "problems": engine::problems_json(&problems) } },
+    }));
+    a.status = StatusCode::CREATED;
     Ok(a)
 }
 

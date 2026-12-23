@@ -267,7 +267,7 @@ fn stage_exists(c: &Connection, v: &Value) -> rusqlite::Result<bool> {
 
 fn workflow_exists(c: &Connection, id: i64) -> rusqlite::Result<bool> {
     c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM workflows WHERE id = ?1)",
+        "SELECT EXISTS (SELECT 1 FROM workflows WHERE id = ?1 AND deleted_at IS NULL)",
         [id],
         |r| r.get(0),
     )
@@ -3023,7 +3023,7 @@ pub fn save_draft(
     let def = &*webstep::scrubbed(def);
     let n = c.execute(
         "UPDATE workflows SET draft = ?1, name = coalesce(?2, name), draft_changed_by = ?3, updated_at = ?4
-         WHERE id = ?5",
+         WHERE id = ?5 AND deleted_at IS NULL",
         params![def.to_string(), name, actor, now, id],
     )?;
     if n == 0 {
@@ -3066,9 +3066,11 @@ pub enum Published {
 pub fn publish(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Result<Published> {
     let tx = c.unchecked_transaction()?;
     let Some(draft) = tx
-        .query_row("SELECT draft FROM workflows WHERE id = ?1", [id], |r| {
-            r.get::<_, String>(0)
-        })
+        .query_row(
+            "SELECT draft FROM workflows WHERE id = ?1 AND deleted_at IS NULL",
+            [id],
+            |r| r.get::<_, String>(0),
+        )
         .optional()?
     else {
         return Ok(Published::Missing);
@@ -3145,7 +3147,7 @@ pub fn switch(
     let tx = c.unchecked_transaction()?;
     let Some((live, was_on)) = tx
         .query_row(
-            "SELECT live_version_id, state = 'on' FROM workflows WHERE id = ?1",
+            "SELECT live_version_id, state = 'on' FROM workflows WHERE id = ?1 AND deleted_at IS NULL",
             [id],
             |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, bool>(1)?)),
         )
@@ -3208,6 +3210,130 @@ pub fn switch(
     Ok(Switched::Yes)
 }
 
+/// What a workflow is called, given one that already is: "Welcome (copy)", "Welcome (copy 2)".
+fn copy_name(c: &Connection, name: &str) -> rusqlite::Result<String> {
+    for n in 1.. {
+        let end = match n {
+            1 => " (copy)".to_owned(),
+            n => format!(" (copy {n})"),
+        };
+        let start: String = name.chars().take(100 - end.len()).collect();
+        let new = format!("{}{end}", start.trim_end());
+        let taken: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM workflows WHERE name = ?1 AND deleted_at IS NULL)",
+            [&new],
+            |r| r.get(0),
+        )?;
+        if !taken {
+            return Ok(new);
+        }
+    }
+    unreachable!()
+}
+
+pub enum Copied {
+    Yes(i64, Problems),
+    Missing,
+    /// It holds a web request, which only an admin adds to a workflow.
+    AdminsStep,
+}
+
+/// A new workflow, off and never published, from another's draft and settings. Its webhook gets
+/// an address of its own. A typed header value stays with the workflow it was typed for, so the
+/// copy's web requests ask for theirs again. `web_steps`: whether `actor` may add those.
+pub fn copy(
+    c: &Connection,
+    id: i64,
+    web_steps: bool,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<Copied> {
+    let tx = db::unit(c)?;
+    let Some(from) = view(&tx, id)? else {
+        return Ok(Copied::Missing);
+    };
+    if !web_steps && webstep::changed(&Value::Null, &from["draft"]) {
+        return Ok(Copied::AdminsStep);
+    }
+    let mut def = from["draft"].clone();
+    for (_, n) in def["nodes"].as_object_mut().into_iter().flatten() {
+        let headers = n.get_mut("headers").and_then(Value::as_array_mut);
+        for h in headers.into_iter().flatten() {
+            h.as_object_mut().map(|h| h.remove("secret"));
+        }
+    }
+    let name = copy_name(&tx, from["name"].as_str().unwrap_or(""))?;
+    let (new, problems) = create(&tx, &name, &def, actor, now)?;
+    tx.execute(
+        "UPDATE workflows SET settings = (SELECT settings FROM workflows WHERE id = ?1) WHERE id = ?2",
+        params![id, new],
+    )?;
+    tx.commit()?;
+    Ok(Copied::Yes(new, problems))
+}
+
+pub enum Deleted {
+    /// With the webhook address that is gone, if it had one.
+    Yes(Option<String>),
+    Missing,
+    On,
+    /// A step of this workflow, by name, stops it.
+    Used(String),
+}
+
+/// Deletes a workflow that is off. The row, its versions and its runs stay for history; the
+/// draft, the webhook address, the posts it kept and any typed header values go.
+pub fn delete(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Result<Deleted> {
+    let tx = db::unit(c)?;
+    let Some((name, on)) = tx
+        .query_row(
+            "SELECT name, state = 'on' FROM workflows WHERE id = ?1 AND deleted_at IS NULL",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(Deleted::Missing);
+    };
+    if on {
+        return Ok(Deleted::On);
+    }
+    let used: Option<String> = tx
+        .query_row(
+            "SELECT w.name FROM workflows w LEFT JOIN workflow_versions v ON v.id = w.live_version_id
+             WHERE w.id != ?1 AND (
+               EXISTS (SELECT 1 FROM json_tree(w.draft) t WHERE t.key = 'workflowId' AND t.atom = ?1)
+               OR EXISTS (SELECT 1 FROM json_tree(v.definition) t WHERE t.key = 'workflowId' AND t.atom = ?1))
+             ORDER BY w.name LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(other) = used {
+        return Ok(Deleted::Used(other));
+    }
+    let address = crate::flowhook::key_of(&tx, id)?;
+    tx.execute(
+        "UPDATE workflows SET deleted_at = ?1, updated_at = ?1, live_version_id = NULL,
+           draft = '{}', draft_changed_by = NULL WHERE id = ?2",
+        params![now, id],
+    )?;
+    webstep::drop_replaced(&tx, id)?;
+    for table in ["workflow_hooks", "hook_reviews", "workflow_examples"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE workflow_id = ?1"), [id])?;
+    }
+    db::activity(
+        &tx,
+        actor,
+        "deleted workflow",
+        &format!("workflow:{id}"),
+        &name,
+        now,
+    )?;
+    tx.commit()?;
+    Ok(Deleted::Yes(address))
+}
+
 pub enum SettingSaved {
     Yes,
     Missing,
@@ -3236,7 +3362,7 @@ pub fn set_switch(
     let tx = db::unit(c)?;
     let Some((settings, draft)) = tx
         .query_row(
-            "SELECT settings, draft FROM workflows WHERE id = ?1",
+            "SELECT settings, draft FROM workflows WHERE id = ?1 AND deleted_at IS NULL",
             [id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
@@ -3360,7 +3486,8 @@ pub fn start_by_hand(
     let Some((state, live, settings)) = tx
         .query_row(
             "SELECT w.state, v.definition, w.settings FROM workflows w
-             LEFT JOIN workflow_versions v ON v.id = w.live_version_id WHERE w.id = ?1",
+             LEFT JOIN workflow_versions v ON v.id = w.live_version_id
+             WHERE w.id = ?1 AND w.deleted_at IS NULL",
             [workflow_id],
             |r| {
                 Ok((
@@ -3453,7 +3580,7 @@ pub fn list(c: &Connection) -> rusqlite::Result<Value> {
                   ), 0)))
          FROM workflows w
          LEFT JOIN workflow_versions v ON v.id = w.live_version_id
-         ORDER BY w.name, w.id",
+         WHERE w.deleted_at IS NULL ORDER BY w.name, w.id",
     )?;
     let rows = st
         .query_map([], |r| {
@@ -3498,7 +3625,8 @@ pub fn view(c: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
         .query_row(
             "SELECT w.name, w.state, w.draft, w.draft_changed_by, w.settings, v.number, v.definition,
                     v.published_by, v.published_at
-             FROM workflows w LEFT JOIN workflow_versions v ON v.id = w.live_version_id WHERE w.id = ?1",
+             FROM workflows w LEFT JOIN workflow_versions v ON v.id = w.live_version_id
+             WHERE w.id = ?1 AND w.deleted_at IS NULL",
             [id],
             |r| {
                 Ok((
@@ -3634,12 +3762,7 @@ pub fn runs_page(
     state: Option<&str>,
     before: Option<i64>,
 ) -> rusqlite::Result<Option<Value>> {
-    let exists: bool = c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM workflows WHERE id = ?1)",
-        [workflow_id],
-        |r| r.get(0),
-    )?;
-    if !exists {
+    if !workflow_exists(c, workflow_id)? {
         return Ok(None);
     }
     let mut st = c.prepare(&format!(
@@ -3679,12 +3802,7 @@ pub fn runs_screen(
     state: Option<&str>,
     before: Option<i64>,
 ) -> rusqlite::Result<Option<Value>> {
-    let exists: bool = c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM workflows WHERE id = ?1)",
-        [workflow_id],
-        |r| r.get(0),
-    )?;
-    if !exists {
+    if !workflow_exists(c, workflow_id)? {
         return Ok(None);
     }
     let filter = match state {
@@ -3755,7 +3873,8 @@ pub fn run_screen(c: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
         .query_row(
             "SELECT r.id, r.workflow_id, v.number, r.contact_id, r.cause, r.state, r.node_id,
                     r.due_at, r.waiting_for, r.started_at, r.ended_at, r.end_reason,
-                    c.first_name, c.last_name, c.email, c.phone, w.name, v.definition,
+                    c.first_name, c.last_name, c.email, c.phone,
+                    w.name || iif(w.deleted_at IS NULL, '', ' (deleted)'), v.definition,
                     e.type, e.actor, e.data, e.cause
              FROM runs r JOIN workflow_versions v ON v.id = r.version_id
              JOIN contacts c ON c.id = r.contact_id
@@ -3836,6 +3955,7 @@ pub fn run_screen(c: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
         "contactEmail": email,
         "contactPhone": phone,
         "workflowName": workflow,
+        "workflowGone": !workflow_exists(c, workflow_id)?,
         "definition": definition,
         "eventType": event_type,
         "eventActor": event_actor,
