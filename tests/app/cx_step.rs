@@ -53,9 +53,25 @@ impl T {
 
     /// The scheduler and the agent, each as far as it can go.
     pub(crate) async fn through(&self) {
+        self.clock_on().await;
         self.drain(highwest::now_ms()).await;
         self.cx_pass().await;
+        self.clock_on().await;
         self.drain(highwest::now_ms()).await;
+    }
+
+    /// Lets the machine's clock pass the last message written. Set back meanwhile, it would read
+    /// as earlier than that, and what was just queued would not be due yet.
+    async fn clock_on(&self) {
+        let ahead = "SELECT count(*) FROM messages
+                     WHERE created_at BETWEEN :now + 1 AND :now + 5000";
+        while self
+            .sql_i64(&ahead.replace(":now", &highwest::now_ms().to_string()))
+            .await
+            > 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Every turn was one an "AI reply" step asked for, and none is still waited for.
@@ -1128,7 +1144,7 @@ async fn a_queued_step_reply_is_held_when_its_run_is_stopped_or_its_workflow_tur
             // As moving or cancelling the booking that started the run does.
             _ => {
                 c.execute("UPDATE runs SET booking_id = 7", [])?;
-                engine::booking_changed(c, 7, "booking cancelled", highwest::now_ms())
+                engine::booking_changed(c, 7, "booking cancelled", highwest::now_ms()).map(|_| ())
             }
         })
         .await
@@ -1178,4 +1194,62 @@ async fn a_reply_a_person_approved_is_not_held_by_a_later_change_to_another_run(
     .await
     .unwrap();
     assert_eq!(t.string(state).await, "queued");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_of_a_paused_workflow_does_not_ask_and_the_agent_does_not_wait_for_it() {
+    let w = world().await;
+    let t = &w.t;
+    let id = t.live_workflow(one_step()).await;
+    mails(&w, "When do you open?").await;
+    // The run waits for the agent when the pause comes.
+    t.drain(highwest::now_ms()).await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM step_asks").await, 1);
+    t.hold(id, true, highwest::now_ms()).await;
+    w.model.will(Ok(says("question", &[1], GOOD)));
+    t.through().await;
+    // The agent answers it in its own right, as a suggestion a person sends.
+    assert_eq!(w.model.asks(), 1);
+    assert_eq!(t.sql_i64(WRITTEN).await, 0);
+    assert_eq!(t.asked_steps().await, ["a waiting  -"]);
+    assert_eq!(t.notes().await, "");
+    t.hold(id, false, highwest::now_ms()).await;
+    t.through().await;
+    assert_eq!(w.model.asks(), 1, "not asked twice");
+    assert_eq!(t.notes().await, "It replied");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_reply_does_not_go_once_its_workflow_is_paused() {
+    // `out`: with the provider when the pause came, and given back to be tried again.
+    for out in [false, true] {
+        let w = auto_world().await;
+        let t = &w.t;
+        let id = t.live_workflow(one_step()).await;
+        answered(
+            &w,
+            "When do you open?",
+            says("question", &[1], GOOD),
+            Some(ok()),
+        )
+        .await;
+        t.through().await;
+        assert_eq!(t.cx_out().await, ["queued - -"]);
+        assert_eq!(t.string("SELECT state FROM runs").await, "done");
+        let now_is = async |state: &str| {
+            t.sql(&format!(
+                "UPDATE messages SET state = '{state}' WHERE author = 'cx'"
+            ))
+            .await;
+        };
+        if out {
+            now_is("sending").await;
+        }
+        t.hold(id, true, highwest::now_ms()).await;
+        if out {
+            now_is("queued").await;
+        }
+        assert_eq!(t.send_now().await, 0, "{out}");
+        assert_eq!(t.cx_out().await, ["waiting late -"], "{out}");
+    }
 }

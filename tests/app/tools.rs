@@ -1102,7 +1102,7 @@ async fn drafts_of_texts_need_consent_and_never_set_it() {
     );
     let (_, _, today) = t.get("/today", Some(&t.person("member"))).await;
     assert!(
-        today.contains("+14155550123") && today.contains("Your cake is ready."),
+        today.contains("(415) 555-0123") && today.contains("Your cake is ready."),
         "{today}"
     );
     assert!(today.contains("Text, 19 characters, 1 text"), "{today}");

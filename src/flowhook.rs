@@ -17,7 +17,7 @@ pub const BODY_CAP: usize = 16 * 1024;
 /// Posts a minute one address takes, and all of them together. Counted before anything is read.
 pub const PER_MINUTE: u32 = 120;
 pub const APP_MINUTE: u32 = 240;
-/// Posts being read or applied at once, apart from provider webhooks so none of them wait.
+/// Posts being applied at once, apart from provider webhooks so none of them wait.
 pub const IN_FLIGHT: usize = 8;
 
 const FIELDS: usize = 100;

@@ -243,7 +243,7 @@ async fn a_wait_for_a_reply_goes_on_when_silent_and_takes_its_other_line_when_th
             .unwrap();
     }
     t.drain(T0).await;
-    t.db.call(move |c| engine::replied(c, chatty, T0 + DAY_MS))
+    t.db.call(move |c| engine::replied(c, chatty, T0 + DAY_MS, T0 + DAY_MS))
         .await
         .unwrap();
     t.drain(T0 + DAY_MS).await;
@@ -384,4 +384,203 @@ async fn a_daily_start_goes_on_past_midnight_and_ends_when_the_workflow_is_turne
     }
     t.drain(start + DAY_MS + 2 * 60 * MIN_MS).await;
     assert_eq!(reached(&t, flow).await, (1_000, half, 0));
+}
+
+/// Someone turns it on, sees it start tomorrow, and picks a time still to come instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_time_picked_after_a_late_turn_on_starts_it_the_same_day() {
+    let t = setup().await;
+    let flow = live_at(&t, daily("09:00", None, lead()), FRI_9 - 5 * DAY_MS).await;
+    lead_contact(&t, "a@example.com", FRI_9 - DAY_MS).await;
+    let retimed = |at: &'static str, now: i64| {
+        t.db.call(move |c| {
+            engine::save_draft(c, flow, None, &daily(at, None, lead()), ADMIN, now)?;
+            engine::publish(c, flow, ADMIN, now).map(drop)
+        })
+    };
+    t.db.call(move |c| {
+        engine::switch(c, flow, false, ADMIN, FRI_9 - DAY_MS)?;
+        engine::switch(c, flow, true, ADMIN, FRI_9 + 60 * MIN_MS).map(drop)
+    })
+    .await
+    .unwrap();
+    t.drain(FRI_9 + 61 * MIN_MS).await;
+    retimed("11:00", FRI_9 + 62 * MIN_MS).await.unwrap();
+    t.drain(FRI_9 + 63 * MIN_MS).await;
+    assert_eq!(runs(&t, flow).await, 0, "not before its new time");
+    t.drain(FRI_9 + 120 * MIN_MS).await;
+    assert_eq!(runs(&t, flow).await, 1);
+    // It has started people today: another change of time never starts them again.
+    retimed("12:00", FRI_9 + 121 * MIN_MS).await.unwrap();
+    t.drain(FRI_9 + 180 * MIN_MS).await;
+    assert_eq!(runs(&t, flow).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hour_that_comes_twice_starts_it_once_and_turning_on_inside_it_waits() {
+    let t = setup().await;
+    // 2030-11-03, New York: 01:30 is at 05:30 and again at 06:30 universal.
+    let first: i64 = 1_919_914_200_000;
+    let flow = live_at(&t, daily("01:30", None, lead()), first - 3 * DAY_MS).await;
+    let late = live_at(&t, daily("01:30", None, lead()), first - 3 * DAY_MS).await;
+    lead_contact(&t, "a@example.com", first - 12 * 60 * MIN_MS).await;
+    let switch = |on: bool, at: i64| {
+        t.db.call(move |c| engine::switch(c, late, on, ADMIN, at).map(drop))
+    };
+    // Its time on the two days before went by with nobody to start.
+    t.drain(first - MIN_MS).await;
+    switch(false, first - MIN_MS).await.unwrap();
+    assert_eq!(runs(&t, flow).await, 0);
+    t.drain(first).await;
+    assert_eq!(runs(&t, flow).await, 1);
+    switch(true, first + 30 * MIN_MS).await.unwrap();
+    for later in [31, 60, 61, 600] {
+        t.drain(first + later * MIN_MS).await;
+    }
+    assert_eq!((runs(&t, flow).await, runs(&t, late).await), (1, 0));
+    // The next 01:30 is 25 hours after the first.
+    t.drain(first + 25 * 60 * MIN_MS - 1).await;
+    assert_eq!((runs(&t, flow).await, runs(&t, late).await), (1, 0));
+    t.drain(first + 25 * 60 * MIN_MS).await;
+    assert_eq!((runs(&t, flow).await, runs(&t, late).await), (2, 1));
+}
+
+/// The copy is from before 09:00 and came back at 10:00: the undone hour may have sent today's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_day_already_begun_before_a_restore_sends_nothing_again_by_itself() {
+    let t = setup().await;
+    t.mail_on().await;
+    let mut def = daily("09:00", None, lead());
+    def["nodes"] = json!({
+        "a": { "type": "add_tag", "tag": "chased", "next": "b" },
+        "b": { "type": "wait", "for": { "minutes": 90 }, "next": "c" },
+        "c": { "type": "send_email", "subject": "Daily", "body": "Hello", "next": null } });
+    live_at(&t, def, FRI_9 - DAY_MS).await;
+    let mut later = daily("10:15", None, lead());
+    later["nodes"]["a"] =
+        json!({ "type": "send_email", "subject": "Later", "body": "Hello", "next": null });
+    live_at(&t, later, FRI_9 - DAY_MS).await;
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "chased" }], "start": "a",
+        "nodes": { "a": { "type": "send_email", "subject": "Tagged", "body": "Hello", "next": null } } }),
+    )
+    .await;
+    let ada = lead_contact(&t, "a@example.com", FRI_9 - 60 * MIN_MS).await;
+    t.come_back(FRI_9 + 60 * MIN_MS, FRI_9 + 80 * MIN_MS).await;
+    t.drain(FRI_9 + 80 * MIN_MS).await;
+    t.drain(FRI_9 + 8 * 60 * MIN_MS).await;
+    // 10:15 came after the restore, so it was never sent before.
+    let sent =
+        "SELECT group_concat(subject || ' ' || state, ', ' ORDER BY subject, id) FROM messages";
+    assert_eq!(
+        t.sql_text(sent).await,
+        "Daily waiting, Later queued, Tagged waiting"
+    );
+    // The next day is a day like any other.
+    t.sql("DELETE FROM messages; UPDATE runs SET state = 'done', waiting_for = NULL, due_at = NULL, ended_at = 1").await;
+    t.db.call(move |c| {
+        db::tag_contact(c, ada, "chased", false, ADMIN, FRI_9 + 9 * 60 * MIN_MS).map(drop)
+    })
+    .await
+    .unwrap();
+    t.drain(SAT_9).await;
+    t.drain(SAT_9 + 90 * MIN_MS).await;
+    assert_eq!(
+        t.sql_text(sent).await,
+        "Daily queued, Later queued, Tagged queued"
+    );
+}
+
+/// A list half worked through keeps its place in a pause, and nobody is started twice or missed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daily_start_under_way_stops_in_a_pause_and_goes_on_at_resume() {
+    let t = setup().await;
+    let flow = live_at(&t, daily("09:00", None, lead()), FRI_9 - DAY_MS).await;
+    let copies = "SELECT max(id) FROM workflows";
+    leads(&t, 1_000, FRI_9).await;
+    t.drain(FRI_9).await;
+    let (first, ..) = reached(&t, flow).await;
+    assert!((400..500).contains(&first), "{first}");
+    t.hold(flow, true, FRI_9 + MIN_MS).await;
+    let notice = "The daily start already under way goes on to the rest of its people.";
+    let page = format!("/workflows/{flow}");
+    assert!(t.page_of_admin(&page).await.contains(notice));
+    let later = FRI_9 + 3 * 60 * MIN_MS;
+    t.drain(later).await;
+    assert_eq!(reached(&t, flow).await, (first, first, 0));
+    // Paused, it doesn't ask to be woken for the rest.
+    let wake = t.db.call(move |c| engine::next_wake(c, later)).await;
+    assert_eq!(wake.unwrap(), None);
+    // Someone archived meanwhile is passed over.
+    t.sql("UPDATE contacts SET archived_at = 1 WHERE id = (SELECT max(id) FROM contacts)")
+        .await;
+    // A copy takes neither the list nor its place in it, today or once it is on.
+    let copy = {
+        t.db.call(move |c| engine::copy(c, flow, true, ADMIN, later).map(drop))
+            .await
+            .unwrap();
+        t.sql_i64(copies).await
+    };
+    t.db.call(move |c| {
+        engine::publish(c, copy, ADMIN, later)?;
+        engine::switch(c, copy, true, ADMIN, later).map(drop)
+    })
+    .await
+    .unwrap();
+    // Publishing in the pause keeps its place too.
+    t.db.call(move |c| {
+        let mut def = daily("09:00", None, lead());
+        def["nodes"]["z"] = json!({ "type": "add_note", "body": "New", "next": def["start"] });
+        def["start"] = json!("z");
+        engine::save_draft(c, flow, None, &def, ADMIN, later)?;
+        let done = engine::publish(c, flow, ADMIN, later)?;
+        assert!(matches!(done, engine::Published::Yes(2)));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    t.hold(flow, false, later).await;
+    for pass in 0..=12 {
+        t.drain(later + pass * 10 * MIN_MS).await;
+    }
+    assert_eq!(reached(&t, flow).await, (999, 999, 0));
+    assert_eq!(reached(&t, copy).await, (0, 0, 0));
+    assert!(!t.page_of_admin(&page).await.contains(notice));
+}
+
+/// Turned off in a pause, the list is over: turning the workflow on again starts nobody of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daily_start_under_way_ends_when_a_paused_workflow_is_turned_off() {
+    let t = setup().await;
+    let flow = live_at(&t, daily("09:00", None, lead()), FRI_9 - DAY_MS).await;
+    leads(&t, 1_000, FRI_9).await;
+    t.drain(FRI_9).await;
+    let (first, ..) = reached(&t, flow).await;
+    t.hold(flow, true, FRI_9 + MIN_MS).await;
+    for (on, minute) in [(false, 2), (true, 3)] {
+        t.db.call(move |c| engine::switch(c, flow, on, ADMIN, FRI_9 + minute * MIN_MS).map(drop))
+            .await
+            .unwrap();
+    }
+    t.drain(FRI_9 + 5 * 60 * MIN_MS).await;
+    assert_eq!(reached(&t, flow).await, (first, first, 0));
+    t.drain(SAT_9).await;
+    assert!(reached(&t, flow).await.1 > first, "the next day as usual");
+}
+
+/// The copy was made half way through the list: the rest may have had theirs in the undone time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rest_of_a_daily_start_begun_before_a_restore_is_held() {
+    let t = setup().await;
+    let flow = live_at(&t, daily("09:00", None, lead()), FRI_9 - DAY_MS).await;
+    leads(&t, 600, FRI_9).await;
+    t.drain(FRI_9).await;
+    let (first, ..) = reached(&t, flow).await;
+    t.come_back(FRI_9 + 30 * MIN_MS, FRI_9 + 90 * MIN_MS).await;
+    t.drain(FRI_9 + 90 * MIN_MS).await;
+    assert_eq!(reached(&t, flow).await, (600, 600, 0));
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM runs WHERE held = 1").await,
+        600 - first
+    );
 }

@@ -275,17 +275,23 @@ fn call_done(outcome: &'static str) -> CallDone {
     }
 }
 
-/// Whether a live workflow has this trigger. `voicemail`: one only for calls with a message counts too.
-pub(crate) fn workflow_on(c: &Connection, kind: &str, voicemail: bool) -> rusqlite::Result<bool> {
+/// Whether a live workflow has this trigger. `voicemail`: one only for calls with a message counts
+/// too. `paused`: so does one that starts nobody for now.
+pub(crate) fn workflow_on(
+    c: &Connection,
+    kind: &str,
+    voicemail: bool,
+    paused: bool,
+) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS (
            SELECT 1 FROM workflows w JOIN workflow_versions v ON v.id = w.live_version_id
-           WHERE w.state = 'on' AND EXISTS (
+           WHERE w.state = 'on' AND (?3 OR w.paused_at IS NULL) AND EXISTS (
              SELECT 1 FROM json_each(v.definition, '$.triggers') t
              WHERE json_extract(t.value, '$.type') = ?1
                AND (?2 OR json_extract(t.value, '$.voicemail') IS NOT 1)))
         ",
-        params![kind, voicemail],
+        params![kind, voicemail, paused],
         |r| r.get(0),
     )
 }
@@ -324,7 +330,7 @@ pub(crate) fn call_ended(
     voicemail: bool,
     now: i64,
 ) -> rusqlite::Result<()> {
-    if call.is_empty() || !workflow_on(c, "call_ended", voicemail)? {
+    if call.is_empty() || !workflow_on(c, "call_ended", voicemail, true)? {
         return Ok(());
     }
     let by = Origin::of("provider");
@@ -368,11 +374,9 @@ fn caller_can_be_told(c: &Connection, from: &str) -> rusqlite::Result<bool> {
         [&phone],
         |r| r.get(0),
     )?;
-    Ok(
-        crate::send::consented(c, id, &phone)?
-            && !opted_out
-            && workflow_on(c, "call_missed", true)?,
-    )
+    Ok(crate::send::consented(c, id, &phone)?
+        && !opted_out
+        && workflow_on(c, "call_missed", true, false)?)
 }
 
 fn hook_call_item(
@@ -504,15 +508,35 @@ pub fn apply_incoming(
                 at,
             } => {
                 // Status only moves forward: a sent (or unconfirmed) message becomes delivered
-                // or failed, never back.
+                // or failed, never back. A soft bounce the provider then got past is the one
+                // exception: its later delivery stands.
                 let state = if *delivered { "delivered" } else { "failed" };
-                c.execute(
-                    "UPDATE messages SET state = ?1, error_code = coalesce(?2, error_code), status_at = ?3,
+                let known = c.execute(
+                    "UPDATE messages SET state = ?1, error_code = CASE WHEN ?1 = 'failed' THEN coalesce(?2, error_code) END, status_at = ?3,
                        waiting_reason = nullif(waiting_reason, 'unconfirmed'), provider_id = coalesce(provider_id, ?4)
-                     WHERE direction = 'out' AND channel = ?7 AND state IN ('sent', 'unconfirmed', 'sending')
+                     WHERE direction = 'out' AND channel = ?7
+                       AND (state IN ('sent', 'unconfirmed', 'sending')
+                         OR ?1 = 'delivered' AND state = 'failed' AND error_code = 'bounced' AND status_at < ?3)
                        AND ((?5 IS NOT NULL AND our_id = ?5) OR (?4 IS NOT NULL AND connection_id = ?6 AND provider_id = ?4))",
                     params![state, error_code, at, provider_id, our_id, conn.id, channel],
                 )?;
+                // It can beat the provider's own answer to the send, which carries the id it
+                // names, and it comes once: kept for `send::recorded`.
+                if known == 0
+                    && let Some(pid) = provider_id
+                {
+                    c.execute(
+                        "INSERT OR IGNORE INTO seen_hook_tokens (connection_id, token, at)
+                         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM messages
+                           WHERE state = 'sending' AND connection_id = ?1 AND sent_at > ?4)",
+                        params![
+                            conn.id,
+                            format!("early:{pid}:{state}:{}", error_code.unwrap_or("")),
+                            now,
+                            now - 24 * HOUR
+                        ],
+                    )?;
+                }
             }
             crate::email::Incoming::OptOut { address: a, at } => {
                 if let Some(a) = address(channel, a) {
@@ -2240,13 +2264,17 @@ pub fn receive_reply(c: &Connection, r: &Reply, now: i64) -> rusqlite::Result<Op
         )?;
         if r.checked && !keyword && !r.auto_reply {
             // Runs already waiting hear of the reply before it can start new ones.
-            crate::engine::replied(c, id, now)?;
+            crate::engine::replied(c, id, r.at, now)?;
             let mut data = json!({ "channel": channel });
-            let words = crate::engine::words_in(c, &unquoted(r.body))?;
+            let words = if channel == "text" && crate::texts::WORDLESS.contains(&r.body) {
+                Vec::new()
+            } else {
+                crate::engine::words_in(c, &unquoted(r.body))?
+            };
             if !words.is_empty() {
                 data["words"] = words.into();
             }
-            db::event(
+            let event = db::event(
                 c,
                 "contact_replied",
                 id,
@@ -2255,6 +2283,10 @@ pub fn receive_reply(c: &Connection, r: &Reply, now: i64) -> rusqlite::Result<Op
                 &Origin::of("provider"),
                 now,
             )?;
+            // The provider's list brings in again what was answered in the time a restore undid.
+            if let Some(at) = crate::engine::undone_since(c, r.at)?.filter(|at| r.at <= *at) {
+                crate::engine::hold_undone(c, "event_id", event, at)?;
+            }
         }
     }
     Ok(contact)

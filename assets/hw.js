@@ -48,7 +48,7 @@ if (who && hwStore.get("hw-who") !== who) {
   if (location.search.includes("saved=")) history.replaceState(null, "", place(location.href) + location.hash);
   // A refused save: straight to the box to fix.
   document.querySelector("[aria-invalid=true]")?.focus();
-  if (sheet && !sheet.contains(document.activeElement)) sheet.focus();
+  if (sheet && !sheet.querySelector(":focus")) (sheet.querySelector(".condition-row.scroll-here select") ?? sheet).focus();
   // After styles; moving in a panel renames its link.
   if (!sheet && from) addEventListener("load", () => {
     const link = (to) => [...document.querySelectorAll("a[href]")].find((a) => a.checkVisibility() && place(a.getAttribute("href")) === to);
@@ -65,7 +65,7 @@ if (who && hwStore.get("hw-who") !== who) {
   document.addEventListener("keydown", (event) => {
     const close = document.querySelector("[data-close]");
     // "held": a refused save, closable once no typed words are left.
-    const lost = close?.dataset.close ? (box) => box.form?.matches("[data-saved]") ? changed(box) : box.value && !/^(hidden|checkbox|radio|select)/.test(box.type) : changed;
+    const lost = close?.dataset.close ? (box) => box.closest("[data-saved]") ? changed(box) : box.value && !/^(hidden|checkbox|radio|select|date)/.test(box.type) : changed;
     if (event.key === "Escape" && !event.isComposing && ![...(sheet?.querySelectorAll("input, select, textarea") || [event.target])].some(lost)) close?.click();
     // Panel covers only a narrow screen.
     if (event.key !== "Tab" || !sheet || getComputedStyle(sheet).position !== "fixed") return;

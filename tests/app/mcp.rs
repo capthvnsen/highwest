@@ -1002,7 +1002,7 @@ async fn mcp_an_ai_builds_a_workflow_as_a_draft_and_a_person_publishes_it() {
 
 impl T {
     /// Holds the database thread: anything that queues a job for it waits until the sender sends.
-    async fn held(&self) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    pub(super) async fn held(&self) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
         let (held, holding) = tokio::sync::oneshot::channel();
         let (let_go, wait) = std::sync::mpsc::channel::<()>();
         let db = self.db.clone();
@@ -1098,7 +1098,7 @@ async fn a_flood_from_a_key_over_its_hour_issues_no_database_job() {
 
 // ---- A write sent again ----------------------------------------------------------------------
 
-const REPEATABLE: [&str; 8] = [
+const REPEATABLE: [&str; 9] = [
     "add_contact",
     "add_note",
     "add_task",
@@ -1106,6 +1106,7 @@ const REPEATABLE: [&str; 8] = [
     "draft_message",
     "start_workflow",
     "save_workflow_draft",
+    "copy_workflow",
     "add_booking",
 ];
 
@@ -1185,7 +1186,7 @@ async fn mcp_a_write_sent_again_under_one_request_id_is_done_once() {
         .await;
     assert_eq!(
         result["structuredContent"]["message"],
-        "That input isn't one this tool takes."
+        "That input isn't one this tool takes. It takes contactId, add, remove."
     );
     assert!(fake.sends().is_empty());
 }

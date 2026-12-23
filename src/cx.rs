@@ -2236,7 +2236,7 @@ fn limit_reached(
 
 /// A message with nothing to read, or too much.
 fn unfit_length(body: &str) -> Option<&'static str> {
-    if body.trim().is_empty() {
+    if body.trim().is_empty() || crate::texts::WORDLESS.contains(&body) {
         Some("empty")
     } else if body.chars().count() > INBOUND_MAX {
         Some("too_long")
@@ -2481,6 +2481,7 @@ pub enum Step {
 const STEP_DUE: &str =
     "EXISTS (SELECT 1 FROM runs r JOIN workflow_versions v ON v.id = r.version_id
     WHERE r.contact_id = m.contact_id AND r.state = 'running' AND r.due_at <= ?4
+      AND NOT EXISTS (SELECT 1 FROM workflows w WHERE w.id = r.workflow_id AND w.paused_at IS NOT NULL)
       AND instr(v.definition, '\"ai_reply\"') > 0)";
 
 /// Settles an "AI reply" step that needs no more waiting, else takes the oldest message not yet
@@ -2677,7 +2678,9 @@ pub(crate) fn ask_for(
 fn all_may_send(c: &Connection, inbound: i64) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT NOT EXISTS (SELECT 1 FROM step_asks a JOIN runs r ON r.id = a.run_id
+             JOIN workflows w ON w.id = r.workflow_id
            WHERE a.inbound_id = ?1 AND (r.cause NOT IN ('person', 'inbound') OR r.drafts_only IS 1
+             OR w.paused_at IS NOT NULL
              OR a.since <= coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?2), -1)))",
         params![inbound, crate::engine::RESTORED_AT],
         |r| r.get(0),
@@ -2698,7 +2701,7 @@ fn workflow_holds(c: &Connection, turn: i64, inbound: i64) -> rusqlite::Result<b
 
 const SENT_BY_ITSELF: &str = "Sent a reply by itself";
 
-/// Before a run is stopped by a person, its workflow turned off or its booking moved or cancelled:
+/// Before a run is stopped by a person, its workflow turned off or paused, or its booking moved or cancelled:
 /// a reply its "AI reply" step queued and the sender has not taken waits on Today instead of going.
 pub(crate) fn hold_replies(c: &Connection, run: i64, workflow: i64) -> rusqlite::Result<()> {
     c.execute(
@@ -2747,10 +2750,11 @@ fn steps(
     now: i64,
 ) -> rusqlite::Result<Asked> {
     let waiting: Vec<Waits> = c
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT run_id, node_id, inbound_id, goal, turns_before, since FROM step_asks
-             ORDER BY since, run_id",
-        )?
+             WHERE NOT {} ORDER BY since, run_id",
+            crate::engine::on_hold("step_asks.run_id")
+        ))?
         .query_map([], |r| {
             Ok(Waits {
                 run: r.get(0)?,
@@ -3767,6 +3771,17 @@ pub(crate) fn still_goes(c: &Connection, message: i64, now: i64) -> rusqlite::Re
                 [contact],
                 |r| r.get(0),
             )?;
+            // A workflow's step had it sent, and that workflow is paused since.
+            let held: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM cx_turns t JOIN runs r ON r.contact_id = t.contact_id
+                   JOIN workflows w ON w.id = r.workflow_id
+                 WHERE t.message_id = ?1 AND t.step_auto = 1 AND w.paused_at IS NOT NULL
+                   AND (EXISTS (SELECT 1 FROM step_asks a WHERE a.run_id = r.id AND a.inbound_id = t.inbound_id)
+                     OR EXISTS (SELECT 1 FROM run_steps s WHERE s.run_id = r.id AND s.result = ?2
+                       AND s.ended_at >= t.at)))",
+                params![message, SENT_BY_ITSELF],
+                |r| r.get(0),
+            )?;
             // A hand-off sentence goes with the conversation held; only a person since stops it.
             let ours = if reply {
                 standing(c, contact, s.quiet_days, now)?.is_none()
@@ -3779,6 +3794,7 @@ pub(crate) fn still_goes(c: &Connection, message: i64, now: i64) -> rusqlite::Re
                 && ticked
                 && newest
                 && !waits
+                && !held
                 && ours
                 && now - queued <= OLD_OUT
                 && !crate::engine::paused(c)?

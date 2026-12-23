@@ -34,7 +34,7 @@ const LINES: [&str; 7] = [
     "next", "yes", "no", "replied", "happened", "failed", "handoff",
 ];
 
-pub const TRIGGERS: [(&str, &str); 15] = [
+pub const TRIGGERS: [(&str, &str); 16] = [
     ("contact_added", "Contact added"),
     ("started_by_hand", "Started by hand"),
     ("tag_added", "Tag added"),
@@ -50,6 +50,7 @@ pub const TRIGGERS: [(&str, &str); 15] = [
     ("booking_moved", "Booking rescheduled"),
     ("booking_cancelled", "Booking cancelled"),
     ("booking_ended", "Booking ended"),
+    ("booking_no_show", "Booking no-show"),
 ];
 
 /// What a wait can wait for.
@@ -227,7 +228,7 @@ pub fn shown_wait(n: &Value) -> Wait {
     }
 }
 
-pub const CONDITION_FIELDS: [(&str, &str); 11] = [
+pub const CONDITION_FIELDS: [(&str, &str); 12] = [
     ("tag", "Tag"),
     ("email", "Email"),
     ("phone", "Phone"),
@@ -235,6 +236,7 @@ pub const CONDITION_FIELDS: [(&str, &str); 11] = [
     ("deal_stage", "Deal stage"),
     ("text_consent", "Text consent"),
     ("reply", "Reply"),
+    ("no_show", "Booking"),
     ("opted_out", "Opted out"),
     // Offered only where there is more than one trigger.
     ("trigger", "What started it"),
@@ -258,6 +260,7 @@ pub fn operations(field: &str) -> &'static [(&'static str, &'static str)] {
         ],
         "trigger" => &[("is", "is"), ("not", "is not")],
         "text_consent" => &[("yes", "is yes"), ("no", "is no")],
+        "no_show" => &[("yes", "was a no-show"), ("no", "was not a no-show")],
         "reply" => &[("none", "no reply in days:"), ("some", "replied in days:")],
         "value" => &[
             ("is", "is"),
@@ -424,8 +427,8 @@ fn edit_wait(n: &mut Value, form: &Fields, picks: &Picks) -> Result<(), Refused>
     };
     let shown = shown_wait(n);
     let or = |key: &str, was: &str| form.get(key).map_or(was, String::as_str).to_owned();
-    let value = or("waitValue", &shown.value);
-    let unit = or("waitUnit", &shown.unit);
+    let mut value = or("waitValue", &shown.value);
+    let mut unit = or("waitUnit", &shown.unit);
     let until = or("until", &shown.until);
     let same = *kind == shown.kind
         && if kind == "until" {
@@ -439,6 +442,14 @@ fn edit_wait(n: &mut Value, form: &Fields, picks: &Picks) -> Result<(), Refused>
             "for" | "until" | "reply" | "event" | "before"
         ) {
             return Err(UNREADABLE);
+        }
+        // The 5 minutes a new wait starts with are far too short for a person to do anything.
+        if n["for"] == default_wait()
+            && matches!(kind.as_str(), "reply" | "event" | "before")
+            && value == shown.value
+            && unit == shown.unit
+        {
+            (value, unit) = ("1".into(), "days".into());
         }
         let event = n.get("event").filter(|e| e.is_object()).cloned();
         for key in ["for", "until", "reply", "limit", "event", "before"] {
@@ -536,7 +547,13 @@ fn condition(sent: &Condition) -> Result<Value, Refused> {
     match sent.field.as_str() {
         "owner" if op != "is" => {}
         "tag" | "owner" | "trigger" => out["value"] = cut(&sent.text, 200)?.into(),
-        "reply" => out["value"] = number(&sent.text)?.into(),
+        // Just picked, the days are still empty: unfinished, not wrong.
+        "reply" => {
+            out["value"] = match sent.text.as_str() {
+                "" => Value::Null,
+                raw => number(raw)?.into(),
+            }
+        }
         "value" | "custom" | "post" => {
             let longest = if sent.field == "post" { 200 } else { 40 };
             out["name"] = cut(&sent.name, longest)?.into();
@@ -1011,9 +1028,8 @@ pub fn apply_trigger(was: &Value, form: &Fields, picks: &Picks) -> Result<Value,
             picks.stages.iter().any(|s| s.id == id)
         })?,
         "form_submitted" => edit_id(&mut t, "formId", form, |id| picks.forms.contains(&id))?,
-        "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended" => {
-            edit_id(&mut t, "typeId", form, |id| picks.bookings.contains(&id))?
-        }
+        "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended"
+        | "booking_no_show" => edit_id(&mut t, "typeId", form, |id| picks.bookings.contains(&id))?,
         "contact_replied" => {
             if let Some(sent) = form.get("channel")
                 && *sent != shown_channel(&was["channel"])
@@ -1136,6 +1152,10 @@ pub fn shown_channel(v: &Value) -> String {
 
 // ---- Adding and removing steps ---------------------------------------------------------------
 
+fn default_wait() -> Value {
+    json!({ "minutes": 5 })
+}
+
 fn default_node(kind: &str, stages: &[Stage]) -> Value {
     let mut n = json!({ "type": kind });
     match kind {
@@ -1160,7 +1180,7 @@ fn default_node(kind: &str, stages: &[Stage]) -> Value {
             n["value"] = "".into();
         }
         "create_deal" => n["title"] = "".into(),
-        "wait" => n["for"] = json!({ "minutes": 5 }),
+        "wait" => n["for"] = default_wait(),
         "web_request" => {
             n["method"] = "POST".into();
             n["url"] = "".into();

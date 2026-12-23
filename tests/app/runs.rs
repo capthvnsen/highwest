@@ -411,3 +411,100 @@ async fn a_run_about_a_booking_that_moved_since_is_not_tried_again() {
         .await;
     assert_eq!(again(&t, run, "admin").await.0, StatusCode::SEE_OTHER);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tried_again_in_a_paused_workflow_it_moves_only_at_resume() {
+    let (t, fake) = mail_setup().await;
+    let wf = t
+        .live_workflow(by_hand(json!({
+            "a": { "type": "add_task", "title": "Call them", "next": "b" },
+            "b": { "type": "send_email", "subject": "Hello", "body": "Your order is ready.", "next": null } })))
+        .await;
+    let now = highwest::now_ms() - DAY_MS;
+    let ada = t.contact_at("ada@example.com", ADMIN, now).await;
+    let run = start(&t, wf, ada, now).await;
+    break_tasks(&t).await;
+    drain_past_retries(&t, now).await;
+    mend(&t).await;
+    t.hold(wf, true, now + 60 * MIN_MS).await;
+    assert_eq!(again(&t, run, "member").await.0, StatusCode::SEE_OTHER);
+    let later = highwest::now_ms() + 60 * MIN_MS;
+    t.drain(later).await;
+    assert_eq!(stands(&t, run).await, "running -");
+    assert_eq!(steps(&t, run).await, "", "nothing ran");
+    assert_eq!(t.sql_i64("SELECT count(*) FROM tasks").await, 0);
+    let wake = t.db.call(move |c| engine::next_wake(c, later)).await;
+    assert_eq!(wake.unwrap(), None);
+    assert!(run_page(&t, run).await.contains("Its workflow is paused"));
+    t.hold(wf, false, later).await;
+    t.drain(later).await;
+    assert_eq!(stands(&t, run).await, "done finished");
+    assert_eq!(steps(&t, run).await, "a done, b done");
+    assert_eq!(
+        t.sql_text("SELECT group_concat(state) FROM messages").await,
+        "queued"
+    );
+    assert!(fake.sends().is_empty());
+
+    // One deleted since has nothing to go on in.
+    t.sql(&format!(
+        "UPDATE runs SET state = 'failed' WHERE id = {run};
+         DELETE FROM messages;
+         UPDATE run_steps SET state = 'failed', error_code = 'step_error' WHERE node_id = 'b'"
+    ))
+    .await;
+    t.db.call(move |c| {
+        engine::switch(c, wf, false, ADMIN, later)?;
+        engine::delete(c, wf, ADMIN, later).map(drop)
+    })
+    .await
+    .unwrap();
+    let (status, why) = again(&t, run, "member").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(why.contains("This workflow was deleted."), "{why}");
+}
+
+/// A person archived in a pause is out for good: neither Resume nor bringing them back goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archiving_a_contact_in_a_pause_ends_their_runs_and_resume_brings_none_back() {
+    let (t, fake) = mail_setup().await;
+    let wf = t
+        .live_workflow(by_hand(json!({
+            "a": { "type": "send_email", "subject": "Hello", "body": "Your order is ready.", "next": "b" },
+            "b": { "type": "wait", "for": { "hours": 1 }, "next": "c" },
+            "c": { "type": "add_tag", "tag": "went on", "next": null } })))
+        .await;
+    let now = highwest::now_ms();
+    let ada = t.contact_at("ada@example.com", ADMIN, now).await;
+    let bo = t.contact_at("bo@example.com", ADMIN, now).await;
+    let (hers, his) = (start(&t, wf, ada, now).await, start(&t, wf, bo, now).await);
+    t.drain(now).await;
+    t.hold(wf, true, now).await;
+    let path = format!("/contacts/{ada}/archive");
+    assert_eq!(
+        t.page_post(&path, "member", "").await.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(stands(&t, hers).await, "stopped contact archived");
+    assert_eq!(stands(&t, his).await, "waiting -");
+    // Nor is it one to try again.
+    let (status, why) = again(&t, hers, "admin").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{why}");
+    let path = format!("/contacts/{ada}/restore");
+    assert_eq!(
+        t.page_post(&path, "member", "").await.0,
+        StatusCode::SEE_OTHER
+    );
+    let later = now + 2 * 60 * MIN_MS;
+    t.hold(wf, false, later).await;
+    t.drain(later).await;
+    assert_eq!(stands(&t, hers).await, "stopped contact archived");
+    assert_eq!(stands(&t, his).await, "done finished");
+    assert!(t.tags(ada).await.is_empty());
+    assert_eq!(
+        t.sql_text("SELECT group_concat(contact_id || ' ' || state, ', ' ORDER BY contact_id) FROM messages")
+            .await,
+        format!("{ada} discarded, {bo} queued")
+    );
+    assert!(fake.sends().is_empty());
+}

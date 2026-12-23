@@ -6,8 +6,8 @@
 use crate::auth::{Person, Role};
 use crate::email_ui::admin_only;
 use crate::public::{document, policy};
-use crate::web::{bare, icon, oops, same_origin, shell, theme_of};
-use crate::{AppState, db, now_ms, send, time};
+use crate::web::{actor_of, bare, icon, oops, same_origin, shell, theme_of};
+use crate::{AppState, db, email, google, google_ui, now_ms, send, time};
 use axum::extract::{Extension, Form, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -251,7 +251,7 @@ pub async fn person(
 
 static STYLE: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "{}form{{display:grid;gap:12px;text-align:left}}label{{font-weight:500}}input{{font:inherit;padding:10px 12px;min-height:44px;border:1px solid #8c8c8c;border-radius:6px;background:inherit;color:inherit}}input:focus-visible{{outline:2px solid #8a4e00;outline-offset:1px}}p{{margin:16px 0 0}}a{{color:inherit}}",
+        "{}form{{display:grid;gap:12px;text-align:left}}label{{font-weight:500}}input{{font:inherit;padding:10px 12px;min-height:44px;border:1px solid #8c8c8c;border-radius:6px;background:inherit;color:inherit}}input:focus-visible{{outline:2px solid #8a4e00;outline-offset:1px}}p{{margin:16px 0 0}}a{{color:inherit;display:inline-block;padding:10px}}",
         crate::public::STYLE
     )
 });
@@ -401,6 +401,14 @@ fn link_row(c: &Connection, link: &str, now: i64) -> rusqlite::Result<Option<(i6
     .optional()
 }
 
+/// The app's own style files need a session, so this page carries its style with it.
+pub fn signed_out() -> Response {
+    page(
+        StatusCode::UNAUTHORIZED,
+        html! { h1 { "You're signed out." } p { a href="/sign-in" { "Sign in" } } },
+    )
+}
+
 fn gone() -> Response {
     page(
         StatusCode::NOT_FOUND,
@@ -450,8 +458,18 @@ pub async fn follow(State(s): S, h: HeaderMap, Path(link): Path<String>) -> Resp
                 "INSERT INTO sessions (hash, person_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
                 params![key.as_slice(), person, now, now + SESSION_LIFE],
             )?;
-            if setup {
+            let admin: bool = tx.query_row(
+                "SELECT role = 'admin' FROM people WHERE id = ?1",
+                [person],
+                |r| r.get(0),
+            )?;
+            // An admin is in, by either kind of link: the log needs to hold a way in no longer.
+            if setup || admin {
                 db::set_setting(&tx, SETUP_PENDING, "")?;
+                tx.execute(
+                    "DELETE FROM sign_in_links WHERE setup = 1 AND used_at IS NULL",
+                    [],
+                )?;
             }
             tx.commit()?;
             Ok(true)
@@ -497,9 +515,33 @@ struct Row {
     added_by: String,
     added_at: i64,
     sessions: Vec<i64>,
+    /// Working API keys they made.
+    keys: i64,
 }
 
-fn people(c: &Connection) -> rusqlite::Result<(Vec<Row>, String)> {
+/// Working keys made by someone. Removing them leaves these working.
+fn keys_of(c: &Connection, email: &str) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT count(*) FROM api_keys WHERE created_by = ?1 AND revoked_at IS NULL",
+        [email],
+        |r| r.get(0),
+    )
+}
+
+fn keys_line(n: i64, when: &str) -> Markup {
+    let (keys, keep) = if n == 1 {
+        ("key", "keeps")
+    } else {
+        ("keys", "keep")
+    };
+    html! {
+        (n) " API " (keys) " they made " (keep) " working" (when) " until revoked. "
+        a href="/settings/apps#keys" { "See keys" }
+    }
+}
+
+/// Everyone, the time zone, and whether sign-in links can be emailed. `api`: keys work here.
+fn people(c: &Connection, api: bool) -> rusqlite::Result<(Vec<Row>, String, bool)> {
     let mut rows: Vec<Row> = c
         .prepare(
             "SELECT id, email, role, added_by, added_at FROM people WHERE removed_at IS NULL ORDER BY email",
@@ -512,6 +554,7 @@ fn people(c: &Connection) -> rusqlite::Result<(Vec<Row>, String)> {
                 added_by: r.get(3)?,
                 added_at: r.get(4)?,
                 sessions: Vec::new(),
+                keys: 0,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -522,9 +565,13 @@ fn people(c: &Connection) -> rusqlite::Result<(Vec<Row>, String)> {
         row.sessions = st
             .query_map(params![row.id, now_ms()], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        if api {
+            row.keys = keys_of(c, &row.email)?;
+        }
     }
     let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| time::UNCHOSEN_ZONE.into());
-    Ok((rows, zone))
+    let mail = email::active(c, "email")?.is_some_and(|conn| conn.state == "connected");
+    Ok((rows, zone, mail))
 }
 
 const ROLES: [(&str, &str); 3] = [
@@ -548,7 +595,8 @@ fn people_markup(
     h: &HeaderMap,
     rows: &[Row],
     zone: &str,
-    note: Option<&str>,
+    mail: bool,
+    note: Option<Markup>,
     problem: Option<&str>,
 ) -> Markup {
     let body = html! {
@@ -557,6 +605,13 @@ fn people_markup(
             @if let Some(note) = note { p.notice role="status" { (note) } }
             @if let Some(msg) = problem {
                 div.notice.notice-danger role="alert" { (icon(crate::web::ALERT)) div.notice-body { span.notice-title { (msg) } } }
+            }
+            @if !mail {
+                div.notice.notice-accent role="status" {
+                    (icon(crate::web::ALERT))
+                    div.notice-body { span.notice-title { "Email isn't connected, so nobody can be sent a sign-in link yet." } }
+                    a.btn href="/settings/email" { "Connect email" }
+                }
             }
             section.section {
                 h2.t-section { "Add a person" }
@@ -580,17 +635,20 @@ fn people_markup(
                         div.row.inbox-row {
                             div.row-main {
                                 span.row-title { span { (p.email) } }
-                                span.row-sub.row-to { "Added by " (p.added_by) " on " (time::moment_label(p.added_at, zone)) }
+                                span.row-sub.row-to {
+                                    @if p.added_by == "HW_ADMIN_EMAIL" { "First admin, added at setup on " } @else { "Added by " (p.added_by) " on " }
+                                    (time::moment_label(p.added_at, zone))
+                                }
                                 @if p.sessions.is_empty() {
                                     span.row-sub.row-to { "Not signed in" }
                                 }
                                 @for at in &p.sessions {
                                     span.row-sub.row-to { "Signed in since " (time::moment_label(*at, zone)) }
                                 }
-                                form.inline method="post" action=(format!("/settings/people/{}", p.id)) {
+                                @if p.keys > 0 { span.row-sub.row-to { (keys_line(p.keys, " after removal,")) } }
+                                form.inline-form method="post" action=(format!("/settings/people/{}", p.id)) {
                                     label.sr for=(format!("role-{}", p.id)) { "Role of " (p.email) }
                                     (role_select(&format!("role-{}", p.id), &p.role))
-                                    " "
                                     button.btn.btn-sm type="submit" { "Change role" }
                                 }
                             }
@@ -626,12 +684,38 @@ async fn people_page_with(
     h: &HeaderMap,
     status: StatusCode,
     note: Option<&str>,
+    removed: Option<i64>,
     problem: Option<&str>,
 ) -> Response {
-    match s.db.call(|c| people(c)).await {
-        Ok((rows, zone)) => {
-            (status, people_markup(me, h, &rows, &zone, note, problem)).into_response()
-        }
+    let api = s.public_api;
+    let loaded = s.db.call(move |c| {
+        let left = match removed.filter(|_| api) {
+            Some(id) => c
+                .query_row(
+                    "SELECT email FROM people WHERE id = ?1 AND removed_at IS NOT NULL",
+                    [id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .map_or(Ok(0), |email| keys_of(c, &email))?,
+            None => 0,
+        };
+        Ok((people(c, api)?, left))
+    });
+    match loaded.await {
+        Ok(((rows, zone, mail), left)) => (
+            status,
+            people_markup(
+                me,
+                h,
+                &rows,
+                &zone,
+                mail,
+                note.map(|n| html! { span { (n) @if left > 0 { " " (keys_line(left, "")) } } }),
+                problem,
+            ),
+        )
+            .into_response(),
         Err(_) => oops(),
     }
 }
@@ -639,6 +723,8 @@ async fn people_page_with(
 #[derive(Deserialize)]
 pub struct PeopleQuery {
     done: Option<String>,
+    /// Who was removed.
+    id: Option<i64>,
 }
 
 pub async fn people_page(
@@ -651,13 +737,13 @@ pub async fn people_page(
         return admin_only();
     }
     let note = match q.done.as_deref() {
-        Some("added") => Some("Added. They can sign in now."),
+        Some("added") => Some("Added."),
         Some("role") => Some("Role changed."),
         Some("removed") => Some("Removed. They were signed out."),
         Some("signed-out") => Some("Signed out everywhere."),
         _ => None,
     };
-    people_page_with(&s, &me, &h, StatusCode::OK, note, None).await
+    people_page_with(&s, &me, &h, StatusCode::OK, note, q.id, None).await
 }
 
 #[derive(Deserialize)]
@@ -670,6 +756,8 @@ pub struct PersonForm {
 
 enum Changed {
     Done(&'static str),
+    /// Who, and unless they were removed already, their email and the Google token kept for them.
+    Removed(i64, Option<(String, Option<Vec<u8>>)>),
     Refused(&'static str),
 }
 
@@ -686,8 +774,23 @@ async fn settle(
         Ok(Changed::Done(what)) => {
             Redirect::to(&format!("/settings/people?done={what}")).into_response()
         }
+        Ok(Changed::Removed(id, kept)) => {
+            if let Some((email, sealed)) = kept {
+                google_ui::drop_token(s, &email, sealed).await;
+            }
+            Redirect::to(&format!("/settings/people?done=removed&id={id}")).into_response()
+        }
         Ok(Changed::Refused(why)) => {
-            people_page_with(s, me, h, StatusCode::UNPROCESSABLE_ENTITY, None, Some(why)).await
+            people_page_with(
+                s,
+                me,
+                h,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+                None,
+                Some(why),
+            )
+            .await
         }
         Err(_) => oops(),
     }
@@ -731,6 +834,16 @@ fn last_admin(c: &Connection, id: i64) -> rusqlite::Result<bool> {
     )
 }
 
+/// A tool they approved that has not collected its key yet doesn't get one.
+fn end_approvals(c: &Connection, id: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM oauth_codes WHERE used_at IS NULL
+           AND person = (SELECT email FROM people WHERE id = ?1)",
+        [id],
+    )?;
+    Ok(())
+}
+
 pub async fn change_role(
     State(s): S,
     Extension(me): Extension<Person>,
@@ -750,6 +863,9 @@ pub async fn change_role(
             "UPDATE people SET role = ?1 WHERE id = ?2 AND removed_at IS NULL",
             params![f.role, id],
         )?;
+        if f.role != "admin" {
+            end_approvals(&tx, id)?;
+        }
         tx.commit()?;
         Ok(Changed::Done("role"))
     })
@@ -762,19 +878,35 @@ pub async fn remove_person(
     h: HeaderMap,
     Path(id): Path<i64>,
 ) -> Response {
+    let actor = actor_of(&me);
     settle(&s, &me, &h, move |c| {
+        let now = now_ms();
         let tx = c.unchecked_transaction()?;
         if last_admin(&tx, id)? {
             return Ok(Changed::Refused(ONE_ADMIN));
         }
-        tx.execute(
-            "UPDATE people SET removed_at = ?1 WHERE id = ?2 AND removed_at IS NULL",
-            params![now_ms(), id],
-        )?;
+        let email: Option<String> = tx
+            .query_row(
+                "UPDATE people SET removed_at = ?1 WHERE id = ?2 AND removed_at IS NULL RETURNING email",
+                params![now, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        // Removed already, perhaps from an older tab: they may be back under a new row.
+        let Some(email) = email else {
+            return Ok(Changed::Removed(id, None));
+        };
         tx.execute("DELETE FROM sessions WHERE person_id = ?1", [id])?;
         tx.execute("DELETE FROM sign_in_links WHERE person_id = ?1", [id])?;
+        end_approvals(&tx, id)?;
+        // Nobody new is booked with them; bookings they hold wait on Today for someone else.
+        tx.execute(
+            "UPDATE calendar_people SET takes_bookings = 0 WHERE email = ?1",
+            [&email],
+        )?;
+        let sealed = google::let_go(&tx, &email, &actor, now)?;
         tx.commit()?;
-        Ok(Changed::Done("removed"))
+        Ok(Changed::Removed(id, Some((email, sealed))))
     })
     .await
 }
@@ -786,7 +918,14 @@ pub async fn sign_out_everywhere(
     Path(id): Path<i64>,
 ) -> Response {
     settle(&s, &me, &h, move |c| {
-        c.execute("DELETE FROM sessions WHERE person_id = ?1", [id])?;
+        let tx = c.unchecked_transaction()?;
+        tx.execute("DELETE FROM sessions WHERE person_id = ?1", [id])?;
+        // Used, not deleted, so the hourly limits still count them.
+        tx.execute(
+            "UPDATE sign_in_links SET used_at = ?1 WHERE person_id = ?2 AND used_at IS NULL",
+            params![now_ms(), id],
+        )?;
+        tx.commit()?;
         Ok(Changed::Done("signed-out"))
     })
     .await

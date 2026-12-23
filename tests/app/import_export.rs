@@ -41,7 +41,7 @@ impl T {
     }
 }
 
-fn hidden_import(page: &str) -> String {
+pub(super) fn hidden_import(page: &str) -> String {
     let marker = "name=\"import\" value=\"";
     let start = page
         .find(marker)
@@ -669,7 +669,7 @@ async fn export_is_inert_has_no_secret_and_is_recorded() {
 }
 
 /// Previews as the admin, and answers with the page.
-async fn previewed(t: &T, csv: &str) -> String {
+pub(super) async fn previewed(t: &T, csv: &str) -> String {
     let (status, _, page) = t
         .post_csv(
             "/settings/import-export/preview",
@@ -1354,6 +1354,11 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
     // 0037 appends two booking columns to runs, 0044 one and 0059 one.
     for row in after.get_mut("runs").unwrap() {
         let added = row.split_off(row.len() - 4);
+        assert!(added.iter().all(|v| v == "Null"), "{added:?}");
+    }
+    // 0066 appends when a workflow was deleted, paused and resumed, empty on every old one.
+    for row in after.get_mut("workflows").unwrap() {
+        let added = row.split_off(row.len() - 3);
         assert!(added.iter().all(|v| v == "Null"), "{added:?}");
     }
     // 0054 adds the missed-call starter after the review request.

@@ -191,15 +191,20 @@ async fn a_wait_released_while_paused_after_a_restore_sends_nothing_by_itself() 
     let t = setup().await;
     t.sql("INSERT INTO connections (channel, provider, key, settings, secret_sealed, state, created_by, created_at, updated_at)
            VALUES ('email', 'mailgun', 'AAAAAAAAAAAAAAAAAAAAAA', '{}', x'00', 'connected', 'x', 1, 1)").await;
-    let id = t
-        .live_workflow(json!({ "v": 2, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
-            "a": { "type": "wait", "event": { "type": "tag_added", "tag": "paid" }, "limit": { "days": 2 }, "happened": "b", "next": null },
-            "b": { "type": "send_email", "subject": "Thanks", "body": "Thanks", "next": null } } }))
-        .await;
     let ada = t.contact_at("ada@example.com", ADMIN, T0).await;
-    t.db.call(move |c| engine::start_by_hand(c, id, ada, ADMIN, T0).map(|_| ()))
-        .await
-        .unwrap();
+    // The message is the next step, or comes after another wait.
+    for first in ["b", "c"] {
+        let id = t
+            .live_workflow(json!({ "v": 2, "triggers": [{ "type": "started_by_hand" }], "start": "z", "nodes": {
+                "z": { "type": "if", "when": { "all": [{ "field": "email", "op": "set" }] }, "yes": "a", "no": "c" },
+                "a": { "type": "wait", "event": { "type": "tag_added", "tag": "paid" }, "limit": { "days": 2 }, "happened": first, "next": null },
+                "c": { "type": "wait", "for": { "minutes": 5 }, "next": "b" },
+                "b": { "type": "send_email", "subject": "Thanks", "body": "Thanks", "next": null } } }))
+            .await;
+        t.db.call(move |c| engine::start_by_hand(c, id, ada, ADMIN, T0).map(|_| ()))
+            .await
+            .unwrap();
+    }
     t.drain(T0).await;
     let marker = t.path.with_file_name(".restored-at");
     std::fs::write(&marker, "x").unwrap();
@@ -211,7 +216,8 @@ async fn a_wait_released_while_paused_after_a_restore_sends_nothing_by_itself() 
         .await
         .unwrap();
     t.drain(T0 + 3).await;
-    assert_eq!(t.outbox().await, ["waiting restore -"]);
+    t.drain(T0 + 6 * MIN_MS).await;
+    assert_eq!(t.outbox().await, ["waiting restore -", "waiting - -"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -239,18 +245,206 @@ async fn a_reply_while_paused_after_a_restore_sends_nothing_by_itself() {
     t.db.call(move |c| engine::pause_if_restored(c, &marker, T0 + 1))
         .await
         .unwrap();
-    t.db.call(move |c| engine::replied(c, ada, T0 + 2))
+    t.db.call(move |c| engine::replied(c, ada, T0 + 2, T0 + 2))
         .await
         .unwrap();
     t.db.call(|c| engine::resume(c, ADMIN, T0 + 3))
         .await
         .unwrap();
     // A reply once it is running again is answered by itself.
-    t.db.call(move |c| engine::replied(c, bo, T0 + 4))
+    t.db.call(move |c| engine::replied(c, bo, T0 + 4, T0 + 4))
         .await
         .unwrap();
     t.drain(T0 + 4).await;
     assert_eq!(t.outbox().await, ["waiting restore -", "queued - -"]);
+}
+
+impl T {
+    /// Email connected, so a message step makes its message.
+    pub(crate) async fn mail_on(&self) {
+        self.sql("INSERT INTO connections (channel, provider, key, settings, secret_sealed, state, created_by, created_at, updated_at)
+           VALUES ('email', 'mailgun', 'AAAAAAAAAAAAAAAAAAAAAA', '{}', x'00', 'connected', 'x', 1, 1)").await;
+    }
+
+    /// Starts as from a copy at `at`; an admin presses Resume at `on`.
+    pub(crate) async fn come_back(&self, at: i64, on: i64) {
+        let marker = self.path.with_file_name(".restored-at");
+        std::fs::write(&marker, "x").unwrap();
+        self.db
+            .call(move |c| {
+                engine::pause_if_restored(c, &marker, at)?;
+                engine::resume(c, ADMIN, on)
+            })
+            .await
+            .unwrap();
+    }
+
+    /// An email from a contact, written at `at` and taken in at `now`.
+    async fn wrote_at(&self, from: &'static str, at: i64, now: i64) {
+        self.db
+            .call(move |c| {
+                let reply = highwest::inbox::Reply {
+                    channel: "email",
+                    from,
+                    to: "hello@example.com",
+                    subject: "Re: Hi",
+                    body: "Yes please",
+                    in_reply_to: None,
+                    mail_id: None,
+                    mail_refs: None,
+                    automated: false,
+                    auto_reply: false,
+                    no_auto: false,
+                    at,
+                    connection_id: None,
+                    provider_id: None,
+                    checked: true,
+                };
+                highwest::inbox::receive_reply(c, &reply, now).map(drop)
+            })
+            .await
+            .unwrap();
+    }
+}
+
+/// Stopped at any point between a message being made and its step being recorded, a run makes it
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_step_cut_off_before_it_is_recorded_makes_one_message() {
+    let t = setup().await;
+    t.mail_on().await;
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "contact_added" }], "start": "a", "nodes": {
+            "a": { "type": "send_email", "subject": "Hi", "body": "Hello", "next": "b" }, "b": { "type": "stop" } } }),
+    )
+    .await;
+    t.contact_at("ada@example.com", ADMIN, T0).await;
+    let points = [
+        "AFTER INSERT ON messages",
+        "BEFORE INSERT ON run_steps",
+        "AFTER INSERT ON run_steps",
+        "BEFORE UPDATE OF node_id ON runs",
+    ];
+    for (i, point) in points.iter().enumerate() {
+        t.sql(&format!(
+            "CREATE TEMP TRIGGER crash {point} BEGIN SELECT RAISE(ABORT, 'crash'); END;"
+        ))
+        .await;
+        t.drain(T0 + i as i64 * MIN_MS).await;
+        assert_eq!(t.outbox().await, Vec::<String>::new(), "{point}");
+        t.sql("DROP TRIGGER temp.crash; UPDATE runs SET attempt = 0")
+            .await;
+    }
+    t.drain(T0 + 10 * MIN_MS).await;
+    t.drain(T0 + 20 * MIN_MS).await;
+    assert_eq!(t.outbox().await, ["queued - -"]);
+}
+
+/// The provider's list brings in replies from the time a restore undid. They were answered then,
+/// so whatever they start or move on, however many steps later, waits for a person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_from_before_a_restore_leads_to_nothing_sent_by_itself() {
+    let t = setup().await;
+    t.mail_on().await;
+    let send = |subject: &str| json!({ "type": "send_email", "subject": subject, "body": "Hello", "next": null });
+    let waits = t
+        .live_workflow(
+            json!({ "v": 2, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
+            "a": { "type": "wait", "reply": { "days": 2 }, "replied": "b", "next": null },
+            "b": { "type": "add_tag", "tag": "keen", "next": "c" },
+            "c": { "type": "wait", "for": { "minutes": 5 }, "next": "d" },
+            "d": send("Waited") } }),
+        )
+        .await;
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "contact_replied" }], "start": "a", "nodes": { "a": send("Replied") } }),
+    )
+    .await;
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "keen" }], "start": "a", "nodes": { "a": send("Tagged") } }),
+    )
+    .await;
+    let people = [
+        "paused@example.com",
+        "resumed@example.com",
+        "new@example.com",
+    ];
+    for email in people {
+        let contact = t.contact_at(email, ADMIN, T0).await;
+        t.db.call(move |c| engine::start_by_hand(c, waits, contact, ADMIN, T0).map(drop))
+            .await
+            .unwrap();
+    }
+    t.drain(T0).await;
+    let back = T0 + 60 * MIN_MS;
+    let marker = t.path.with_file_name(".restored-at");
+    std::fs::write(&marker, "x").unwrap();
+    t.db.call(move |c| engine::pause_if_restored(c, &marker, back))
+        .await
+        .unwrap();
+    t.wrote_at(people[0], back - MIN_MS, back + 1).await;
+    t.db.call(move |c| engine::resume(c, ADMIN, back + 2))
+        .await
+        .unwrap();
+    t.wrote_at(people[1], back - MIN_MS, back + 3).await;
+    t.wrote_at(people[2], back + 4, back + 4).await;
+    t.drain(back + 4).await;
+    t.drain(back + 6 * MIN_MS).await;
+    let of = |state: &str| {
+        format!(
+            "SELECT group_concat(to_addr || ' ' || subject, ', ' ORDER BY to_addr, subject) FROM messages WHERE state = '{state}'"
+        )
+    };
+    assert_eq!(
+        t.sql_text(&of("queued")).await,
+        "new@example.com Replied, new@example.com Tagged, new@example.com Waited"
+    );
+    assert_eq!(
+        t.sql_text(&of("waiting")).await,
+        "paused@example.com Replied, paused@example.com Tagged, paused@example.com Waited, \
+         resumed@example.com Replied, resumed@example.com Tagged, resumed@example.com Waited"
+    );
+}
+
+/// A run that stood on a step due before the restore: what it did next in the undone time, by
+/// itself or through another workflow, is not sent a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_due_before_a_restore_catches_up_without_sending_by_itself() {
+    let t = setup().await;
+    t.mail_on().await;
+    let send = |subject: &str, next: Value| json!({ "type": "send_email", "subject": subject, "body": "Hello", "next": next });
+    let wait = |minutes: i64, next: &str| json!({ "type": "wait", "for": { "minutes": minutes }, "next": next });
+    t.live_workflow(
+        json!({ "v": 2, "triggers": [{ "type": "contact_added" }], "start": "a", "nodes": {
+            "a": wait(10, "b"),
+            "b": { "type": "add_tag", "tag": "keen", "next": "c" },
+            "c": wait(20, "d"),
+            "d": send("Undone", Value::Null) } }),
+    )
+    .await;
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "keen" }], "start": "a", "nodes": { "a": send("Tagged", Value::Null) } }),
+    )
+    .await;
+    // Its message was due only after the restore, so nobody has had it.
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "contact_added" }], "start": "a", "nodes": {
+            "a": wait(10, "b"), "b": wait(80, "c"), "c": send("New", Value::Null) } }),
+    )
+    .await;
+    t.contact_at("ada@example.com", ADMIN, T0).await;
+    t.drain(T0).await;
+    let back = T0 + 60 * MIN_MS;
+    t.come_back(back, back + MIN_MS).await;
+    let sent = "SELECT group_concat(subject || ' ' || state, ', ' ORDER BY subject) FROM messages";
+    t.drain(back + MIN_MS).await;
+    assert_eq!(t.sql_text(sent).await, "Tagged waiting, Undone waiting");
+    // 90 minutes after it started, as if nothing had happened.
+    t.drain(T0 + 90 * MIN_MS).await;
+    assert_eq!(
+        t.sql_text(sent).await,
+        "New queued, Tagged waiting, Undone waiting"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

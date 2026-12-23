@@ -179,7 +179,8 @@ pub fn today(c: &Connection, from: Option<i64>, now: i64) -> rusqlite::Result<To
     let mut st = c.prepare_cached(&format!(
         "SELECT m.contact_id, {NAME}, coalesce(m.to_addr, ''), coalesce(m.error_code, ''), m.channel, m.id
          FROM messages m JOIN contacts k ON k.id = m.contact_id
-         WHERE m.state = 'failed' AND m.handled_at IS NULL AND m.created_at > ?1
+         WHERE m.state = 'failed' AND m.handled_at IS NULL
+           AND max(m.created_at, coalesce(m.status_at, 0)) > ?1
            AND coalesce(m.error_code, '') != 'daily_limit'
            AND NOT EXISTS (SELECT 1 FROM messages l WHERE l.contact_id = m.contact_id AND l.id > m.id
              AND l.channel = m.channel AND l.direction = 'out' AND l.state IN ('sent', 'delivered'))
@@ -199,7 +200,8 @@ pub fn today(c: &Connection, from: Option<i64>, now: i64) -> rusqlite::Result<To
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let (limit_hit, texts_limit_hit): (i64, i64) = c.query_row(
         "SELECT count(*) FILTER (WHERE channel = 'email'), count(*) FILTER (WHERE channel = 'text')
-         FROM messages WHERE state = 'failed' AND error_code = 'daily_limit' AND created_at > ?1",
+         FROM messages WHERE state = 'failed' AND error_code = 'daily_limit'
+           AND max(created_at, coalesce(status_at, 0)) > ?1",
         [now - send::DAY],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -355,7 +357,7 @@ fn whole_message(w: &send::Waiting) -> Markup {
         span.row-sub.row-to {
             @if w.to.is_empty() {
                 (if w.channel == "text" { "No phone number" } else { "No email address" })
-            } @else { span.mono { (w.to) } }
+            } @else { span.mono { (shown_phone(&w.to)) } }
             @if w.channel == "text" {
                 " · " (text_consent_words(w.text_out, w.text_consented, &w.text_consent_note))
             }

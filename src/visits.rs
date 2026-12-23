@@ -48,7 +48,7 @@ pub fn visited(c: &mut Connection, token: &str, now: i64) -> rusqlite::Result<bo
     let Some(hash) = digest(token) else {
         return Ok(false);
     };
-    if !inbox::workflow_on(c, TRIGGER, true)? {
+    if !inbox::workflow_on(c, TRIGGER, true, true)? {
         return Ok(false);
     }
     let tx = c.transaction()?;

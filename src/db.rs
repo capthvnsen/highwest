@@ -61,17 +61,25 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0062_task_description.sql"),
     include_str!("../migrations/0063_visit_tokens.sql"),
     include_str!("../migrations/0064_designed_emails.sql"),
-    include_str!("../migrations/0066_daily_batches.sql"),
-    include_str!("../migrations/0067_unread_posts.sql"),
+    include_str!("../migrations/0065_contact_numbers.sql"),
+    include_str!("../migrations/0066_workflow_controls.sql"),
+    include_str!("../migrations/0067_daily_batches.sql"),
+    include_str!("../migrations/0068_unread_posts.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;
 
 /// Data changes that SQL alone cannot express, keyed by the exact migration text.
-const MIGRATION_HOOKS: &[(&str, MigrationHook)] = &[(
-    include_str!("../migrations/0005_task_due_dates.sql"),
-    migrate_task_due_dates,
-)];
+const MIGRATION_HOOKS: &[(&str, MigrationHook)] = &[
+    (
+        include_str!("../migrations/0005_task_due_dates.sql"),
+        migrate_task_due_dates,
+    ),
+    (
+        include_str!("../migrations/0065_contact_numbers.sql"),
+        migrate_tags,
+    ),
+];
 
 #[derive(Debug)]
 pub enum DbError {
@@ -196,6 +204,22 @@ fn migrate_task_due_dates(c: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX tasks_contact ON tasks (contact_id, done_at, due_date, id);
          CREATE INDEX tasks_deal ON tasks (deal_id, done_at, due_date, id);",
     )
+}
+
+/// Workflows look tags up by `web::tag_name`, so a tag kept in an older spelling would no longer
+/// be found: "does not have" would hold for someone who has it. Starts nothing.
+fn migrate_tags(c: &Connection) -> rusqlite::Result<()> {
+    for old in tags_in_use(c)? {
+        let new = crate::web::tag_name(&old);
+        if new != old && !new.is_empty() {
+            // Replaced, not refused: the contact may have both spellings.
+            c.execute(
+                "UPDATE OR REPLACE contact_tags SET tag = ?1 WHERE tag = ?2",
+                [new, old],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn copy_path(db: &Path, version: usize) -> PathBuf {
@@ -1581,6 +1605,13 @@ pub fn update_contact(
         "person" => Some(false),
         _ => None,
     };
+    // Saved as it was, a contact keeps its place in the list, and `updatedSince` doesn't find it.
+    let same = !phone_changed
+        && !email_changed
+        && (&old.first_name, &old.last_name, &old.company)
+            == (&n.first_name, &n.last_name, &n.company)
+        && old.owner_email.as_deref() == owner;
+    let updated_at = if same { old.updated_at } else { now };
     // Consent is for one number: a new number starts with none.
     let r = tx.execute(
         "UPDATE contacts SET first_name = ?1, last_name = ?2, email = ?3, phone = ?4, company = ?5,
@@ -1598,7 +1629,7 @@ pub fn update_contact(
             owner,
             consent,
             note,
-            now,
+            updated_at,
             id,
             from_agent
         ],

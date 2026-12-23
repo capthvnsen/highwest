@@ -19,6 +19,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -197,8 +198,8 @@ fn condition_words(cond: &Value, parts: &Parts) -> String {
         cond["field"].as_str().unwrap_or(""),
         cond["op"].as_str().unwrap_or(""),
     ) {
-        ("tag", "has") => format!("tag {} is there", value.as_str().unwrap_or("")),
-        ("tag", "lacks") => format!("tag {} is not there", value.as_str().unwrap_or("")),
+        ("tag", "has") => format!("they have tag {}", value.as_str().unwrap_or("")),
+        ("tag", "lacks") => format!("they don't have tag {}", value.as_str().unwrap_or("")),
         ("email", "set") => "email is set".into(),
         ("email", "unset") => "email is not set".into(),
         ("phone", "set") => "phone is set".into(),
@@ -221,8 +222,10 @@ fn condition_words(cond: &Value, parts: &Parts) -> String {
         ),
         ("text_consent", "yes") => "text consent is yes".into(),
         ("text_consent", "no") => "text consent is no".into(),
-        ("reply", "none") => format!("no reply in {} days", shown_days(value)),
-        ("reply", "some") => format!("replied in {} days", shown_days(value)),
+        ("no_show", "yes") => "the booking was a no-show".into(),
+        ("no_show", "no") => "the booking was not a no-show".into(),
+        ("reply", "none") if !value.is_null() => format!("no reply in {} days", shown_days(value)),
+        ("reply", "some") if !value.is_null() => format!("replied in {} days", shown_days(value)),
         ("custom", "set") => format!("{} is set", parts.field_name(&txt(cond, "name"))),
         ("custom", "unset") => format!("{} is not set", parts.field_name(&txt(cond, "name"))),
         ("custom", op @ ("is" | "not" | "one_of" | "contains")) => format!(
@@ -335,13 +338,13 @@ fn step_sentence(n: &Value, parts: &Parts) -> String {
                 }
             } else if !n["reply"].is_null() {
                 let (value, unit) = duration_parts(&n["reply"]);
-                format!("Wait until they reply, at most {}", plural(value, unit))
+                format!("Wait up to {} for a reply", plural(value, unit))
             } else if !n["event"].is_null() {
                 let (value, unit) = duration_parts(&n["limit"]);
                 format!(
-                    "Wait for {}, at most {}",
-                    awaited_words(&n["event"], parts),
-                    plural(value, unit)
+                    "Wait up to {} for {}",
+                    plural(value, unit),
+                    awaited_words(&n["event"], parts)
                 )
             } else {
                 let (value, unit) = duration_parts(&n["for"]);
@@ -555,9 +558,24 @@ fn fixed_at(message: &str) -> Option<&'static str> {
         alerts::NO_MOBILE => Some("/settings/alerts"),
         "Turn on Cx Agent first." => Some("/settings/cx"),
         "Add a custom field first." => Some("/settings/fields"),
+        engine::NO_BUSINESS_VALUE | NO_BUSINESS_NAME | NO_REVIEW_LINK => Some("/settings"),
         "Turn on the AI receptionist first: it is what takes a message." => Some("/settings/texts"),
         _ => None,
     }
+}
+
+const NO_BUSINESS_NAME: &str = "{business_name} is empty until your business name is in Settings.";
+const NO_REVIEW_LINK: &str = "This message is skipped until your review link is in Settings.";
+
+/// What a message uses that Settings doesn't hold. The workflow can still be published.
+fn unfilled<'a>(n: &'a Value, parts: &'a Parts) -> impl Iterator<Item = &'static str> + 'a {
+    let sends = matches!(n["type"].as_str(), Some("send_email" | "send_text"));
+    parts.unset.iter().filter_map(move |(value, words)| {
+        let used = ["subject", "body", "preview"]
+            .iter()
+            .any(|k| n[*k].as_str().is_some_and(|t| t.contains(value)));
+        (sends && used).then_some(*words)
+    })
 }
 
 /// On the publish page a problem leads to its step, or to wherever else it is fixed.
@@ -695,6 +713,7 @@ fn start_text(run: &Value, staff: &[StaffRow]) -> String {
         "booking_moved" => format!("Started when {person} rescheduled a booking"),
         "booking_cancelled" => format!("Started when {person} cancelled a booking"),
         "booking_ended" => "Started when a booking ended".into(),
+        "booking_no_show" => format!("Started when {person} marked a no-show"),
         _ => "Started by a person".into(),
     }
 }
@@ -752,7 +771,7 @@ pub async fn workflows_page(
                             div.row-main {
                                 span.row-title { span { (txt(row, "name")) } }
                                 span.row-sub {
-                                    (if txt(row, "state") == "on" { "On" } else { "Off" })
+                                    (state_of(row))
                                     @if let Some(waiting) = row["waitingRuns"].as_i64().filter(|n| *n > 0) { " · Waiting " (waiting) }
                                     @if let Some((_, _, by)) = drafts.iter().find(|d| row["id"] == d.0) { " · Drafted by " (crate::web::actor_label(by, &staff)) ", not published" }
                                 }
@@ -851,10 +870,19 @@ struct Parts {
     fields: Vec<crate::fields::Field>,
     /// The names of the saved business values.
     business: Vec<String>,
+    /// The values that are empty because Settings has none, and what to say about each.
+    unset: Vec<(&'static str, &'static str)>,
+    /// What the panel was drawn again for: "cond.2" is a condition row just added, "2" a choice
+    /// that canvas.js reloaded for.
+    added: String,
     /// How incoming calls are answered.
     calls: Calls,
     /// People with a run that has not ended.
     partway: i64,
+    /// Whether a daily start has begun and has more people to look at.
+    daily: bool,
+    /// Messages of its runs still to go.
+    queued: i64,
     trigger_problems: Vec<Option<&'static str>>,
     email: bool,
     text: bool,
@@ -929,6 +957,15 @@ fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Part
             examples.insert(node.clone(), webstep::example(c, id, node)?);
         }
     }
+    let mut unset = Vec::new();
+    for (setting, value, words) in [
+        ("business_name", "{business_name}", NO_BUSINESS_NAME),
+        ("review_link", "{review_link}", NO_REVIEW_LINK),
+    ] {
+        if db::setting(c, setting)?.is_none_or(|v| v.trim().is_empty()) {
+            unset.push((value, words));
+        }
+    }
     let (mut hook, mut hook_key) = Default::default();
     if flowhook::trigger(&view["draft"]).is_some() {
         hook = flowhook::panel(c, id)?;
@@ -951,8 +988,10 @@ fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Part
             .collect(),
         trigger_problems,
         fields: crate::fields::all(c)?,
-        workflows: workflow_names(c)?,
+        workflows: workflow_names(c, false)?,
         business: send::business_values(c)?.into_iter().map(|v| v.0).collect(),
+        unset,
+        added: String::new(),
         calls: match crate::email::active(c, "text")? {
             Some(x) if crate::texts::receptionist(&x.settings).is_some() => Calls::Receptionist,
             Some(x) if crate::texts::forwarding(&x.settings).is_some() => Calls::Forwarded,
@@ -960,6 +999,8 @@ fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Part
             _ => Calls::Off,
         },
         partway: engine::partway(c, id)?,
+        daily: engine::daily_partway(c, id)?,
+        queued: engine::queued(c, id)?,
         bookings: booking_names(c)?,
         form_gone: engine::workflows_missing_a_form(c)?
             .iter()
@@ -978,10 +1019,18 @@ fn booking_names(c: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, Stri
         .collect())
 }
 
-fn workflow_names(c: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, String)>> {
-    c.prepare_cached("SELECT id, name FROM workflows ORDER BY name, id")?
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?.to_string(), r.get(1)?)))?
-        .collect()
+/// `deleted` ones too for what already happened.
+fn workflow_names(
+    c: &rusqlite::Connection,
+    deleted: bool,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    c.prepare_cached(
+        "SELECT id, name FROM workflows WHERE deleted_at IS NULL OR ?1 ORDER BY name, id",
+    )?
+    .query_map([deleted], |r| {
+        Ok((r.get::<_, i64>(0)?.to_string(), r.get(1)?))
+    })?
+    .collect()
 }
 
 /// Only what step sentences name: stages, people, forms, booking types and workflows.
@@ -993,7 +1042,7 @@ fn names(c: &rusqlite::Connection) -> rusqlite::Result<Parts> {
         forms: crate::inbox::form_names(c)?,
         bookings: booking_names(c)?,
         fields: crate::fields::all(c)?,
-        workflows: workflow_names(c)?,
+        workflows: workflow_names(c, true)?,
         ..Default::default()
     })
 }
@@ -1049,6 +1098,7 @@ enum Panel {
     Discard,
     /// Asking before turning off with people partway.
     Off,
+    Delete,
     Test(Test),
 }
 
@@ -1115,6 +1165,7 @@ impl Panel {
                 Some("trigger") => Panel::AddTrigger,
                 Some("discard") => Panel::Discard,
                 Some("off") => Panel::Off,
+                Some("delete") => Panel::Delete,
                 Some("test") => Panel::Test(Test {
                     live: q.version.as_deref() == Some("live"),
                     contact: q.contact.clone().unwrap_or_default(),
@@ -1154,6 +1205,7 @@ impl Panel {
             Panel::Settings => "panel=settings".into(),
             Panel::Discard => "panel=discard".into(),
             Panel::Off => "panel=off".into(),
+            Panel::Delete => "panel=delete".into(),
             Panel::Test(test) => test.query(),
         }
     }
@@ -1304,18 +1356,17 @@ fn trigger_line(t: &Value, parts: &Parts) -> String {
         }
         "webhook" => webhook_line(t, parts),
         "daily" => daily_line(t),
-        "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended" => {
-            match edit::shown_id(&t["typeId"]) {
-                id if id.is_empty() => "Any booking type".into(),
-                id => parts
-                    .bookings
-                    .iter()
-                    .find(|(b, _)| *b == id)
-                    .map_or("A booking type that is gone".into(), |(_, name)| {
-                        name.clone()
-                    }),
-            }
-        }
+        "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended"
+        | "booking_no_show" => match edit::shown_id(&t["typeId"]) {
+            id if id.is_empty() => "Any booking type".into(),
+            id => parts
+                .bookings
+                .iter()
+                .find(|(b, _)| *b == id)
+                .map_or("A booking type that is gone".into(), |(_, name)| {
+                    name.clone()
+                }),
+        },
         _ => "Pick a trigger".into(),
     }
 }
@@ -1793,7 +1844,13 @@ fn line_field(name: &str, label: &str, value: &Value, max: usize, can_write: boo
 const ONE_OF_HINT: &str = "Values, with commas between";
 
 /// One condition of a webhook's "Only when": a place in the post, picked from the example.
-fn post_row(c: usize, cond: &Value, rows: &[(String, String)], can_write: bool) -> Markup {
+fn post_row(
+    c: usize,
+    cond: &Value,
+    rows: &[(String, String)],
+    added: &str,
+    can_write: bool,
+) -> Markup {
     let shown = edit::shown_condition(Some(cond));
     let name = |part: &str| format!("cond.{c}.{part}");
     let paths: Vec<(String, String)> = rows
@@ -1802,7 +1859,7 @@ fn post_row(c: usize, cond: &Value, rows: &[(String, String)], can_write: bool) 
         .collect();
     let listed = shown.op == "one_of";
     html! {
-        div.condition-row {
+        div.condition-row.scroll-here[added == format!("cond.{c}")] {
             select.select name=(name("name")) disabled[!can_write] aria-label="Field of the post" {
                 (choices(&paths, &shown.name, "Choose a field", &readable(&shown.name)))
             }
@@ -1823,7 +1880,12 @@ fn post_row(c: usize, cond: &Value, rows: &[(String, String)], can_write: bool) 
 }
 
 /// "Only when": which posts start the workflow at all.
-fn only_when_fields(t: &Value, posted: &[(String, String)], can_write: bool) -> Markup {
+fn only_when_fields(
+    t: &Value,
+    posted: &[(String, String)],
+    added: &str,
+    can_write: bool,
+) -> Markup {
     let (mode, rows) = edit::conditions(t);
     html! {
         @if can_write || !rows.is_empty() {
@@ -1835,7 +1897,7 @@ fn only_when_fields(t: &Value, posted: &[(String, String)], can_write: bool) -> 
             }
             @if !rows.is_empty() {
                 div.condition-list {
-                    @for (c, cond) in rows.iter().enumerate() { (post_row(c, cond, posted, can_write)) }
+                    @for (c, cond) in rows.iter().enumerate() { (post_row(c, cond, posted, added, can_write)) }
                 }
             }
             @if can_write && rows.len() < 10 {
@@ -1920,9 +1982,9 @@ fn condition_row(
     )
     .to_string();
     html! {
-        div.condition-row data-condition-field=(shown.field) data-ops=(ops) {
+        div.condition-row.scroll-here[parts.added == format!("cond.{c}")] data-condition-field=(shown.field) data-ops=(ops) {
             // Redrawn: the script knows only some of the fields.
-            select.select name=(name("field")) disabled[!can_write] aria-label="Condition field" data-condition-field-select="" data-reload="" {
+            select.select name=(name("field")) disabled[!can_write] aria-label="Condition field" data-condition-field-select="" data-reload="blank" {
                 (options(&fields, &shown.field))
             }
             @if shown.field == "value" {
@@ -2089,6 +2151,7 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
                     (choices(&parts.stage_rows(), &edit::shown_id(&n["stageId"]), "Choose a stage", "A stage that is gone"))
                 }
             }
+            p.t-meta { "Skipped for someone with no open deal. Create deal can move one or make one." }
         }
         @if kind == "create_deal" {
             (line_field("title", "Deal title", &n["title"], 200, can_write))
@@ -2133,7 +2196,7 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
                     select.select name="waitKind" disabled[!can_write] data-wait-kind="" data-reload="blank" {
                         @let before = (wait.kind == "before" || engine::booking_ahead(&parts.view["draft"]))
                             .then_some(("before", "Wait until this long before the booking"));
-                        (options(&[("for", "Wait for"), ("until", "Wait until"), ("reply", "Wait until they reply, at most"), ("event", "Wait until something happens, at most")].into_iter().chain(before).collect::<Vec<_>>(), wait.kind))
+                        (options(&[("for", "Wait for"), ("until", "Wait until a day or time"), ("reply", "Wait until they reply, at most"), ("event", "Wait until something happens, at most")].into_iter().chain(before).collect::<Vec<_>>(), wait.kind))
                     }
                 }
                 div.wait-fields data-wait-for hidden[wait.kind == "until"] {
@@ -2469,7 +2532,7 @@ fn test_request_fields(id: i64, node: &str, n: &Value, parts: &Parts, at: At) ->
             p.t-meta { "This really calls the address." }
             @if !example.result.is_empty() { p { "Last test: " (example.result) "." } }
             @if !example.rows.is_empty() {
-                (pick_fields("Fields in the answer", &example.rows, n, webstep::MAX_SAVES))
+                (pick_fields("Fields in the answer", &example.rows, n, webstep::MAX_SAVES, &parts.added))
             }
         }
     }
@@ -2485,19 +2548,30 @@ fn readable(path: &str) -> String {
 }
 
 /// The fields of an example, each to tick and name as a value to save.
-fn pick_fields(title: &str, rows: &[(String, String)], saver: &Value, most: usize) -> Markup {
+fn pick_fields(
+    title: &str,
+    rows: &[(String, String)],
+    saver: &Value,
+    most: usize,
+    added: &str,
+) -> Markup {
     let saved: HashSet<&str> = webstep::saves(saver).map(|(_, path)| path).collect();
     let kept = saver["save"].as_array().map_or(0, Vec::len);
     let full = kept >= most;
+    // Just ticked one, so open still, at the next: most people pick several.
+    let picking = added == "2" && !saved.is_empty();
+    let next = rows
+        .iter()
+        .position(|(path, _)| !saved.contains(path.as_str()));
     html! {
-        details.web-answer open[saved.is_empty()] {
+        details.web-answer open[saved.is_empty() || picking] {
             summary { (title) ", " (kept) " of " (most) " picked" }
             p.t-meta { (if full { "Empty a row above to pick another." } else { "Tick a field to use it in later steps." }) }
             @if !full { div.web-pick.t-meta aria-hidden="true" { span { "Field" } span { "Save as" } } }
             @for (i, (path, _)) in rows.iter().enumerate() {
                 @if !full && !saved.contains(path.as_str()) {
-                    div.web-pick {
-                        label.choice { input.check type="checkbox" name=(format!("pick.{i}")) value=(path) data-reload=""; span { (readable(path)) } }
+                    div.web-pick.scroll-here[picking && next == Some(i)] {
+                        label.choice { input.check type="checkbox" name=(format!("pick.{i}")) value=(path) data-reload="blank"; span { (readable(path)) } }
                         input.input type="text" name=(format!("pickname.{i}")) value=(edit::suggested_name(path)) maxlength="30" aria-label=(format!("Save {} as", readable(path))) autocomplete="off" spellcheck="false";
                     }
                 }
@@ -2579,7 +2653,7 @@ fn webhook_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
     let saved: HashSet<&str> = webstep::saves(t).map(|(_, path)| path).collect();
     let unmatched = parts.hook.unmatched;
     html! {
-        @if rows.is_empty() { p.t-meta { "Send a post to the address, or paste an example below, then pick its fields." } }
+        @if rows.is_empty() { p.t-meta { "Send a post to the address and reload this page, or paste an example below. Then pick its fields." } }
         @for (field, label) in HOOK_FIELDS {
             @let chosen = edit::shown_text(&t[field]);
             label.field { span.field-label { (label) " is in" }
@@ -2595,7 +2669,7 @@ fn webhook_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
                 }
             }
         }
-        (only_when_fields(t, rows, can_write))
+        (only_when_fields(t, rows, &parts.added, can_write))
         (web_rows("Values from the post", "save", t, [("name", "Name", 30), ("path", "Path, like /id", 200)], webstep::MAX_POST_SAVES, can_write))
         // Drawn again after a save, so a value just named gets its box.
         div data-live="links" {
@@ -2616,7 +2690,7 @@ fn webhook_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
             }
         }
         @if can_write && rows.iter().any(|(path, _)| !saved.contains(path.as_str())) {
-            (pick_fields("Fields in the post", rows, t, webstep::MAX_POST_SAVES))
+            (pick_fields("Fields in the post", rows, t, webstep::MAX_POST_SAVES, &parts.added))
         }
         (more(t["existingOnly"] == true, switch_field("existingOnly", "Only for contacts you already have", t["existingOnly"] == true, can_write)))
         p.t-meta { "Only what is picked here is kept with a run. The last post is kept for 7 days to pick fields from." }
@@ -2835,7 +2909,10 @@ fn side_panel(
                 let sets = can_write && (!web || is_admin);
                 let body = html! {
                     @if n["type"] == "stop" { p.t-meta { "The workflow ends here." } }
-                    div data-live="problems" { (problem_markup(problems, node, is_admin)) }
+                    div data-live="problems" {
+                        (problem_markup(problems, node, is_admin))
+                        @for words in unfilled(n, parts) { p.step-problem { (problem_words(words, is_admin)) } }
+                    }
                     @if web && !is_admin { p.t-meta { "Only an admin can change this step." } }
                     form method="post" action=(at.post(id, "step")) data-autosave[sets] {
                         (enter_saves(can_write))
@@ -2919,6 +2996,9 @@ fn side_panel(
                             select.select name="typeId" disabled[!can_write] {
                                 (choices(&parts.bookings, &edit::shown_id(&t["typeId"]), "Any booking type", "A booking type that is gone"))
                             }
+                        }
+                        @if kind == "booking_made" && parts.email {
+                            p.t-meta { "HighWest already emails a confirmation for bookings made online. Use this for what comes next, like a reminder." }
                         }
                     }
                     @if kind == "contact_replied" {
@@ -3082,8 +3162,8 @@ fn side_panel(
                     @match parts.partway {
                         // The last one finished between the click and this page.
                         0 => { "Nobody is partway through now." }
-                        1 => { "1 person is partway through. They will be stopped." }
-                        n => { (n) " people are partway through. They will be stopped." }
+                        1 => { "1 person is partway through. They will be stopped. Turning it on again won't bring them back." }
+                        n => { (n) " people are partway through. They will be stopped. Turning it on again won't bring them back." }
                     }
                 }
                 div.panel-foot {
@@ -3096,6 +3176,22 @@ fn side_panel(
                 }
             };
             ("Turn off?".to_owned(), body)
+        }
+        Panel::Delete => {
+            if !is_admin || parts.view["state"] == "on" {
+                return None;
+            }
+            let body = html! {
+                p { "It can't be brought back. Messages it sent, and the runs of people it ran for, still show." }
+                @if parts.hook_key.is_some() { p { "Its webhook address stops working." } }
+                div.panel-foot {
+                    form method="post" action=(at.post(id, "delete")) {
+                        button.btn.btn-danger-solid type="submit" { "Yes, delete" }
+                    }
+                    a.btn href=(close) { "Keep" }
+                }
+            };
+            ("Delete this workflow?".to_owned(), body)
         }
         Panel::Settings => {
             let settings = &parts.view["settings"];
@@ -3126,6 +3222,18 @@ fn side_panel(
                     p { "The published version still starts from a webhook, at this address." }
                     (address_fields(id, 0, parts, at, is_admin))
                 }
+                @if can_write {
+                    div.panel-foot {
+                        form method="post" action=(format!("/workflows/{id}/copy")) {
+                            button.btn type="submit" { "Copy workflow" }
+                        }
+                        @if is_admin && parts.view["state"] != "on" {
+                            a.btn href=(at.page(id, &Panel::Delete)) { "Delete workflow" }
+                        } @else if is_admin {
+                            span.t-meta { "Turn it off to delete it." }
+                        }
+                    }
+                }
             };
             ("Settings".to_owned(), body)
         }
@@ -3149,7 +3257,7 @@ fn panel_frame(title: &str, close: &str, held: bool, body: Markup) -> Markup {
 
 /// A sentence above the workflow: what was saved, or why nothing was.
 struct Notice {
-    text: &'static str,
+    text: Cow<'static, str>,
     refused: bool,
 }
 
@@ -3222,6 +3330,7 @@ fn editor(
         (list_view(&f, moving.as_ref(), |after, key| edits.then(|| plus(id, &f, after, key, panel, at))))
     };
     let on = txt(view, "state") == "on";
+    let paused = on && view["paused"] == true;
     let name = txt(view, "name");
     // Problems that belong to no box.
     let whole: Vec<&String> = problems
@@ -3263,14 +3372,14 @@ fn editor(
                     // Someone who can't rename it gets the name, not a box.
                     strong.name-form { (name) }
                 }
-                span class=(if on { "state-chip state-running" } else { "state-chip" }) { @if on { "On" } @else { "Off" } }
+                span class=(if on && !paused { "state-chip state-running" } else { "state-chip" }) { (state_of(view)) }
                 @if !changed.is_empty() { span.t-meta { "Changed by " (changed) } }
                 (tabs(id, "builder"))
                 div.workflow-actions data-live="actions" {
                     a.btn href=(at.page(id, &Panel::Settings)) { "Settings" }
                     @if can_write { a.btn href=(at.page(id, &Panel::Test(Test::default()))) { "Test" } }
                     @if can_write && unpublished(view) {
-                        a.btn href=(at.page(id, &Panel::Discard)) { "Discard changes" }
+                        a.btn href=(at.page(id, &Panel::Discard)) { "Discard" }
                     }
                     @if !can_write {
                         span.t-meta { "You can see workflows but not change them." }
@@ -3284,6 +3393,11 @@ fn editor(
                             @if differs {
                                 a.btn.btn-primary href=(format!("/workflows/{id}/publish")) { "Publish changes" }
                             }
+                            @if on {
+                                form method="post" action=(at.post(id, if paused { "resume" } else { "pause" })) {
+                                    button class=(if paused && !differs { "btn btn-primary" } else { "btn" }) type="submit" { @if paused { "Resume" } @else { "Pause" } }
+                                }
+                            }
                             form method="post" action=(at.post(id, if on { "off" } else { "on" })) {
                                 button class=(power) type="submit" { @if on { "Turn off" } @else { "Turn on" } }
                             }
@@ -3296,6 +3410,7 @@ fn editor(
                 }
             }
             @if is_admin && has_live && !on { (sends_itself(&view["live"]["definition"])) }
+            @if paused { (paused_notice(parts)) }
             @if parts.form_gone {
                 div.notice.notice-danger role="status" {
                     (icon(ALERT))
@@ -3358,9 +3473,46 @@ fn editor(
     )
 }
 
+fn state_of(workflow: &Value) -> &'static str {
+    if workflow["state"] != "on" {
+        "Off"
+    } else if workflow["paused"] == true {
+        "Paused"
+    } else {
+        "On"
+    }
+}
+
+/// What a pause holds, and what Resume then does.
+fn paused_notice(parts: &Parts) -> Markup {
+    html! {
+        div.notice role="status" {
+            div.notice-body {
+                span.notice-title { "This workflow is paused." }
+                span {
+                    "Nobody starts and no messages go. "
+                    @match parts.queued {
+                        0 => {}
+                        1 => { "1 message is held. " }
+                        n => { (n) " messages are held. " }
+                    }
+                    @match parts.partway {
+                        0 => {}
+                        1 => { "1 person keeps their place. " }
+                        n => { (n) " people keep their place. " }
+                    }
+                    "On Resume, waits that ran out carry on within your sending hours and limits, and booking reminders whose time has passed are skipped. People who would have started during the pause don't start later."
+                    @if parts.daily { " The daily start already under way goes on to the rest of its people." }
+                }
+            }
+        }
+    }
+}
+
 /// On, and what is published waits for a person to start it.
 fn starts_by_hand(view: &Value) -> bool {
     view["state"] == "on"
+        && view["paused"] != true
         && view["live"]["definition"]["triggers"]
             .as_array()
             .is_some_and(|triggers| triggers.iter().any(|t| t["type"] == "started_by_hand"))
@@ -3510,6 +3662,7 @@ pub async fn start_for_contact(
         Ok(engine::HandStart::MissingWorkflow) => return not_found().await,
         Ok(engine::HandStart::MissingContact) => "That contact doesn't exist.".into(),
         Ok(engine::HandStart::NotOn) => "Turn the workflow on first.".into(),
+        Ok(engine::HandStart::Paused) => "This workflow is paused. Resume it first.".into(),
         Ok(engine::HandStart::WrongTrigger) => "This workflow does not start by hand.".into(),
         Ok(engine::HandStart::AlreadyRunning) => "This contact is already in the workflow.".into(),
         Err(_) => return oops(),
@@ -3590,17 +3743,22 @@ pub async fn workflow_page(
         }
     };
     let notice = if q.published.is_some() {
-        Some("Published.")
+        Some(match parts.view["state"] == "on" {
+            true => "Published.",
+            false => "Published, but still off. Turn it on when you are ready.",
+        })
     } else {
         // A new step shows itself; a banner would only push the canvas down.
         (q.saved.is_some() && q.added.is_none()).then_some("Draft saved.")
     }
     .map(|text| Notice {
-        text,
+        text: text.into(),
         refused: false,
     });
-    // "2" is canvas.js after a kind was switched: its fields have nothing in them yet.
-    let switched = q.added.as_deref() == Some("2");
+    // "2" is canvas.js after a kind was switched, "cond.N" a new condition: either has fields
+    // with nothing in them yet.
+    parts.added = q.added.clone().unwrap_or_default();
+    let switched = parts.added == "2" || parts.added.starts_with("cond.");
     let fresh = q.added.is_some()
         && match &panel {
             Panel::Step {
@@ -4059,7 +4217,13 @@ fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
         }
         "if" => {
             let way = if step.result == "yes" { "Yes" } else { "No" };
-            (format!("Takes {way}"), format!("Takes the {way} path."))
+            (
+                format!("Takes {way}"),
+                format!(
+                    "Takes the {way} path. Checked: {}.",
+                    all_conditions(n, parts)
+                ),
+            )
         }
         "stop" => ("Would stop here".into(), "Would stop here.".into()),
         "add_tag" => (
@@ -4338,7 +4502,7 @@ fn test_panel(
                     @let pick = |contact: String| page(Test { contact, q: String::new(), ..fresh() });
                     a.picker-button href=(pick("sample".into())) {
                         span.picker-title { "Sample person" }
-                        span.picker-note { "Never saved" }
+                        span.picker-note { "Never saved. Agrees to texts." }
                     }
                     @for row in rows {
                         a.picker-button href=(pick(row.id.to_string())) {
@@ -4533,6 +4697,8 @@ enum Change {
     Done(String, Panel),
     /// Done, and the panel shows the step this added.
     Added(String, Panel),
+    /// Done, and this condition row is new and empty.
+    Row(String, Panel, usize),
     Stale(Panel),
     Refused(&'static str, Panel),
     Missing,
@@ -4582,7 +4748,9 @@ fn keeping_web_steps(
             webstep::changed(&view["draft"], &after) && after != view["live"]["definition"]
         });
         Ok(match done {
-            Change::Done(_, panel) | Change::Added(_, panel) if refused => {
+            Change::Done(_, panel) | Change::Added(_, panel) | Change::Row(_, panel, _)
+                if refused =>
+            {
                 (Change::Refused(ADMINS_STEP, panel), true)
             }
             done => (done, false),
@@ -4606,11 +4774,14 @@ async fn answer_change(
 ) -> Response {
     let at = At::of(q);
     let added = match &result {
-        Ok(Change::Added(..)) => "&added=1",
-        _ => "",
+        Ok(Change::Added(..)) => "&added=1".to_owned(),
+        Ok(Change::Row(_, _, row)) => format!("&added=cond.{row}"),
+        _ => String::new(),
     };
     let (status, text, panel) = match result {
-        Ok(Change::Done(seen, panel) | Change::Added(seen, panel)) => {
+        Ok(
+            Change::Done(seen, panel) | Change::Added(seen, panel) | Change::Row(seen, panel, _),
+        ) => {
             // canvas.js saves as the person types and carries the new seal on.
             if h.contains_key("x-hw-auto") {
                 return (StatusCode::NO_CONTENT, [("x-hw-seen", seen)]).into_response();
@@ -4633,11 +4804,59 @@ async fn answer_change(
         return bare(StatusCode::NOT_FOUND, "This page doesn't exist.");
     };
     let notice = Notice {
-        text,
+        text: text.into(),
         refused: true,
     };
     let page = editor(me, h, id, &parts, &panel, at, Some(notice), false, None);
     (status, page).into_response()
+}
+
+pub async fn copy_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(no) = need_member(&me) {
+        return no;
+    }
+    match crate::web::copied(&s, &me, id).await {
+        Ok(engine::Copied::Yes(new, _)) => {
+            Redirect::to(&format!("/workflows/{new}")).into_response()
+        }
+        Ok(engine::Copied::Missing) => bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
+        Ok(engine::Copied::AdminsStep) => bare(StatusCode::FORBIDDEN, ADMINS_STEP),
+        Err(_) => oops(),
+    }
+}
+
+pub async fn delete_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    if let Some(no) = admin_page(&me) {
+        return no;
+    }
+    let text = match crate::web::deleted(&s, &me, id).await {
+        Ok(engine::Deleted::Yes(_)) => return Redirect::to("/workflows").into_response(),
+        Ok(engine::Deleted::Missing) => {
+            return bare(StatusCode::NOT_FOUND, "This page doesn't exist.");
+        }
+        Ok(refused) => crate::web::kept_because(&refused),
+        Err(_) => return oops(),
+    };
+    let Some(parts) = workflow_parts(&s, id).await else {
+        return bare(StatusCode::NOT_FOUND, "This page doesn't exist.");
+    };
+    let notice = Notice {
+        text: text.into(),
+        refused: true,
+    };
+    let (at, panel) = (At::of(&q), Panel::Closed);
+    let page = editor(&me, &h, id, &parts, &panel, at, Some(notice), false, None);
+    (StatusCode::CONFLICT, page).into_response()
 }
 
 /// A builder tab opened before the canvas still sends to the old addresses.
@@ -4722,7 +4941,7 @@ fn save_step(
         .iter()
         .map(|t| t.id)
         .collect();
-    let workflows: Vec<i64> = workflow_names(c)?
+    let workflows: Vec<i64> = workflow_names(c, false)?
         .iter()
         .filter_map(|(id, _)| id.parse().ok())
         .collect();
@@ -4744,6 +4963,7 @@ fn save_step(
         Err(text) => return Ok(Change::Refused(text, panel)),
     };
     let seen = seal(&new);
+    let rows = edit::conditions(&new).1.len();
     // Nothing changed, nothing written: not even who changed the draft last.
     if new != was {
         draft["nodes"][&node] = new;
@@ -4752,7 +4972,15 @@ fn save_step(
         engine::save_draft(&tx, id, None, &draft, actor, now_ms())?;
     }
     tx.commit()?;
-    Ok(Change::Done(seen, panel))
+    Ok(saved(&form, rows, seen, panel))
+}
+
+/// Saved. After "Add condition" the last of the `rows` is the new one.
+fn saved(form: &edit::Fields, rows: usize, seen: String, panel: Panel) -> Change {
+    match form.get("cond").is_some_and(|action| action == "add") {
+        true => Change::Row(seen, panel, rows - 1),
+        false => Change::Done(seen, panel),
+    }
 }
 
 pub async fn save_step_page(
@@ -4850,12 +5078,13 @@ pub async fn save_trigger_page(
             Err(text) => return Ok(Change::Refused(text, panel)),
         };
         let seen = seal(&new);
+        let rows = edit::conditions(&new).1.len();
         if new != was {
             draft["triggers"][index] = new;
             edit::fit_version(&mut draft);
             engine::save_draft(c, id, None, &draft, actor, now_ms())?;
         }
-        Ok(Change::Done(seen, panel))
+        Ok(saved(&form, rows, seen, panel))
     })
     .await
 }
@@ -5590,7 +5819,7 @@ fn admin_page(me: &Person) -> Option<Response> {
     (me.role != crate::auth::Role::Admin).then(|| {
         bare(
             StatusCode::FORBIDDEN,
-            "Only an admin can publish or turn workflows on and off.",
+            "Only an admin can publish, pause or delete workflows, or turn them on and off.",
         )
     })
 }
@@ -5718,6 +5947,38 @@ fn sends_itself(def: &Value) -> Markup {
     }
 }
 
+/// Who stops partway, and what happens to those already in it.
+fn who_leaves(id: i64, parts: &Parts) -> Markup {
+    let view = &parts.view;
+    // As the engine reads them: unsaid, a reply stops it and a booking doesn't.
+    let on_reply = view["settings"]["stopOnReply"] != false;
+    let what = match (on_reply, view["settings"]["stopOnBooking"] == true) {
+        (true, true) => Some("replies or books"),
+        (true, false) => Some("replies"),
+        (false, true) => Some("books"),
+        (false, false) => None,
+    };
+    let waits = view["draft"]["nodes"]
+        .as_object()
+        .is_some_and(|nodes| nodes.values().any(|n| !n["reply"].is_null()));
+    html! {
+        @if let Some(what) = what {
+            p {
+                "It stops for anyone who " (what)
+                @if waits && on_reply { ", except a reply that a step is waiting for" }
+                ". " a href=(format!("/workflows/{id}?panel=settings")) { "Change this" }
+            }
+        }
+        @if view["live"].is_object() && parts.partway > 0 {
+            p {
+                @if parts.partway == 1 { "1 person is partway through and finishes" }
+                @else { (parts.partway) " people are partway through and finish" }
+                " on the version they started."
+            }
+        }
+    }
+}
+
 fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
     let (view, staff) = (&parts.view, &parts.staff);
     let draft = &view["draft"];
@@ -5774,6 +6035,13 @@ fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
                 }
             }
         }
+        @for (node, _, _) in ordered_nodes(draft) {
+            @for words in unfilled(&draft["nodes"][&node], parts) {
+                p.notice {
+                    span { "Step " (positions.get(&node).copied().unwrap_or(0)) ": " (problem_words(words, true)) }
+                }
+            }
+        }
         h2.t-section { "What changes" }
         div.diff-list {
             @for line in &lines {
@@ -5791,6 +6059,7 @@ fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
             }
         }
         (sends_itself(draft))
+        (who_leaves(id, parts))
         @if flowhook::trigger(draft).is_some() {
             section.builder-section {
                 h2.t-section { "Webhook" }
@@ -5923,20 +6192,22 @@ pub async fn workflow_switch(
     if let Some(no) = admin_page(&me) {
         return no;
     }
-    if !matches!(on.as_str(), "on" | "off") {
+    if !matches!(on.as_str(), "on" | "off" | "pause" | "resume") {
         return bare(StatusCode::NOT_FOUND, "This page doesn't exist.");
     }
     let actor = format!("person:{}", me.email);
-    let on_value = on == "on";
     let confirmed = form.get("confirm").is_some_and(|v| v == "yes");
     let at = At::of(&q);
     // One call, so nobody can join between the count and the switch.
     let result =
         s.db.call(move |c| {
-            if !on_value && !confirmed && engine::partway(c, id)? > 0 {
-                return Ok(None);
+            let now = now_ms();
+            match on.as_str() {
+                "pause" | "resume" => engine::pause(c, id, on == "pause", &actor, now),
+                "off" if !confirmed && engine::partway(c, id)? > 0 => return Ok(None),
+                _ => engine::switch(c, id, on == "on", &actor, now),
             }
-            engine::switch(c, id, on_value, &actor, now_ms()).map(Some)
+            .map(Some)
         })
         .await;
     match result {
@@ -5948,6 +6219,7 @@ pub async fn workflow_switch(
         Ok(Some(engine::Switched::NotPublished)) => {
             bare(StatusCode::UNPROCESSABLE_ENTITY, "Publish it first.")
         }
+        Ok(Some(engine::Switched::NotOn)) => bare(StatusCode::CONFLICT, crate::web::NOT_ON),
         Ok(Some(engine::Switched::Missing)) => {
             bare(StatusCode::NOT_FOUND, "This page doesn't exist.")
         }
@@ -6063,6 +6335,10 @@ pub async fn run_history_page(
                                 }
                                 @if let Some(reason) = end_reason(run) {
                                     span.row-sub.run-reason { (end_reason_text(reason, &staff)) }
+                                }
+                                @match run["notSent"].as_i64().unwrap_or(0) {
+                                    0 => {}
+                                    n => span.row-sub.run-reason { (plural(n, "message")) " not sent" }
                                 }
                             }
                             span class=(format!("state-chip state-{}", txt(run, "state"))) { (state_word(&txt(run, "state"))) }
@@ -6493,6 +6769,11 @@ pub async fn run_page(
     }
 
     let close = page(at, &Panel::Closed);
+    // A deleted workflow has no page to go to.
+    let workflow_href = match run["workflowGone"] == true {
+        true => "/workflows".to_owned(),
+        false => format!("/workflows/{workflow_id}"),
+    };
     let side = match &panel {
         Panel::Step { id: node, .. } => f.positions.get(node).map(|&number| {
             let p = &past[number - 1];
@@ -6567,7 +6848,9 @@ pub async fn run_page(
                 @if let Some(why) = no_retry.filter(|_| failed) {
                     span.t-meta { "Can't try again. " (why) }
                 }
-                @if state == "waiting" {
+                @if run["workflowPaused"] == true && matches!(state.as_str(), "running" | "waiting") {
+                    span.t-meta { "Its workflow is paused" }
+                } @else if state == "waiting" {
                     @if let Some(due) = run["dueAt"].as_i64() {
                         span.t-meta { "Next at " (time::moment_label(due, &zone)) }
                     }
@@ -6585,7 +6868,9 @@ pub async fn run_page(
                 }
                 @if let Some(side) = side { (side) }
             }
-            div.pager { a.btn href=(format!("/workflows/{workflow_id}/runs")) { "All runs" } }
+            @if run["workflowGone"] != true {
+                div.pager { a.btn href=(format!("/workflows/{workflow_id}/runs")) { "All runs" } }
+            }
         }
     };
     shell(
@@ -6595,10 +6880,7 @@ pub async fn run_page(
         &workflow_name(&run),
         &[
             ("Workflows", "/workflows"),
-            (
-                &txt(&run, "workflowName"),
-                &format!("/workflows/{workflow_id}"),
-            ),
+            (&txt(&run, "workflowName"), &workflow_href),
             ("Run", ""),
         ],
         body,

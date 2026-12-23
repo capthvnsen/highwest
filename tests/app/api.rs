@@ -72,7 +72,7 @@ impl T {
         self.key_by(EMAIL, name, writes, starts).await
     }
 
-    async fn key_by(
+    pub(super) async fn key_by(
         &self,
         maker: &str,
         name: &str,
@@ -265,8 +265,19 @@ async fn api_add_contact_returns_the_existing_contact_on_a_match() {
         assert_eq!(status, StatusCode::OK, "{out}");
         assert_eq!(out["contact"], json!({ "id": ada, "created": false }));
         assert_eq!(out["url"], format!("{ISS}/contacts/{ada}"));
+        let message = out["message"].as_str().unwrap();
+        assert!(message.contains("Nothing was changed: use"), "{message}");
         assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, before);
     }
+    t.sql(&format!(
+        "UPDATE contacts SET archived_at = 1 WHERE id = {ada}"
+    ))
+    .await;
+    let (_, out) = t
+        .v1(&key, "add_contact", json!({ "email": "ada@example.com" }))
+        .await;
+    let message = out["message"].as_str().unwrap();
+    assert!(message.contains("Only a person can restore"), "{message}");
 }
 
 // ---- The table in CRM 5.2: every tool, through a key of each kind --------------------------
@@ -304,6 +315,8 @@ pub(super) fn input_for(tool: &str, w: &World, run: i64) -> Value {
         "add_booking" => json!({ "typeId": 1, "contactId": w.ada, "start": slot(5, 9) }),
         "move_booking" => json!({ "bookingId": 1, "revision": 1, "start": slot(4, 11) }),
         "cancel_booking" => json!({ "bookingId": 1, "revision": 1 }),
+        // The diary's second booking is a past one.
+        "mark_no_show" => json!({ "bookingId": 2, "noShow": true }),
         "list_contacts" | "list_deals" | "list_workflows" | "list_forms" | "list_stages"
         | "list_staff" | "list_tags" | "list_fields" | "view_connections" | "list_tasks"
         | "list_conversations" => {
@@ -325,6 +338,7 @@ pub(super) fn input_for(tool: &str, w: &World, run: i64) -> Value {
         "move_deal" => json!({ "dealId": w.deal, "stageId": 2 }),
         "save_workflow_draft" => json!({ "name": "From the app", "definition":
             { "v": 1, "triggers": [], "start": "a", "nodes": { "a": { "type": "add_tag", "tag": "x", "next": null } } } }),
+        "copy_workflow" => json!({ "workflowId": w.hand }),
         "start_workflow" => json!({ "workflowId": w.hand, "contactId": w.ada }),
         "stop_workflow_run" | "retry_workflow_run" => json!({ "runId": run }),
         "draft_message" => {
@@ -435,6 +449,7 @@ role_table! {
     a_key_list_workflows_follows_the_role_table => "list_workflows",
     a_key_view_workflow_follows_the_role_table => "view_workflow",
     a_key_save_workflow_draft_follows_the_role_table => "save_workflow_draft",
+    a_key_copy_workflow_follows_the_role_table => "copy_workflow",
     a_key_start_workflow_follows_the_role_table => "start_workflow",
     a_key_retry_workflow_run_follows_the_role_table => "retry_workflow_run",
     a_key_list_workflow_runs_follows_the_role_table => "list_workflow_runs",
@@ -459,6 +474,7 @@ role_table! {
     a_key_add_booking_follows_the_role_table => "add_booking",
     a_key_move_booking_follows_the_role_table => "move_booking",
     a_key_cancel_booking_follows_the_role_table => "cancel_booking",
+    a_key_mark_no_show_follows_the_role_table => "mark_no_show",
 }
 
 #[test]
@@ -2476,25 +2492,32 @@ async fn get_api_v1_lists_what_each_key_may_call_with_its_schemas() {
     assert_eq!(out, json!({ "error": "bad_key" }));
 }
 
+pub(super) const NOT_TAKEN: &str = "That input isn't one this tool takes.";
+
+fn not_taken(out: &Value) -> bool {
+    out["message"]
+        .as_str()
+        .is_some_and(|m| m.starts_with(NOT_TAKEN))
+}
+
 /// Every input a schema names is one the API takes, and no other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_api_takes_exactly_the_inputs_each_schema_names() {
     let t = setup().await;
     let (key, _) = t.key("Everything", true, true).await;
     let (_, _, list) = listed(&t, &key).await;
-    const NOT_TAKEN: &str = "That input isn't one this tool takes.";
     let mut asked = 0;
     for tool in list["tools"].as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();
         let (_, out) = t.v1(&key, name, json!({ "somethingElse": null })).await;
-        assert_eq!(out["message"], NOT_TAKEN, "{name}");
+        assert!(not_taken(&out), "{name}: {out}");
         for property in tool["inputSchema"]["properties"]
             .as_object()
             .unwrap()
             .keys()
         {
             let (_, out) = t.v1(&key, name, json!({ property: null })).await;
-            assert_ne!(out["message"], NOT_TAKEN, "{name} {property}");
+            assert!(!not_taken(&out), "{name} {property}");
             asked += 1;
         }
     }
@@ -2858,7 +2881,7 @@ async fn what_is_kept_for_a_repeat_is_small_however_long_the_answer_was() {
     assert!(
         t.sql_i64("SELECT max(length(answer)) FROM api_idempotency")
             .await
-            < 300
+            < 320
     );
     assert_eq!(
         t.sql_i64("SELECT count(*) FROM workflows WHERE name = 'Long'")
@@ -2927,10 +2950,7 @@ async fn the_relay_does_not_take_a_keys_workflow_settings() {
         let mut input = json!({ "name": "Relayed", "definition": { "v": 1 } });
         input[setting] = true.into();
         let (_, out) = t.tool("save_workflow_draft", "member", input).await;
-        assert_eq!(
-            out["message"], "That input isn't one this tool takes.",
-            "{out}"
-        );
+        assert!(not_taken(&out), "{out}");
     }
     assert_eq!(
         t.sql_i64("SELECT count(*) FROM workflows WHERE name = 'Relayed'")

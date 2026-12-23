@@ -215,6 +215,7 @@ pub fn take(real: &ReadOnly, ask: &Ask, start: i64) -> rusqlite::Result<Taken> {
                 ("contact_tags", "contact_id"),
                 ("contact_fields", "contact_id"),
                 ("deals", "contact_id"),
+                ("bookings", "contact_id"),
             ] {
                 tables.push(read(real, table, &format!("{column} = ?1"), [id])?);
             }
@@ -273,8 +274,10 @@ fn scratch(taken: Taken, ask: &Ask, seal: &SealKey) -> rusqlite::Result<(Connect
     }
     if ask.contact.is_none() {
         c.execute(
-            "INSERT INTO contacts (id, first_name, last_name, email, phone, company, source, created_at, updated_at)
-             VALUES (?1, 'Sam', 'Sample', 'sam@example.com', '+12025550100', 'Sample Company', 'manual', ?2, ?2)",
+            "INSERT INTO contacts (id, first_name, last_name, email, phone, company, source, created_at, updated_at,
+               text_consent, text_consent_phone, text_consent_at)
+             VALUES (?1, 'Sam', 'Sample', 'sam@example.com', '+12025550100', 'Sample Company', 'manual', ?2, ?2,
+               'yes', '+12025550100', ?2)",
             [contact, now],
         )?;
     }
@@ -303,9 +306,9 @@ fn scratch(taken: Taken, ask: &Ask, seal: &SealKey) -> rusqlite::Result<(Connect
             .unwrap_or(0);
         let starts = now.saturating_add(before).saturating_add(7 * send::DAY);
         c.execute(
-            "INSERT INTO bookings (kind, type_id, person_email, contact_id, start_at, end_at, source, created_at, updated_at, token)
-             VALUES ('booking', 0, 'sample@example.com', ?1, ?2, ?2 + 1800000, 'staff', ?3, ?3, ?4)",
-            params![contact, starts, now, crate::inbox::random_key()],
+            "INSERT INTO bookings (kind, type_id, person_email, contact_id, start_at, end_at, source, created_at, updated_at, token, no_show_at)
+             VALUES ('booking', 0, 'sample@example.com', ?1, ?2, ?2 + 1800000, 'staff', ?3, ?3, ?4, ?5)",
+            params![contact, starts, now, crate::inbox::random_key(), (ask.trigger == "booking_no_show").then_some(now)],
         )?;
         Some(c.last_insert_rowid())
     } else {
@@ -339,7 +342,10 @@ fn scratch(taken: Taken, ask: &Ask, seal: &SealKey) -> rusqlite::Result<(Connect
          VALUES (1, ?1, 1, ?2, ?3, ?4)",
         params![ask.workflow, ask.definition.to_string(), ask.actor, now],
     )?;
-    c.execute("UPDATE workflows SET state = 'on', live_version_id = 1", [])?;
+    c.execute(
+        "UPDATE workflows SET state = 'on', paused_at = NULL, resumed_at = NULL, live_version_id = 1",
+        [],
+    )?;
     let actor = match ask.trigger {
         "form_submitted" => "form:0",
         "contact_replied" | "call_ended" => "provider",
@@ -557,7 +563,7 @@ pub fn run(taken: Taken, ask: &Ask) -> rusqlite::Result<Walk> {
                 let event = &ask.definition["nodes"][&was.node]["event"];
                 match was.waiting_for.as_deref() {
                     Some("reply") => {
-                        engine::replied(&c, contact, now)?;
+                        engine::replied(&c, contact, now, now)?;
                         continue;
                     }
                     Some("time") if !event.is_null() => {
@@ -1220,7 +1226,7 @@ mod tests {
             while engine::tick(c, now).unwrap() > 0 {}
             let is = at(c, run).unwrap();
             if is.waiting_for.as_deref() == Some("reply") && replied.contains(&is.node) {
-                engine::replied(c, 1, now).unwrap();
+                engine::replied(c, 1, now, now).unwrap();
                 continue;
             }
             if is.waiting_for.as_deref() == Some("time") && replied.contains(&is.node) {

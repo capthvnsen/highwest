@@ -72,11 +72,12 @@
 .wait-fields input[type=number]{width:96px}
 .wait-fields .select,.wait-fields input[type=time]{width:130px}
 .condition-list{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--s3)}
-.condition-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:var(--s2);align-items:center}
+.condition-row{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr) auto;gap:var(--s2);align-items:center}
 .condition-row>:first-child,.condition-row select:nth-of-type(3)~.condition-value{grid-column:1/3}
 .condition-value{display:grid}
 .condition-remove{grid-column:3;grid-row:1}
 .condition-add{justify-self:start}
+.scroll-here{scroll-initial-target:nearest}
 .reentry-form{display:grid;justify-items:start;gap:var(--s3)}
 .test-starts,.test-who,.test-search{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2)}
 .test-starts>span{width:100%}
@@ -115,9 +116,11 @@
 .picker-button,.picker-disabled, .picker-note a { min-height: 44px; }
 }
 @media (min-width: 640px) {
+.workflow-actions{gap:var(--s1)}
+.workflow-actions .btn{padding-inline:var(--s2)}
 .view-auto .to-canvas{border-color:var(--accent);color:var(--accent-text)}
 }
-@media (min-width: 1440px) {
+@media (min-width: 1024px) {
 .flow-top>.t-meta{flex:99 60px;max-width:max-content}
 .name-form{flex:1 170px;flex-wrap:nowrap;position:relative}
 .name-form button{position:absolute;top:100%}

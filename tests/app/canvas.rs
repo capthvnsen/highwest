@@ -1853,7 +1853,7 @@ async fn discard_puts_the_draft_back_to_the_published_version_and_edits_never_to
     let published = t.sql_text(&live).await;
     let open = async |path: &str| t.get(path, Some(&member)).await.2;
     let page = open(&format!("/workflows/{id}")).await;
-    assert!(!page.contains("Discard changes"), "{page}");
+    assert!(!page.contains(">Discard</a>"), "{page}");
 
     // One of each C2 edit: the live version and the run stay exactly as they were.
     let fields = with(&move_form(&t, id, "a").await, "to", "next:b");
@@ -1882,11 +1882,11 @@ async fn discard_puts_the_draft_back_to_the_published_version_and_edits_never_to
         )
         .await;
     assert!(
-        !page.contains("Yes, discard") && !page.contains("Discard changes"),
+        !page.contains("Yes, discard") && !page.contains(">Discard</a>"),
         "{page}"
     );
     let page = open(&format!("/workflows/{id}")).await;
-    let page = open(&link(&page, "Discard changes")).await;
+    let page = open(&link(&page, "Discard")).await;
     let fields = browser_fields(&page, "Yes, discard");
     let path = format!("/workflows/{id}/discard");
     refused(
@@ -1911,7 +1911,7 @@ async fn discard_puts_the_draft_back_to_the_published_version_and_edits_never_to
     refused(&t, &path, &fields, StatusCode::CONFLICT, STALE).await;
     let page = open(&format!("/workflows/{id}?panel=discard")).await;
     assert!(
-        !page.contains("Yes, discard") && !page.contains("Discard changes"),
+        !page.contains("Yes, discard") && !page.contains(">Discard</a>"),
         "{page}"
     );
     let before = stored(&t, id).await;
@@ -1926,7 +1926,7 @@ async fn discard_puts_the_draft_back_to_the_published_version_and_edits_never_to
 
     let draft = review_workflow(&t, &member, "Never published", two_steps()).await;
     let page = open(&format!("/workflows/{draft}?panel=discard")).await;
-    assert!(!page.contains("Discard changes"), "{page}");
+    assert!(!page.contains(">Discard</a>"), "{page}");
     let fields = vec![("seen".to_owned(), draft_seen(&t, draft).await)];
     refused(
         &t,
@@ -1976,7 +1976,7 @@ async fn turning_off_with_people_partway_asks_first() {
     };
     let page = asked(&[]).await;
     assert!(
-        page.contains("1 person is partway through. They will be stopped.")
+        page.contains("1 person is partway through. They will be stopped. Turning it on again won't bring them back.")
             && page.contains(">Yes, turn off</button>")
             && page.contains(">Keep on</a>"),
         "{page}"

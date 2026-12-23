@@ -105,7 +105,7 @@ async fn testing_any_kind_of_step_writes_nothing_and_sends_nothing() {
         ),
         (
             json!({ "type": "if", "when": { "all": [{ "field": "email", "op": "set" }] } }),
-            "Takes the Yes path.",
+            "Takes the Yes path. Checked: email is set.",
         ),
         (
             json!({ "type": "add_tag", "tag": "vip" }),
@@ -141,9 +141,11 @@ async fn testing_any_kind_of_step_writes_nothing_and_sends_nothing() {
                     panel.contains("Nothing was saved or sent."),
                     "{path} {panel}"
                 );
-                // The sample person has no consent to texts, no tags and no deal.
+                // The sample person has no tags and no deal.
                 if contact != "sample" {
                     assert!(panel.contains(says), "{path} {says} {panel}");
+                } else if says.starts_with("Would text") {
+                    assert!(panel.contains("Would text +12025550100"), "{path} {panel}");
                 }
             }
         }

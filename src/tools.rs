@@ -61,7 +61,13 @@ const REPEAT_KEPT: i64 = DAY;
 /// The writes that make a second copy when sent again. Without a repeat value, the same call by
 /// the same caller within `SAME_WITHIN` is taken to be a retry (issue 88). Changes need no
 /// memory: one that changes nothing writes nothing, and A, B, A must all happen.
-const COPIES: [&str; 4] = ["add_note", "add_task", "add_deal", "draft_message"];
+const COPIES: [&str; 5] = [
+    "add_note",
+    "add_task",
+    "add_deal",
+    "draft_message",
+    "copy_workflow",
+];
 const SAME_WITHIN: i64 = 5 * 60_000;
 /// Workflow tests one person or key may ask for in a minute, from the editor or a tool.
 const TESTS_A_MINUTE: usize = 60;
@@ -311,6 +317,13 @@ const TOOLS: &[Entry] = &[
         save_workflow_draft,
     ),
     (
+        "copy_workflow",
+        true,
+        "/workflows",
+        &["workflowId"],
+        copy_workflow,
+    ),
+    (
         "start_workflow",
         true,
         "/workflows",
@@ -471,6 +484,13 @@ const TOOLS: &[Entry] = &[
         "/calendar",
         &["bookingId", "revision"],
         cancel_booking,
+    ),
+    (
+        "mark_no_show",
+        true,
+        "/calendar",
+        &["bookingId", "noShow"],
+        mark_no_show,
     ),
 ];
 
@@ -759,7 +779,7 @@ fn repeated(c: &Connection, ctx: &Ctx, tool: &str, r: &Repeat) -> rusqlite::Resu
     a.status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     // What was kept has none of the words, so it says what it is.
     a.body["repeated"] = true.into();
-    if tool == "save_workflow_draft" && a.status.is_success() {
+    if matches!(tool, "save_workflow_draft" | "copy_workflow") && a.status.is_success() {
         a.body["message"] = "This draft was already saved, so nothing was saved again. Read the workflow with view_workflow to see its problems.".into();
     }
     Ok(Some(a))
@@ -902,7 +922,7 @@ fn run(
                 home,
             ));
         }
-        let input = if body.iter().all(u8::is_ascii_whitespace) {
+        let mut input = if body.iter().all(u8::is_ascii_whitespace) {
             Map::new()
         } else {
             match serde_json::from_slice::<Value>(body) {
@@ -926,6 +946,8 @@ fn run(
             () => &[],
         };
         only(ctx, &input, &[takes, more].concat(), home)?;
+        // An input sent as null is one left out: `next` is null on a last page.
+        input.retain(|_, v| !v.is_null());
         if !keyed
             && input
                 .get("requestId")
@@ -953,10 +975,10 @@ fn run(
     if ctx.google.waiting() {
         return Ok(answer);
     }
-    // A daily limit, or a calendar that couldn't be checked, changed nothing, so the same call
-    // may be tried again later.
+    // A limit, or a calendar that couldn't be checked, did nothing and says to try again later,
+    // so the same call may be.
     if let Some(r) = &repeat
-        && answer.body["error"] != "limit_reached"
+        && answer.status != StatusCode::TOO_MANY_REQUESTS
         && answer.body["error"] != "try_again"
     {
         remember(&tx, ctx, r, &answer)?;
@@ -1094,9 +1116,27 @@ fn hard_room(c: &Connection, ctx: &Ctx, path: &str) -> Result<(), Fail> {
 
 fn only(ctx: &Ctx, i: &Input, keys: &[&str], path: &str) -> Result<(), Fail> {
     match i.keys().find(|k| !keys.contains(&k.as_str())) {
-        Some(_) => Err(bad(ctx, "That input isn't one this tool takes.", path)),
+        Some(_) => {
+            let takes = match keys {
+                [] => "It takes none.".to_owned(),
+                keys => format!("It takes {}.", keys.join(", ")),
+            };
+            let message = format!("That input isn't one this tool takes. {takes}");
+            Err(bad(ctx, &message, path))
+        }
         None => Ok(()),
     }
+}
+
+/// Refuses a patch's field that can't change, and says which can.
+fn not_in_patch(ctx: &Ctx, takes: &[&str], path: &str) -> Fail {
+    let message = format!("That field can't change. These can: {}.", takes.join(", "));
+    bad(ctx, &message, path)
+}
+
+fn no_such_owner(ctx: &Ctx, path: &str) -> Fail {
+    let message = "Nobody on the team has that email. Ask list_staff for the owner's email.";
+    bad(ctx, message, path)
 }
 
 fn id_of(i: &Input, key: &str) -> Option<i64> {
@@ -1153,6 +1193,15 @@ fn limit_of(ctx: &Ctx, i: &Input, path: &str) -> Result<usize, Fail> {
     }
 }
 
+/// Tags to add, each as the app would keep it.
+fn new_tags_of(ctx: &Ctx, i: &Input, key: &str, path: &str) -> Result<Vec<String>, Fail> {
+    tags_of(ctx, i, key, path)?
+        .iter()
+        .map(|t| web::whole_tag(t).map_err(|m| bad(ctx, m, path)))
+        .collect()
+}
+
+/// Tags as sent: an old one with a comma can still be taken off.
 fn tags_of(ctx: &Ctx, i: &Input, key: &str, path: &str) -> Result<Vec<String>, Fail> {
     let Some(v) = i.get(key) else {
         return Ok(Vec::new());
@@ -1167,7 +1216,7 @@ fn tags_of(ctx: &Ctx, i: &Input, key: &str, path: &str) -> Result<Vec<String>, F
     let list = v.as_array().filter(|a| a.len() <= 20).ok_or_else(refused)?;
     list.iter()
         .map(|t| {
-            let tag = clean(t.as_str().ok_or_else(refused)?).to_lowercase();
+            let tag = web::tag_name(t.as_str().ok_or_else(refused)?);
             if tag.is_empty() || tag.chars().count() > 100 {
                 return Err(refused());
             }
@@ -1220,7 +1269,7 @@ fn list_contacts(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         ),
     };
     let q = short_of(ctx, i, "query", 200, home)?;
-    let tag = clean(&short_of(ctx, i, "tag", 100, home)?).to_lowercase();
+    let tag = web::tag_name(&short_of(ctx, i, "tag", 100, home)?);
     let owner = clean(&short_of(ctx, i, "owner", 200, home)?).to_lowercase();
     let mut rows = db::contacts_page(
         c,
@@ -1427,14 +1476,20 @@ fn contact_input(ctx: &Ctx, i: &Input, home: &str) -> Result<ContactForm, Fail> 
 /// waits on Today.
 fn add_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/contacts";
-    let tags = tags_of(ctx, i, "tags", home)?;
+    let tags = new_tags_of(ctx, i, "tags", home)?;
     let custom = custom_of(c, ctx, i.get("fields"), home)?;
     let (n, _) =
         web::validate(&contact_input(ctx, i, home)?).map_err(|(_, m, _)| bad(ctx, m, home))?;
     if let Some(existing) = db::contact_with(c, n.email.as_deref(), n.phone.as_deref(), -1)? {
+        let message = if existing.archived {
+            "This contact was already there and is archived. Nothing was changed. Only a person can restore it."
+        } else {
+            "This contact was already there. Nothing was changed: use update_contact and tag_contact to add to it."
+        };
         return Ok(answer(json!({
             "url": ctx.url(&format!("/contacts/{}", existing.id)),
             "contact": { "id": existing.id, "created": false },
+            "message": message,
         })));
     }
     let id = match db::add_contact(c, &n, &ctx.email, &ctx.actor, ctx.now)? {
@@ -1491,9 +1546,6 @@ fn update_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let mut f = web::contact_as_form(&current);
     let custom = custom_of(c, ctx, patch.get("fields"), home)?;
     for (key, value) in patch.iter().filter(|(k, _)| *k != "fields") {
-        let Some(value) = value.as_str() else {
-            return Err(bad(ctx, "Send each field as text.", home));
-        };
         let field = match PATCH.iter().position(|p| p == key) {
             Some(0) => &mut f.first_name,
             Some(1) => &mut f.last_name,
@@ -1501,7 +1553,10 @@ fn update_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             Some(3) => &mut f.phone,
             Some(4) => &mut f.company,
             Some(5) => &mut f.owner_email,
-            _ => return Err(bad(ctx, "That field can't change.", home)),
+            _ => return Err(not_in_patch(ctx, &PATCH, home)),
+        };
+        let Some(value) = value.as_str() else {
+            return Err(bad(ctx, "Send each field as text.", home));
         };
         *field = value.to_owned();
     }
@@ -1568,7 +1623,7 @@ fn update_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             "Another contact has this phone number.",
             &path,
         )),
-        UpdateResult::OwnerUnknown => Err(bad(ctx, "Pick someone in Owner.", &path)),
+        UpdateResult::OwnerUnknown => Err(no_such_owner(ctx, &path)),
     }
 }
 
@@ -1576,7 +1631,7 @@ fn tag_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/contacts";
     let id = need_id(ctx, i, "contactId", home)?;
     let (add, remove) = (
-        tags_of(ctx, i, "add", home)?,
+        new_tags_of(ctx, i, "add", home)?,
         tags_of(ctx, i, "remove", home)?,
     );
     if add.is_empty() && remove.is_empty() {
@@ -1628,7 +1683,7 @@ fn add_note(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             db::add_deal_note(c, id, &body, &ctx.actor, ctx.now)?,
             format!("/pipeline/deals/{id}"),
         ),
-        _ => return Err(bad(ctx, "Send contactId or dealId.", home)),
+        _ => return Err(bad(ctx, "Send contactId or dealId, not both.", home)),
     };
     if !found {
         return Err(missing(ctx, "That doesn't exist.", home));
@@ -1659,7 +1714,7 @@ fn add_task(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             db::add_deal_task(c, id, &n, &ctx.actor, ctx.now)?,
             format!("/pipeline/deals/{id}"),
         ),
-        _ => return Err(bad(ctx, "Send contactId or dealId.", home)),
+        _ => return Err(bad(ctx, "Send contactId or dealId, not both.", home)),
     };
     match written {
         TaskWrite::Yes(id) => {
@@ -1668,7 +1723,7 @@ fn add_task(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             Ok(a)
         }
         TaskWrite::ParentMissing => Err(missing(ctx, "That doesn't exist.", home)),
-        TaskWrite::OwnerUnknown => Err(bad(ctx, "Pick someone in Owner.", home)),
+        TaskWrite::OwnerUnknown => Err(no_such_owner(ctx, home)),
     }
 }
 
@@ -1770,7 +1825,7 @@ fn add_deal(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         db::DealWrite::StageMissing | db::DealWrite::Missing => {
             Err(missing(ctx, "That stage doesn't exist.", home))
         }
-        db::DealWrite::OwnerUnknown => Err(bad(ctx, "Pick someone in Owner.", home)),
+        db::DealWrite::OwnerUnknown => Err(no_such_owner(ctx, home)),
     }
 }
 
@@ -1842,6 +1897,7 @@ fn list_workflows(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
                 "id": w["id"],
                 "url": ctx.url(&format!("/workflows/{}", w["id"])),
                 "state": w["state"],
+                "paused": w["paused"],
                 "liveVersion": w["liveVersion"],
                 "draftChangedBy": w["draftChangedBy"],
                 "activeRuns": w["activeRuns"],
@@ -1871,6 +1927,7 @@ fn view_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         "workflow": {
             "id": id,
             "state": v["state"],
+            "paused": v["paused"],
             "settings": v["settings"],
             "draftChangedBy": v["draftChangedBy"],
             "live": v["live"].as_object().map(|l| json!({
@@ -1983,6 +2040,14 @@ fn save_workflow_draft(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let Some(def) = i.get("definition").filter(|d| d.is_object()) else {
         return Err(bad(ctx, "Send the workflow as definition.", home));
     };
+    // The editor could not open it, and each new try would leave another such workflow behind.
+    if !matches!(def["v"].as_i64(), Some(1 | 2))
+        || !def["triggers"].is_array()
+        || !def["nodes"].is_object()
+    {
+        let message = "Send definition with v (1 or 2), triggers, start and nodes, as this tool's schema shows.";
+        return Err(bad(ctx, message, home));
+    }
     if def.to_string().len() > 60_000 {
         return Err(bad(ctx, "That workflow is too long.", home));
     }
@@ -2089,6 +2154,22 @@ fn retry_workflow_run(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     }
 }
 
+/// A draft of the agent's own, off and unpublished: an admin publishes it like any other.
+fn copy_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
+    let home = "/workflows";
+    let id = need_id(ctx, i, "workflowId", home)?;
+    // An agent's draft may hold a web request (`save_workflow_draft`).
+    let engine::Copied::Yes(new, problems) = engine::copy(c, id, true, &ctx.actor, ctx.now)? else {
+        return Err(missing(ctx, "That workflow doesn't exist.", home));
+    };
+    let mut a = answer(json!({
+        "url": ctx.url(&format!("/workflows/{new}")),
+        "workflow": { "id": new, "untrusted": { "problems": engine::problems_json(&problems) } },
+    }));
+    a.status = StatusCode::CREATED;
+    Ok(a)
+}
+
 /// One contact in one live workflow, only with the person's approval of exactly this call. The
 /// run's cause is the agent, so every message down that chain waits on Today.
 fn start_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
@@ -2133,6 +2214,13 @@ fn start_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         engine::HandStart::NotOn => Err(bad(
             ctx,
             "Ask an admin to turn this workflow on first.",
+            &path,
+        )),
+        engine::HandStart::Paused => Err(no(
+            ctx,
+            StatusCode::CONFLICT,
+            "paused",
+            "An admin has paused this workflow. Nobody starts until they press Resume.",
             &path,
         )),
         engine::HandStart::WrongTrigger => {
@@ -2232,7 +2320,7 @@ fn update_deal(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             (Some(2), Value::String(owner)) => f.owner_email = owner.clone(),
             (Some(1), _) => return Err(bad(ctx, "Send the value as a number.", &path)),
             (Some(_), _) => return Err(bad(ctx, "Send each field as text.", &path)),
-            (None, _) => return Err(bad(ctx, "That field can't change.", &path)),
+            (None, _) => return Err(not_in_patch(ctx, &DEAL_PATCH, &path)),
         }
     }
     let n = web::validate_deal_edit(&f).map_err(|(_, m, _)| bad(ctx, m, &path))?;
@@ -2269,7 +2357,7 @@ fn update_deal(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             Ok(answer(json!({ "url": ctx.url(&path), "deal": deal })))
         }
         db::DealUpdate::Missing => Err(missing(ctx, "That deal doesn't exist.", home)),
-        db::DealUpdate::OwnerUnknown => Err(bad(ctx, "Pick someone in Owner.", &path)),
+        db::DealUpdate::OwnerUnknown => Err(no_such_owner(ctx, &path)),
     }
 }
 
@@ -2618,6 +2706,7 @@ fn booking_json(ctx: &Ctx, e: &calendar::Entry, tz: &TimeZone) -> Value {
         "end": local(e.end, tz),
         "revision": e.revision,
         "cancelled": e.cancelled,
+        "noShow": e.no_show,
     })
 }
 
@@ -2853,6 +2942,23 @@ fn cancel_booking(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     hard_room(c, ctx, "/calendar")?;
     match calendar::cancel(c, id, revision, &ctx.actor, ctx.now)? {
         Ok(()) => changed_booking(c, ctx, id, was.revision),
+        Err(why) => Err(refused_by(ctx, why)),
+    }
+}
+
+/// The customer didn't come, or did after all. Whatever it starts is the agent's doing, so its
+/// messages wait for a person.
+fn mark_no_show(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
+    let home = "/calendar";
+    not_paused(c, ctx)?;
+    let id = need_id(ctx, i, "bookingId", home)?;
+    let Some(missed) = i.get("noShow").and_then(Value::as_bool) else {
+        return Err(bad(ctx, "Send noShow as true or false.", home));
+    };
+    booking_of(c, ctx, id)?;
+    match calendar::mark_no_show(c, id, missed, &ctx.actor, ctx.now)? {
+        Ok(()) => written(c, ctx, id),
+        Err(why) if why.field == "undo" => Err(never(ctx, &why.message, "/calendar")),
         Err(why) => Err(refused_by(ctx, why)),
     }
 }

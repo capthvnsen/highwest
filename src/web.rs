@@ -131,11 +131,7 @@ pub async fn guard(State(s): S, mut req: Request, next: Next) -> Response {
     };
     let Some(checked) = checked else {
         if built_in {
-            return bare_at(
-                StatusCode::UNAUTHORIZED,
-                "You're signed out.",
-                ("Sign in", "/sign-in"),
-            );
+            return crate::sign_in::signed_out();
         }
         return signed_out(need);
     };
@@ -312,10 +308,6 @@ pub(crate) fn bare(status: StatusCode, msg: &str) -> Response {
 }
 
 fn bare_with(status: StatusCode, msg: &str, way: &str) -> Response {
-    bare_at(status, msg, (way, "/today"))
-}
-
-fn bare_at(status: StatusCode, msg: &str, (way, href): (&str, &str)) -> Response {
     let page = html! {
         (DOCTYPE)
         html lang="en" {
@@ -330,7 +322,7 @@ fn bare_at(status: StatusCode, msg: &str, (way, href): (&str, &str)) -> Response
             body {
                 main.state {
                     h1.t-section { (msg) }
-                    div.state-actions { a.btn.btn-primary href=(href) { (way) } }
+                    div.state-actions { a.btn.btn-primary href="/today" { (way) } }
                 }
             }
         }
@@ -725,7 +717,7 @@ pub async fn contacts(
         from,
         before: before.is_some(),
         q: q.q.trim().to_owned(),
-        tag: q.tag.trim().to_lowercase(),
+        tag: tag_name(&q.tag),
         owner: match q.owner.as_str() {
             "mine" => me.email.clone(),
             other => other.to_owned(),
@@ -1526,7 +1518,7 @@ fn custom_fields(
                                         summary { (head) "\u{2026} " span.link { "Show all" } }
                                         div { (value) }
                                     },
-                                    None => (field.choices().iter().find(|(v, _)| v == value).map_or(value.as_str(), |c| c.1)),
+                                    None => (field.shown(value)),
                                 }
                             }
                         }
@@ -1635,7 +1627,7 @@ fn inspector(
                 }
                 @if can_write {
                     form.inline-form method="post" action=(format!("/contacts/{id}/tags")) {
-                        input.input type="text" name="tag" value=(typed_tag) autocomplete="off" maxlength=(TAG_MAX) aria-label="Tag";
+                        input.input type="text" name="tag" value=(typed_tag) autocomplete="off" maxlength=(TAG_MAX) aria-label="Tag" aria-invalid=[feedback.tag.map(|_| "true")];
                         input type="hidden" name="action" value="add";
                         button.btn.btn-sm type="submit" { "Add tag" }
                     }
@@ -1668,7 +1660,7 @@ fn inspector(
                     div { a.btn.btn-sm href=(format!("/pipeline/deals/new?contact={id}")) { "Add deal" } }
                 }
             }
-            section.card.section {
+            section.card.section id="tasks" {
                 div.section-head {
                     h2.t-section { "Tasks" }
                     @if view.task_count as usize > view.tasks.len() {
@@ -1734,7 +1726,7 @@ fn inspector(
                                 }
                                 div.field {
                                     label for="consent_note" { "Note" }
-                                    input.input id="consent_note" name="note" value=(consent_note) autocomplete="off";
+                                    input.input id="consent_note" name="note" value=(consent_note) autocomplete="off" aria-invalid=[feedback.consent.map(|_| "true")];
                                 }
                                 button.btn.btn-sm type="submit" { "Save" }
                             }
@@ -1758,7 +1750,7 @@ fn inspector(
                             @for (field, _) in &view.fields {
                                 @if let Some(v) = answers.get(&field.input()).and_then(Value::as_str) {
                                     dt { (field.name) }
-                                    dd { (v) }
+                                    dd { (field.shown(v)) }
                                 }
                             }
                         }
@@ -2742,9 +2734,9 @@ pub async fn tag_contact(
     if !me.role.can_write() {
         return viewer_refused();
     }
-    let tag = clean(&f.tag).to_lowercase();
     // Old tags stay removable whatever they hold.
     let adding = f.action == "add";
+    let tag = tag_name(&f.tag);
     let problem = if adding {
         new_tag(&f.tag).err()
     } else if tag.is_empty() {
@@ -2830,19 +2822,35 @@ pub async fn tag_contact(
 const TAG_MAX: usize = 50;
 const LONG_TAG: &str = "Keep tags to 50 characters.";
 
-/// A tag as the app keeps it, typed or imported, or why it can't be added.
-pub(crate) fn new_tag(typed: &str) -> Result<String, &'static str> {
-    let tag = clean(typed).to_lowercase();
+/// A tag's one spelling: lower case, one space between words.
+pub(crate) fn tag_name(typed: &str) -> String {
+    let words: Vec<String> = typed
+        .split_whitespace()
+        .map(clean)
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.join(" ").to_lowercase()
+}
+
+/// A tag as the app keeps it, or why it is not one tag.
+pub(crate) fn whole_tag(typed: &str) -> Result<String, &'static str> {
+    let tag = tag_name(typed);
     if tag.is_empty() {
         Err("Add a tag.")
-    } else if tag.chars().count() > TAG_MAX {
-        Err(LONG_TAG)
-    } else if tag.contains(',') {
-        // The tag filter would show "a,b" as one tag, never as a and b.
-        Err("Tags can't have commas. Add each tag on its own.")
+    } else if tag.contains([',', ';']) {
+        // The tag filter would show "a,b" as one tag, and an import reads it back as two.
+        Err("Tags can't have commas or semicolons. Add each tag on its own.")
     } else {
         Ok(tag)
     }
+}
+
+/// `whole_tag`, typed or imported.
+pub(crate) fn new_tag(typed: &str) -> Result<String, &'static str> {
+    if tag_name(typed).chars().count() > TAG_MAX {
+        return Err(LONG_TAG);
+    }
+    whole_tag(typed)
 }
 
 #[derive(Deserialize)]
@@ -3279,7 +3287,8 @@ fn task_check(task: &db::Task, back: &str, can_write: bool) -> Markup {
         format!("Done {}", task.title)
     };
     html! {
-        form method="post" action=(action) {
+        // Back at the list, not the top of the page. `saved` makes it a new address, so it loads.
+        form method="post" action=(action) data-land="?saved=task#tasks" {
             input type="hidden" name="back" value=(back);
             button.task-check type="submit" aria-label=(label) aria-pressed=(done) {
                 @if done { "✓" }
@@ -3612,7 +3621,7 @@ fn today_markup(
             (crate::forms_ui::today_sections(inbox, can_write, now))
             (crate::calendar_ui::today_section(calendar, can_write))
             @if !view.tasks.is_empty() {
-                section.card.section aria-label="Tasks" {
+                section.card.section id="tasks" aria-label="Tasks" {
                     div.section-head {
                         h2.t-section { "Tasks" }
                         span.t-meta { (view.count) }
@@ -3761,7 +3770,7 @@ fn settings_markup(
     let zones = time::zone_names();
     let body = html! {
         main.page.page-form {
-            div.page-head {
+            div.page-head.cal-head {
                 h1.t-page { "Settings" }
                 div.cal-actions {
                     @if me.own_session { a.btn href="/settings/people" { "People" } }
@@ -4546,6 +4555,7 @@ fn deal_form(
                             option value=(c.id) selected[c.id.to_string() == f.contact_id] { (contact_choice_title(c)) }
                         }
                     }
+                    @if contacts.is_empty() && !*search { span.t-meta { "Add a " a href="/contacts/new" { "contact" } " first." } }
                 }
                 div.field {
                     label for="title" { "Title" }
@@ -4918,17 +4928,17 @@ fn deal_sheet(
                     @if let Some((_, msg)) = edit_feedback {
                         div.notice.notice-danger role="alert" { (icon(ALERT)) div.notice-body { span.notice-title { (msg) } } }
                     }
-                    // `data-saved`: these hold the deal's own words, so Escape only minds a change.
-                    form.stack-sm method="post" action=(format!("/pipeline/deals/{}", d.id)) data-saved[edit_feedback.is_none()] {
-                        div.field {
+                    // `data-saved`: the box holds the deal's own words, so Escape only minds a change.
+                    form.stack-sm method="post" action=(format!("/pipeline/deals/{}", d.id)) {
+                        div.field data-saved[title_value == d.title] {
                             label for="deal-title" { "Title" }
-                            input.input id="deal-title" name="title" type="text" autocomplete="off" value=(title_value);
+                            input.input id="deal-title" name="title" type="text" autocomplete="off" value=(title_value) aria-invalid=[edit_feedback.filter(|(_, msg)| msg.contains("title")).map(|_| "true")];
                         }
-                        div.field {
+                        div.field data-saved[value_value == money_input(d.value_cents, &d.currency)] {
                             label for="deal-value" { "Value" }
-                            input.input id="deal-value" name="value" type="text" inputmode="decimal" autocomplete="off" value=(value_value);
+                            input.input id="deal-value" name="value" type="text" inputmode="decimal" autocomplete="off" value=(value_value) aria-invalid=[edit_feedback.filter(|(_, msg)| msg.contains("number")).map(|_| "true")];
                         }
-                        div.field {
+                        div.field data-saved[owner_value == d.owner_email.as_deref().unwrap_or_default()] {
                             label for="deal-owner" { "Owner" }
                             select.select id="deal-owner" name="owner_email" {
                                 option value="" selected[owner_value.is_empty()] { "Unassigned" }
@@ -4949,7 +4959,7 @@ fn deal_sheet(
                     div { (owner_label(d.owner_email.as_deref(), &view.staff)) }
                 }
             }
-            section.card.section {
+            section.card.section id="tasks" {
                 div.section-head {
                     h3.t-section { "Tasks" }
                     @if view.task_count as usize > view.tasks.len() {
@@ -5287,7 +5297,7 @@ pub async fn add_deal_note(
     }
 }
 
-fn tool_error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+fn tool_error(status: StatusCode, code: &'static str, message: &str) -> Response {
     (
         status,
         Json(serde_json::json!({ "error": code, "message": message })),
@@ -5318,7 +5328,7 @@ pub async fn resume_workflows(State(s): S, Extension(me): Extension<Person>) -> 
 
 // ---- Workflow API (viewers read, members edit drafts, admins publish and switch)
 
-fn api_error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+fn api_error(status: StatusCode, code: &'static str, message: &str) -> Response {
     tool_error(status, code, message)
 }
 
@@ -5349,7 +5359,7 @@ pub(crate) fn need_admin(me: &Person) -> Option<Response> {
         api_error(
             StatusCode::FORBIDDEN,
             "not_allowed",
-            "Only an admin can publish or turn workflows on and off.",
+            "Only an admin can publish, pause or delete workflows, or turn them on and off.",
         )
     })
 }
@@ -5516,14 +5526,47 @@ async fn switch_workflow(s: &AppState, me: &Person, id: i64, on: bool) -> Respon
     }
     let actor = actor_of(me);
     let now = now_ms();
-    match s
-        .db
-        .call(move |c| engine::switch(c, id, on, &actor, now))
-        .await
-    {
-        Ok(engine::Switched::Yes) => {
-            Json(serde_json::json!({ "state": if on { "on" } else { "off" } })).into_response()
-        }
+    let done =
+        s.db.call(move |c| engine::switch(c, id, on, &actor, now))
+            .await;
+    switched(
+        done,
+        serde_json::json!({ "state": if on { "on" } else { "off" } }),
+    )
+}
+
+pub async fn pause_workflow(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    hold_workflow(&s, &me, id, true).await
+}
+
+pub async fn resume_workflow(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    hold_workflow(&s, &me, id, false).await
+}
+
+async fn hold_workflow(s: &AppState, me: &Person, id: i64, hold: bool) -> Response {
+    if let Some(refused) = need_admin(me) {
+        return refused;
+    }
+    let actor = actor_of(me);
+    let now = now_ms();
+    let done =
+        s.db.call(move |c| engine::pause(c, id, hold, &actor, now))
+            .await;
+    switched(done, serde_json::json!({ "state": "on", "paused": hold }))
+}
+
+fn switched(done: Result<engine::Switched, db::DbError>, now: Value) -> Response {
+    match done {
+        Ok(engine::Switched::Yes) => Json(now).into_response(),
+        Ok(engine::Switched::NotOn) => api_error(StatusCode::CONFLICT, "not_on", NOT_ON),
         Ok(engine::Switched::Missing) => api_found(Ok(None)),
         Ok(engine::Switched::NotPublished) => api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -5548,6 +5591,87 @@ pub async fn turn_off_workflow(
     Path(id): Path<i64>,
 ) -> Response {
     switch_workflow(&s, &me, id, false).await
+}
+
+pub(crate) async fn copied(
+    s: &AppState,
+    me: &Person,
+    id: i64,
+) -> Result<engine::Copied, db::DbError> {
+    let (actor, now) = (actor_of(me), now_ms());
+    let admin = me.role == crate::auth::Role::Admin;
+    s.db.call(move |c| engine::copy(c, id, admin, &actor, now))
+        .await
+}
+
+pub async fn copy_workflow(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(refused) = need_member(&me) {
+        return refused;
+    }
+    match copied(&s, &me, id).await {
+        Ok(engine::Copied::Yes(id, problems)) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": id, "problems": engine::problems_json(&problems) })),
+        )
+            .into_response(),
+        Ok(engine::Copied::Missing) => api_found(Ok(None)),
+        Ok(engine::Copied::AdminsStep) => only_admin_changes_web_steps(),
+        Err(_) => oops(),
+    }
+}
+
+/// Deletes a workflow; its webhook address stops answering at once.
+pub(crate) async fn deleted(
+    s: &AppState,
+    me: &Person,
+    id: i64,
+) -> Result<engine::Deleted, db::DbError> {
+    let (actor, now) = (actor_of(me), now_ms());
+    let done =
+        s.db.call(move |c| engine::delete(c, id, &actor, now))
+            .await?;
+    if let engine::Deleted::Yes(Some(address)) = &done {
+        s.known.set(crate::inbox::Class::Flow, address, false);
+    }
+    Ok(done)
+}
+
+pub(crate) const NOT_ON: &str = "Only a workflow that is on can be paused.";
+
+/// Why a workflow was not deleted.
+pub(crate) fn kept_because(refused: &engine::Deleted) -> String {
+    match refused {
+        engine::Deleted::Used(name) => format!(
+            "\u{201c}{name}\u{201d} has a step that stops this workflow. Remove that step, and publish if it is published, then delete this one."
+        ),
+        _ => "Turn the workflow off before deleting it.".into(),
+    }
+}
+
+pub async fn delete_workflow(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(refused) = need_admin(&me) {
+        return refused;
+    }
+    match deleted(&s, &me, id).await {
+        Ok(engine::Deleted::Yes(_)) => Json(serde_json::json!({ "deleted": true })).into_response(),
+        Ok(engine::Deleted::Missing) => api_found(Ok(None)),
+        Ok(refused) => {
+            let code = match refused {
+                engine::Deleted::On => "on",
+                _ => "in_use",
+            };
+            api_error(StatusCode::CONFLICT, code, &kept_because(&refused))
+        }
+        Err(_) => oops(),
+    }
 }
 
 fn json_object_input(
@@ -5596,7 +5720,7 @@ pub async fn save_workflow_settings(
             }
             let settings: Option<(String, String)> = c
                 .query_row(
-                    "SELECT settings, draft FROM workflows WHERE id = ?1",
+                    "SELECT settings, draft FROM workflows WHERE id = ?1 AND deleted_at IS NULL",
                     [id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -5671,6 +5795,11 @@ pub async fn start_workflow_by_hand(
             StatusCode::UNPROCESSABLE_ENTITY,
             "not_on",
             "Turn the workflow on first.",
+        ),
+        Ok(engine::HandStart::Paused) => api_error(
+            StatusCode::CONFLICT,
+            "paused",
+            "This workflow is paused. Resume it first.",
         ),
         Ok(engine::HandStart::WrongTrigger) => api_error(
             StatusCode::UNPROCESSABLE_ENTITY,

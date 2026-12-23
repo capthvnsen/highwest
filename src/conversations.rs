@@ -264,7 +264,7 @@ fn conversation_list(
             form.conv-search method="get" action="/conversations" {
                 div.search {
                     (icon(SEARCH))
-                    input.input type="search" name="q" value=(search) maxlength="100" autocomplete="off" aria-label="Search conversations";
+                    input.input type="search" name="q" value=(search) maxlength="100" autocomplete="off" aria-label="Search conversations" placeholder="Search conversations";
                     @if mode != ConversationMode::All { input type="hidden" name="filter" value=(mode_word(mode)); }
                 }
                 button.btn type="submit" { "Search" }

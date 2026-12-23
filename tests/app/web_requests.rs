@@ -2256,3 +2256,31 @@ async fn a_failed_request_is_tried_again_only_where_it_surely_did_nothing_or_sai
     assert_eq!(ended(&t, run).await, "failed web request failed");
     assert_eq!(again(run).await.0, StatusCode::SEE_OTHER);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_request_holds_while_its_workflow_is_paused() {
+    let (t, _dns, rx) = world().await;
+    let id = draft(&t, &json!({})).await;
+    go_live(
+        &t,
+        id,
+        flow(json!({
+            "a": with(call("GET", "https://good.example/x"), "next", json!("b")),
+            "b": note("asked") })),
+    )
+    .await;
+    let (run, contact) = begin(&t, id).await;
+    t.hold(id, true, T0).await;
+    let later = T0 + DAY_MS;
+    assert_eq!(work(&t, later).await, 0);
+    let wake =
+        t.db.call(move |c| engine::next_wake(c, later))
+            .await
+            .unwrap();
+    assert_eq!(wake, None);
+    t.hold(id, false, later).await;
+    assert_eq!(work(&t, later).await, 1);
+    t.drain(later + MIN_MS).await;
+    assert_eq!((rx.count(), notes(&t, contact).await), (1, "asked".into()));
+    assert_eq!(ended(&t, run).await, "done finished");
+}
