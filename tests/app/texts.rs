@@ -184,6 +184,11 @@ impl TextFake {
         });
     }
 
+    /// Twilio's list shows the texts sent through the fake from now on.
+    pub(super) fn list_sends(&self) {
+        self.set(|s| s.find_visible = true);
+    }
+
     /// A STOP from `from` that only the provider's own list knows of: Twilio's texts in, or
     /// Telnyx's blocked numbers.
     fn list_stop(&self, provider: &str, from: &str, at: i64) {
@@ -859,6 +864,7 @@ both!(
     texts_have_their_own_daily_limit_shown_on_today,
     a_merge_value_cannot_put_a_link_the_filter_dropped_into_a_text,
     text_status_moves_forward_and_a_provider_opt_out_is_kept,
+    a_report_that_beats_the_providers_own_answer_still_counts,
     the_builder_offers_contact_replied_wait_until_they_reply_and_send_text,
     review_nothing_goes_to_a_number_while_its_plain_language_stop_waits,
     review_a_signed_stop_to_another_number_in_the_account_still_opts_out,
@@ -3426,6 +3432,53 @@ async fn text_status_moves_forward_and_a_provider_opt_out_is_kept(provider: &str
     fake.refuse_as_opted_out();
     t.text_from_page(cy, "Three").await;
     assert_eq!(t.pass(highwest::now_ms()).await, 1);
+    assert_eq!(t.opt_state("+14155550125").await, "out");
+}
+
+/// The provider's report can arrive while its answer to the send is still on the way: the text is
+/// `sending`, with no provider id to find it by. The report is posted once and never again.
+async fn a_report_that_beats_the_providers_own_answer_still_counts(provider: &str) {
+    let (t, _fake) = text_setup(provider).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    for (n, phone, report) in [
+        (1, ADA_PHONE, "failed"),
+        (2, BO_PHONE, "delivered"),
+        (3, "+14155550125", "opted_out"),
+    ] {
+        let id = t
+            .texter(&format!("e{n}@example.com"), "E", phone, true)
+            .await;
+        t.text_from_page(id, "Hi").await;
+        let now = highwest::now_ms();
+        let s = t.state.clone();
+        let job =
+            t.db.call(move |c| {
+                highwest::send::take(c, "text", s.seal.as_ref(), &s.endpoints, &s.origin, now)
+            })
+            .await
+            .unwrap();
+        let highwest::send::Take::Send(job) = job else {
+            panic!("nothing to send")
+        };
+        let message = job.id;
+        let sent = tokio::task::spawn_blocking(move || highwest::send::call(&job, now))
+            .await
+            .unwrap();
+        hold_receipt(&mut w, provider, &key, now - 1_000, n, phone, report);
+        w.arrive(&t).await;
+        t.db.call(move |c| highwest::send::record(c, message, &sent, now))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        t.outbox().await,
+        [
+            "failed - refused",
+            "delivered - -",
+            "failed - opted_out_at_provider"
+        ]
+    );
     assert_eq!(t.opt_state("+14155550125").await, "out");
 }
 

@@ -374,15 +374,16 @@ pub enum Keyword {
     Start,
 }
 
-/// A stop or start word, alone, in any case, with any spaces or punctuation around it.
+/// A stop or start word, alone, in any case, with any spaces or punctuation around it. "Opt out"
+/// and "stop all" count in two words as in one.
 pub fn keyword(body: &str) -> Option<Keyword> {
-    let word = body
-        .trim_matches(|c: char| !c.is_alphanumeric())
-        .to_uppercase();
-    match word.as_str() {
-        "STOP" | "STOPALL" | "UNSUBSCRIBE" | "END" | "QUIT" | "CANCEL" | "REVOKE" | "OPTOUT" => {
-            Some(Keyword::Stop)
-        }
+    let words: Vec<&str> = body
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    match words.join(" ").to_uppercase().as_str() {
+        "STOP" | "STOPALL" | "STOP ALL" | "UNSUBSCRIBE" | "END" | "QUIT" | "CANCEL" | "REVOKE"
+        | "OPTOUT" | "OPT OUT" => Some(Keyword::Stop),
         "START" | "UNSTOP" | "YES" => Some(Keyword::Start),
         _ => None,
     }
@@ -636,8 +637,9 @@ impl Twilio {
 fn twilio_code(code: i64) -> &'static str {
     match code {
         21610 => "opted_out_at_provider",
-        21211 | 21614 | 21612 | 21408 => "bad_number",
-        21606 | 21659 | 21660 => "sender_not_ready",
+        21211 | 21614 | 21612 | 21408 | 30006 => "bad_number",
+        // 30032 and 30034: a toll-free or ten-digit number not yet registered for texts.
+        21606 | 21659 | 21660 | 30032 | 30034 => "sender_not_ready",
         _ => "refused",
     }
 }
@@ -1421,6 +1423,9 @@ mod tests {
             "optout",
             "STOPALL",
             "¡stop!",
+            "Opt out",
+            "OPT-OUT.",
+            "stop all",
         ] {
             assert_eq!(keyword(stop), Some(Keyword::Stop), "{stop:?}");
         }
@@ -1434,6 +1439,8 @@ mod tests {
             "stopp",
             "",
             "STOP ME",
+            "opt out of what?",
+            "Stop all that",
         ] {
             assert_eq!(keyword(neither), None, "{neither:?}");
         }
@@ -1442,6 +1449,18 @@ mod tests {
         assert!(asks_to_stop("Remove me from your list"));
         assert!(!asks_to_stop("See you tomorrow at 9"));
         assert!(!asks_to_stop("I'll stopover on Friday"));
+    }
+
+    #[test]
+    fn twilio_codes_say_what_to_put_right() {
+        for (code, said) in [
+            (30034, "sender_not_ready"),
+            (30032, "sender_not_ready"),
+            (30006, "bad_number"),
+            (30003, "refused"),
+        ] {
+            assert_eq!(twilio_code(code), said, "{code}");
+        }
     }
 
     #[test]

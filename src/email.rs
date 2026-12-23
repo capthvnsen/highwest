@@ -1378,6 +1378,21 @@ impl EmailProvider for Postmark {
                     at: time("BouncedAt"),
                 },
             ],
+            // It never arrived, but the address may be good: nobody is opted out.
+            Some("Bounce")
+                if matches!(
+                    v["Type"].as_str(),
+                    Some("SoftBounce" | "Blocked" | "DnsError" | "DMARCPolicy")
+                ) =>
+            {
+                vec![Incoming::Status {
+                    provider_id,
+                    our_id,
+                    delivered: false,
+                    error_code: Some("bounced"),
+                    at: time("BouncedAt"),
+                }]
+            }
             Some("SpamComplaint") => vec![Incoming::OptOut {
                 address: email,
                 at: time("BouncedAt"),

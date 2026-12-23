@@ -506,13 +506,30 @@ pub fn apply_incoming(
                 // Status only moves forward: a sent (or unconfirmed) message becomes delivered
                 // or failed, never back.
                 let state = if *delivered { "delivered" } else { "failed" };
-                c.execute(
+                let known = c.execute(
                     "UPDATE messages SET state = ?1, error_code = coalesce(?2, error_code), status_at = ?3,
                        waiting_reason = nullif(waiting_reason, 'unconfirmed'), provider_id = coalesce(provider_id, ?4)
                      WHERE direction = 'out' AND channel = ?7 AND state IN ('sent', 'unconfirmed', 'sending')
                        AND ((?5 IS NOT NULL AND our_id = ?5) OR (?4 IS NOT NULL AND connection_id = ?6 AND provider_id = ?4))",
                     params![state, error_code, at, provider_id, our_id, conn.id, channel],
                 )?;
+                // It can beat the provider's own answer to the send, which carries the id it
+                // names, and it comes once: kept for `send::recorded`.
+                if known == 0
+                    && let Some(pid) = provider_id
+                {
+                    c.execute(
+                        "INSERT OR IGNORE INTO seen_hook_tokens (connection_id, token, at)
+                         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM messages
+                           WHERE state = 'sending' AND connection_id = ?1 AND sent_at > ?4)",
+                        params![
+                            conn.id,
+                            format!("early:{pid}:{state}:{}", error_code.unwrap_or("")),
+                            now,
+                            now - 24 * HOUR
+                        ],
+                    )?;
+                }
             }
             crate::email::Incoming::OptOut { address: a, at } => {
                 if let Some(a) = address(channel, a) {

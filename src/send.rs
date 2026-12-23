@@ -303,6 +303,7 @@ pub fn reason(channel: &str, code: &str) -> &'static str {
         "opted_out" => "Unsubscribed from email",
         "no_consent" => "No consent to texts for this number",
         "asked_stop" => "May be asking you to stop texting",
+        "address_changed" => "The contact's email address has changed since",
         "daily_limit" if text => "Today's text limit was reached",
         "daily_limit" => "Today's email limit was reached",
         "contact_limit" => "Already sent 3 messages today",
@@ -1280,8 +1281,8 @@ pub fn approve(
     if w.to.is_empty() {
         // The contact no longer has an address on this channel: nothing to send it to.
         tx.execute(
-            "UPDATE messages SET state = 'failed', error_code = 'bad_address' WHERE id = ?1",
-            [id],
+            "UPDATE messages SET state = 'failed', error_code = 'bad_address', status_at = ?2 WHERE id = ?1",
+            [id, now],
         )?;
         if let (Some(run), Some(node)) = (w.run_id, &w.node_id) {
             crate::engine::release(
@@ -1447,7 +1448,19 @@ fn table(queue: Queue) -> &'static str {
     }
 }
 
-fn fail(c: &Connection, queue: Queue, id: i64, code: &str) -> rusqlite::Result<()> {
+/// Whether an email waits for an address that is neither its contact's now nor the one typed on
+/// the booking its run is about. A text to an old number has no consent, so it stops anyway.
+fn address_gone(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT m.to_addr IS NOT k.email AND m.to_addr IS NOT
+                  (SELECT b.email FROM runs r JOIN bookings b ON b.id = r.booking_id WHERE r.id = m.run_id)
+         FROM messages m JOIN contacts k ON k.id = m.contact_id WHERE m.id = ?1",
+        [id],
+        |r| r.get(0),
+    )
+}
+
+fn fail(c: &Connection, queue: Queue, id: i64, code: &str, now: i64) -> rusqlite::Result<()> {
     c.execute(
         &format!(
             "UPDATE {} SET state = 'failed', error_code = ?1 WHERE id = ?2",
@@ -1455,6 +1468,13 @@ fn fail(c: &Connection, queue: Queue, id: i64, code: &str) -> rusqlite::Result<(
         ),
         params![code, id],
     )?;
+    // Today shows a failure by when it failed, however long ago the message was written.
+    if queue == Queue::Messages {
+        c.execute(
+            "UPDATE messages SET status_at = ?1 WHERE id = ?2",
+            [now, id],
+        )?;
+    }
     Ok(())
 }
 
@@ -1559,8 +1579,9 @@ pub fn take(
     let tx = c.unchecked_transaction()?;
     if connection_id(&tx, channel)?.is_none() {
         tx.execute(
-            "UPDATE messages SET state = 'failed', error_code = 'no_connection' WHERE state = 'queued' AND channel = ?1",
-            [channel],
+            "UPDATE messages SET state = 'failed', error_code = 'no_connection', status_at = ?2
+             WHERE state = 'queued' AND channel = ?1",
+            params![channel, now],
         )?;
         if channel == "email" {
             tx.execute(
@@ -1728,7 +1749,11 @@ pub fn take(
             None => body,
         };
         if channel == "text" && texts::segments(&body).1 > texts::MAX_SEGMENTS {
-            fail(&tx, queue, id, "too_long")?;
+            fail(&tx, queue, id, "too_long", now)?;
+            continue;
+        }
+        if channel == "email" && !notice && !booking && address_gone(&tx, id)? {
+            fail(&tx, queue, id, "address_changed", now)?;
             continue;
         }
         let visitor = booking && author == "calendar:visitor";
@@ -1757,7 +1782,7 @@ pub fn take(
             continue;
         }
         if let Some(r) = stops {
-            fail(&tx, queue, id, r.code())?;
+            fail(&tx, queue, id, r.code(), now)?;
             continue;
         }
         tx.execute(
@@ -1818,6 +1843,10 @@ pub fn take(
             .into_iter()
             .chain(crate::booking_mail::next_due(&tx)?)
             .min();
+    }
+    if paused {
+        // What the pause holds stays due: asking again at once would spin until somebody resumes.
+        next = next.map(|at| at.max(now + MINUTE));
     }
     tx.commit()?;
     Ok(Take::Wait(next))
@@ -1932,6 +1961,7 @@ pub(crate) fn recorded(
                 params![pid, now, id],
             )?;
             crate::cx::went(&tx, id, now)?;
+            reported_early(&tx, id, pid)?;
         }
         Outcome::Retry(code) if (attempt as usize) <= RETRY_MIN.len() => {
             // `messages` is named in full, so the test that counts what can queue one sees it.
@@ -1948,7 +1978,7 @@ pub(crate) fn recorded(
             )?;
         }
         Outcome::Retry(code) | Outcome::Failed(code) => {
-            fail(&tx, queue, id, code)?;
+            fail(&tx, queue, id, code, now)?;
             tx.execute(
                 &format!("UPDATE {from} SET sent_at = NULL WHERE id = ?1"),
                 [id],
@@ -1995,7 +2025,31 @@ pub(crate) fn recorded(
     tx.commit()
 }
 
-/// Messages left `sending` by a crash, sleep or kill: each is looked up with `find`. Only
+/// Applies a report on this send that came before the provider's answer (`inbox::apply_incoming`).
+fn reported_early(c: &Connection, id: i64, pid: &str) -> rusqlite::Result<()> {
+    let early = format!("early:{pid}:");
+    let found: Option<(String, i64)> = c
+        .query_row(
+            "SELECT substr(token, length(?1) + 1), at FROM seen_hook_tokens
+             WHERE connection_id = (SELECT connection_id FROM messages WHERE id = ?2)
+               AND token >= ?1 AND token < ?3 ORDER BY token LIMIT 1",
+            params![early, id, format!("early:{pid};")],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((report, at)) = found
+        && let Some((state, code)) = report.split_once(':')
+    {
+        c.execute(
+            "UPDATE messages SET state = ?1, error_code = nullif(?2, ''), status_at = ?3 WHERE id = ?4",
+            params![state, code, at, id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Messages left `sending` by a crash, sleep or kill, or by a database that would not write what
+/// the provider said: each is looked up with `find`. Only
 /// `Found` moves on; anything else waits on Today, never sent blind.
 pub async fn reconcile(s: &AppState, now: i64) -> Result<usize, DbError> {
     // A staff notice or alert left `sending` has nothing to be looked up by: it is never sent again.
@@ -2020,15 +2074,20 @@ pub async fn reconcile(s: &AppState, now: i64) -> Result<usize, DbError> {
         .await?;
     for channel in CHANNELS {
         let (seal, endpoints) = (s.seal.clone(), s.endpoints.clone());
+        let manage = format!("{}/b/m/", s.origin);
         type Pending = (i64, String, String, String, i64);
         let (rows, opened) =
             s.db.call(move |c| {
                 let rows: Vec<Pending> = c
                     .prepare(
-                        "SELECT id, our_id, to_addr, body, coalesce(sent_at, 0) FROM messages
-                         WHERE state = 'sending' AND channel = ?1",
+                        // A text's private link went filled in, as `take` fills it.
+                        "SELECT m.id, m.our_id, m.to_addr, replace(m.body, ?2, coalesce(
+                                  (SELECT ?3 || own.token FROM runs r JOIN bookings own ON own.id = r.booking_id
+                                   WHERE r.id = m.run_id AND own.contact_id = m.contact_id), ?2)),
+                                coalesce(m.sent_at, 0) FROM messages m
+                         WHERE m.state = 'sending' AND m.channel = ?1",
                     )?
-                    .query_map([channel], |r| {
+                    .query_map(params![channel, booking_mail::MANAGE, manage], |r| {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                     })?
                     .collect::<rusqlite::Result<_>>()?;
@@ -2314,11 +2373,16 @@ pub async fn pass(s: &AppState, now: i64) -> Result<(usize, Option<i64>), DbErro
 /// The sender task: first the crash check, then passes whenever something may be due.
 pub fn spawn(s: Arc<AppState>) {
     tokio::spawn(async move {
-        if let Err(DbError::Gone) = reconcile(&s, now_ms()).await {
-            return;
-        }
-        let mut caught = false;
+        let (mut settled, mut caught) = (false, false);
         loop {
+            // Nothing is under way here, so a row still `sending` was never written down.
+            if !settled {
+                settled = match reconcile(&s, now_ms()).await {
+                    Ok(_) => true,
+                    Err(DbError::Gone) => return,
+                    Err(_) => false,
+                };
+            }
             // Until the start-up look at the providers succeeds, try again each minute.
             if !caught {
                 caught = match catch_up(&s, now_ms()).await {
@@ -2335,7 +2399,10 @@ pub fn spawn(s: Arc<AppState>) {
                 Ok((_, Some(at))) => (at - now_ms()).clamp(0, most),
                 Ok((_, None)) => most,
                 Err(DbError::Gone) => return,
-                Err(_) => MINUTE,
+                Err(_) => {
+                    settled = false;
+                    MINUTE
+                }
             };
             if wait == 0 {
                 tokio::task::yield_now().await;

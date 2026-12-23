@@ -10919,6 +10919,34 @@ async fn postmark_webhooks_need_highwests_own_password() {
     assert!(
         matches!(&items[..], [Incoming::Status { delivered: false, .. }, Incoming::OptOut { at, .. }] if *at == 1_796_119_200_000)
     );
+    // Blocked or out of tries: it never arrived, but the address may be good, so nobody is opted out.
+    for kind in ["SoftBounce", "Blocked", "DnsError", "DMARCPolicy"] {
+        let bounce = json!({ "RecordType": "Bounce", "Type": kind, "Inactive": false, "MessageID": "pm-1", "Email": "ada@example.com", "BouncedAt": "2026-12-01T10:00:00Z" }).to_string();
+        let items = pm
+            .read_hook(&held(&good, bounce.as_bytes(), T0))
+            .unwrap()
+            .items;
+        assert!(
+            matches!(
+                &items[..],
+                [Incoming::Status {
+                    delivered: false,
+                    error_code: Some("bounced"),
+                    ..
+                }]
+            ),
+            "{kind}"
+        );
+    }
+    // Still trying, or a person's auto-reply: nothing is known yet.
+    for kind in ["Transient", "AutoResponder"] {
+        let bounce = json!({ "RecordType": "Bounce", "Type": kind, "Inactive": false, "MessageID": "pm-1", "Email": "ada@example.com", "BouncedAt": "2026-12-01T10:00:00Z" }).to_string();
+        let items = pm
+            .read_hook(&held(&good, bounce.as_bytes(), T0))
+            .unwrap()
+            .items;
+        assert!(items.is_empty(), "{kind}");
+    }
     let inbound = json!({ "FromFull": { "Email": "ada@example.com" }, "To": "f00d@inbound.postmarkapp.com", "Subject": "Re: Thanks", "TextBody": "Yes\n> quoted", "StrippedTextReply": "Yes", "MessageID": "in-1", "Headers": [{ "Name": "In-Reply-To", "Value": "<AAAAAAAAAAAAAAAAAAAAAA@lanebakery.example>" }] }).to_string();
     let items = pm
         .read_hook(&held(&good, inbound.as_bytes(), T0))
@@ -13155,6 +13183,8 @@ mod import_export;
 #[path = "app/leftovers.rs"]
 mod leftovers;
 
+#[path = "app/sending.rs"]
+mod sending;
 #[path = "app/texts.rs"]
 mod texts;
 
