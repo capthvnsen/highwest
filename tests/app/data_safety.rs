@@ -8,19 +8,22 @@ use super::*;
 
 // ---- Upgrading ---------------------------------------------------------------------------------
 
-/// How many migrations the first published version had. Published ones never change place.
-const FIRST_PUBLISHED: usize = 40;
+/// How many migrations a database from before 0056 had run, and each published version. Published
+/// ones never change place.
+const BEFORE_0056: usize = 40;
+const V0_1_0: usize = 49;
+const V0_2_1: usize = 55;
 
-/// A database the first published version left: its newest contact deleted, their history kept.
-fn first_published() -> (PathBuf, rusqlite::Connection) {
+/// A database from before 0056: its newest contact deleted, their history kept.
+fn before_0056() -> (PathBuf, rusqlite::Connection) {
     let path = tmpdir().join("highwest.db");
     std::fs::write(&path, include_bytes!("../fixtures/h10-highwest.db")).unwrap();
     let mut c = db::open(&path).unwrap();
-    db::migrate(&mut c, &path, &db::MIGRATIONS[..FIRST_PUBLISHED]).unwrap();
+    db::migrate(&mut c, &path, &db::MIGRATIONS[..BEFORE_0056]).unwrap();
     c.execute_batch(
         "INSERT INTO contacts (id, first_name, source, created_at, updated_at) VALUES (900, 'Gone', 'manual', 1, 1);
          INSERT INTO activity (actor, action, object, detail, at)
-           VALUES ('person:a@example.com', 'deleted', 'contact:900', 'Gone', 1);
+           VALUES ('person:a@example.com', 'deleted contact', 'contact:900', NULL, 1);
          DELETE FROM contacts WHERE id = 900;",
     )
     .unwrap();
@@ -29,7 +32,7 @@ fn first_published() -> (PathBuf, rusqlite::Connection) {
 
 #[test]
 fn an_upgrade_never_gives_a_new_contact_a_deleted_ones_number() {
-    let (path, mut c) = first_published();
+    let (path, mut c) = before_0056();
     let before = every_table_dump(&c);
     db::migrate(&mut c, &path, db::MIGRATIONS).unwrap();
     let after = every_table_dump(&c);
@@ -45,17 +48,176 @@ fn an_upgrade_never_gives_a_new_contact_a_deleted_ones_number() {
         assert!(!before[table].is_empty(), "{table}");
         assert_eq!(before[table], after[table], "{table}");
     }
+    c.execute(NEW, []).unwrap();
+    assert_eq!(c.last_insert_rowid(), 901);
+}
+
+const NEW: &str = "INSERT INTO contacts (first_name, source, created_at, updated_at) VALUES ('New', 'manual', 2, 2)";
+
+/// 0056 as published set the counter back, so v0.2.1 can have given a number out twice.
+#[test]
+fn an_upgrade_from_v0_2_1_puts_numbers_given_out_twice_right() {
+    let (path, mut c) = before_0056();
+    c.execute_batch(
+        "INSERT INTO activity (at, actor, action, object) VALUES
+           (2, 'person:a@example.com', 'added tag', 'contact:901'),
+           (3, 'person:a@example.com', 'deleted contact', 'contact:901')",
+    )
+    .unwrap();
+    db::migrate(&mut c, &path, &db::MIGRATIONS[..V0_2_1]).unwrap();
+    c.execute(NEW, []).unwrap();
+    let new = c.last_insert_rowid();
+    assert!(new < 900, "v0.2.1 had the fault");
+    // As if one more were added: the number the last deleted contact had.
     c.execute(
-        "INSERT INTO contacts (first_name, source, created_at, updated_at) VALUES ('New', 'manual', 2, 2)",
+        "UPDATE sqlite_sequence SET seq = 899 WHERE name = 'contacts'",
         [],
     )
     .unwrap();
+    c.execute(NEW, []).unwrap();
+    assert_eq!(c.last_insert_rowid(), 900);
+    c.execute(
+        "INSERT INTO activity (at, actor, action, object, detail) VALUES (2, 'person:a@example.com', 'added tag', 'contact:900', 'vip')",
+        [],
+    )
+    .unwrap();
+    let lines = |c: &rusqlite::Connection| -> Vec<String> {
+        let view = db::contact_view(c, 900, None, None).unwrap().unwrap();
+        view.timeline.into_iter().filter_map(|t| t.action).collect()
+    };
+    assert_eq!(lines(&c), ["added tag", "deleted contact"]);
+    let kept = every_table_dump(&c)["activity"].len();
+    db::migrate(&mut c, &path, db::MIGRATIONS).unwrap();
+    assert_eq!(lines(&c), ["added tag"]);
+    assert_eq!(every_table_dump(&c)["activity"].len(), kept);
+    c.execute(NEW, []).unwrap();
+    assert_eq!(c.last_insert_rowid(), 902);
+}
+
+/// With every contact deleted, 0056 forgot the counter altogether.
+#[test]
+fn an_upgrade_from_v0_2_1_with_no_contacts_left_goes_on_from_the_last_number() {
+    let (path, mut c) = before_0056();
+    c.execute_batch("PRAGMA foreign_keys = ON; DELETE FROM contacts;")
+        .unwrap();
+    db::migrate(&mut c, &path, &db::MIGRATIONS[..V0_2_1]).unwrap();
+    db::migrate(&mut c, &path, db::MIGRATIONS).unwrap();
+    c.execute(NEW, []).unwrap();
     assert_eq!(c.last_insert_rowid(), 901);
+}
+
+/// Workflows look for a tag in its one spelling, so one kept in another would not be found, and
+/// "does not have do not text" would let a message go.
+#[test]
+fn an_upgrade_gives_old_tags_the_spelling_workflows_look_for() {
+    for published in [V0_1_0, V0_2_1] {
+        let (path, mut c) = before_0056();
+        db::migrate(&mut c, &path, &db::MIGRATIONS[..published]).unwrap();
+        c.execute_batch("DELETE FROM contact_tags").unwrap();
+        c.execute(NEW, []).unwrap();
+        let id = c.last_insert_rowid();
+        for tag in [
+            "do  not text",
+            "do not text",
+            "hot\u{a0}lead",
+            "a, b",
+            "a \u{200b} c",
+            "\u{200b}",
+        ] {
+            c.execute(
+                "INSERT INTO contact_tags (contact_id, tag) VALUES (?1, ?2)",
+                rusqlite::params![id, tag],
+            )
+            .unwrap();
+        }
+        let events = every_table_dump(&c)["events"].clone();
+        db::migrate(&mut c, &path, db::MIGRATIONS).unwrap();
+        assert_eq!(
+            db::tags_in_use(&c).unwrap(),
+            ["a c", "a, b", "do not text", "hot lead", "\u{200b}"]
+        );
+        assert_eq!(every_table_dump(&c)["events"], events, "it starts nothing");
+    }
+}
+
+// ---- Deleting a contact ------------------------------------------------------------------------
+
+/// The program is killed at one step after another of a deletion: what is on the disk then opens
+/// with the whole contact there, and the deletion can be done again.
+#[test]
+fn a_crash_while_a_contact_is_deleted_leaves_all_of_them() {
+    let path = tmpdir().join("highwest.db");
+    std::fs::write(&path, include_bytes!("../fixtures/h10-highwest.db")).unwrap();
+    let mut c = db::open(&path).unwrap();
+    db::migrate(&mut c, &path, db::MIGRATIONS).unwrap();
+    let id: i64 = c
+        .query_row(
+            "SELECT contact_id FROM notes WHERE contact_id IN (SELECT contact_id FROM contact_tags) LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db::set_consent(&c, id, true, "Said so", "person:a@example.com", 1).unwrap();
+    let before = every_table_dump(&c);
+    let wal = |path: &std::path::Path| path.with_file_name("highwest.db-wal");
+    for (step, after) in [
+        ("consent", "UPDATE OF detail ON activity"),
+        ("tags", "DELETE ON contact_tags"),
+        ("notes", "DELETE ON notes"),
+        ("contact", "DELETE ON contacts"),
+        ("last line", "INSERT ON activity"),
+    ] {
+        // With almost no memory for pages, what is not yet committed is written out too. The step
+        // then never ends, and writes until it is stopped.
+        c.execute_batch(&format!(
+            "PRAGMA cache_size = 1;
+             CREATE TABLE junk (x);
+             CREATE VIEW forever AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i FROM n;
+             CREATE TRIGGER stuck AFTER {after} BEGIN INSERT INTO junk SELECT zeroblob(2000) FROM forever; END;"
+        ))
+        .unwrap();
+        let stop = c.get_interrupt_handle();
+        let start = std::fs::metadata(wal(&path)).unwrap().len();
+        let deleting = std::thread::spawn(move || {
+            let done = db::delete_contact(&c, id, "person:a@example.com", 2);
+            (c, done.is_err())
+        });
+        while std::fs::metadata(wal(&path)).unwrap().len() < start + 1_000_000 {
+            assert!(!deleting.is_finished(), "{step} is not a step");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let crashed = tmpdir().join("highwest.db");
+        std::fs::copy(&path, &crashed).unwrap();
+        std::fs::copy(wal(&path), wal(&crashed)).unwrap();
+        stop.interrupt();
+        let (back, failed) = deleting.join().unwrap();
+        assert!(failed, "{step}");
+        c = back;
+        c.execute_batch("DROP TRIGGER stuck; DROP VIEW forever; DROP TABLE junk;")
+            .unwrap();
+        assert_eq!(every_table_dump(&c), before, "{step}: cut short");
+
+        let after = db::open(&crashed).unwrap();
+        after
+            .execute_batch("DROP TRIGGER stuck; DROP VIEW forever; DROP TABLE junk;")
+            .unwrap();
+        assert_eq!(every_table_dump(&after), before, "{step}: killed");
+        assert!(db::delete_contact(&after, id, "person:a@example.com", 3).unwrap());
+        assert!(db::contact(&after, id).unwrap().is_none());
+        let now = every_table_dump(&after);
+        assert_eq!(now["opt_outs"], before["opt_outs"], "{step}");
+        let broken: i64 = after
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0, "{step}");
+    }
 }
 
 #[test]
 fn an_upgrade_that_runs_out_of_disk_loses_nothing_and_finishes_later() {
-    let (path, mut c) = first_published();
+    let (path, mut c) = before_0056();
     let before = every_table_dump(&c);
     let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
     let mut stopped = std::collections::BTreeSet::new();
@@ -235,6 +397,63 @@ async fn a_long_import_says_it_is_still_going_and_then_what_it_did() {
     assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 3_000);
 }
 
+/// The page may be long gone when an import fails, so the Import page says so: after a failure,
+/// after a restart, and until the same file is finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_that_stopped_says_how_far_it_got_until_it_is_finished() {
+    let t = setup().await;
+    let file: String = std::iter::once("Name,Email\n".to_owned())
+        .chain((0..1_700).map(|n| format!("P{n},p{n}@example.com\n")))
+        .collect();
+    async fn shown(t: &T) -> String {
+        let (_, _, page) = t
+            .get("/settings/import-export", Some(&t.person("admin")))
+            .await;
+        page
+    }
+    assert!(!shown(&t).await.contains("ast import"));
+    t.sql(
+        "CREATE TRIGGER full BEFORE INSERT ON contacts WHEN new.email = 'p1200@example.com'
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .await;
+    let (status, page) = import_csv(&t, &file).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{page}");
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 1_000);
+    const STOPPED: &str = "The last import stopped partway, after 1000 of 1700 rows.";
+    let page = shown(&t).await;
+    assert!(page.contains(STOPPED), "{page}");
+
+    // While one runs it is not a failure, and no other starts.
+    let turn = t
+        .state
+        .pending_imports
+        .running
+        .clone()
+        .try_lock_owned()
+        .expect("a failed import lets the next one start");
+    let page = shown(&t).await;
+    assert!(page.contains("Still importing: 1000 of 1700"), "{page}");
+    assert!(!page.contains("stopped partway"), "{page}");
+    let (_, page) = import_csv(&t, "Name,Email\nBo,bo@example.com\n").await;
+    assert!(page.contains("Another import is still going"), "{page}");
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 1_000);
+    drop(turn);
+
+    t.sql("DROP TRIGGER full").await;
+    let (path, key) = (t.path.clone(), t.key.clone());
+    t.db.close().await;
+    let t = setup_at(path, key).await;
+    let page = shown(&t).await;
+    assert!(page.contains(STOPPED), "{page}");
+    let (status, page) = import_csv(&t, &file).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 1_700);
+    let page = shown(&t).await;
+    assert!(page.contains("700 added, 1000 matched"), "{page}");
+    assert!(!page.contains("stopped partway"), "{page}");
+}
+
 // ---- Tags --------------------------------------------------------------------------------------
 
 const TAGGED: &str = "SELECT count(*) FROM events WHERE type = 'tag_added'";
@@ -258,7 +477,7 @@ async fn a_tag_is_one_tag_however_it_is_typed_and_is_added_once() {
     let (a, b, c, d) = tokio::join!(
         tag("Hot Lead"),
         tag(" hot  lead "),
-        tag("HOT LEAD"),
+        tag("HOT \u{200b} LEAD"),
         t.sends(&path, "member", &form)
     );
     for (status, out) in [a, b, c] {
@@ -272,6 +491,18 @@ async fn a_tag_is_one_tag_however_it_is_typed_and_is_added_once() {
     import_csv(&t, "Name,Email,Tags\nAda,ada@example.com,Hot  Lead\n").await;
     assert_eq!(t.sql_text(ALL_TAGS).await, "hot lead");
     assert_eq!(t.sql_i64(TAGGED).await, 1);
+    // And it is found, and taken off, the same way.
+    let (_, out) = t
+        .v1(&key, "list_contacts", json!({ "tag": "Hot  Lead" }))
+        .await;
+    assert_eq!(out["contacts"][0]["id"], ada, "{out}");
+    let (_, _, page) = t
+        .get("/contacts?tag=Hot++Lead", Some(&t.person("member")))
+        .await;
+    assert!(page.contains(&format!("/contacts/{ada}")), "{page}");
+    let off = json!({ "contactId": ada, "remove": ["Hot  Lead"] });
+    t.v1(&key, "tag_contact", off).await;
+    assert_eq!(t.sql_text(ALL_TAGS).await, "");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -343,6 +574,9 @@ async fn an_input_sent_as_null_is_one_left_out() {
         let (status, out) = t.v1(&key, tool, input).await;
         assert!(status.is_success(), "{tool}: {out}");
     }
+    let note = json!({ "contactId": ada, "body": "Called", "requestId": null });
+    let (status, out) = t.tool("add_note", "member", note).await;
+    assert!(status.is_success(), "{out}");
     let (status, _) = t
         .v1(&key, "list_contacts", json!({ "consent": null }))
         .await;

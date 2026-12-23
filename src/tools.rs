@@ -919,6 +919,8 @@ fn run(
             () => &[],
         };
         only(ctx, &input, &[takes, more].concat(), home)?;
+        // An input sent as null is one left out: `next` is null on a last page.
+        input.retain(|_, v| !v.is_null());
         if !keyed
             && input
                 .get("requestId")
@@ -926,8 +928,6 @@ fn run(
         {
             return Err(bad(ctx, "Send requestId as 1 to 200 characters.", home));
         }
-        // An input sent as null is one left out: `next` is null on a last page.
-        input.retain(|_, v| !v.is_null());
         if repeat.is_none() && COPIES.contains(&name) {
             let r = same_call(ctx, name, &input);
             if let Some(a) = repeated(&tx, ctx, name, &r)?
@@ -1189,7 +1189,7 @@ fn tags_of(ctx: &Ctx, i: &Input, key: &str, path: &str) -> Result<Vec<String>, F
     let list = v.as_array().filter(|a| a.len() <= 20).ok_or_else(refused)?;
     list.iter()
         .map(|t| {
-            let tag = clean(t.as_str().ok_or_else(refused)?).to_lowercase();
+            let tag = web::tag_name(t.as_str().ok_or_else(refused)?);
             if tag.is_empty() || tag.chars().count() > 100 {
                 return Err(refused());
             }
@@ -1242,7 +1242,7 @@ fn list_contacts(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         ),
     };
     let q = short_of(ctx, i, "query", 200, home)?;
-    let tag = clean(&short_of(ctx, i, "tag", 100, home)?).to_lowercase();
+    let tag = web::tag_name(&short_of(ctx, i, "tag", 100, home)?);
     let owner = clean(&short_of(ctx, i, "owner", 200, home)?).to_lowercase();
     let mut rows = db::contacts_page(
         c,
