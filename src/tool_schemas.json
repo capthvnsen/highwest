@@ -429,6 +429,15 @@
       "required": ["workflowId", "contactId"]
     }
   },
+  "retry_workflow_run": {
+    "description": "Tries a failed run again from the step that failed. Steps before it are not repeated, and one that may have gone through already is refused. Every message the run would send waits for a person on Today.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "runId": { "type": "integer", "minimum": 1 } },
+      "required": ["runId"]
+    }
+  },
   "list_workflow_runs": {
     "description": "A workflow's runs and the steps each took.",
     "inputSchema": {

@@ -326,7 +326,7 @@ pub(super) fn input_for(tool: &str, w: &World, run: i64) -> Value {
         "save_workflow_draft" => json!({ "name": "From the app", "definition":
             { "v": 1, "triggers": [], "start": "a", "nodes": { "a": { "type": "add_tag", "tag": "x", "next": null } } } }),
         "start_workflow" => json!({ "workflowId": w.hand, "contactId": w.ada }),
-        "stop_workflow_run" => json!({ "runId": run }),
+        "stop_workflow_run" | "retry_workflow_run" => json!({ "runId": run }),
         "draft_message" => {
             json!({ "contactId": w.ada, "channel": "email", "subject": "Hello", "body": "Your order is ready." })
         }
@@ -335,18 +335,26 @@ pub(super) fn input_for(tool: &str, w: &World, run: i64) -> Value {
 }
 
 /// Reads: yes for both kinds of key. Writes: never for Read only, which changes nothing; yes for
-/// Read and change, except starting a workflow, which also needs the tick, and stopping a run,
-/// which no key does: nothing puts a stopped run back.
+/// Read and change, except starting a workflow or trying a run again, which also needs the tick,
+/// and stopping a run, which no key does: nothing puts a stopped run back.
 async fn follows_the_role_table(tool: &str) {
     let (t, fake) = mail_setup().await;
     let w = world(&t).await;
     let mut run = 0;
-    if tool == "stop_workflow_run" {
+    if tool == "stop_workflow_run" || tool == "retry_workflow_run" {
         let (wf, ada) = (w.hand, w.ada);
         t.db.call(move |c| engine::start_by_hand(c, wf, ada, ADMIN, NOW))
             .await
             .unwrap();
         run = t.sql_i64("SELECT max(id) FROM runs").await;
+    }
+    if tool == "retry_workflow_run" {
+        t.sql(&format!(
+            "INSERT INTO run_steps (run_id, node_id, state, started_at, ended_at, result, error_code)
+               SELECT id, node_id, 'failed', 1, 1, 'This step could not run', 'step_error' FROM runs WHERE id = {run};
+             UPDATE runs SET state = 'failed', ended_at = 1, due_at = NULL, end_reason = 'step error' WHERE id = {run}"
+        ))
+        .await;
     }
     t.diary(w.ada).await;
     let input = input_for(tool, &w, run);
@@ -374,7 +382,8 @@ async fn follows_the_role_table(tool: &str) {
         }
     } else {
         let mut refused = vec![&read];
-        if tool == "start_workflow" {
+        let starts = matches!(tool, "start_workflow" | "retry_workflow_run");
+        if starts {
             refused.push(&change);
         }
         let before = t.records().await;
@@ -391,11 +400,7 @@ async fn follows_the_role_table(tool: &str) {
             before,
             "{tool}: a refused key changed something"
         );
-        let key = if tool == "start_workflow" {
-            &starter
-        } else {
-            &change
-        };
+        let key = if starts { &starter } else { &change };
         let (status, out) = t.v1(key, tool, input).await;
         assert!(status.is_success(), "{tool}: {status} {out}");
         assert_ne!(t.records().await, before, "{tool} changed nothing");
@@ -431,6 +436,7 @@ role_table! {
     a_key_view_workflow_follows_the_role_table => "view_workflow",
     a_key_save_workflow_draft_follows_the_role_table => "save_workflow_draft",
     a_key_start_workflow_follows_the_role_table => "start_workflow",
+    a_key_retry_workflow_run_follows_the_role_table => "retry_workflow_run",
     a_key_list_workflow_runs_follows_the_role_table => "list_workflow_runs",
     a_key_stop_workflow_run_follows_the_role_table => "stop_workflow_run",
     a_key_draft_message_follows_the_role_table => "draft_message",
@@ -1549,7 +1555,8 @@ async fn what_a_key_does_is_never_put_down_to_its_maker() {
     let (key, id) = t.key_by(MAKER, "Zapier", true, true).await;
     t.diary(w.ada).await;
     for &tool in TESTED {
-        if tool != "stop_workflow_run" {
+        // No run has failed here.
+        if !matches!(tool, "stop_workflow_run" | "retry_workflow_run") {
             let mut input = input_for(tool, &w, 0);
             // Moved just before, so it is the second revision that is cancelled.
             if tool == "cancel_booking" {
@@ -2427,7 +2434,10 @@ async fn get_api_v1_lists_what_each_key_may_call_with_its_schemas() {
                 .filter(|n| READS.contains(n) && *n != "test_workflow")
                 .collect(),
         ),
-        (&change, without(&["start_workflow", "stop_workflow_run"])),
+        (
+            &change,
+            without(&["start_workflow", "retry_workflow_run", "stop_workflow_run"]),
+        ),
         (&starter, without(&["stop_workflow_run"])),
     ] {
         let (status, _, list) = listed(&t, key).await;

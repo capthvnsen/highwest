@@ -19,17 +19,17 @@ fn jti() -> String {
 
 impl T {
     /// What the relay (P6) mints for one call: Claude acting for Max with `role`.
-    fn agent_claims(&self, role: &str) -> Value {
+    pub(super) fn agent_claims(&self, role: &str) -> Value {
         let t = now();
         json!({ "iss": ISS, "aud": AUD, "email": MAX, "name": "Max Lane", "role": role, "kind": "agent",
                 "act": { "id": "a1", "name": "Claude" }, "iat": t, "exp": t + 60, "jti": jti() })
     }
 
-    fn agent_token(&self, claims: Value) -> String {
+    pub(super) fn agent_token(&self, claims: Value) -> String {
         sign(&self.key, head("bw-agent+jwt"), claims)
     }
 
-    async fn call_with(
+    pub(super) async fn call_with(
         &self,
         name: &str,
         token: &str,

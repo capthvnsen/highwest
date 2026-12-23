@@ -564,6 +564,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/workflows/{id}/runs", get(workflow_ui::run_history_page))
         .route("/runs/{id}", get(workflow_ui::run_page))
         .route("/runs/{id}/stop", post(workflow_ui::stop_run_page))
+        .route("/runs/{id}/retry", post(workflow_ui::retry_run_page))
         .route("/workflows/resume", post(web::resume_workflows))
         .route(
             "/api/workflows",
@@ -585,6 +586,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/api/workflows/{id}/runs", get(web::workflow_runs))
         .route("/api/runs/{id}", get(web::workflow_run))
         .route("/api/runs/{id}/stop", post(web::stop_workflow_run))
+        .route("/api/runs/{id}/retry", post(web::retry_workflow_run))
         .route("/a/{hash}/{*name}", get(assets::serve))
         .route("/_bw/wake-at", get(web::wake_at))
         .route("/_bw/keys", post(api::platform_make))

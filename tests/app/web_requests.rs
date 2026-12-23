@@ -2183,3 +2183,76 @@ async fn the_web_request_panel_saves_as_it_is_filled_in_and_keeps_its_sealed_val
     assert_eq!(t.sql_i64("SELECT count(*) FROM step_secrets").await, sealed);
     assert!(!dump(&t).await.contains("hidden-value"));
 }
+
+/// Trying a failed request again, as an owner clicks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_request_is_tried_again_only_where_it_surely_did_nothing_or_said_so() {
+    let dns = Dns::default();
+    let rx = Receiver::start().await;
+    dns.name("good.example", &[&["93.184.215.14"]]);
+    dns.at("93.184.215.14", rx.addr);
+    let t = boot(
+        tmpdir().join("highwest.db"),
+        new_key(),
+        dns.net(Duration::from_millis(400), false),
+        false,
+    )
+    .await;
+    let post = t.live_workflow(one("POST", ORDERS)).await;
+    let read = t.live_workflow(one("GET", ORDERS)).await;
+    let lost = t
+        .live_workflow(one("POST", "https://nowhere.example/"))
+        .await;
+    let again = async |run: i64| {
+        t.page_post(&format!("/runs/{run}/retry"), "member", "")
+            .await
+    };
+    // The service turned it down: asked again, with a key of its own.
+    rx.set(|s| s.status = 422);
+    let (run, _) = begin(&t, post).await;
+    work(&t, T0).await;
+    assert_eq!(ended(&t, run).await, "failed web request failed");
+    rx.set(|s| s.status = 200);
+    assert_eq!(again(run).await.0, StatusCode::SEE_OTHER);
+    let now = highwest::now_ms() + 1_000;
+    t.drain(now).await;
+    assert_eq!(work(&t, now).await, 1);
+    assert_eq!(ended(&t, run).await, "done finished");
+    assert_eq!(rx.count(), 2);
+    assert_ne!(
+        rx.header(0, "idempotency-key"),
+        rx.header(1, "idempotency-key")
+    );
+    // It broke down over it, maybe after doing it.
+    rx.set(|s| s.status = 500);
+    let (run, _) = begin(&t, post).await;
+    work(&t, T0).await;
+    assert_eq!(record(&t, run).await, "a failed Answered 500 failed");
+    assert_eq!(again(run).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    rx.set(|s| s.status = 200);
+    // It took too long, so it may have arrived: a second one could do it twice.
+    rx.set(|s| s.delay = Duration::from_millis(1_500));
+    let (run, _) = begin(&t, post).await;
+    work(&t, T0).await;
+    assert_eq!(record(&t, run).await, "a failed Took too long failed");
+    let (status, why) = again(run).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(why.contains("it could happen twice"), "{why}");
+    // Reading twice changes nothing.
+    let (run, _) = begin(&t, read).await;
+    let mut at = T0;
+    while ended(&t, run).await == "waiting -" {
+        at = due(&t, run).await.max(at);
+        work(&t, at).await;
+    }
+    assert_eq!(again(run).await.0, StatusCode::SEE_OTHER);
+    // It never left, however often it was tried.
+    let (run, _) = begin(&t, lost).await;
+    let mut at = T0;
+    while ended(&t, run).await == "waiting -" {
+        at = due(&t, run).await.max(at);
+        work(&t, at).await;
+    }
+    assert_eq!(ended(&t, run).await, "failed web request failed");
+    assert_eq!(again(run).await.0, StatusCode::SEE_OTHER);
+}

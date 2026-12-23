@@ -6416,7 +6416,7 @@ pub async fn run_page(
     Query(q): Query<PageQuery>,
 ) -> Response {
     // Every read is by key, so a long history costs this page nothing.
-    let (run, parts, zone) = match s
+    let (run, parts, zone, no_retry) = match s
         .db
         .call(move |c| {
             let Some(run) = engine::run_screen(c, id)? else {
@@ -6424,7 +6424,8 @@ pub async fn run_page(
             };
             let parts = names(c)?;
             let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into());
-            Ok(Some((run, parts, zone)))
+            let no_retry = engine::retry_refused(c, id)?;
+            Ok(Some((run, parts, zone, no_retry)))
         })
         .await
     {
@@ -6443,6 +6444,7 @@ pub async fn run_page(
         .is_some_and(|steps| steps.iter().any(|s| s["message"]["state"] == "queued"));
     let can_stop =
         me.role.can_write() && (matches!(state.as_str(), "running" | "waiting") || unsent);
+    let failed = me.role.can_write() && state == "failed";
     let started = run["startedAt"].as_i64().unwrap_or(0);
     let at = At::of(&q);
     let panel = Panel::of(&q);
@@ -6548,6 +6550,11 @@ pub async fn run_page(
                         button.btn type="submit" { "Stop run" }
                     }
                 }
+                @if failed && no_retry.is_none() {
+                    form method="post" action=(format!("/runs/{id}/retry")) {
+                        button.btn type="submit" { "Try again" }
+                    }
+                }
             }
             div.run-summary {
                 span class=(format!("state-chip state-{state}")) { (state_word(&state)) }
@@ -6556,6 +6563,9 @@ pub async fn run_page(
                 span.t-meta { "Version " (run["version"]) }
                 @if let Some(reason) = end_reason(&run) {
                     span.run-reason { (end_reason_text(reason, &parts.staff)) }
+                }
+                @if let Some(why) = no_retry.filter(|_| failed) {
+                    span.t-meta { "Can't try again. " (why) }
                 }
                 @if state == "waiting" {
                     @if let Some(due) = run["dueAt"].as_i64() {
@@ -6616,6 +6626,27 @@ pub async fn stop_run_page(
             "That run has already ended.",
         ),
         Ok(engine::RunStopped::Missing) => bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
+        Err(_) => oops(),
+    }
+}
+
+pub async fn retry_run_page(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(no) = need_member(&me) {
+        return no;
+    }
+    let actor = format!("person:{}", me.email);
+    match s
+        .db
+        .call(move |c| engine::retry_run(c, id, &actor, now_ms()))
+        .await
+    {
+        Ok(engine::Retried::Yes) => Redirect::to(&format!("/runs/{id}")).into_response(),
+        Ok(engine::Retried::No(why)) => bare(StatusCode::UNPROCESSABLE_ENTITY, why),
+        Ok(engine::Retried::Missing) => bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
         Err(_) => oops(),
     }
 }

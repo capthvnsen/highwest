@@ -318,6 +318,13 @@ const TOOLS: &[Entry] = &[
         start_workflow,
     ),
     (
+        "retry_workflow_run",
+        true,
+        "/workflows",
+        &["runId"],
+        retry_workflow_run,
+    ),
+    (
         "list_workflow_runs",
         false,
         "/workflows",
@@ -628,7 +635,7 @@ pub(crate) fn list_for_key(
         .filter(|t| {
             (!t.1 || key.writes)
                 && match t.0 {
-                    "start_workflow" => key.starts,
+                    "start_workflow" | "retry_workflow_run" => key.starts,
                     // A read that is for members, as the editor's test is.
                     "test_workflow" => key.writes,
                     // Refused to every agent (`stop_workflow_run`).
@@ -1061,7 +1068,7 @@ fn reached(ctx: &Ctx, message: &str, next: Option<i64>, path: &str) -> Fail {
 }
 
 /// Refuses a caller that has made its day's hard-to-undo changes: a key, or a relayed agent for
-/// one person (its person approves only `start_workflow`, call by call).
+/// one person (its person approves only `start_workflow` and `retry_workflow_run`, call by call).
 fn hard_room(c: &Connection, ctx: &Ctx, path: &str) -> Result<(), Fail> {
     let (made, from): (i64, Option<i64>) = c.query_row(
         "SELECT count(*), min(at) FROM agent_calls
@@ -2049,6 +2056,39 @@ fn save_workflow_draft(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     Ok(a)
 }
 
+/// Refuses an agent whose person did not approve exactly this call, and a key an admin did not
+/// let start workflows.
+fn may_start(ctx: &Ctx, this_call: &Value, ask: &'static str, path: &str) -> Result<(), Fail> {
+    let message = match &ctx.via {
+        Via::Relay(approved) if approved.as_ref() != Some(this_call) => ask,
+        Via::Key { starts: false, .. } => {
+            "This key can't start workflows. An admin can make one that can."
+        }
+        _ => return Ok(()),
+    };
+    Err(no(ctx, StatusCode::FORBIDDEN, "not_allowed", message, path))
+}
+
+/// A failed run goes on from the step that failed, under the same permission as a start.
+fn retry_workflow_run(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
+    let id = need_id(ctx, i, "runId", "/workflows")?;
+    let path = format!("/runs/{id}");
+    may_start(
+        ctx,
+        &json!({ "tool": "retry_workflow_run", "runId": id }),
+        "Your person needs to approve trying this run again.",
+        &path,
+    )?;
+    match engine::retry_run(c, id, &ctx.actor, ctx.now)? {
+        engine::Retried::Yes => Ok(answer(json!({
+            "url": ctx.url(&path),
+            "run": { "id": id, "state": "running", "cause": "agent" },
+        }))),
+        engine::Retried::Missing => Err(missing(ctx, "That run doesn't exist.", "/workflows")),
+        engine::Retried::No(why) => Err(no(ctx, StatusCode::CONFLICT, "not_started", why, &path)),
+    }
+}
+
 /// One contact in one live workflow, only with the person's approval of exactly this call. The
 /// run's cause is the agent, so every message down that chain waits on Today.
 fn start_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
@@ -2057,25 +2097,13 @@ fn start_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let contact = need_id(ctx, i, "contactId", home)?;
     let this_call =
         json!({ "tool": "start_workflow", "workflowId": workflow, "contactId": contact });
-    let refusal = match &ctx.via {
-        Via::Relay(approved) if approved.as_ref() != Some(&this_call) => {
-            Some("Your person needs to approve starting this contact in this workflow.")
-        }
-        Via::Key { starts: false, .. } => {
-            Some("This key can't start workflows. An admin can make one that can.")
-        }
-        _ => None,
-    };
-    if let Some(message) = refusal {
-        return Err(no(
-            ctx,
-            StatusCode::FORBIDDEN,
-            "not_allowed",
-            message,
-            &format!("/workflows/{workflow}"),
-        ));
-    }
     let path = format!("/workflows/{workflow}");
+    may_start(
+        ctx,
+        &this_call,
+        "Your person needs to approve starting this contact in this workflow.",
+        &path,
+    )?;
     match engine::start_by_hand(c, workflow, contact, &ctx.actor, ctx.now)? {
         engine::HandStart::Started { run, state } => {
             let mut a = answer(json!({

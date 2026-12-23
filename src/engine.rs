@@ -3402,6 +3402,171 @@ pub fn stop_run(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Res
     Ok(RunStopped::Yes)
 }
 
+pub enum Retried {
+    Yes,
+    Missing,
+    /// Why not, in words for the person who asked.
+    No(&'static str),
+}
+
+/// Why a run can't go on from the step that failed, or None when it can: only where that step
+/// surely did nothing yet, and only where the run could start now. None too when there is no
+/// such run.
+pub fn retry_refused(c: &Connection, id: i64) -> rusqlite::Result<Option<&'static str>> {
+    let Some((state, workflow, contact, node, definition, on, settings, archived)) = c
+        .query_row(
+            "SELECT r.state, r.workflow_id, r.contact_id, r.node_id, v.definition, w.state = 'on',
+                    w.settings, k.archived_at IS NOT NULL
+             FROM runs r JOIN workflow_versions v ON v.id = r.version_id
+             JOIN workflows w ON w.id = r.workflow_id JOIN contacts k ON k.id = r.contact_id
+             WHERE r.id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, bool>(7)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if state != "failed" {
+        return Ok(Some("That run hasn't failed."));
+    }
+    // Whether the step had a record from before it failed, and whether it wrote a message,
+    // whatever became of that.
+    let failed: Option<(String, Option<String>, bool, bool)> = c
+        .query_row(
+            "SELECT coalesce(result, ''), error_code, started_at < ended_at,
+                    EXISTS (SELECT 1 FROM messages WHERE run_id = ?1 AND node_id = ?2)
+             FROM run_steps WHERE run_id = ?1 AND node_id = ?2 AND state = 'failed'",
+            params![id, node],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((result, code, earlier, wrote)) = failed else {
+        return Ok(Some("This run can't go on from where it ended."));
+    };
+    let def: Value = serde_json::from_str(&definition).unwrap_or(Value::Null);
+    let n = &def["nodes"][&node];
+    let undone = match code.as_deref() {
+        // Its change was undone with it, unless the step had ended before.
+        Some("step_error") => !earlier || n["type"] == "wait",
+        code => n["type"] != "web_request" || webstep::may_repeat(n, &result, code),
+    };
+    if wrote || !undone {
+        return Ok(Some(
+            "This step may have gone through already, and it could happen twice.",
+        ));
+    }
+    if !on {
+        return Ok(Some("Turn the workflow on first."));
+    }
+    if archived {
+        return Ok(Some("This contact is archived."));
+    }
+    let rebooked: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM runs r JOIN events e ON e.contact_id = r.contact_id AND e.id > r.event_id
+         WHERE r.id = ?1 AND r.booking_id IS NOT NULL AND e.type IN ('booking_moved', 'booking_cancelled')
+           AND json_extract(e.data, '$.bookingId') = r.booking_id)",
+        [id],
+        |r| r.get(0),
+    )?;
+    if rebooked {
+        return Ok(Some("The booking was moved or cancelled since."));
+    }
+    let reentry = serde_json::from_str::<Value>(&settings).is_ok_and(|s| s["reentry"] == true);
+    let already: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM runs WHERE workflow_id = ?1 AND contact_id = ?2
+         AND state IN ('running', 'waiting'))",
+        params![workflow, contact],
+        |r| r.get(0),
+    )?;
+    if already && !reentry {
+        return Ok(Some("This contact is already in the workflow."));
+    }
+    let (running, here) = active_runs(c, workflow)?;
+    if running >= MAX_ACTIVE || here >= MAX_ACTIVE_WORKFLOW {
+        return Ok(Some(
+            "Too many people are in workflows now. Try again later.",
+        ));
+    }
+    Ok(None)
+}
+
+/// Takes a failed run on from the step that failed, on the version it ran on. Steps before it
+/// keep their records, so none runs again.
+pub fn retry_run(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Result<Retried> {
+    let tx = db::unit(c)?;
+    if let Some(why) = retry_refused(&tx, id)? {
+        return Ok(Retried::No(why));
+    }
+    let Some((workflow, node, cause, ended)) = tx
+        .query_row(
+            "SELECT workflow_id, node_id, cause, ended_at FROM runs WHERE id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(Retried::Missing);
+    };
+    // Only a wait has a record from before it failed (`retry_refused`): it is over, and is not
+    // waited again.
+    tx.execute(
+        "UPDATE run_steps SET state = 'waiting', ended_at = NULL, result = '', error_code = NULL
+         WHERE run_id = ?1 AND node_id = ?2 AND error_code = 'step_error' AND started_at < ended_at",
+        params![id, node],
+    )?;
+    tx.execute(
+        "DELETE FROM run_steps WHERE run_id = ?1 AND node_id = ?2 AND state = 'failed'",
+        params![id, node],
+    )?;
+    let by = db::Origin::of(actor).cause;
+    let cause = if strictness(by) > strictness(&cause) {
+        by
+    } else {
+        &cause
+    };
+    // One that failed before a restore may have been tried again in the time the restore undid:
+    // due from back then, what it sends waits for a person.
+    let restored: Option<i64> = db::setting(&tx, RESTORED_AT)?.and_then(|at| at.parse().ok());
+    let due = match restored {
+        Some(at) if ended <= at => ended,
+        _ => now,
+    };
+    tx.execute(
+        "UPDATE runs SET state = 'running', attempt = 0, due_at = ?1, ended_at = NULL,
+           end_reason = NULL, cause = ?2, drafts_only = max(drafts_only, ?3) WHERE id = ?4",
+        params![due, cause, by != "person", id],
+    )?;
+    db::activity(
+        &tx,
+        actor,
+        "tried workflow run again",
+        &format!("run:{id}"),
+        &format!("workflow:{workflow}"),
+        now,
+    )?;
+    tx.commit()?;
+    Ok(Retried::Yes)
+}
+
 pub enum HandStart {
     Started {
         run: i64,
