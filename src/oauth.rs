@@ -219,10 +219,12 @@ fn redirect_host(uri: &str) -> &str {
     authority(uri).unwrap_or(uri)
 }
 
-fn metadata_list(body: &serde_json::Map<String, Value>, name: &str, only: &str) -> bool {
+/// Whether the tool can do the one thing offered here. It may name more, as tools that would
+/// also take a refresh token do: the answer says what it was given (RFC 7591, 3.2.1).
+fn metadata_list(body: &serde_json::Map<String, Value>, name: &str, ours: &str) -> bool {
     match body.get(name) {
         None | Some(Value::Null) => true,
-        Some(Value::Array(one)) => one.len() == 1 && one[0] == only,
+        Some(Value::Array(named)) => named.iter().any(|v| v == ours),
         _ => false,
     }
 }
@@ -232,7 +234,7 @@ enum Registered {
     Cap,
 }
 
-async fn limited_body(body: axum::body::Body) -> Result<axum::body::Bytes, Response> {
+pub(crate) async fn limited_body(body: axum::body::Body) -> Result<axum::body::Bytes, Response> {
     match tokio::time::timeout(Duration::from_secs(10), to_bytes(body, BODY_MAX)).await {
         Ok(Ok(body)) => Ok(body),
         Ok(Err(_)) => Err(error(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request")),

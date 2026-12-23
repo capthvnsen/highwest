@@ -7,7 +7,7 @@ use highwest::sign_in::{self, Start};
 const HTTPS: &str = "https://crm.example.com";
 
 /// The app on `t`'s database with built-in sign-in, served at `origin`.
-fn built_in(t: &mut T, origin: &str) {
+pub(super) fn built_in(t: &mut T, origin: &str) {
     let s = &t.state;
     t.state = Arc::new(AppState {
         db: t.db.clone(),
@@ -30,7 +30,7 @@ fn built_in(t: &mut T, origin: &str) {
         key_hashes: s.key_hashes.clone(),
         proxies: Default::default(),
         known: Default::default(),
-        google: Default::default(),
+        google: s.google.clone(),
     });
     t.app = app(t.state.clone());
 }
@@ -686,4 +686,282 @@ async fn a_restore_ends_every_session_and_the_admin_gets_a_setup_link() {
         start(&t, "boss@example.com").await,
         Start::Nothing
     ));
+}
+
+impl T {
+    /// Adds a person and signs them in: their id and session.
+    async fn joins(&self, admin: &str, email: &'static str, role: &str) -> (i64, String) {
+        let form = form_body(&[("email", email), ("role", role)]);
+        self.post_as("/settings/people", admin, &form).await;
+        let id = self.person_id(email).await;
+        let session = self.follow(&sign_in_link(self, id).await).await;
+        self.run(|c| c.execute("DELETE FROM sign_in_links", []).unwrap())
+            .await;
+        (id, session)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_person_takes_no_more_bookings_and_their_google_token_goes() {
+    const SAM: &str = "sam@example.com";
+    let (mut t, fake) = super::google::rig().await;
+    t.run(|c| super::calendar::team(c, &[SAM])).await;
+    super::google::connect(&t, SAM, "sam").await;
+    built_in(&mut t, ISS);
+    let admin = admin_session(&t).await;
+    let (id, _) = t.joins(&admin, SAM, "member").await;
+    let (status, _, _) = t
+        .post_as(&format!("/settings/people/{id}/remove"), &admin, "")
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let takes = t
+        .run(|c| highwest::calendar::takes_bookings(c, SAM).unwrap())
+        .await;
+    assert!(!takes, "customers are still booked with someone who left");
+    assert_eq!(
+        t.tally("SELECT count(*) FROM google_connections WHERE length(secret_sealed) > 0")
+            .await,
+        0
+    );
+    assert_eq!(fake.sent("/revoke"), ["token=refresh-secret-sam"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_person_takes_bookings_again_only_once_they_are_back() {
+    const SAM: &str = "sam@example.com";
+    const KIM: &str = "kim@example.com";
+    let (mut t, fake) = super::google::rig().await;
+    // Kim never saved hours, so a booking type would give them the usual ones.
+    t.run(|c| super::calendar::team(c, &[SAM])).await;
+    built_in(&mut t, ISS);
+    let admin = admin_session(&t).await;
+    let (sam, _) = t.joins(&admin, SAM, "member").await;
+    let (kim, _) = t.joins(&admin, KIM, "member").await;
+    for id in [sam, kim] {
+        t.post_as(&format!("/settings/people/{id}/remove"), &admin, "")
+            .await;
+    }
+    let takes = async |who: &'static str| {
+        t.run(move |c| highwest::calendar::takes_bookings(c, who).unwrap())
+            .await
+    };
+    let hours = |who: &str, takes: &str| {
+        format!(
+            "who={}&day0=on&a0from=09%3A00&a0to=17%3A00{takes}",
+            who.replace('@', "%40")
+        )
+    };
+    let on = "&takes=on";
+    let kind = "name=Call&minutes=30&gap=0&notice=0&ahead=30&enabled=on&person=kim%40example.com";
+    for (path, form) in [
+        ("/calendar/types", kind.to_owned()),
+        ("/calendar/hours", hours(SAM, on)),
+        ("/calendar/hours", hours(KIM, on)),
+    ] {
+        let (status, _, page) = t.post_as(path, &admin, &form).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {page}");
+    }
+    assert!(!takes(SAM).await && !takes(KIM).await);
+    // Someone removed by an older version may still be on: they can be switched off.
+    let (status, _, _) = t.post_as("/calendar/hours", &admin, &hours(SAM, "")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // Sam is added again; Kim is back through a sign-in service that keeps no list here.
+    let (back, session) = t.joins(&admin, SAM, "member").await;
+    t.run(|c| {
+        c.execute(
+            "UPDATE staff SET last_seen_at = last_seen_at + 9000000000000 WHERE email = ?1",
+            [KIM],
+        )
+        .unwrap()
+    })
+    .await;
+    for (path, form) in [
+        ("/calendar/hours", hours(SAM, on)),
+        ("/calendar/types", kind.to_owned()),
+    ] {
+        let (status, _, page) = t.post_as(path, &admin, &form).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{path}: {page}");
+    }
+    assert!(takes(SAM).await && takes(KIM).await);
+    super::google::connect(&t, SAM, "sam").await;
+
+    // An old tab removes the row they had before, which is nobody now.
+    assert_ne!(sam, back);
+    t.post_as(&format!("/settings/people/{sam}/remove"), &admin, "")
+        .await;
+    assert!(takes(SAM).await);
+    assert_eq!(t.open("/contacts", &session).await.0, StatusCode::OK);
+    assert!(fake.sent("/revoke").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_out_everywhere_ends_links_not_used_yet() {
+    let (t, _) = setup_built_in(false).await;
+    let admin = admin_session(&t).await;
+    let (id, ada) = t.joins(&admin, "ada@example.com", "member").await;
+    let link = sign_in_link(&t, id).await;
+    t.post_as(&format!("/settings/people/{id}/sign-out"), &admin, "")
+        .await;
+    assert_eq!(t.open("/contacts", &ada).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(t.get(path_of(&link), None).await.0, StatusCode::NOT_FOUND);
+    // It still counts towards the hour's links.
+    assert_eq!(
+        t.tally("SELECT count(*) FROM sign_in_links WHERE setup = 0")
+            .await,
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admin_back_in_by_email_ends_the_setup_link() {
+    let (t, _) = setup_built_in(false).await;
+    let setup = setup_link(&t, "boss@example.com").await;
+    let id = t.person_id("boss@example.com").await;
+    t.follow(&sign_in_link(&t, id).await).await;
+    assert_eq!(t.get(path_of(&setup), None).await.0, StatusCode::NOT_FOUND);
+    assert!(matches!(
+        start(&t, "boss@example.com").await,
+        Start::Nothing
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_ends_when_the_admin_who_gave_it_is_removed_or_demoted() {
+    use super::oauth::{
+        REDIRECT, VERIFIER, auth_fields, challenge, client, encode, location_fields, token_answer,
+    };
+    let (t, _) = setup_built_in(false).await;
+    let boss = admin_session(&t).await;
+    let (id, ada) = t.joins(&boss, "ada@example.com", "admin").await;
+    let tool = client(&t).await;
+    for (path, form) in [
+        (format!("/settings/people/{id}"), "role=member"),
+        (format!("/settings/people/{id}/remove"), ""),
+    ] {
+        t.post_as(&format!("/settings/people/{id}"), &boss, "role=admin")
+            .await;
+        let challenge = challenge();
+        let mut fields = auth_fields(&tool, REDIRECT, &challenge);
+        fields.extend([("access", "change"), ("decision", "approve")]);
+        let (status, h, page) = t.post_as("/oauth/authorize", &ada, &encode(&fields)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        let code = location_fields(&h)["code"].clone();
+        t.post_as(&path, &boss, form).await;
+        let (status, _, out) = token_answer(&t, &tool, &code, VERIFIER).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {out}");
+        assert_eq!(out["error"], "invalid_grant");
+    }
+    assert_eq!(t.tally("SELECT count(*) FROM api_keys").await, 0);
+}
+
+impl T {
+    /// Every table but the one that says when each person was last here.
+    async fn unread(&self) -> std::collections::BTreeMap<String, Vec<Vec<String>>> {
+        let mut all = self.everything().await;
+        all.remove("staff");
+        all
+    }
+}
+
+/// Every route there is, asked as every kind of caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_route_asks_who_is_calling() {
+    let (t, _) = setup_built_in(true).await;
+    let admin = admin_session(&t).await;
+    let (_, member) = t.joins(&admin, "ada@example.com", "member").await;
+    let (_, viewer) = t.joins(&admin, "vic@example.com", "viewer").await;
+    let (key, _) = t.key("Zed", true, true).await;
+    let bearer = format!("Bearer {key}");
+    // Something real behind the number 1 wherever that is quick to make.
+    t.form_at("Contact us").await;
+    for (path, form) in [
+        ("/contacts", "first_name=Bo&email=bo%40example.com"),
+        ("/contacts/1/tasks", "title=Call"),
+        ("/contacts/1/notes", "body=Hello"),
+        ("/workflows", ""),
+        ("/pipeline/deals", "title=Roof&contact_id=1&stage_id=1"),
+    ] {
+        let (status, _, page) = t.post_as(path, &admin, form).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{path}: {page}");
+    }
+    // Whatever the forms ask for, so that no answer below is only about a missing field.
+    let form = "email=x%40example.com&role=admin&title=X&body=X&name=X&channel=email&tag=x\
+        &first_name=X&theme=dark&back=%2Ftoday&phone=%2B12025550123&time_zone=Etc%2FUTC&person=1\
+        &import=x&choice=x&contact=1&after=0&through=0&stage_id=1&action=add&consent=email";
+    let mut others: Vec<String> = Vec::new();
+    for path in super::public::routes() {
+        if highwest::auth::need_for(&path) == highwest::auth::Need::Nothing
+            || sign_in::public(&path)
+            || ["/_test/panic", "/sign-out"].contains(&path.as_str())
+        {
+            continue;
+        }
+        if highwest::auth::need_for(&path) == highwest::auth::Need::Key {
+            let status = t.open(&path, &admin).await.0;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "a session: {path}");
+            continue;
+        }
+        for method in ["GET", "POST"] {
+            let kind = ("content-type", "application/x-www-form-urlencoded");
+            let auth = [("authorization", bearer.as_str()), kind, ("origin", ISS)];
+            let (status, _, _) = t.raw(method, &path, &auth, form).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "a key: {method} {path}");
+        }
+        let before = t.unread().await;
+        for origin in ["https://evil.example", "null", ""] {
+            let headers = [
+                ("cookie", admin.as_str()),
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("origin", origin),
+            ];
+            let (status, _, _) = t.raw("POST", &path, &headers, form).await;
+            let want = if path.starts_with("/_bw/") {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(status, want, "from {origin:?}: {path}");
+        }
+        // A page of the admin's, and any change by a viewer, is refused before all else.
+        let admins = path.starts_with("/settings") || path.starts_with("/setup");
+        for (who, cookie, method, refused) in [
+            ("viewer", &viewer, "GET", admins),
+            ("member", &member, "GET", admins),
+            ("viewer", &viewer, "POST", true),
+            ("member", &member, "POST", admins),
+        ] {
+            if !refused {
+                continue;
+            }
+            let form = (method == "POST").then_some(form);
+            let (status, _, _) = t.send(request(method, &path, Some(cookie), form)).await;
+            if ![StatusCode::FORBIDDEN, StatusCode::METHOD_NOT_ALLOWED].contains(&status) {
+                let status = status.as_u16();
+                let platform = path.starts_with("/_bw/") && status == 401;
+                if !platform {
+                    others.push(format!("{who} {method} {path} {status}"));
+                }
+            }
+        }
+        assert!(t.unread().await == before, "{path} changed something");
+    }
+    assert_eq!(
+        others,
+        [
+            // Cx Agent's settings are there for anyone to read.
+            "viewer GET /settings/cx 200",
+            "member GET /settings/cx 200",
+            // A file, which this isn't.
+            "viewer POST /settings/import-export/preview 400",
+            "member POST /settings/import-export/preview 400",
+            // Their own calendar connection, and their own browser's colours.
+            "viewer POST /calendar/google/disconnect 303",
+            "viewer POST /theme 303",
+            // Told to reload, whoever they are.
+            "viewer POST /workflows/1/draft 409",
+            "viewer POST /workflows/1/condition 409",
+            "viewer POST /workflows/1/delete-step 409",
+        ]
+    );
 }
