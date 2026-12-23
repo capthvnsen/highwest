@@ -1914,6 +1914,141 @@ async fn an_import_tells_each_row_once_and_an_unchanged_file_says_nothing() {
     assert_eq!(both, ["contact.opted_out", "contact.tagged"]);
 }
 
+/// However much a row does, each webhook hears of it once, with every tag in the one post.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_imported_row_is_one_post_with_its_tags_in_it() {
+    let (t, rx) = all_told().await;
+    t.hook("https://good.example/tags", "contact.tagged=on")
+        .await;
+    let told = async |csv: &str| {
+        let (status, page) = super::import_export::import_csv(&t, csv).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        t.db.call(|c| {
+            c.prepare(
+                "SELECT w.url || ' ' || d.type FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id
+                 WHERE d.state = 'waiting' ORDER BY d.id",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+        })
+        .await
+        .unwrap()
+    };
+    const TAGS: &str = "https://good.example/tags contact.tagged";
+    let to = |kind: &str| format!("{HOOK} {kind}");
+    assert_eq!(
+        told("first_name,email,tags\nAda,ada@example.com,\"vip, warm, west\"\nBo,bo@example.com,vip\n").await,
+        [
+            to("contact.created"),
+            TAGS.into(),
+            to("contact.created"),
+            TAGS.into()
+        ]
+    );
+    t.hook_send_all().await;
+    assert_eq!(rx.count(), 4);
+    for i in 0..4 {
+        let body = rx.body(i);
+        if body["data"]["contact"]["untrusted"]["first_name"] == "Ada" {
+            assert_eq!(
+                body["data"]["contact"]["untrusted"]["tags"],
+                json!(["vip", "warm", "west"])
+            );
+        }
+    }
+    // A contact already here who gains a company and two tags, and opts out of both channels.
+    assert_eq!(
+        told(
+            "email,phone,company,tags,DND\nada@example.com,+14155550123,Bakery,\"new, hot\",yes\n"
+        )
+        .await,
+        [to("contact.updated"), TAGS.into(), to("contact.opted_out")]
+    );
+}
+
+/// An import never fills a queue: it waits for a webhook that keeps up, and one that does not
+/// holds it an hour at most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_waits_for_a_long_queue_and_turns_no_webhook_off() {
+    let (t, _, _) = world().await;
+    let t = Arc::new(t);
+    let (id, _) = t.hook(HOOK, "everything=on").await;
+    pile_up(&t, id, webhooks::MAX_WAITING - 10).await;
+    let file: String = std::iter::once("first_name,email,tags\n".to_owned())
+        .chain((0..20).map(|n| format!("P{n},p{n}@example.com,vip\n")))
+        .collect();
+    let importer = t.clone();
+    let import =
+        tokio::spawn(async move { super::import_export::import_csv(&importer, &file).await });
+    let admin = t.person("admin");
+    let waits = async {
+        loop {
+            let page = t.get("/settings/import-export", Some(&admin)).await.2;
+            if page.contains("waiting for your webhooks to catch up") {
+                assert!(
+                    page.contains("Still importing: 0 of 20 rows done."),
+                    "{page}"
+                );
+                return;
+            }
+            assert!(!import.is_finished(), "the import did not wait");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), waits)
+        .await
+        .expect("the page never said it waits");
+    t.hook_pass(later()).await;
+    assert_eq!(t.hook_state(id).await, "on -");
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 0);
+
+    // It got enough of them through.
+    t.sql("DELETE FROM webhook_deliveries WHERE id % 5 = 0")
+        .await;
+    let (status, page) = import.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 20);
+    t.hook_pass(later()).await;
+    assert_eq!(t.hook_state(id).await, "on -");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_webhook_holds_an_import_an_hour_at_most() {
+    const HOUR: i64 = 3_600_000;
+    let (t, _, _) = world().await;
+    let (id, _) = t.hook(HOOK, "everything=on").await;
+    let room = async |since: i64, now: i64| {
+        t.db.call(move |c| webhooks::has_room(c, since, now))
+            .await
+            .unwrap()
+    };
+    pile_up(&t, id, webhooks::NEARLY_FULL - 1).await;
+    assert!(room(HOUR, HOUR).await);
+    pile_up(&t, id, 1).await;
+    // Nothing got through since the import began at one hour.
+    assert!(!room(HOUR, HOUR).await);
+    assert!(!room(HOUR, 2 * HOUR - 1).await);
+    assert!(room(HOUR, 2 * HOUR).await);
+    // Something did, half an hour in.
+    t.sql(&format!(
+        "UPDATE webhooks SET succeeded_at = {}",
+        HOUR * 3 / 2
+    ))
+    .await;
+    assert!(!room(HOUR, 2 * HOUR).await);
+    assert!(room(HOUR, HOUR * 5 / 2).await);
+    // After a restore nothing can get through until Resume, so its silence says nothing.
+    let marker = t.path.with_file_name(".restored-at");
+    std::fs::write(&marker, "x").unwrap();
+    t.db.call(move |c| engine::pause_if_restored(c, &marker, HOUR))
+        .await
+        .unwrap();
+    assert!(!room(HOUR, 9 * HOUR).await);
+    t.sql("UPDATE webhooks SET state = 'off', off_reason = 'person'")
+        .await;
+    assert!(room(HOUR, HOUR).await);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_workflow_tells_each_step_once_and_each_way_a_run_ends() {
     let (t, _) = all_told().await;

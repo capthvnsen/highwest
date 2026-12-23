@@ -6,6 +6,7 @@ use crate::db::{self, NewContact};
 use crate::fields::{self, Field};
 use crate::inbox;
 use crate::web::{self, ContactForm};
+use crate::webhooks;
 use axum::body::Bytes;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::borrow::Cow;
@@ -986,18 +987,28 @@ impl Import {
         db::set_setting(c, PROGRESS, &format!("{} of {}", self.at, self.all))
     }
 
+    /// Whether the rows still to write must wait for the webhooks that hear of them.
+    pub fn must_wait(&self, c: &Connection, since: i64, now: i64) -> rusqlite::Result<bool> {
+        let rows = self.rows.len() + self.stopped.len() > 0;
+        Ok(rows && !webhooks::has_room(c, since, now)?)
+    }
+
     /// False once all of it is written.
     pub fn step(&mut self, c: &mut Connection, now: i64) -> rusqlite::Result<bool> {
         let tx = c.transaction()?;
         if self.rows.len() > 0 {
             for row in self.rows.by_ref().take(CHUNK).collect::<Vec<_>>() {
+                let queued = webhooks::newest(&tx)?;
                 self.row(&tx, &row, now)?;
+                webhooks::one_each(&tx, queued)?;
                 self.at += 1;
             }
         } else if self.stopped.len() > 0 {
             for row in self.stopped.by_ref().take(CHUNK).collect::<Vec<_>>() {
                 let found = matches(&tx, &row.contact)?;
+                let queued = webhooks::newest(&tx)?;
                 self.stop(&tx, &row, &found, now)?;
+                webhooks::one_each(&tx, queued)?;
                 self.at += 1;
             }
         } else if self.consents.len() > 0 || !self.agreed.is_empty() {
@@ -1192,12 +1203,23 @@ pub enum LastImport {
     Stopped(String),
 }
 
-pub fn last_import(c: &Connection, pending: &PendingImports) -> rusqlite::Result<LastImport> {
+pub fn last_import(
+    c: &Connection,
+    pending: &PendingImports,
+    now: i64,
+) -> rusqlite::Result<LastImport> {
     if let Some(rows) = db::setting(c, PROGRESS)? {
         // An import is locked from before its first mark until after its last.
         return Ok(if pending.running.try_lock().is_err() {
+            let slow = if webhooks::has_room(c, now, now)? {
+                ""
+            } else if crate::engine::paused(c)? {
+                " It goes on when an admin presses Resume on Today: your webhooks have too much waiting."
+            } else {
+                " It's waiting for your webhooks to catch up, and goes on by itself."
+            };
             LastImport::Fine(format!(
-                "Still importing: {rows} rows done. Reload this page to see how far it is."
+                "Still importing: {rows} rows done.{slow} Reload this page to see how far it is."
             ))
         } else {
             LastImport::Stopped(format!(
