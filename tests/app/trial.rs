@@ -105,7 +105,7 @@ async fn testing_any_kind_of_step_writes_nothing_and_sends_nothing() {
         ),
         (
             json!({ "type": "if", "when": { "all": [{ "field": "email", "op": "set" }] } }),
-            "Takes the Yes path.",
+            "Takes the Yes path. Checked: email is set.",
         ),
         (
             json!({ "type": "add_tag", "tag": "vip" }),

@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const MAX_FILE: usize = 5_000_000;
 pub const MAX_COLUMNS: usize = 200;
@@ -33,7 +33,13 @@ pub struct PendingImport {
     pub at: i64,
 }
 
-pub type PendingImports = Mutex<HashMap<String, PendingImport>>;
+/// The uploads waiting for the second click, and the one import that may be running.
+#[derive(Default)]
+pub struct PendingImports {
+    pub held: Mutex<HashMap<String, PendingImport>>,
+    /// Locked while an import runs: each keeps its whole file in memory, however long it takes.
+    pub running: Arc<tokio::sync::Mutex<()>>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -1034,6 +1040,9 @@ pub struct Import {
     actor: String,
     owner: String,
     seen: Seen,
+    /// Rows to go through, and how many are.
+    all: usize,
+    at: usize,
     pub done: ImportSummary,
 }
 
@@ -1041,6 +1050,8 @@ impl Import {
     pub fn new(parsed: ParsedImport, choice: MatchChoice, vouched: bool, owner: &str) -> Import {
         Import {
             custom: parsed.custom,
+            all: parsed.rows.len() + parsed.stopped.len(),
+            at: 0,
             rows: parsed.rows.into_iter(),
             stopped: parsed.stopped.into_iter(),
             consents: Vec::new().into_iter(),
@@ -1057,17 +1068,25 @@ impl Import {
         }
     }
 
+    /// Keeps how far it got, before the first row and with every step's own writes. `finish`
+    /// takes it away, so one that is there with no import running is of one that stopped.
+    pub fn mark(&self, c: &Connection) -> rusqlite::Result<()> {
+        db::set_setting(c, PROGRESS, &format!("{} of {}", self.at, self.all))
+    }
+
     /// False once all of it is written.
     pub fn step(&mut self, c: &mut Connection, now: i64) -> rusqlite::Result<bool> {
         let tx = c.transaction()?;
         if self.rows.len() > 0 {
             for row in self.rows.by_ref().take(CHUNK).collect::<Vec<_>>() {
                 self.row(&tx, &row, now)?;
+                self.at += 1;
             }
         } else if self.stopped.len() > 0 {
             for row in self.stopped.by_ref().take(CHUNK).collect::<Vec<_>>() {
                 let found = matches(&tx, &row.contact)?;
                 self.stop(&tx, &row, &found, now)?;
+                self.at += 1;
             }
         } else if self.consents.len() > 0 || !self.agreed.is_empty() {
             if self.consents.len() == 0 {
@@ -1093,6 +1112,7 @@ impl Import {
             tx.commit()?;
             return Ok(false);
         }
+        self.mark(&tx)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1254,14 +1274,38 @@ impl Import {
                 detail.push_str(&format!(", {count} {what}"));
             }
         }
+        c.execute("DELETE FROM settings WHERE key = ?1", [PROGRESS])?;
         db::activity(c, &self.actor, IMPORTED, "settings", &detail, now)
     }
 }
 
 const IMPORTED: &str = "imported contacts";
 
-/// What the last import that finished did, and when.
-pub fn last_import(c: &Connection) -> rusqlite::Result<Option<String>> {
+/// The setting `Import::mark` keeps.
+const PROGRESS: &str = "import_progress";
+
+/// How the last import stands.
+pub enum LastImport {
+    Never,
+    /// Still going, or finished: a sentence about it.
+    Fine(String),
+    /// A failure or a restart cut it short.
+    Stopped(String),
+}
+
+pub fn last_import(c: &Connection, pending: &PendingImports) -> rusqlite::Result<LastImport> {
+    if let Some(rows) = db::setting(c, PROGRESS)? {
+        // An import is locked from before its first mark until after its last.
+        return Ok(if pending.running.try_lock().is_err() {
+            LastImport::Fine(format!(
+                "Still importing: {rows} rows done. Reload this page to see how far it is."
+            ))
+        } else {
+            LastImport::Stopped(format!(
+                "The last import stopped partway, after {rows} rows. Choose the same file again and fill empty fields on contacts that match, to finish it."
+            ))
+        });
+    }
     let last: Option<(i64, String)> = c
         .query_row(
             "SELECT at, coalesce(detail, '') FROM activity WHERE object = 'settings' AND action = ?1
@@ -1271,11 +1315,11 @@ pub fn last_import(c: &Connection) -> rusqlite::Result<Option<String>> {
         )
         .optional()?;
     let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into());
-    Ok(last.map(|(at, did)| {
-        format!(
+    Ok(last.map_or(LastImport::Never, |(at, did)| {
+        LastImport::Fine(format!(
             "Last import, {}: {did}.",
             crate::time::moment_label(at, &zone)
-        )
+        ))
     }))
 }
 

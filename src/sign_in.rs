@@ -6,8 +6,8 @@
 use crate::auth::{Person, Role};
 use crate::email_ui::admin_only;
 use crate::public::{document, policy};
-use crate::web::{bare, icon, oops, same_origin, shell, theme_of};
-use crate::{AppState, db, now_ms, send, time};
+use crate::web::{actor_of, bare, icon, oops, same_origin, shell, theme_of};
+use crate::{AppState, db, google, google_ui, now_ms, send, time};
 use axum::extract::{Extension, Form, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -450,8 +450,18 @@ pub async fn follow(State(s): S, h: HeaderMap, Path(link): Path<String>) -> Resp
                 "INSERT INTO sessions (hash, person_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
                 params![key.as_slice(), person, now, now + SESSION_LIFE],
             )?;
-            if setup {
+            let admin: bool = tx.query_row(
+                "SELECT role = 'admin' FROM people WHERE id = ?1",
+                [person],
+                |r| r.get(0),
+            )?;
+            // An admin is in, by either kind of link: the log needs to hold a way in no longer.
+            if setup || admin {
                 db::set_setting(&tx, SETUP_PENDING, "")?;
+                tx.execute(
+                    "DELETE FROM sign_in_links WHERE setup = 1 AND used_at IS NULL",
+                    [],
+                )?;
             }
             tx.commit()?;
             Ok(true)
@@ -670,6 +680,8 @@ pub struct PersonForm {
 
 enum Changed {
     Done(&'static str),
+    /// Their email, and the Google token that was kept for them.
+    Removed(String, Option<Vec<u8>>),
     Refused(&'static str),
 }
 
@@ -685,6 +697,10 @@ async fn settle(
     match s.db.call(move |c| work(c)).await {
         Ok(Changed::Done(what)) => {
             Redirect::to(&format!("/settings/people?done={what}")).into_response()
+        }
+        Ok(Changed::Removed(email, sealed)) => {
+            google_ui::drop_token(s, &email, sealed).await;
+            Redirect::to("/settings/people?done=removed").into_response()
         }
         Ok(Changed::Refused(why)) => {
             people_page_with(s, me, h, StatusCode::UNPROCESSABLE_ENTITY, None, Some(why)).await
@@ -731,6 +747,16 @@ fn last_admin(c: &Connection, id: i64) -> rusqlite::Result<bool> {
     )
 }
 
+/// A tool they approved that has not collected its key yet doesn't get one.
+fn end_approvals(c: &Connection, id: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM oauth_codes WHERE used_at IS NULL
+           AND person = (SELECT email FROM people WHERE id = ?1)",
+        [id],
+    )?;
+    Ok(())
+}
+
 pub async fn change_role(
     State(s): S,
     Extension(me): Extension<Person>,
@@ -750,6 +776,9 @@ pub async fn change_role(
             "UPDATE people SET role = ?1 WHERE id = ?2 AND removed_at IS NULL",
             params![f.role, id],
         )?;
+        if f.role != "admin" {
+            end_approvals(&tx, id)?;
+        }
         tx.commit()?;
         Ok(Changed::Done("role"))
     })
@@ -762,19 +791,35 @@ pub async fn remove_person(
     h: HeaderMap,
     Path(id): Path<i64>,
 ) -> Response {
+    let actor = actor_of(&me);
     settle(&s, &me, &h, move |c| {
+        let now = now_ms();
         let tx = c.unchecked_transaction()?;
         if last_admin(&tx, id)? {
             return Ok(Changed::Refused(ONE_ADMIN));
         }
-        tx.execute(
-            "UPDATE people SET removed_at = ?1 WHERE id = ?2 AND removed_at IS NULL",
-            params![now_ms(), id],
-        )?;
+        let email: Option<String> = tx
+            .query_row(
+                "UPDATE people SET removed_at = ?1 WHERE id = ?2 AND removed_at IS NULL RETURNING email",
+                params![now, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        // Removed already, perhaps from an older tab: they may be back under a new row.
+        let Some(email) = email else {
+            return Ok(Changed::Done("removed"));
+        };
         tx.execute("DELETE FROM sessions WHERE person_id = ?1", [id])?;
         tx.execute("DELETE FROM sign_in_links WHERE person_id = ?1", [id])?;
+        end_approvals(&tx, id)?;
+        // Nobody new is booked with them; bookings they hold wait on Today for someone else.
+        tx.execute(
+            "UPDATE calendar_people SET takes_bookings = 0 WHERE email = ?1",
+            [&email],
+        )?;
+        let sealed = google::let_go(&tx, &email, &actor, now)?;
         tx.commit()?;
-        Ok(Changed::Done("removed"))
+        Ok(Changed::Removed(email, sealed))
     })
     .await
 }
@@ -786,7 +831,14 @@ pub async fn sign_out_everywhere(
     Path(id): Path<i64>,
 ) -> Response {
     settle(&s, &me, &h, move |c| {
-        c.execute("DELETE FROM sessions WHERE person_id = ?1", [id])?;
+        let tx = c.unchecked_transaction()?;
+        tx.execute("DELETE FROM sessions WHERE person_id = ?1", [id])?;
+        // Used, not deleted, so the hourly limits still count them.
+        tx.execute(
+            "UPDATE sign_in_links SET used_at = ?1 WHERE person_id = ?2 AND used_at IS NULL",
+            params![now_ms(), id],
+        )?;
+        tx.commit()?;
         Ok(Changed::Done("signed-out"))
     })
     .await

@@ -2236,7 +2236,7 @@ fn limit_reached(
 
 /// A message with nothing to read, or too much.
 fn unfit_length(body: &str) -> Option<&'static str> {
-    if body.trim().is_empty() {
+    if body.trim().is_empty() || crate::texts::WORDLESS.contains(&body) {
         Some("empty")
     } else if body.chars().count() > INBOUND_MAX {
         Some("too_long")

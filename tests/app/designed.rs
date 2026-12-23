@@ -255,7 +255,8 @@ async fn a_draft_with_a_bad_address_says_so() {
         ("[a]({field.site})", "can only go to"),
         ("[a](https://x.example?q={first_name})", "can only go to"),
         ("![a]({business.menu})", "Give each image"),
-        ("[a]({business.gone})", "Use only"),
+        // Which kind of value it is, not a list of every one there is.
+        ("[a]({business.gone})", "isn't saved in Settings yet."),
         (&"[Button: a](https://a.example)\n".repeat(300), "too big"),
     ] {
         let said = problem(step(body)).await;

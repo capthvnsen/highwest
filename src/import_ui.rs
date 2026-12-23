@@ -2,7 +2,7 @@
 
 use crate::auth::{Person, Role};
 use crate::fields::{self, Field};
-use crate::import_export::{self as ie, ImportSummary, PendingImport};
+use crate::import_export::{self as ie, ImportSummary, LastImport, PendingImport};
 use crate::web::{bare, icon, oops, shell, theme_of};
 use crate::{AppState, db, now_ms};
 use axum::body::Bytes;
@@ -59,7 +59,8 @@ fn main_markup(problem: Option<&str>) -> Markup {
     import_markup(problem, None)
 }
 
-/// `last` is what the last import did, for one whose own page was left or gave up waiting.
+/// `last` is what the last import did or is doing, for one whose own page was left or gave up
+/// waiting.
 fn import_markup(problem: Option<&str>, last: Option<&str>) -> Markup {
     html! {
         main.page.page-form {
@@ -96,10 +97,17 @@ pub async fn import_export_page(
     if me.role != Role::Admin {
         return refused();
     }
-    let Ok(last) = s.db.call(|c| ie::last_import(c)).await else {
-        return oops();
+    let state = s.clone();
+    let last =
+        s.db.call(move |c| ie::last_import(c, &state.pending_imports))
+            .await;
+    let body = match &last {
+        Ok(LastImport::Never) => main_markup(None),
+        Ok(LastImport::Fine(last)) => import_markup(None, Some(last)),
+        Ok(LastImport::Stopped(why)) => main_markup(Some(why)),
+        Err(_) => return oops(),
     };
-    page(&me, &h, "Import", import_markup(None, last.as_deref()))
+    page(&me, &h, "Import", body)
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -418,7 +426,7 @@ async fn upload(mut multipart: Multipart) -> Result<(String, Bytes), &'static st
 }
 
 fn prune_and_insert(s: &AppState, id: String, pending: PendingImport) -> bool {
-    match s.pending_imports.lock() {
+    match s.pending_imports.held.lock() {
         Ok(mut map) => {
             let now = now_ms();
             map.retain(|_, p| now - p.at <= ie::PENDING_KEEP_MS);
@@ -502,6 +510,8 @@ async fn show_preview(
 }
 
 const NOT_READY: &str = "That import is no longer ready. Choose the file again.";
+const ONE_AT_A_TIME: &str =
+    "Another import is still going. When it's done, choose your file again.";
 
 /// Sends columns to custom fields, adding the ones asked for, and shows the preview again.
 /// Each column answers as `c<index>`: `f<field id>`, or `new-<kind>` for a field named after it.
@@ -564,7 +574,7 @@ pub struct ImportForm {
 }
 
 fn take_pending(s: &AppState, id: &str) -> Option<PendingImport> {
-    let mut map = s.pending_imports.lock().ok()?;
+    let mut map = s.pending_imports.held.lock().ok()?;
     let now = now_ms();
     map.retain(|_, p| now - p.at <= ie::PENDING_KEEP_MS);
     map.remove(id)
@@ -577,6 +587,7 @@ async fn import_response(
     pending: PendingImport,
     choice: ie::MatchChoice,
     vouched: bool,
+    turn: tokio::sync::OwnedMutexGuard<()>,
 ) -> Response {
     let actor = format!("import:{}", me.email);
     if pending.actor != actor {
@@ -594,29 +605,40 @@ async fn import_response(
     };
     drop(pending);
     let (outs, consent) = (parsed.outs, parsed.consent);
-    let mut import = ie::Import::new(parsed, choice, vouched, &me.email);
-    // As the preview: what each step writes is whole, and the next waits its turn.
-    let summary = loop {
-        let step =
-            s.db.call(move |c| import.step(c, now_ms()).map(|more| (import, more)))
-                .await;
-        match step {
-            Ok((done, false)) => break done.done,
-            Ok((next, true)) => import = next,
-            Err(_) => {
-                return bare(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "The import stopped partway. Choose the same file again and fill empty fields on contacts that match, to finish it.",
-                );
+    let import = ie::Import::new(parsed, choice, vouched, &me.email);
+    // Before the page may answer for it: from here on, whatever stops the import is told.
+    let marked = s.db.call(move |c| import.mark(c).map(|()| import)).await;
+    let Ok(mut import) = marked else {
+        return oops();
+    };
+    // On its own task, so it is finished however long it takes: a request is cut off at 30 seconds.
+    let work = tokio::spawn(async move {
+        let _turn = turn;
+        // As the preview: what each step writes is whole, and the next waits its turn.
+        loop {
+            let step =
+                s.db.call(move |c| import.step(c, now_ms()).map(|more| (import, more)))
+                    .await;
+            match step {
+                Ok((done, false)) => return Some(done.done),
+                Ok((next, true)) => import = next,
+                Err(_) => return None,
             }
         }
-    };
-    page(
-        &me,
-        &h,
-        "Import finished",
-        result_markup(&summary, outs, consent, vouched),
-    )
+    });
+    match tokio::time::timeout(WAIT, work).await {
+        Ok(Ok(Some(summary))) => page(
+            &me,
+            &h,
+            "Import finished",
+            result_markup(&summary, outs, consent, vouched),
+        ),
+        Ok(_) => bare(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The import stopped partway. Choose the same file again and fill empty fields on contacts that match, to finish it.",
+        ),
+        Err(_) => page(&me, &h, "Still importing", still_markup()),
+    }
 }
 
 pub async fn commit_import(
@@ -633,23 +655,14 @@ pub async fn commit_import(
     } else {
         ie::MatchChoice::Skip
     };
+    let Ok(turn) = s.pending_imports.running.clone().try_lock_owned() else {
+        return page(&me, &h, "Import", main_markup(Some(ONE_AT_A_TIME)));
+    };
     let Some(pending) = take_pending(&s, &f.import) else {
         return page(&me, &h, "Import", main_markup(Some(NOT_READY)));
     };
     let vouched = f.consent.as_deref() == Some("yes");
-    // On its own task, so it is finished however long it takes: a request is cut off at 30 seconds.
-    let work = tokio::spawn(import_response(
-        s,
-        me.clone(),
-        h.clone(),
-        pending,
-        choice,
-        vouched,
-    ));
-    match tokio::time::timeout(WAIT, work).await {
-        Ok(done) => done.unwrap_or_else(|_| oops()),
-        Err(_) => page(&me, &h, "Still importing", still_markup()),
-    }
+    import_response(s, me, h, pending, choice, vouched, turn).await
 }
 
 /// How long the page waits for an import before it says it is still going.
@@ -662,7 +675,7 @@ fn still_markup() -> Markup {
             (crate::forms_ui::settings_tabs("import-export"))
             section.card.section {
                 div.section-head { h2.t-section { "Still importing" } }
-                p { "This is a long file. It carries on by itself, so you can leave this page. What it did shows under Import contacts when it's done." }
+                p { "This is a long file. It carries on by itself, so you can leave this page. Import contacts shows how far it is, and what it did when it's done." }
                 div.form-actions {
                     a.btn.btn-primary href="/settings/import-export" { "Import contacts" }
                     a.btn href="/contacts" { "Contacts" }

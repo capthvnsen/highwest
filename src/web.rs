@@ -725,7 +725,7 @@ pub async fn contacts(
         from,
         before: before.is_some(),
         q: q.q.trim().to_owned(),
-        tag: q.tag.trim().to_lowercase(),
+        tag: tag_name(&q.tag),
         owner: match q.owner.as_str() {
             "mine" => me.email.clone(),
             other => other.to_owned(),
@@ -2744,11 +2744,7 @@ pub async fn tag_contact(
     }
     // Old tags stay removable whatever they hold.
     let adding = f.action == "add";
-    let tag = if adding {
-        tag_name(&f.tag)
-    } else {
-        clean(&f.tag).to_lowercase()
-    };
+    let tag = tag_name(&f.tag);
     let problem = if adding {
         new_tag(&f.tag).err()
     } else if tag.is_empty() {
@@ -2836,8 +2832,12 @@ const LONG_TAG: &str = "Keep tags to 50 characters.";
 
 /// A tag's one spelling: lower case, one space between words.
 pub(crate) fn tag_name(typed: &str) -> String {
-    let words: Vec<&str> = typed.split_whitespace().collect();
-    clean(&words.join(" ")).to_lowercase()
+    let words: Vec<String> = typed
+        .split_whitespace()
+        .map(clean)
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.join(" ").to_lowercase()
 }
 
 /// A tag as the app keeps it, whoever adds it, or why it can't be added.

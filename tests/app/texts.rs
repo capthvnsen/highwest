@@ -184,6 +184,11 @@ impl TextFake {
         });
     }
 
+    /// Twilio's list shows the texts sent through the fake from now on.
+    pub(super) fn list_sends(&self) {
+        self.set(|s| s.find_visible = true);
+    }
+
     /// A STOP from `from` that only the provider's own list knows of: Twilio's texts in, or
     /// Telnyx's blocked numbers.
     fn list_stop(&self, provider: &str, from: &str, at: i64) {
@@ -859,6 +864,9 @@ both!(
     texts_have_their_own_daily_limit_shown_on_today,
     a_merge_value_cannot_put_a_link_the_filter_dropped_into_a_text,
     text_status_moves_forward_and_a_provider_opt_out_is_kept,
+    a_report_that_beats_the_providers_own_answer_still_counts,
+    a_picture_with_no_words_says_so_wherever_it_shows,
+    arret_opts_a_number_out_like_stop,
     the_builder_offers_contact_replied_wait_until_they_reply_and_send_text,
     review_nothing_goes_to_a_number_while_its_plain_language_stop_waits,
     review_a_signed_stop_to_another_number_in_the_account_still_opts_out,
@@ -2599,8 +2607,8 @@ async fn a_number_telnyx_blocked_for_a_stop_of_its_own_is_opted_out_here_too() {
         let body = telnyx_event("message.received", at, payload, &id);
         hold_telnyx(w, &key, at, &body, at / 1000, true);
     };
-    flagged(&mut w, at, ADA_PHONE, "STOP ALL", "STOP");
-    flagged(&mut w, at, BO_PHONE, "ARRET", "STOP");
+    flagged(&mut w, at, ADA_PHONE, "HALT", "STOP");
+    flagged(&mut w, at, BO_PHONE, "ALTO", "STOP");
     flagged(&mut w, at, cy, "HELP", "HELP");
     flagged(&mut w, at, dee, "STOP", "STOP");
     w.arrive(&t).await;
@@ -2630,7 +2638,7 @@ async fn a_number_telnyx_blocked_for_a_stop_of_its_own_is_opted_out_here_too() {
     w.arrive(&t).await;
     assert_eq!(t.opt_state(dee).await, "in");
     assert_eq!(t.opt_state(BO_PHONE).await, "in");
-    // "ARRET" is no plain-language ask here, so nothing else holds Bo's next text.
+    // "ALTO" is no plain-language ask here, so nothing else holds Bo's next text.
     fake.refuse_as_opted_out();
     assert_eq!(t.text_from_page(bo, "Hi").await.0, StatusCode::SEE_OTHER);
     assert_eq!(t.pass(highwest::now_ms()).await, 1);
@@ -3429,6 +3437,201 @@ async fn text_status_moves_forward_and_a_provider_opt_out_is_kept(provider: &str
     assert_eq!(t.opt_state("+14155550125").await, "out");
 }
 
+/// The provider's report can arrive while its answer to the send is still on the way: the text is
+/// `sending`, with no provider id to find it by. The report is posted once and never again.
+async fn a_report_that_beats_the_providers_own_answer_still_counts(provider: &str) {
+    let (t, _fake) = text_setup(provider).await;
+    let key = t.text_key().await;
+    let mut w = Strangers::new();
+    for (n, phone, report) in [
+        (1, ADA_PHONE, "failed"),
+        (2, BO_PHONE, "delivered"),
+        (3, "+14155550125", "opted_out"),
+    ] {
+        let id = t
+            .texter(&format!("e{n}@example.com"), "E", phone, true)
+            .await;
+        t.text_from_page(id, "Hi").await;
+        let now = highwest::now_ms();
+        let s = t.state.clone();
+        let job =
+            t.db.call(move |c| {
+                highwest::send::take(c, "text", s.seal.as_ref(), &s.endpoints, &s.origin, now)
+            })
+            .await
+            .unwrap();
+        let highwest::send::Take::Send(job) = job else {
+            panic!("nothing to send")
+        };
+        let message = job.id;
+        let sent = tokio::task::spawn_blocking(move || highwest::send::call(&job, now))
+            .await
+            .unwrap();
+        hold_receipt(&mut w, provider, &key, now - 1_000, n, phone, report);
+        w.arrive(&t).await;
+        t.db.call(move |c| highwest::send::record(c, message, &sent, now))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        t.outbox().await,
+        [
+            "failed - refused",
+            "delivered - -",
+            "failed - opted_out_at_provider"
+        ]
+    );
+    assert_eq!(t.opt_state("+14155550125").await, "out");
+}
+
+/// Holds a text in with a file of this kind and `words`, the way `provider` posts one.
+fn hold_media(w: &mut Strangers, provider: &str, key: &str, from: &str, words: &str, kind: &str) {
+    let at = highwest::now_ms() - 1_000;
+    let id = format!("m-{from}-{}", kind.replace('/', "-"));
+    if provider == "telnyx" {
+        let mut payload = telnyx_in(from, words, &id);
+        payload["media"] = json!([{ "url": "https://media.example/1", "content_type": kind }]);
+        let body = telnyx_event("message.received", at, payload, &format!("e-{id}"));
+        hold_telnyx(w, key, at, &body, at / 1000, true);
+    } else {
+        let mut params = twilio_in(from, words, &id);
+        params.push(("NumMedia", "1".into()));
+        params.push(("MediaContentType0", kind.into()));
+        hold_twilio(w, key, at, &params, None);
+    }
+}
+
+async fn a_picture_with_no_words_says_so_wherever_it_shows(provider: &str) {
+    let (t, _fake) = text_setup(provider).await;
+    let key = t.text_key().await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let bo = t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    // HighWest's own words set off nothing.
+    t.live_workflow(
+        json!({ "v": 1, "triggers": [{ "type": "contact_replied", "word": "picture" }], "start": "a",
+                "nodes": { "a": { "type": "add_tag", "tag": "pictured", "next": null } } }),
+    )
+    .await;
+    let mut w = Strangers::new();
+    hold_media(&mut w, provider, &key, ADA_PHONE, "", "image/jpeg");
+    hold_media(&mut w, provider, &key, BO_PHONE, "", "audio/amr");
+    hold_media(&mut w, provider, &key, "+14155550125", "", "image/png");
+    w.arrive(&t).await;
+    t.drain(highwest::now_ms()).await;
+    let member = t.person("member");
+    let (_, _, today) = t.get("/today", Some(&member)).await;
+    assert_eq!(today.matches("Sent a picture").count(), 2, "{today}");
+    assert!(today.contains("Sent a file"), "{today}");
+    for path in ["/conversations".to_owned(), format!("/conversations/{ada}")] {
+        let (_, _, page) = t.get(&path, Some(&member)).await;
+        assert!(page.contains("Sent a picture"), "{path}: {page}");
+    }
+    assert!(t.tags(ada).await.is_empty() && t.tags(bo).await.is_empty());
+    // Words with a picture stay the person's own, and a stop is still a stop.
+    hold_media(
+        &mut w,
+        provider,
+        &key,
+        ADA_PHONE,
+        "My new picture",
+        "image/gif",
+    );
+    hold_media(&mut w, provider, &key, BO_PHONE, "Stop", "image/gif");
+    w.arrive(&t).await;
+    t.drain(highwest::now_ms()).await;
+    assert_eq!(
+        t.sql_text(
+            "SELECT body FROM messages WHERE direction = 'in' ORDER BY id DESC LIMIT 1 OFFSET 1"
+        )
+        .await,
+        "My new picture"
+    );
+    assert_eq!(t.tags(ada).await, ["pictured"]);
+    assert_eq!(t.opt_state(BO_PHONE).await, "out");
+}
+
+/// The start-up look at Twilio's own list finds a picture too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_only_twilios_list_knows_of_says_so_too() {
+    let (t, fake) = text_setup("twilio").await;
+    let now = highwest::now_ms();
+    t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    // The list keeps whole seconds.
+    fake.list_stop("twilio", ADA_PHONE, now + 1_000);
+    fake.set(|s| {
+        s.listed[0]["body"] = "".into();
+        s.listed[0]["num_media"] = "1".into();
+    });
+    t.sql("UPDATE inbox_state SET texts_caught_up_at = NULL")
+        .await;
+    assert!(highwest::send::catch_up(&t.state, now).await.unwrap());
+    assert_eq!(
+        t.sql_text("SELECT body FROM messages WHERE direction = 'in'")
+            .await,
+        "Sent a picture"
+    );
+}
+
+async fn arret_opts_a_number_out_like_stop(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let key = t.text_key().await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let bo = t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    t.text_from_page(ada, "One").await;
+    t.text_from_page(bo, "One").await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 1_000;
+    hold_in(&mut w, provider, &key, at, ADA_PHONE, "Arr\u{ea}t", "in-1");
+    hold_in(&mut w, provider, &key, at, BO_PHONE, "ARRET", "in-2");
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out");
+    assert_eq!(t.opt_state(BO_PHONE).await, "out");
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert_eq!(
+        t.outbox().await,
+        ["failed - opted_out", "failed - opted_out"]
+    );
+    assert!(fake.sends().is_empty());
+}
+
+/// Twilio is searched by the words alone. An earlier text that said the same is not proof that
+/// this one went, and naming it twice would leave this one `sending` for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_text_is_never_taken_for_an_earlier_one_with_the_same_words() {
+    let (t, fake) = text_setup("twilio").await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    fake.list_sends();
+    t.text_from_page(ada, "On my way").await;
+    assert_eq!(t.pass(highwest::now_ms()).await, 1);
+    fake.set(|s| {
+        s.send_status = 502;
+        s.send_body = json!({});
+    });
+    t.sql(
+        "INSERT INTO messages (contact_id, channel, direction, connection_id, our_id, to_addr, body, state, author, created_at, due_at)
+         SELECT contact_id, channel, direction, connection_id, 'BBBBBBBBBBBBBBBBBBBBBB', to_addr, body, 'queued', author, created_at, due_at
+         FROM messages WHERE direction = 'out'",
+    )
+    .await;
+    let passed = highwest::send::pass(&t.state, highwest::now_ms()).await;
+    assert!(
+        passed.is_ok(),
+        "the sender could not write down what happened"
+    );
+    assert_eq!(t.outbox().await, ["sent - -", "unconfirmed unconfirmed -"]);
+    // The crash check meets the same earlier text.
+    t.sql(
+        "UPDATE messages SET state = 'sending', waiting_reason = NULL WHERE state = 'unconfirmed'",
+    )
+    .await;
+    assert!(
+        highwest::send::reconcile(&t.state, highwest::now_ms())
+            .await
+            .is_ok()
+    );
+    assert_eq!(t.outbox().await, ["sent - -", "unconfirmed unconfirmed -"]);
+}
+
 // ---- The builder ---------------------------------------------------------------------------
 
 async fn the_builder_offers_contact_replied_wait_until_they_reply_and_send_text(provider: &str) {
@@ -3472,7 +3675,7 @@ async fn the_builder_offers_contact_replied_wait_until_they_reply_and_send_text(
     assert!(
         page.contains("Contact replied")
             && page.contains("By text")
-            && page.contains("Wait until they reply, at most 4 hours")
+            && page.contains("Wait up to 4 hours for a reply")
             && page.contains("If they reply")
             && page.contains("They replied")
             && page.contains("Stop when they reply")

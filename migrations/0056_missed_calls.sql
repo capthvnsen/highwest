@@ -36,12 +36,6 @@ DROP TRIGGER webhook_tag_removed;
 DROP TRIGGER webhook_opted_out_new;
 DROP TRIGGER webhook_opted_out_again;
 
--- The next id carries over too: a deleted contact's id would otherwise come back with their
--- history on someone new.
-DELETE FROM sqlite_sequence WHERE name = 'contacts_new';
-INSERT INTO sqlite_sequence (name, seq)
-SELECT 'contacts_new', seq FROM sqlite_sequence WHERE name = 'contacts';
-
 DROP TABLE contacts;
 ALTER TABLE contacts_new RENAME TO contacts;
 CREATE INDEX contacts_recent ON contacts (updated_at DESC, id DESC) WHERE archived_at IS NULL;
