@@ -455,3 +455,160 @@ async fn every_tag_left_off_is_named_before_and_after() {
     has(&previewed(&t, &csv).await, &said);
     has(&import_csv(&t, &csv).await.1, &said);
 }
+
+/// A deleted contact's opt-outs move too, in rows of their own that add nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_export_moves_opt_outs_no_contact_holds() {
+    const OUTS: &str = "SELECT coalesce(group_concat(channel || ' ' || address, ' '), '')
+         FROM (SELECT * FROM opt_outs WHERE state = 'out' ORDER BY channel, address)";
+    let from = setup().await;
+    from.db
+        .call(|c| highwest::fields::create(c, "Pet", "text", "", ADMIN, 1))
+        .await
+        .unwrap()
+        .unwrap();
+    from.sql(
+        "INSERT INTO contacts (first_name, last_name, email, phone, source, created_at, updated_at) VALUES
+           ('Gone', 'Person', 'gone@example.com', '+13035550101', 'manual', 1, 1),
+           ('Kept', '', 'kept@example.com', '+13035550102', 'manual', 1, 1);
+         INSERT INTO opt_outs (channel, address, state, source, event_at, created_at) VALUES
+           ('email', 'gone@example.com', 'out', 'unsubscribe', 1, 1),
+           ('text', '+13035550101', 'out', 'keyword', 1, 1),
+           ('email', 'kept@example.com', 'out', 'unsubscribe', 1, 1),
+           ('email', '=sum@example.com', 'out', 'provider', 1, 1),
+           ('text', '+442079460000', 'out', 'keyword', 1, 1),
+           ('text', '+13035550103', 'in', 'keyword', 1, 1)",
+    )
+    .await;
+    from.page_post("/contacts/1/delete", "admin", "name=Gone+Person")
+        .await;
+    assert_eq!(from.sql_i64("SELECT count(*) FROM contacts").await, 1);
+    let csv = export_as_admin(&from).await;
+    let lone: Vec<&str> = csv.lines().skip(2).collect();
+    assert_eq!(
+        lone,
+        [
+            ",,,'=sum@example.com,,,,,opt-out only,,yes,,,,,",
+            ",,,gone@example.com,,,,,opt-out only,,yes,,,,,",
+            ",,,,(303) 555-0101,,,,opt-out only,,,yes,,,,",
+            ",,,,(+44) 2079460000,,,,opt-out only,,,yes,,,,",
+        ],
+        "{csv}"
+    );
+    assert_eq!(
+        from.sql_text("SELECT detail FROM activity WHERE action = 'exported contacts'")
+            .await,
+        "1 contacts"
+    );
+
+    // One of them is a contact there already, who is opted out now.
+    let to = setup().await;
+    to.sql(
+        "INSERT INTO contacts (first_name, email, source, created_at, updated_at) VALUES ('Here', 'gone@example.com', 'manual', 1, 1);
+         INSERT INTO opt_outs (channel, address, state, source, event_at, created_at) VALUES ('email', 'own@example.com', 'out', 'unsubscribe', 1, 1)",
+    )
+    .await;
+    let page = previewed(&to, &csv).await;
+    has(
+        &page,
+        &[
+            "1 new contact",
+            "4 rows are only opt-outs and add no contacts",
+            "0 rows skipped",
+            "3 email opt-outs to record",
+            "2 text opt-outs to record",
+        ],
+    );
+    let (_, result) = import_csv(&to, &csv).await;
+    has(
+        &result,
+        &[
+            "1 contact added",
+            "0 contacts updated",
+            "0 rows skipped",
+            "3 email opt-outs recorded",
+            "2 text opt-outs recorded",
+        ],
+    );
+    let held = "email =sum@example.com email gone@example.com email kept@example.com email own@example.com text +13035550101 text +442079460000";
+    assert_eq!(to.sql_text(OUTS).await, held);
+    // Again, and with an answer changed by hand: nothing is added, and nobody opted back in.
+    import_csv(&to, &csv).await;
+    import_csv(&to, &csv.replace("yes", "no")).await;
+    assert_eq!(to.sql_text(OUTS).await, held);
+    assert_eq!(
+        to.sql_text(PHONES).await,
+        "gone@example.com|- kept@example.com|+13035550102"
+    );
+}
+
+/// With every contact deleted, the file still moves. A row that says less than an opt-out is
+/// listed, and only this exact source keeps a row from adding a contact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_only_for_an_opt_out_adds_nobody_or_says_why() {
+    let t = setup().await;
+    let (_, result) = import_csv(
+        &t,
+        "Name,Email,Source,Email opt out\n,gone@example.com,Opt-Out Only,yes\n",
+    )
+    .await;
+    has(&result, &["0 contacts added", "1 email opt-out recorded"]);
+    let (_, result) = import_csv(
+        &t,
+        "Name,Email,Phone,Source,Do not contact\nNo,no@example.com,,opt-out only,no\nBad,bad@example.com,12,opt-out only,yes\nAda,ada@example.com,,Newsletter opt-out,yes\n",
+    )
+    .await;
+    has(
+        &result,
+        &[
+            "1 contact added",
+            "2 rows skipped",
+            "This row is only for an opt-out, and has no opt-out with an email or phone.",
+            "Check the phone number.",
+            "2 email opt-outs recorded",
+        ],
+    );
+    assert_eq!(t.sql_text(PHONES).await, "ada@example.com|-");
+}
+
+/// Rows only for opt-outs count toward the most a file may have.
+#[test]
+fn rows_only_for_opt_outs_count_toward_the_limit() {
+    let row = "a@example.com,opt-out only,yes\n";
+    let parsed = |rows: usize| {
+        let csv = format!("Email,Source,Email opt out\n{}", row.repeat(rows));
+        highwest::import_export::parse_file("a.csv", csv.as_bytes(), &[], None)
+            .map(|p| p.stopped.len())
+            .map_err(|r| r.sentence())
+    };
+    assert_eq!(parsed(50_000), Ok(50_000));
+    assert!(parsed(50_001).unwrap_err().contains("50,000 rows"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_archived_column_is_read_like_archived_at() {
+    let me = "admin@example.com";
+    let t = setup().await;
+    let csv = "Name,Archived\nA,yes\nB,TRUE\nC,1\nD,2026-01-02\nE,no\nF,\nG,0\n";
+    let page = previewed(&t, csv).await;
+    has(&page, &["4 of them stay archived"]);
+    assert!(!page.contains("Not imported"), "{page}");
+    import_csv(&t, csv).await;
+    // Of the two, the more exact one is read.
+    import_csv(&t, "Name,Archived,Archived at\nH,yes,\n").await;
+    assert_eq!(
+        t.sql_text(PEOPLE).await,
+        format!("A|{me}|1 B|{me}|1 C|{me}|1 D|{me}|1 E|{me}|0 F|{me}|0 G|{me}|0 H|{me}|0")
+    );
+
+    // A custom field of that name keeps its column.
+    let t = setup().await;
+    t.db.call(|c| highwest::fields::create(c, "Archived", "text", "", ADMIN, 1))
+        .await
+        .unwrap()
+        .unwrap();
+    let csv = "Name,Archived\nA,yes\n";
+    has(&previewed(&t, csv).await, &["Custom fields: Archived"]);
+    import_csv(&t, csv).await;
+    assert_eq!(t.sql_text(PEOPLE).await, format!("A|{me}|0"));
+}
