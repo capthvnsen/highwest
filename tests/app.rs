@@ -13196,6 +13196,8 @@ mod cx;
 
 #[path = "app/data_in.rs"]
 mod data_in;
+#[path = "app/data_safety.rs"]
+mod data_safety;
 
 #[path = "app/dead_ends.rs"]
 mod dead_ends;

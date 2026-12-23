@@ -14,6 +14,7 @@ use maud::{Markup, html};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 type S = State<Arc<AppState>>;
 
@@ -55,6 +56,11 @@ fn notice(problem: Option<&str>) -> Markup {
 }
 
 fn main_markup(problem: Option<&str>) -> Markup {
+    import_markup(problem, None)
+}
+
+/// `last` is what the last import did, for one whose own page was left or gave up waiting.
+fn import_markup(problem: Option<&str>, last: Option<&str>) -> Markup {
     html! {
         main.page.page-form {
             div.page-head { h1.t-page { "Settings" } }
@@ -62,6 +68,7 @@ fn main_markup(problem: Option<&str>) -> Markup {
             (notice(problem))
             section.card.section {
                 div.section-head { h2.t-section { "Import contacts" } }
+                @if let Some(last) = last { p.t-meta { (last) } }
                 form.stack method="post" action="/settings/import-export/preview" enctype="multipart/form-data" {
                     div.field {
                         label for="file" { "CSV file" }
@@ -82,14 +89,17 @@ fn main_markup(problem: Option<&str>) -> Markup {
 }
 
 pub async fn import_export_page(
-    State(_s): S,
+    State(s): S,
     Extension(me): Extension<Person>,
     h: HeaderMap,
 ) -> Response {
     if me.role != Role::Admin {
         return refused();
     }
-    page(&me, &h, "Import", main_markup(None))
+    let Ok(last) = s.db.call(|c| ie::last_import(c)).await else {
+        return oops();
+    };
+    page(&me, &h, "Import", import_markup(None, last.as_deref()))
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -602,7 +612,39 @@ pub async fn commit_import(
         return page(&me, &h, "Import", main_markup(Some(NOT_READY)));
     };
     let vouched = f.consent.as_deref() == Some("yes");
-    import_response(s, me, h, pending, choice, vouched).await
+    // On its own task, so it is finished however long it takes: a request is cut off at 30 seconds.
+    let work = tokio::spawn(import_response(
+        s,
+        me.clone(),
+        h.clone(),
+        pending,
+        choice,
+        vouched,
+    ));
+    match tokio::time::timeout(WAIT, work).await {
+        Ok(done) => done.unwrap_or_else(|_| oops()),
+        Err(_) => page(&me, &h, "Still importing", still_markup()),
+    }
+}
+
+/// How long the page waits for an import before it says it is still going.
+const WAIT: Duration = Duration::from_secs(20);
+
+fn still_markup() -> Markup {
+    html! {
+        main.page.page-form {
+            div.page-head { h1.t-page { "Settings" } }
+            (crate::forms_ui::settings_tabs("import-export"))
+            section.card.section {
+                div.section-head { h2.t-section { "Still importing" } }
+                p { "This is a long file. It carries on by itself, so you can leave this page. What it did shows under Import contacts when it's done." }
+                div.form-actions {
+                    a.btn.btn-primary href="/settings/import-export" { "Import contacts" }
+                    a.btn href="/contacts" { "Contacts" }
+                }
+            }
+        }
+    }
 }
 
 pub async fn cancel_import(

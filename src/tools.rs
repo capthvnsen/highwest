@@ -895,7 +895,7 @@ fn run(
                 home,
             ));
         }
-        let input = if body.iter().all(u8::is_ascii_whitespace) {
+        let mut input = if body.iter().all(u8::is_ascii_whitespace) {
             Map::new()
         } else {
             match serde_json::from_slice::<Value>(body) {
@@ -926,6 +926,8 @@ fn run(
         {
             return Err(bad(ctx, "Send requestId as 1 to 200 characters.", home));
         }
+        // An input sent as null is one left out: `next` is null on a last page.
+        input.retain(|_, v| !v.is_null());
         if repeat.is_none() && COPIES.contains(&name) {
             let r = same_call(ctx, name, &input);
             if let Some(a) = repeated(&tx, ctx, name, &r)?
@@ -946,10 +948,10 @@ fn run(
     if ctx.google.waiting() {
         return Ok(answer);
     }
-    // A daily limit, or a calendar that couldn't be checked, changed nothing, so the same call
-    // may be tried again later.
+    // A limit, or a calendar that couldn't be checked, did nothing and says to try again later,
+    // so the same call may be.
     if let Some(r) = &repeat
-        && answer.body["error"] != "limit_reached"
+        && answer.status != StatusCode::TOO_MANY_REQUESTS
         && answer.body["error"] != "try_again"
     {
         remember(&tx, ctx, r, &answer)?;
@@ -1087,9 +1089,27 @@ fn hard_room(c: &Connection, ctx: &Ctx, path: &str) -> Result<(), Fail> {
 
 fn only(ctx: &Ctx, i: &Input, keys: &[&str], path: &str) -> Result<(), Fail> {
     match i.keys().find(|k| !keys.contains(&k.as_str())) {
-        Some(_) => Err(bad(ctx, "That input isn't one this tool takes.", path)),
+        Some(_) => {
+            let takes = match keys {
+                [] => "It takes none.".to_owned(),
+                keys => format!("It takes {}.", keys.join(", ")),
+            };
+            let message = format!("That input isn't one this tool takes. {takes}");
+            Err(bad(ctx, &message, path))
+        }
         None => Ok(()),
     }
+}
+
+/// Refuses a patch's field that can't change, and says which can.
+fn not_in_patch(ctx: &Ctx, takes: &[&str], path: &str) -> Fail {
+    let message = format!("That field can't change. These can: {}.", takes.join(", "));
+    bad(ctx, &message, path)
+}
+
+fn no_such_owner(ctx: &Ctx, path: &str) -> Fail {
+    let message = "Nobody on the team has that email. Ask list_staff for the owner's email.";
+    bad(ctx, message, path)
 }
 
 fn id_of(i: &Input, key: &str) -> Option<i64> {
@@ -1146,6 +1166,15 @@ fn limit_of(ctx: &Ctx, i: &Input, path: &str) -> Result<usize, Fail> {
     }
 }
 
+/// Tags to add, each as the app would keep it.
+fn new_tags_of(ctx: &Ctx, i: &Input, key: &str, path: &str) -> Result<Vec<String>, Fail> {
+    tags_of(ctx, i, key, path)?
+        .iter()
+        .map(|t| web::whole_tag(t).map_err(|m| bad(ctx, m, path)))
+        .collect()
+}
+
+/// Tags as sent: an old one with a comma can still be taken off.
 fn tags_of(ctx: &Ctx, i: &Input, key: &str, path: &str) -> Result<Vec<String>, Fail> {
     let Some(v) = i.get(key) else {
         return Ok(Vec::new());
@@ -1420,14 +1449,20 @@ fn contact_input(ctx: &Ctx, i: &Input, home: &str) -> Result<ContactForm, Fail> 
 /// waits on Today.
 fn add_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/contacts";
-    let tags = tags_of(ctx, i, "tags", home)?;
+    let tags = new_tags_of(ctx, i, "tags", home)?;
     let custom = custom_of(c, ctx, i.get("fields"), home)?;
     let (n, _) =
         web::validate(&contact_input(ctx, i, home)?).map_err(|(_, m, _)| bad(ctx, m, home))?;
     if let Some(existing) = db::contact_with(c, n.email.as_deref(), n.phone.as_deref(), -1)? {
+        let message = if existing.archived {
+            "This contact was already there and is archived. Nothing was changed. Only a person can restore it."
+        } else {
+            "This contact was already there. Nothing was changed: use update_contact and tag_contact to add to it."
+        };
         return Ok(answer(json!({
             "url": ctx.url(&format!("/contacts/{}", existing.id)),
             "contact": { "id": existing.id, "created": false },
+            "message": message,
         })));
     }
     let id = match db::add_contact(c, &n, &ctx.email, &ctx.actor, ctx.now)? {
@@ -1484,9 +1519,6 @@ fn update_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let mut f = web::contact_as_form(&current);
     let custom = custom_of(c, ctx, patch.get("fields"), home)?;
     for (key, value) in patch.iter().filter(|(k, _)| *k != "fields") {
-        let Some(value) = value.as_str() else {
-            return Err(bad(ctx, "Send each field as text.", home));
-        };
         let field = match PATCH.iter().position(|p| p == key) {
             Some(0) => &mut f.first_name,
             Some(1) => &mut f.last_name,
@@ -1494,7 +1526,10 @@ fn update_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             Some(3) => &mut f.phone,
             Some(4) => &mut f.company,
             Some(5) => &mut f.owner_email,
-            _ => return Err(bad(ctx, "That field can't change.", home)),
+            _ => return Err(not_in_patch(ctx, &PATCH, home)),
+        };
+        let Some(value) = value.as_str() else {
+            return Err(bad(ctx, "Send each field as text.", home));
         };
         *field = value.to_owned();
     }
@@ -1561,7 +1596,7 @@ fn update_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             "Another contact has this phone number.",
             &path,
         )),
-        UpdateResult::OwnerUnknown => Err(bad(ctx, "Pick someone in Owner.", &path)),
+        UpdateResult::OwnerUnknown => Err(no_such_owner(ctx, &path)),
     }
 }
 
@@ -1569,7 +1604,7 @@ fn tag_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/contacts";
     let id = need_id(ctx, i, "contactId", home)?;
     let (add, remove) = (
-        tags_of(ctx, i, "add", home)?,
+        new_tags_of(ctx, i, "add", home)?,
         tags_of(ctx, i, "remove", home)?,
     );
     if add.is_empty() && remove.is_empty() {
@@ -1621,7 +1656,7 @@ fn add_note(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             db::add_deal_note(c, id, &body, &ctx.actor, ctx.now)?,
             format!("/pipeline/deals/{id}"),
         ),
-        _ => return Err(bad(ctx, "Send contactId or dealId.", home)),
+        _ => return Err(bad(ctx, "Send contactId or dealId, not both.", home)),
     };
     if !found {
         return Err(missing(ctx, "That doesn't exist.", home));
@@ -1652,7 +1687,7 @@ fn add_task(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             db::add_deal_task(c, id, &n, &ctx.actor, ctx.now)?,
             format!("/pipeline/deals/{id}"),
         ),
-        _ => return Err(bad(ctx, "Send contactId or dealId.", home)),
+        _ => return Err(bad(ctx, "Send contactId or dealId, not both.", home)),
     };
     match written {
         TaskWrite::Yes(id) => {
@@ -1661,7 +1696,7 @@ fn add_task(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             Ok(a)
         }
         TaskWrite::ParentMissing => Err(missing(ctx, "That doesn't exist.", home)),
-        TaskWrite::OwnerUnknown => Err(bad(ctx, "Pick someone in Owner.", home)),
+        TaskWrite::OwnerUnknown => Err(no_such_owner(ctx, home)),
     }
 }
 
@@ -1763,7 +1798,7 @@ fn add_deal(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         db::DealWrite::StageMissing | db::DealWrite::Missing => {
             Err(missing(ctx, "That stage doesn't exist.", home))
         }
-        db::DealWrite::OwnerUnknown => Err(bad(ctx, "Pick someone in Owner.", home)),
+        db::DealWrite::OwnerUnknown => Err(no_such_owner(ctx, home)),
     }
 }
 
@@ -1976,6 +2011,14 @@ fn save_workflow_draft(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let Some(def) = i.get("definition").filter(|d| d.is_object()) else {
         return Err(bad(ctx, "Send the workflow as definition.", home));
     };
+    // The editor could not open it, and each new try would leave another such workflow behind.
+    if !matches!(def["v"].as_i64(), Some(1 | 2))
+        || !def["triggers"].is_array()
+        || !def["nodes"].is_object()
+    {
+        let message = "Send definition with v (1 or 2), triggers, start and nodes, as this tool's schema shows.";
+        return Err(bad(ctx, message, home));
+    }
     if def.to_string().len() > 60_000 {
         return Err(bad(ctx, "That workflow is too long.", home));
     }
@@ -2200,7 +2243,7 @@ fn update_deal(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             (Some(2), Value::String(owner)) => f.owner_email = owner.clone(),
             (Some(1), _) => return Err(bad(ctx, "Send the value as a number.", &path)),
             (Some(_), _) => return Err(bad(ctx, "Send each field as text.", &path)),
-            (None, _) => return Err(bad(ctx, "That field can't change.", &path)),
+            (None, _) => return Err(not_in_patch(ctx, &DEAL_PATCH, &path)),
         }
     }
     let n = web::validate_deal_edit(&f).map_err(|(_, m, _)| bad(ctx, m, &path))?;
@@ -2237,7 +2280,7 @@ fn update_deal(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             Ok(answer(json!({ "url": ctx.url(&path), "deal": deal })))
         }
         db::DealUpdate::Missing => Err(missing(ctx, "That deal doesn't exist.", home)),
-        db::DealUpdate::OwnerUnknown => Err(bad(ctx, "Pick someone in Owner.", &path)),
+        db::DealUpdate::OwnerUnknown => Err(no_such_owner(ctx, &path)),
     }
 }
 

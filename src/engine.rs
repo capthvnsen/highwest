@@ -151,7 +151,7 @@ fn field_problem(
 }
 
 pub(crate) fn tag_of(v: &Value) -> Option<String> {
-    let tag = v.as_str()?.trim().to_lowercase();
+    let tag = crate::web::tag_name(v.as_str()?);
     (!tag.is_empty() && tag.chars().count() <= 100 && !tag.chars().any(char::is_control))
         .then_some(tag)
 }
@@ -790,7 +790,10 @@ pub fn validate_for(
                 }
             }
             "stop" => None,
-            "add_tag" | "remove_tag" => tag_of(&n["tag"]).is_none().then_some("Name the tag."),
+            "add_tag" => tag_of(&n["tag"]).map_or(Some("Name the tag."), |tag| {
+                crate::web::whole_tag(&tag).err()
+            }),
+            "remove_tag" => tag_of(&n["tag"]).is_none().then_some("Name the tag."),
             "add_task" => {
                 let due_ok = n["dueInDays"].is_null()
                     || n["dueInDays"]

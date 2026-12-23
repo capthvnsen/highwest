@@ -218,16 +218,17 @@ async fn a_deal_changed_by_a_key_keeps_each_old_value_for_a_person() {
         out["message"],
         "An agent can't empty a field. A person can, on the deal's page."
     );
+    const CANT_CHANGE: &str = "That field can't change. These can: title, value, owner.";
     let before = t.records().await;
     for (patch, expected) in [
         (json!({}), "Send the changed fields in patch."),
-        (json!({ "stageId": 2 }), "That field can't change."),
-        (json!({ "currency": "EUR" }), "That field can't change."),
+        (json!({ "stageId": 2 }), CANT_CHANGE),
+        (json!({ "currency": "EUR" }), CANT_CHANGE),
         (json!({ "value": "12" }), "Send the value as a number."),
         (json!({ "title": 5 }), "Send each field as text."),
         (
             json!({ "owner": "ghost@example.com" }),
-            "Pick someone in Owner.",
+            "Nobody on the team has that email. Ask list_staff for the owner's email.",
         ),
     ] {
         let answer = t

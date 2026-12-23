@@ -1579,6 +1579,13 @@ pub fn update_contact(
         "person" => Some(false),
         _ => None,
     };
+    // Saved as it was, a contact keeps its place in the list, and `updatedSince` doesn't find it.
+    let same = !phone_changed
+        && !email_changed
+        && (&old.first_name, &old.last_name, &old.company)
+            == (&n.first_name, &n.last_name, &n.company)
+        && old.owner_email.as_deref() == owner;
+    let updated_at = if same { old.updated_at } else { now };
     // Consent is for one number: a new number starts with none.
     let r = tx.execute(
         "UPDATE contacts SET first_name = ?1, last_name = ?2, email = ?3, phone = ?4, company = ?5,
@@ -1596,7 +1603,7 @@ pub fn update_contact(
             owner,
             consent,
             note,
-            now,
+            updated_at,
             id,
             from_agent
         ],

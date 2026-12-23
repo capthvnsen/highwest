@@ -18,10 +18,10 @@
     },
     {
       "name": "add_contact",
-      "input": { "firstName": "string, optional", "lastName": "string, optional", "email": "string, optional", "phone": "E.164, optional", "company": "string, optional", "fields": "custom fields by key, optional; kept only on a new contact", "tags": "up to 20 strings, optional" },
+      "input": { "firstName": "string, optional", "lastName": "string, optional", "email": "string, optional", "phone": "E.164, optional", "company": "string, optional", "fields": "custom fields by key, optional; kept only on a new contact", "tags": "up to 20 strings, optional, no commas or semicolons; kept only on a new contact" },
       "never": ["consent", "owner"],
       "effect": "write; returns the existing contact on an exact email or phone match; source agent, owner the person; any message it causes waits on Today",
-      "answer": ["url", "contact {id, created}"]
+      "answer": ["url", "contact {id, created}", "message (only when the contact was already there: nothing was changed)"]
     },
     {
       "name": "update_contact",
@@ -44,7 +44,7 @@
     },
     {
       "name": "tag_contact",
-      "input": { "contactId": "integer", "add": "up to 20 strings, optional", "remove": "up to 20 strings, optional" },
+      "input": { "contactId": "integer", "add": "up to 20 strings, optional, no commas or semicolons", "remove": "up to 20 strings, optional" },
       "effect": "write; an added tag is caused by an agent, so any message it causes waits on Today",
       "answer": ["url", "contact {id, untrusted {tags}}"]
     },
@@ -74,7 +74,7 @@
     },
     {
       "name": "add_deal",
-      "input": { "contactId": "integer", "title": "string", "value": "number, optional", "currency": "ISO 4217, default USD", "stageId": "integer", "owner": "staff email, optional", "requestId": "relayed agents only, optional: 1 to 200 characters; a different one makes a second copy on purpose" },
+      "input": { "contactId": "integer", "title": "string", "value": "number in whole units of the currency, optional", "currency": "ISO 4217, default USD", "stageId": "integer", "owner": "staff email, optional", "requestId": "relayed agents only, optional: 1 to 200 characters; a different one makes a second copy on purpose" },
       "effect": "write; the same call again within 5 minutes without a repeat value writes nothing and answers as the first did, marked repeated",
       "answer": ["url", "deal {id}"]
     },

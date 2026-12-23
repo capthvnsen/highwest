@@ -7,8 +7,10 @@ use crate::fields::{self, Field};
 use crate::inbox;
 use crate::web::{self, ContactForm};
 use axum::body::Bytes;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::sync::Mutex;
 
 pub const MAX_FILE: usize = 5_000_000;
@@ -43,6 +45,7 @@ pub enum Refusal {
     LongLine,
     MissingHeader,
     Unreadable,
+    OpenQuote,
     Empty,
 }
 
@@ -52,13 +55,18 @@ impl Refusal {
             Refusal::WrongType => "Choose a CSV file.",
             Refusal::TooLarge => "This file is over 5 MB. Split it into smaller CSV files.",
             Refusal::Rows => "This file has over 50,000 rows. Split it into smaller CSV files.",
-            Refusal::Encoding => "Use a UTF-8 CSV file.",
+            Refusal::Encoding => {
+                "Use a UTF-8 CSV file. In your spreadsheet app, save it again as CSV UTF-8."
+            }
             Refusal::Columns => "This CSV file has too many columns.",
             Refusal::LongLine => "This CSV file has a line that's too long.",
             Refusal::MissingHeader => {
                 "Name the columns in the first row of your CSV: Name (or First name and Last name), Email, Phone, Company (or Business)."
             }
             Refusal::Unreadable => "This CSV file can't be read.",
+            Refusal::OpenQuote => {
+                "A quote mark in this CSV file is never closed, so rows after it would be lost. Save it again from your spreadsheet app."
+            }
             Refusal::Empty => "This CSV file has no contacts.",
         }
     }
@@ -286,7 +294,7 @@ fn out_answer(value: &str) -> Option<bool> {
 /// The tags in a cell, each as the app would keep it or with why it can't be added.
 fn tags_of(cell: &str) -> impl Iterator<Item = Result<String, (String, &'static str)>> {
     cell.split([',', ';'])
-        .map(web::clean)
+        .map(web::tag_name)
         .filter(|t| !t.is_empty())
         .map(|t| web::new_tag(&t).map_err(|why| (t, why)))
 }
@@ -319,6 +327,46 @@ fn csv_refusal(err: csv::Error) -> Refusal {
     }
 }
 
+/// The file's words: UTF-8, or the UTF-16 a spreadsheet saves as "Unicode text", which its first
+/// two bytes name. Any other encoding is refused: a guess would spoil names unseen.
+fn words_of(bytes: &[u8]) -> Result<Cow<'_, str>, Refusal> {
+    let read: fn([u8; 2]) -> u16 = match bytes {
+        [0xff, 0xfe, ..] => u16::from_le_bytes,
+        [0xfe, 0xff, ..] => u16::from_be_bytes,
+        _ => {
+            let text = std::str::from_utf8(bytes).map_err(|_| Refusal::Encoding)?;
+            return Ok(text.strip_prefix('\u{feff}').unwrap_or(text).into());
+        }
+    };
+    let (pairs, []) = bytes[2..].as_chunks::<2>() else {
+        return Err(Refusal::Encoding);
+    };
+    let units: Vec<u16> = pairs.iter().map(|pair| read(*pair)).collect();
+    String::from_utf16(&units)
+        .map(Cow::Owned)
+        .map_err(|_| Refusal::Encoding)
+}
+
+/// What stands between the columns: a comma, or the semicolon or tab spreadsheets write where a
+/// comma is the decimal mark, whichever parts the first row into the most columns.
+fn delimiter_of(text: &str) -> u8 {
+    let columns = |d: &u8| {
+        csv::ReaderBuilder::new()
+            .delimiter(*d)
+            .from_reader(text.as_bytes())
+            .headers()
+            .map_or(0, csv::StringRecord::len)
+    };
+    // The last of equals wins, so a comma stands unless another finds more.
+    [b'\t', b';', b',']
+        .into_iter()
+        .max_by_key(columns)
+        .unwrap_or(b',')
+}
+
+/// The last record of every file whose quotes are closed.
+const END: &str = "\u{1}end";
+
 /// Reads and validates the whole upload before anything is staged or written. Row values use
 /// exactly the Add contact form's validation; bad rows are only reported. A column goes to the
 /// custom field `chosen` says, or without it to the one it is named after.
@@ -337,12 +385,21 @@ pub fn parse_file(
     if !bytes.iter().any(|b| *b == b'\n' || *b == b'\r') && bytes.len() > MAX_LINE {
         return Err(Refusal::LongLine);
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::Encoding)?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = words_of(bytes)?;
+    // A first line of `sep=;` tells a spreadsheet app what the file is parted by.
+    let (text, first_row) = match text.split_once('\n') {
+        Some((line, rest))
+            if line.trim_end_matches('\r').len() == 5 && line.starts_with("sep=") =>
+        {
+            (rest, 3)
+        }
+        _ => (&*text, 2),
+    };
     let mut reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter_of(text))
         .flexible(true)
         .trim(csv::Trim::All)
-        .from_reader(text.as_bytes());
+        .from_reader(text.as_bytes().chain(b"\n\x01end".as_slice()));
     let headers = reader.headers().map_err(csv_refusal)?.clone();
     if headers.len() > MAX_COLUMNS {
         return Err(Refusal::Columns);
@@ -412,8 +469,13 @@ pub fn parse_file(
     }
     // Numbers any row gives an answer other than yes for: the file does not agree they consented.
     let mut unsure: HashSet<String> = HashSet::new();
+    let mut closed = false;
     for (index, record) in reader.records().enumerate() {
         let record = record.map_err(csv_refusal)?;
+        closed = record.len() == 1 && record.get(0) == Some(END);
+        if closed {
+            break;
+        }
         if record.len() > MAX_COLUMNS {
             return Err(Refusal::Columns);
         }
@@ -444,7 +506,7 @@ pub fn parse_file(
             company: at(&record, company),
             owner_email: String::new(),
         };
-        let row = index + 2;
+        let row = index + first_row;
         let mut out = Channels::default();
         for (i, channels, header) in &outs {
             let value = at(&record, Some(*i));
@@ -559,6 +621,9 @@ pub fn parse_file(
             .phone
             .as_ref()
             .is_some_and(|p| !unsure.contains(p));
+    }
+    if !closed {
+        return Err(Refusal::OpenQuote);
     }
     if parsed.rows.is_empty() && parsed.skipped.is_empty() {
         return Err(Refusal::Empty);
@@ -1088,15 +1153,29 @@ impl Import {
                 detail.push_str(&format!(", {count} {what}"));
             }
         }
-        db::activity(
-            c,
-            &self.actor,
-            "imported contacts",
-            "settings",
-            &detail,
-            now,
-        )
+        db::activity(c, &self.actor, IMPORTED, "settings", &detail, now)
     }
+}
+
+const IMPORTED: &str = "imported contacts";
+
+/// What the last import that finished did, and when.
+pub fn last_import(c: &Connection) -> rusqlite::Result<Option<String>> {
+    let last: Option<(i64, String)> = c
+        .query_row(
+            "SELECT at, coalesce(detail, '') FROM activity WHERE object = 'settings' AND action = ?1
+             ORDER BY at DESC, id DESC LIMIT 1",
+            [IMPORTED],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into());
+    Ok(last.map(|(at, did)| {
+        format!(
+            "Last import, {}: {did}.",
+            crate::time::moment_label(at, &zone)
+        )
+    }))
 }
 
 /// Spreadsheets may skip leading spaces and quotes before reading a formula.
