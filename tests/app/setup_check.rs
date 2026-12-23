@@ -101,9 +101,7 @@ async fn settings_and_today_link_to_setup_check_for_admins_while_something_is_un
     )
     .await;
     assert!(t.check().await.undone(), "no form yet");
-    let (status, to) = t
-        .sends("/settings/forms", "admin", &[("name", "Contact us")])
-        .await;
+    let (status, to) = t.sends("/settings/forms", "admin", &[]).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
     let c = t.check().await;
     assert!(!c.undone());
@@ -482,11 +480,9 @@ async fn importing_contacts_and_a_first_form_are_ticked_once_done() {
     t.sql("INSERT INTO activity (at, actor, action, object, detail) VALUES (1, 'import:admin@example.com', 'imported contacts', 'settings', '1 added')").await;
     assert_eq!(t.check().await.contacts.state, Mark::Done);
 
-    let (status, to) = t
-        .sends("/settings/forms", "admin", &[("name", "Contact us")])
-        .await;
+    let (status, to) = t.sends("/settings/forms", "admin", &[]).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
     let c = t.check().await;
     assert_eq!(c.form.state, Mark::Done);
-    assert!(c.form.said.contains("Contact us"), "{}", c.form.said);
+    assert_eq!(c.form.said, "Website form is ready.");
 }

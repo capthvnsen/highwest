@@ -262,7 +262,7 @@ fn form_row(c: &Connection) -> rusqlite::Result<Row> {
         .optional()?;
     Ok(match first {
         Some(name) => {
-            row(Mark::Done, format!("{name} is made.")).fix("Open forms", "/settings/forms")
+            row(Mark::Done, format!("{name} is ready.")).fix("Open forms", "/settings/forms")
         }
         None => row(
             Mark::NotDone,
