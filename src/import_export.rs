@@ -956,6 +956,8 @@ pub struct Import {
     /// Rows to go through, and how many are.
     all: usize,
     at: usize,
+    /// When webhooks could last begin to be silent: its start, or when an admin pressed Resume.
+    since: Option<i64>,
     pub done: ImportSummary,
 }
 
@@ -965,6 +967,7 @@ impl Import {
             custom: parsed.custom,
             all: parsed.rows.len() + parsed.stopped.len(),
             at: 0,
+            since: None,
             rows: parsed.rows.into_iter(),
             stopped: parsed.stopped.into_iter(),
             consents: Vec::new().into_iter(),
@@ -988,7 +991,12 @@ impl Import {
     }
 
     /// Whether the rows still to write must wait for the webhooks that hear of them.
-    pub fn must_wait(&self, c: &Connection, since: i64, now: i64) -> rusqlite::Result<bool> {
+    pub fn must_wait(&mut self, c: &Connection, now: i64) -> rusqlite::Result<bool> {
+        // Nothing can get through until an admin resumes, so silence until then says nothing.
+        if crate::engine::paused(c)? {
+            self.since = Some(now);
+        }
+        let since = *self.since.get_or_insert(now);
         let rows = self.rows.len() + self.stopped.len() > 0;
         Ok(rows && !webhooks::has_room(c, since, now)?)
     }

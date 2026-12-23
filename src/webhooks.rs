@@ -699,17 +699,13 @@ fn stop_full(c: &Connection, now: i64) -> rusqlite::Result<()> {
 /// webhook with a long queue until an hour has passed with nothing getting through; that one is
 /// then left to fill up and be turned off.
 pub fn has_room(c: &Connection, since: i64, now: i64) -> rusqlite::Result<bool> {
-    // Nothing can get through until an admin resumes, so silence says nothing.
-    let paused = engine::paused(c)?;
     c.prepare_cached(
         "SELECT NOT EXISTS (SELECT 1 FROM webhooks w WHERE w.state = 'on'
-           AND (?1 OR max(coalesce(w.succeeded_at, 0), ?2) > ?3)
+           AND max(coalesce(w.succeeded_at, 0), ?1) > ?2
            AND EXISTS (SELECT 1 FROM webhook_deliveries d
-             WHERE d.webhook_id = w.id AND d.state = 'waiting' LIMIT 1 OFFSET ?4))",
+             WHERE d.webhook_id = w.id AND d.state = 'waiting' LIMIT 1 OFFSET ?3))",
     )?
-    .query_row(params![paused, since, now - HOUR, NEARLY_FULL - 1], |r| {
-        r.get(0)
-    })
+    .query_row(params![since, now - HOUR, NEARLY_FULL - 1], |r| r.get(0))
 }
 
 /// The newest delivery there is, for `one_each`.

@@ -1241,14 +1241,15 @@ pub fn queue(
 /// When a request is due that a person has to send: never.
 pub(crate) const HELD: i64 = i64::MAX;
 
-/// A change may have been made already in the time a restore undid, so it waits on Today.
+/// A change may have been made already in the time a restore undid, so it waits on Today. So may
+/// whatever the run does after it, once a person has settled this one.
 fn hold(c: &Connection, run: i64, node: &str) -> rusqlite::Result<()> {
     c.execute(
         "UPDATE step_jobs SET state = 'queued', due_at = ?1 WHERE run_id = ?2 AND node_id = ?3",
         params![HELD, run, node],
     )?;
     c.execute(
-        "UPDATE runs SET waiting_for = 'person' WHERE id = ?1",
+        "UPDATE runs SET waiting_for = 'person', held = 1, drafts_only = 1 WHERE id = ?1",
         [run],
     )?;
     Ok(())

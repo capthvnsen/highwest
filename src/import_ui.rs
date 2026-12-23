@@ -589,12 +589,11 @@ async fn import_response(
     // On its own task, so it is finished however long it takes: a request is cut off at 30 seconds.
     let work = tokio::spawn(async move {
         let _turn = turn;
-        let since = now_ms();
         // As the preview: what each step writes is whole, and the next waits its turn.
         loop {
             let step = s.db.call(move |c| {
                 let now = now_ms();
-                if import.must_wait(c, since, now)? {
+                if import.must_wait(c, now)? {
                     return Ok((import, None));
                 }
                 let more = import.step(c, now)?;

@@ -1373,6 +1373,62 @@ async fn a_change_that_may_have_gone_before_a_restore_waits_for_a_person() {
     assert!(!page(&t, "member", "/today").await.contains("good.example"));
 }
 
+/// Settling one request says nothing of the next: the run may have made that one too before the
+/// restore, so it waits in its turn. One whose run was stopped is gone, whatever is pressed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_follows_a_settled_request_from_before_a_restore_waits_too() {
+    let (t, _, rx) = world().await;
+    let post = t
+        .live_workflow(flow(json!({
+            "a": with(call("POST", ORDERS), "next", json!("b")),
+            "b": call("POST", ORDERS),
+        })))
+        .await;
+    let (sent, _) = begin(&t, post).await;
+    let (dropped, _) = begin(&t, post).await;
+    let (stopped, _) = begin(&t, post).await;
+    restored(&t, T0 + MIN_MS).await;
+    for _ in 0..3 {
+        work(&t, T0 + 3 * MIN_MS).await;
+    }
+    assert_eq!(rx.count(), 0);
+    t.db.call(move |c| engine::stop_run(c, stopped, ADMIN, T0 + 3 * MIN_MS).map(drop))
+        .await
+        .unwrap();
+    for (run, what) in [(sent, "send"), (dropped, "discard"), (stopped, "send")] {
+        // Twice, as from two open pages.
+        for _ in 0..2 {
+            let path = format!("/runs/{run}/request/{what}");
+            assert_eq!(
+                t.page_post(&path, "member", "node=a").await.0,
+                StatusCode::SEE_OTHER
+            );
+        }
+    }
+    for _ in 0..3 {
+        let now = highwest::now_ms();
+        work(&t, now).await;
+        t.drain(now + MIN_MS).await;
+    }
+    assert_eq!(rx.count(), 1, "only the one a person sent");
+    assert_eq!(
+        record(&t, sent).await,
+        "a done Answered 200 next; b waiting  -"
+    );
+    assert_eq!(
+        record(&t, dropped).await,
+        "a skipped Discarded next; b waiting  -"
+    );
+    // A message after it waits as well, and no AI reply goes by itself.
+    assert_eq!(
+        t.sql_i64(
+            "SELECT count(*) FROM runs WHERE held = 1 AND drafts_only = 1 AND state = 'waiting'"
+        )
+        .await,
+        2
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_service_holds_neither_the_database_nor_other_requests() {
     let dns = Dns::default();

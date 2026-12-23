@@ -2,6 +2,7 @@
 //! the fake resolver below; no test looks up a real name or sends anything off this machine.
 
 use super::*;
+use highwest::import_export;
 use highwest::webhooks::{self, Hooks, Net, StandIn};
 use hmac::Mac as _;
 use std::collections::{HashMap, VecDeque};
@@ -2037,13 +2038,31 @@ async fn a_dead_webhook_holds_an_import_an_hour_at_most() {
     .await;
     assert!(!room(HOUR, 2 * HOUR).await);
     assert!(room(HOUR, HOUR * 5 / 2).await);
-    // After a restore nothing can get through until Resume, so its silence says nothing.
+    // After a restore nothing can get through until Resume, so the hour begins only then.
     let marker = t.path.with_file_name(".restored-at");
     std::fs::write(&marker, "x").unwrap();
-    t.db.call(move |c| engine::pause_if_restored(c, &marker, HOUR))
+    let waits =
+        t.db.call(move |c| {
+            let file = b"first_name,email\nAda,ada@example.com\n";
+            let Ok(parsed) = import_export::parse_file("contacts.csv", file, &[], None) else {
+                panic!("the file was refused");
+            };
+            let skip = import_export::MatchChoice::Skip;
+            let mut import = import_export::Import::new(parsed, skip, false, "owner@example.com");
+            engine::pause_if_restored(c, &marker, 3 * HOUR)?;
+            let mut waits = vec![
+                import.must_wait(c, 3 * HOUR)?,
+                import.must_wait(c, 9 * HOUR)?,
+            ];
+            engine::resume(c, ADMIN, 9 * HOUR)?;
+            for at in [9 * HOUR + 1, 10 * HOUR - 1, 10 * HOUR] {
+                waits.push(import.must_wait(c, at)?);
+            }
+            Ok(waits)
+        })
         .await
         .unwrap();
-    assert!(!room(HOUR, 9 * HOUR).await);
+    assert_eq!(waits, [true, true, true, true, false]);
     t.sql("UPDATE webhooks SET state = 'off', off_reason = 'person'")
         .await;
     assert!(room(HOUR, HOUR).await);
