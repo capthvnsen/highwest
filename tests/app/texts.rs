@@ -865,6 +865,7 @@ both!(
     a_merge_value_cannot_put_a_link_the_filter_dropped_into_a_text,
     text_status_moves_forward_and_a_provider_opt_out_is_kept,
     a_report_that_beats_the_providers_own_answer_still_counts,
+    arret_opts_a_number_out_like_stop,
     the_builder_offers_contact_replied_wait_until_they_reply_and_send_text,
     review_nothing_goes_to_a_number_while_its_plain_language_stop_waits,
     review_a_signed_stop_to_another_number_in_the_account_still_opts_out,
@@ -2605,8 +2606,8 @@ async fn a_number_telnyx_blocked_for_a_stop_of_its_own_is_opted_out_here_too() {
         let body = telnyx_event("message.received", at, payload, &id);
         hold_telnyx(w, &key, at, &body, at / 1000, true);
     };
-    flagged(&mut w, at, ADA_PHONE, "STOP ALL", "STOP");
-    flagged(&mut w, at, BO_PHONE, "ARRET", "STOP");
+    flagged(&mut w, at, ADA_PHONE, "HALT", "STOP");
+    flagged(&mut w, at, BO_PHONE, "ALTO", "STOP");
     flagged(&mut w, at, cy, "HELP", "HELP");
     flagged(&mut w, at, dee, "STOP", "STOP");
     w.arrive(&t).await;
@@ -2636,7 +2637,7 @@ async fn a_number_telnyx_blocked_for_a_stop_of_its_own_is_opted_out_here_too() {
     w.arrive(&t).await;
     assert_eq!(t.opt_state(dee).await, "in");
     assert_eq!(t.opt_state(BO_PHONE).await, "in");
-    // "ARRET" is no plain-language ask here, so nothing else holds Bo's next text.
+    // "ALTO" is no plain-language ask here, so nothing else holds Bo's next text.
     fake.refuse_as_opted_out();
     assert_eq!(t.text_from_page(bo, "Hi").await.0, StatusCode::SEE_OTHER);
     assert_eq!(t.pass(highwest::now_ms()).await, 1);
@@ -3480,6 +3481,28 @@ async fn a_report_that_beats_the_providers_own_answer_still_counts(provider: &st
         ]
     );
     assert_eq!(t.opt_state("+14155550125").await, "out");
+}
+
+async fn arret_opts_a_number_out_like_stop(provider: &str) {
+    let (t, fake) = text_setup(provider).await;
+    let key = t.text_key().await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let bo = t.texter("bo@example.com", "Bo", BO_PHONE, true).await;
+    t.text_from_page(ada, "One").await;
+    t.text_from_page(bo, "One").await;
+    let mut w = Strangers::new();
+    let at = highwest::now_ms() - 1_000;
+    hold_in(&mut w, provider, &key, at, ADA_PHONE, "Arr\u{ea}t", "in-1");
+    hold_in(&mut w, provider, &key, at, BO_PHONE, "ARRET", "in-2");
+    w.arrive(&t).await;
+    assert_eq!(t.opt_state(ADA_PHONE).await, "out");
+    assert_eq!(t.opt_state(BO_PHONE).await, "out");
+    assert_eq!(t.pass(highwest::now_ms()).await, 0);
+    assert_eq!(
+        t.outbox().await,
+        ["failed - opted_out", "failed - opted_out"]
+    );
+    assert!(fake.sends().is_empty());
 }
 
 // ---- The builder ---------------------------------------------------------------------------

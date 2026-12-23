@@ -375,15 +375,17 @@ pub enum Keyword {
 }
 
 /// A stop or start word, alone, in any case, with any spaces or punctuation around it. "Opt out"
-/// and "stop all" count in two words as in one.
+/// and "stop all" count in two words as in one, and "arrêt" is the stop word in French.
 pub fn keyword(body: &str) -> Option<Keyword> {
+    // Some phones send ê as an e and a separate accent.
+    let body = body.replace('\u{302}', "");
     let words: Vec<&str> = body
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
     match words.join(" ").to_uppercase().as_str() {
         "STOP" | "STOPALL" | "STOP ALL" | "UNSUBSCRIBE" | "END" | "QUIT" | "CANCEL" | "REVOKE"
-        | "OPTOUT" | "OPT OUT" => Some(Keyword::Stop),
+        | "OPTOUT" | "OPT OUT" | "ARRET" | "ARRÊT" => Some(Keyword::Stop),
         "START" | "UNSTOP" | "YES" => Some(Keyword::Start),
         _ => None,
     }
@@ -391,7 +393,9 @@ pub fn keyword(body: &str) -> Option<Keyword> {
 
 /// Words that may mean "stop texting me" without being a stop word: a person decides.
 pub fn asks_to_stop(body: &str) -> bool {
-    let lower = body.to_lowercase().replace(['\u{2019}', '\''], "");
+    let lower = body
+        .to_lowercase()
+        .replace(['\u{2019}', '\'', '\u{302}'], "");
     let words: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -399,6 +403,8 @@ pub fn asks_to_stop(body: &str) -> bool {
     let has = |w: &str| words.contains(&w);
     let phrase = |p: &str| words.join(" ").contains(p);
     has("stop")
+        || has("arret")
+        || has("arrêt")
         || has("unsubscribe")
         || has("optout")
         || phrase("opt out")
@@ -1426,6 +1432,9 @@ mod tests {
             "Opt out",
             "OPT-OUT.",
             "stop all",
+            "ARRET",
+            "Arrêt.",
+            "arre\u{302}t",
         ] {
             assert_eq!(keyword(stop), Some(Keyword::Stop), "{stop:?}");
         }
@@ -1441,10 +1450,15 @@ mod tests {
             "STOP ME",
             "opt out of what?",
             "Stop all that",
+            "I'd like to opt out",
+            "Don't stop, all good",
+            "l'arrêt de bus",
+            "arrête",
         ] {
             assert_eq!(keyword(neither), None, "{neither:?}");
         }
         assert!(asks_to_stop("Please stop texting me"));
+        assert!(asks_to_stop("Arrêt svp"));
         assert!(asks_to_stop("don’t text this number"));
         assert!(asks_to_stop("Remove me from your list"));
         assert!(!asks_to_stop("See you tomorrow at 9"));
