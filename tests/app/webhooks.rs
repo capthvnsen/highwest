@@ -1967,6 +1967,51 @@ async fn an_imported_row_is_one_post_with_its_tags_in_it() {
     );
 }
 
+/// Whatever else happens to a row, a webhook that ticked tags alone hears once of its tags. One
+/// that also ticked what else happened hears only that, with the tags in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tagged_row_reaches_a_webhook_that_listens_only_for_tags() {
+    let (t, _, rx) = world().await;
+    for (path, ticks) in [
+        ("tags", "contact.tagged=on"),
+        ("new", "contact.tagged=on&contact.created=on"),
+        ("changed", "contact.tagged=on&contact.updated=on"),
+    ] {
+        t.hook(&format!("https://good.example/{path}"), ticks).await;
+    }
+    let told = async |csv: &str| {
+        let (status, page) = super::import_export::import_csv(&t, csv).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let told = t
+            .sql_text(
+                "SELECT group_concat(replace(w.url, 'https://good.example/', '') || ' ' || d.type, ', ' ORDER BY w.id, d.id)
+                 FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id WHERE d.state = 'waiting'",
+            )
+            .await;
+        let from = rx.count();
+        t.hook_send_all().await;
+        for i in from..rx.count() {
+            let tags = rx.body(i)["data"]["contact"]["untrusted"]["tags"].clone();
+            assert!(tags.as_array().unwrap().len() >= 2, "{tags}");
+        }
+        told
+    };
+    assert_eq!(
+        told("first_name,email,tags\nAda,ada@example.com,\"vip, warm\"\n").await,
+        "tags contact.tagged, new contact.created, changed contact.tagged"
+    );
+    // Already here, and gains a company with two tags.
+    assert_eq!(
+        told("email,company,tags\nada@example.com,Bakery,\"new, hot\"\n").await,
+        "tags contact.tagged, new contact.tagged, changed contact.updated"
+    );
+    // Already here, and gains only a tag.
+    assert_eq!(
+        told("email,tags\nada@example.com,last\n").await,
+        "tags contact.tagged, new contact.tagged, changed contact.tagged"
+    );
+}
+
 /// An import never fills a queue: it waits for a webhook that keeps up, and one that does not
 /// holds it an hour at most.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

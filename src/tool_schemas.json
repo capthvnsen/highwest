@@ -35,7 +35,7 @@
         "phone": { "type": "string", "description": "With the country code, like +13125550100." },
         "company": { "type": "string" },
         "fields": { "type": "object", "maxProperties": 100, "additionalProperties": { "type": ["string", "number", "boolean"], "maxLength": 5000 }, "description": "Custom fields by key, as list_fields gives them: a date like 2026-12-31, one of a choice's options, or true or false for yes or no. Kept only when the contact is new." },
-        "tags": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 100 } }
+        "tags": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 200 }, "description": "One tag an item, each up to 50 characters. A comma or semicolon in one parts it into two tags. One that is too long is left off, and message says so." }
       }
     }
   },
@@ -72,7 +72,7 @@
       "additionalProperties": false,
       "properties": {
         "contactId": { "type": "integer", "minimum": 1 },
-        "add": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[^,;]*$" }, "description": "One tag an item, with no commas or semicolons." },
+        "add": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 200 }, "description": "One tag an item, each up to 50 characters. A comma or semicolon in one parts it into two tags." },
         "remove": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 100 } }
       },
       "required": ["contactId"]
@@ -199,7 +199,7 @@
               "items": {
                 "type": "object",
                 "properties": {
-                  "type": { "enum": ["contact_added", "started_by_hand", "tag_added", "deal_moved", "form_submitted", "contact_replied", "call_missed", "call_ended", "website_visited", "booking_made", "booking_moved", "booking_cancelled", "booking_ended", "webhook", "daily"], "description": "call_missed starts a run when a signed call-status report, or a manually configured incoming-call webhook for a text-only number, records a missed call. call_ended starts one when any incoming call is over, answered or missed, once for each call. website_visited starts a run when a contact who sent a HighWest form comes back to the business's website, at most once a day for each contact; an admin has to put the script the trigger shows on the website. booking_ended starts a run when a booking's end time passes (not for a cancelled booking; a moved one at its new end). daily starts one run a day for each contact its when picks, at its time on the business clock (definition version 1 or 2). Messages after a booking a visitor made, moved or cancelled wait for a person. Moving or cancelling a booking stops the runs that booking started." },
+                  "type": { "enum": ["contact_added", "started_by_hand", "tag_added", "deal_moved", "form_submitted", "contact_replied", "call_missed", "call_ended", "website_visited", "booking_made", "booking_moved", "booking_cancelled", "booking_ended", "booking_no_show", "webhook", "daily"], "description": "call_missed starts a run when a signed call-status report, or a manually configured incoming-call webhook for a text-only number, records a missed call. call_ended starts one when any incoming call is over, answered or missed, once for each call. website_visited starts a run when a contact who sent a HighWest form comes back to the business's website, at most once a day for each contact; an admin has to put the script the trigger shows on the website. booking_ended starts a run when a booking's end time passes (not for a cancelled booking; a moved one at its new end). booking_no_show starts a run when someone marks a past booking as a no-show, once for each booking and time; undoing the mark ends it. daily starts one run a day for each contact its when picks, at its time on the business clock (definition version 1 or 2). Messages after a booking a visitor made, moved or cancelled wait for a person. Moving or cancelling a booking stops the runs that booking started." },
                   "tag": { "type": "string", "description": "For tag_added." },
                   "stageId": { "type": "integer", "description": "For deal_moved." },
                   "formId": { "type": "integer", "description": "For form_submitted. Left out for any form." },
@@ -207,10 +207,10 @@
                   "word": { "type": "string", "maxLength": 60, "description": "For contact_replied: start only when the reply holds this word or phrase, whole and in any case." },
                   "voicemail": { "type": "boolean", "description": "For call_ended: true for only a call that left a message with the AI receptionist, the one voicemail HighWest can tell from an answered call." },
                   "existingOnly": { "type": "boolean", "description": "For webhook: true to act only on a contact who already exists and make nobody new." },
-                  "typeId": { "type": "integer", "description": "For booking_made, booking_moved, booking_cancelled and booking_ended: a booking type. Left out for any." },
+                  "typeId": { "type": "integer", "description": "For booking_made, booking_moved, booking_cancelled, booking_ended and booking_no_show: a booking type. Left out for any." },
                   "at": { "type": "string", "pattern": "^[0-2][0-9]:[0-5][0-9]$", "description": "For daily: the time of day, like 09:00, in the business's time zone." },
                   "days": { "type": "array", "minItems": 1, "maxItems": 7, "items": { "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] }, "description": "For daily: which days. Left out for every day." },
-                  "when": { "type": "object", "description": "For daily: which contacts, as all or any (not both) of 1 to 10 conditions like an if step's, using tag, email, phone, owner, opted_out, text_consent, reply or custom (not deal_stage, value or trigger). A daily trigger needs it. For webhook, optional: which posts start it, as all or any of 1 to 10 conditions on the post itself, each {field: post, name: a JSON pointer such as /event, op: is, not, one_of or set, value}. A post that fails makes no contact and no run.", "properties": { "all": { "type": "array", "minItems": 1, "maxItems": 10, "items": { "type": "object", "properties": { "field": { "type": "string" }, "op": { "type": "string" }, "name": { "type": "string" }, "value": { "type": ["string", "integer"] } }, "required": ["field", "op"] } }, "any": { "type": "array", "minItems": 1, "maxItems": 10, "items": { "type": "object", "properties": { "field": { "type": "string" }, "op": { "type": "string" }, "name": { "type": "string" }, "value": { "type": ["string", "integer"] } }, "required": ["field", "op"] } } } },
+                  "when": { "type": "object", "description": "For daily: which contacts, as all or any (not both) of 1 to 10 conditions like an if step's, using tag, email, phone, owner, opted_out, text_consent, no_show, reply or custom (not deal_stage, value or trigger). A daily trigger needs it. For webhook, optional: which posts start it, as all or any of 1 to 10 conditions on the post itself, each {field: post, name: a JSON pointer such as /event, op: is, not, one_of or set, value}. A post that fails makes no contact and no run.", "properties": { "all": { "type": "array", "minItems": 1, "maxItems": 10, "items": { "type": "object", "properties": { "field": { "type": "string" }, "op": { "type": "string" }, "name": { "type": "string" }, "value": { "type": ["string", "integer"] } }, "required": ["field", "op"] } }, "any": { "type": "array", "minItems": 1, "maxItems": 10, "items": { "type": "object", "properties": { "field": { "type": "string" }, "op": { "type": "string" }, "name": { "type": "string" }, "value": { "type": ["string", "integer"] } }, "required": ["field", "op"] } } } },
                   "email": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the email in the post, like /email. Name email, phone or both." },
                   "phone": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the phone number in the post." },
                   "name": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the person's name in the post. With lastName, the first name." },
@@ -248,7 +248,7 @@
                   "body": { "type": "string", "description": "The words of send_email (up to 10,000 characters), send_text (up to 1,600), alert_team (the same for its channel) or add_note, or an add_task's description (up to 2,000; version 2). In alert_team, subject and body may in a workflow a booking starts also use {booking_date}, {booking_time}, {booking_type}, {booking_place} and {booking_notes}." },
                   "layout": { "enum": ["plain", "designed"], "description": "For send_email: plain text, as when left out, or designed: sent in the business's look with a plain copy. In a designed body, '# ' starts a heading and '- ' a list line, **bold** and *italic* mark words, and [words](https://...) is a link. Alone on its line, ![description](https://...) is an image and [Button: words](https://...) a button. Anything else shows as typed. A link's or button's address is https and may use {review_link} or {business.<name>}, or be {booking_link} by itself; no other value may be in an address." },
                   "preview": { "type": "string", "maxLength": 200, "description": "For a designed send_email: the line an inbox shows after the subject. May use what the subject may." },
-                  "tag": { "type": "string", "maxLength": 100, "description": "For add_tag and remove_tag." },
+                  "tag": { "type": "string", "maxLength": 100, "description": "For add_tag, up to 50 characters, and remove_tag. A comma or semicolon parts two tags." },
                   "field": { "type": "string", "description": "For update_field (version 2): a custom field's key." },
                   "value": { "type": "string", "maxLength": 5000, "description": "For update_field: what the field is set to, replacing what it holds. May use a saved value as {name}. A date field takes a full timestamp and keeps its day." },
                   "more": { "type": "array", "maxItems": 9, "description": "For update_field: more fields the same step sets, each once.", "items": { "type": "object", "properties": { "field": { "type": "string" }, "value": { "type": "string", "maxLength": 5000 } }, "required": ["field", "value"] } },
@@ -300,12 +300,12 @@
                   "happened": { "type": ["string", "null"], "description": "For a wait with event: the step when it happens. next is the step when time runs out." },
                   "when": {
                     "type": "object",
-                    "description": "For if: send all or any, not both. In each condition tag takes has or lacks and a tag; email and phone take set or unset; owner takes is and a staff email, or set or unset (version 2: has an owner or none); opted_out (version 2) takes any, email, text or none; trigger (version 2) takes is or not and the kind of trigger that started the run; deal_stage takes is and a stage id; text_consent takes yes or no; reply takes none or some and a number of days from 1 to 365 as its value (none: no reply from the contact in that many days; an automatic reply is not a reply); value (version 2) takes the name of a saved value and is, not, one_of, contains or set; custom (version 2) takes a custom field's key as its name and is, not, one_of, contains, set or unset, with a value, or valueFrom (not with one_of) to compare the field with what a post or an answer gave. one_of takes values with commas between them, up to 500 characters, each compared as is compares. A saved value that came empty is like nothing: is and contains are false and not is true.",
+                    "description": "For if: send all or any, not both. In each condition tag takes has or lacks and a tag; email and phone take set or unset; owner takes is and a staff email, or set or unset (version 2: has an owner or none); opted_out (version 2) takes any, email, text or none; trigger (version 2) takes is or not and the kind of trigger that started the run; deal_stage takes is and a stage id; text_consent takes yes or no; no_show takes yes or no (was the booking the run is about, or else their latest one that has started, marked as a no-show); reply takes none or some and a number of days from 1 to 365 as its value (none: no reply from the contact in that many days; an automatic reply is not a reply); value (version 2) takes the name of a saved value and is, not, one_of, contains or set; custom (version 2) takes a custom field's key as its name and is, not, one_of, contains, set or unset, with a value, or valueFrom (not with one_of) to compare the field with what a post or an answer gave. one_of takes values with commas between them, up to 500 characters, each compared as is compares. A saved value that came empty is like nothing: is and contains are false and not is true.",
                     "properties": {
                       "all": { "type": "array", "minItems": 1, "maxItems": 10, "items": {
                         "type": "object",
                         "properties": {
-                          "field": { "enum": ["tag", "email", "phone", "owner", "opted_out", "trigger", "deal_stage", "text_consent", "reply", "value", "custom"] },
+                          "field": { "enum": ["tag", "email", "phone", "owner", "opted_out", "trigger", "deal_stage", "text_consent", "no_show", "reply", "value", "custom"] },
                           "op": { "enum": ["has", "lacks", "set", "unset", "is", "not", "yes", "no", "one_of", "contains", "none", "some", "any", "email", "text"] },
                           "name": { "type": "string" },
                           "value": { "type": ["string", "integer"] },
@@ -316,7 +316,7 @@
                       "any": { "type": "array", "minItems": 1, "maxItems": 10, "items": {
                         "type": "object",
                         "properties": {
-                          "field": { "enum": ["tag", "email", "phone", "owner", "opted_out", "trigger", "deal_stage", "text_consent", "reply", "value", "custom"] },
+                          "field": { "enum": ["tag", "email", "phone", "owner", "opted_out", "trigger", "deal_stage", "text_consent", "no_show", "reply", "value", "custom"] },
                           "op": { "enum": ["has", "lacks", "set", "unset", "is", "not", "yes", "no", "one_of", "contains", "none", "some", "any", "email", "text"] },
                           "name": { "type": "string" },
                           "value": { "type": ["string", "integer"] },
@@ -417,8 +417,19 @@
       "required": ["definition"]
     }
   },
+  "copy_workflow": {
+    "description": "Copies a workflow's draft and settings into a new one with a name of its own. The copy is off and unpublished: a person reads it and publishes it. It gets its own webhook address and never the original's secret headers, runs or people.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workflowId": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["workflowId"]
+    }
+  },
   "start_workflow": {
-    "description": "Starts one contact in a workflow that is on and starts by hand. Every message the run would send waits for a person on Today.",
+    "description": "Starts one contact in a workflow that is on, not paused, and starts by hand. Every message the run would send waits for a person on Today.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -700,6 +711,18 @@
         "revision": { "type": "integer", "minimum": 1, "description": "The booking's revision as last read." }
       },
       "required": ["bookingId", "revision"]
+    }
+  },
+  "mark_no_show": {
+    "description": "Marks a booking that has started as a no-show, or takes that back. Marking starts the workflows that start from a no-show, once for each booking and time; every message they would send waits for a person on Today. Undoing starts nothing, and is refused if it would stop a workflow: a person does that.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bookingId": { "type": "integer", "minimum": 1 },
+        "noShow": { "type": "boolean", "description": "true when the customer did not come, false to undo." }
+      },
+      "required": ["bookingId", "noShow"]
     }
   }
 }

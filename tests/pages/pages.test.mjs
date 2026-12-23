@@ -229,7 +229,7 @@ test("a refused save drawn again closes on escape only once the typing is cleare
   assert.equal(close.clicks, 1);
   // A deal's own saved fields are not typed words.
   const title = input("title", "Roof");
-  title.form = new Node({ is: ["[data-saved]"] });
+  title.closest = (of) => of === "[data-saved]";
   sheet.found["input, select, textarea"] = [title, box];
   await page.fire("keydown", { key: "Escape", target: box });
   assert.equal(close.clicks, 2);
@@ -242,6 +242,16 @@ test("a refused save puts the cursor in the box to fix", () => {
   const box = input("email", "not-an-email");
   load({ found: { "[aria-invalid=true]": box } });
   assert.ok(box.focused);
+});
+
+test("a panel opens with the cursor in it, on a condition just added", () => {
+  const field = new Node();
+  for (const added of [null, field]) {
+    const sheet = new Node({ found: added ? { ".condition-row.scroll-here select": added } : {} });
+    load({ found: { ".deal-sheet, .panel": sheet } });
+    assert.ok((added ?? sheet).focused);
+    assert.ok(!added || !sheet.focused);
+  }
 });
 
 test("a click outside closes an open menu", async () => {

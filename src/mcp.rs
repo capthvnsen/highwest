@@ -40,7 +40,7 @@ const RATE_LIMITED: i64 = 429;
 /// The tools that make something new each time they are called, so a client that sends one again
 /// after a lost answer needs a way to say it is the same call. MCP clients can't set a header per
 /// call, so `requestId` is an argument: the API's `Idempotency-Key` by another name.
-const REPEATABLE: [&str; 8] = [
+const REPEATABLE: [&str; 9] = [
     "add_contact",
     "add_note",
     "add_task",
@@ -48,6 +48,7 @@ const REPEATABLE: [&str; 8] = [
     "draft_message",
     "start_workflow",
     "save_workflow_draft",
+    "copy_workflow",
     "add_booking",
 ];
 const REQUEST_ID: &str = "requestId";

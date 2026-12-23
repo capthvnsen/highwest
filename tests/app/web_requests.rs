@@ -2363,3 +2363,72 @@ async fn the_web_request_panel_saves_as_it_is_filled_in_and_keeps_its_sealed_val
     assert_eq!(t.sql_i64("SELECT count(*) FROM step_secrets").await, sealed);
     assert!(!dump(&t).await.contains("hidden-value"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_request_holds_while_its_workflow_is_paused() {
+    let (t, _dns, rx) = world().await;
+    let id = draft(&t, &json!({})).await;
+    go_live(
+        &t,
+        id,
+        flow(json!({
+            "a": with(call("GET", "https://good.example/x"), "next", json!("b")),
+            "b": note("asked") })),
+    )
+    .await;
+    let (run, contact) = begin(&t, id).await;
+    t.hold(id, true, T0).await;
+    let later = T0 + DAY_MS;
+    assert_eq!(work(&t, later).await, 0);
+    let wake =
+        t.db.call(move |c| engine::next_wake(c, later))
+            .await
+            .unwrap();
+    assert_eq!(wake, None);
+    t.hold(id, false, later).await;
+    assert_eq!(work(&t, later).await, 1);
+    t.drain(later + MIN_MS).await;
+    assert_eq!((rx.count(), notes(&t, contact).await), (1, "asked".into()));
+    assert_eq!(ended(&t, run).await, "done finished");
+}
+
+/// A held request of a paused workflow: Today says it waits for Resume, and Send only lets it go
+/// then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_request_someone_sends_still_waits_for_its_paused_workflow() {
+    let (t, _dns, rx) = world().await;
+    let post = t.live_workflow(one("POST", ORDERS)).await;
+    let from = highwest::now_ms() - 10 * HOUR;
+    let contact = t.contact_at("ada@example.com", ADMIN, from).await;
+    t.db.call(move |c| engine::start_by_hand(c, post, contact, ADMIN, from).map(drop))
+        .await
+        .unwrap();
+    t.drain(from).await;
+    restored(&t, from + MIN_MS).await;
+    work(&t, from + 3 * MIN_MS).await;
+    let why = "Goes when its workflow resumes";
+    assert!(!page(&t, "member", "/today").await.contains(why));
+    t.hold(post, true, from + 4 * MIN_MS).await;
+    assert!(page(&t, "member", "/today").await.contains(why));
+    let run = t.sql_i64("SELECT id FROM runs").await;
+    t.page_post(&format!("/runs/{run}/request/send"), "member", "node=a")
+        .await;
+    let later = highwest::now_ms() + HOUR;
+    assert_eq!(work(&t, later).await, 0);
+    let wake =
+        t.db.call(move |c| engine::next_wake(c, later))
+            .await
+            .unwrap();
+    assert_eq!((rx.count(), wake), (0, None));
+    assert!(
+        page(&t, "member", &format!("/runs/{run}"))
+            .await
+            .contains("Its workflow is paused")
+    );
+    t.hold(post, false, later).await;
+    assert_eq!(work(&t, later).await, 1);
+    assert_eq!(
+        (rx.count(), ended(&t, run).await),
+        (1, "done finished".into())
+    );
+}

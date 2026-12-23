@@ -584,7 +584,7 @@ async fn every_panel_can_hold_the_keyboard() {
     let js = include_str!("../../assets/hw.js");
     for needed in [
         "\".deal-sheet, .panel\"",
-        "if (sheet && !sheet.contains(document.activeElement)) sheet.focus();",
+        "if (sheet && !sheet.querySelector(\":focus\")) (sheet.querySelector(\".condition-row.scroll-here select\") ?? sheet).focus();",
         // Escape never closes over any changed box in the panel or a composition; autosaving forms still close.
         "if (event.key === \"Escape\" && !event.isComposing && ![...(sheet?.querySelectorAll(\"input, select, textarea\") || [event.target])].some(lost)) close?.click();",
         "!box.form?.matches(\"[data-autosave]\")",

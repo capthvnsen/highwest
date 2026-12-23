@@ -403,6 +403,10 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/calendar/bookings/{id}/cancel", post(calendar_ui::cancel))
         .route(
+            "/calendar/bookings/{id}/no-show",
+            post(calendar_ui::no_show),
+        )
+        .route(
             "/calendar/bookings/{id}/remove",
             post(calendar_ui::remove_block),
         )
@@ -553,6 +557,8 @@ pub fn app(state: Arc<AppState>) -> Router {
             "/workflows/{id}/publish",
             get(workflow_ui::publish_diff_page).post(workflow_ui::publish_page),
         )
+        .route("/workflows/{id}/copy", post(workflow_ui::copy_page))
+        .route("/workflows/{id}/delete", post(workflow_ui::delete_page))
         .route(
             "/workflows/{id}/{state}",
             post(workflow_ui::workflow_switch),
@@ -585,8 +591,12 @@ pub fn app(state: Arc<AppState>) -> Router {
             post(web::start_workflow_by_hand),
         )
         .route("/api/workflows/{id}/publish", post(web::publish_workflow))
+        .route("/api/workflows/{id}/copy", post(web::copy_workflow))
+        .route("/api/workflows/{id}/delete", post(web::delete_workflow))
         .route("/api/workflows/{id}/on", post(web::turn_on_workflow))
         .route("/api/workflows/{id}/off", post(web::turn_off_workflow))
+        .route("/api/workflows/{id}/pause", post(web::pause_workflow))
+        .route("/api/workflows/{id}/resume", post(web::resume_workflow))
         .route("/api/workflows/{id}/runs", get(web::workflow_runs))
         .route("/api/runs/{id}", get(web::workflow_run))
         .route("/api/runs/{id}/stop", post(web::stop_workflow_run))

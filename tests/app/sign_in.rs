@@ -576,7 +576,10 @@ async fn removing_a_person_or_signing_them_out_ends_their_sessions_at_once() {
         .post_as(&format!("/settings/people/{id}/remove"), &admin, "")
         .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(h[header::LOCATION], "/settings/people?done=removed");
+    assert_eq!(
+        h[header::LOCATION],
+        format!("/settings/people?done=removed&id={id}")
+    );
     assert_eq!(t.open("/contacts", &ada).await.0, StatusCode::UNAUTHORIZED);
     // Added again later, they start with no session.
     t.post_as(
@@ -976,5 +979,64 @@ async fn every_route_asks_who_is_calling() {
             "viewer POST /workflows/1/condition 409",
             "viewer POST /workflows/1/delete-step 409",
         ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_someone_says_how_many_keys_they_made_still_work() {
+    let (t, _) = setup_built_in(false).await;
+    let admin = admin_session(&t).await;
+    for who in ["ada", "bo"] {
+        t.post_as(
+            "/settings/people",
+            &admin,
+            &format!("email={who}%40example.com&role=admin"),
+        )
+        .await;
+    }
+    let (_, first) = t.key_by("ada@example.com", "One", true, false).await;
+    t.key_by("ada@example.com", "Two", true, false).await;
+    let link = "<a href=\"/settings/apps#keys\">See keys</a>";
+    let before = "2 API keys they made keep working after removal, until revoked. ";
+    let page = t.open("/settings/people", &admin).await.2;
+    // In Ada's row alone.
+    assert_eq!(
+        page.matches(&format!("{before}{link}")).count(),
+        1,
+        "{page}"
+    );
+    assert_eq!(page.matches(link).count(), 1, "{page}");
+    assert!(
+        t.open("/settings/apps", &admin)
+            .await
+            .2
+            .contains("id=\"keys\"")
+    );
+
+    let id = t.person_id("ada@example.com").await;
+    let bo = t.person_id("bo@example.com").await;
+    let remove = async |id: i64| {
+        let (_, h, _) = t
+            .post_as(&format!("/settings/people/{id}/remove"), &admin, "")
+            .await;
+        let to = h[header::LOCATION].to_str().unwrap().to_owned();
+        t.open(&to, &admin).await.2
+    };
+    let still = format!("2 API keys they made keep working until revoked. {link}");
+    assert!(remove(id).await.contains(&still));
+    // Pressed again from an older tab, it says the same.
+    assert!(remove(id).await.contains(&still));
+    let page = remove(bo).await;
+    assert!(page.contains("Removed.") && !page.contains(link), "{page}");
+
+    // Only working keys count.
+    t.sql(&format!(
+        "UPDATE api_keys SET revoked_at = 1, revoked_why = 'person' WHERE id = '{first}'"
+    ))
+    .await;
+    let page = remove(id).await;
+    assert!(
+        page.contains("1 API key they made keeps working until revoked."),
+        "{page}"
     );
 }

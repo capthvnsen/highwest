@@ -70,7 +70,7 @@ pub(crate) fn section(me: &Person, origin: &str, paused: bool, k: &Keys) -> Mark
     let can_add = !paused && (k.keys.len() as i64) < api::MOST_LIVE;
     let new = html! { a.btn href="/settings/keys/new" { (crate::web::icon(PLUS)) "New key" } };
     html! {
-        section.section {
+        section.section id="keys" {
             div.section-head {
                 h2.t-section { "Keys" }
                 @if can_add && !k.keys.is_empty() { (new) }

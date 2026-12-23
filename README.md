@@ -108,7 +108,7 @@ A session lasts 30 days from its last use. Sign out is in the profile menu, and 
 
 The forms, booking pages, unsubscribe links and provider webhooks are open to anyone, within limits per address, in all, and on open connections (64 from one address, usually 768 in all). A provider's signed post is not held to its connection's limit, but when HighWest is overloaded or failing it can still be refused, and not every provider sends it again: Twilio by default does not, so a delivery report can be lost for good. [contract/platform-calls.md](contract/platform-calls.md) lists every limit, and what each provider sends again.
 
-Each booking type has a public page at `/b/<key>`, shown on its page under Calendar, Booking types, and every booking made there gets a private link to move or cancel it. HighWest limits how many bookings strangers can make; staff are not limited. With email connected, the customer is emailed when a booking is made, moved or cancelled, and so is the person it is with; those emails hold nothing the visitor typed, and strangers' bookings can cause at most 30 an hour and 100 a day. A booking an agent makes emails nobody by itself: the customer's email waits on Today for a person. Without it, the page asks the visitor to save the link. A draft workflow, Booking reminder, sends a reminder a day before once someone publishes it.
+Each booking type has a public page at `/b/<key>`, shown on its page under Calendar, Booking types, and every booking made there gets a private link to move or cancel it. HighWest limits how many bookings strangers can make; staff are not limited. With email connected, the customer is emailed when a booking is made, moved or cancelled, and so is the person it is with; those emails hold nothing the visitor typed, and strangers' bookings can cause at most 30 an hour and 100 a day. A booking an agent makes emails nobody by itself: the customer's email waits on Today for a person. Without it, the page asks the visitor to save the link. A draft workflow, Booking reminder, sends a reminder a day before once someone publishes it. Once a booking has started, staff can mark it as a no-show: that can start a workflow, once, and an If step can ask about it. Undoing the mark stops what it started and starts nothing.
 
 A workflow with a Webhook received trigger has a secret address, `/h/<key>`, that admins see on the trigger. Anyone who has it can start the workflow, within limits per address and in all, and the messages it leads to send by themselves. A post sent while HighWest is not running is lost unless the sender tries again. A restored backup brings back the address it held, so if you had replaced that address, make a new one again.
 
@@ -126,6 +126,8 @@ The connection caps stop one address from taking HighWest down, not many. About 
 
 Only an admin can publish a workflow or turn it on, and that is the permission to send: once it is on, its emails and texts go by themselves. Every message still keeps to consent, opt-outs, sending hours and the daily limits. One that meets a daily limit goes when the limit lifts, or waits on Today if that is more than 3 days after it was written.
 
+An admin can pause a workflow that is on. Nobody starts, nobody moves on and nothing of it is sent, messages already queued included; replies, bookings and opt-outs still stop people as usual. Resume carries on what fell due meanwhile, within the same limits and hours. A booking reminder whose time passed during the pause is skipped, and whoever would have started during it does not start later.
+
 These wait on Today for a person instead: anything an agent or a key caused, anything more than a day late or from before a restore, and an email to an address nobody has checked. Messages set off by strangers (forms, webhooks, online bookings, website visits, replies and calls) send by themselves up to 60 an hour; past that they wait on Today, and once 200 messages wait there, more are skipped and Today says so.
 
 A “Send email” step can be plain or designed. A designed email has headings, links, lists, pictures and buttons, typed as short marks in the same box, and the step shows how it looks. Your logo, colour and postal address for it are in Settings, Business. HighWest adds no tracking to either.
@@ -138,13 +140,15 @@ Importing contacts starts no workflows and sends nothing.
 
 An admin imports a CSV file in Settings, Import: up to 5 MB, 50,000 rows and 200 columns. Name the columns in the first row. These are read, and the preview lists the rest and counts everything before anything is written:
 
-- Name (or First name and Last name), Email, Phone, Company.
-- Tags, split on commas and semicolons.
+- Name (or First name and Last name), Email, Phone, Company. With no such column, common names for email and phone such as Primary email, Mobile phone and Cell are read too, unless a custom field has that name.
+- Tags, split on commas and semicolons, up to 50 characters each.
+- Owner email. It has to be the email of someone on the team; otherwise the contact gets no owner, and the preview says so. Without this column, new contacts belong to the admin importing them.
+- Archived at (or Archived, unless a custom field has that name). A new contact with anything here but no stays archived. An import never brings an archived contact back.
 - Email opt out, Text opt out (or SMS opt out), and Do not contact, DND or Unsubscribed, which name no channel and so cover both. Yes, true, 1, y, on, x, opted out, unsubscribed and stop mean opted out; no, false, 0, off and empty mean not. Any other value is shown on the preview and taken as opted out. Opt-outs are recorded for every row with a valid address, even one that is skipped, and an import never removes one.
 - Text consent (or SMS consent, SMS opt in). It is recorded only when the admin ticks the box saying the file is the business's record of it, and never for a number that is opted out, already has a consent decision or can't get texts.
-- Custom fields, by name. The preview can also send any other column to one, or add a new field for it. A row that matches a contact fills only the fields that are empty there.
+- Custom fields, by name. The preview can also send any other column to one, or add a new field for it. A row that matches a contact fills only the fields that are empty there. In a file parted by semicolons or tabs, a number such as 1.200 can be a thousand or a fraction: the preview lists it, and the contact is added without it.
 
-Export contacts writes the same columns, so an export can be imported again.
+Export contacts writes the same columns, so an export can be imported again. An opt-out whose email or phone no contact has, such as a deleted contact's, gets a row of its own at the end, with "opt-out only" as its source: importing it records the opt-out and adds no contact.
 
 ## Custom fields
 

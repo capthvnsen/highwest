@@ -138,7 +138,7 @@ async fn editing_to_another_contacts_email_or_phone_links_to_that_contact() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_tag_already_there_is_said_and_commas_and_long_tags_are_refused() {
+async fn a_tag_already_there_is_said_a_comma_parts_two_and_a_long_one_is_refused() {
     let t = setup().await;
     let ada = contact(&t, "first_name=Ada").await;
     let tags = format!("/contacts/{ada}/tags");
@@ -149,16 +149,15 @@ async fn a_tag_already_there_is_said_and_commas_and_long_tags_are_refused() {
     let (status, page) = t.page_post(&tags, "admin", "tag=vip&action=add").await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(page.contains("It already has this tag."), "{page}");
-    let (status, page) = t.page_post(&tags, "admin", "tag=a%2Cb&action=add").await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(page.contains("Tags can"), "{page}");
+    let (status, _) = t.page_post(&tags, "admin", "tag=a%2Cb&action=add").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
     let long = "x".repeat(51);
     let (status, page) = t
         .page_post(&tags, "admin", &format!("tag={long}&action=add"))
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(page.contains("Keep tags to 50 characters."), "{page}");
-    // One made before the rule still comes off.
+    // One kept whole before commas parted tags still comes off, and only it.
     t.sql(&format!(
         "INSERT INTO contact_tags (contact_id, tag) VALUES ({ada}, 'a,b')"
     ))
@@ -169,7 +168,7 @@ async fn a_tag_already_there_is_said_and_commas_and_long_tags_are_refused() {
             .0,
         StatusCode::SEE_OTHER
     );
-    assert_eq!(t.tags(ada).await, ["vip"]);
+    assert_eq!(t.tags(ada).await, ["a", "b", "vip"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

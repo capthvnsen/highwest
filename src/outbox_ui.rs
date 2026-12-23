@@ -394,7 +394,7 @@ fn held_request(r: &webstep::HeldRequest, can_write: bool) -> Markup {
             span.tile { (tile(&r.name)) }
             div.row-main {
                 span.row-title { a href=(format!("/contacts/{}", r.contact_id)) { (shown_phone(&r.name)) } }
-                span.row-sub.row-to { span.mono { (r.host) } " · After a restore" }
+                span.row-sub.row-to { span.mono { (r.host) } " · After a restore" @if r.paused { " · Goes when its workflow resumes" } }
                 span.msg-body {
                     (r.method) " web request in " a href=(format!("/runs/{}", r.run)) { (r.workflow) }
                 }

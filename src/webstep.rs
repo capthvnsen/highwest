@@ -1264,6 +1264,8 @@ pub struct HeldRequest {
     pub workflow: String,
     pub contact_id: i64,
     pub name: String,
+    /// Its workflow is paused: sent, it still goes only once that resumes.
+    pub paused: bool,
 }
 
 /// The first `most` of them, and how many there are.
@@ -1276,7 +1278,8 @@ pub fn held(c: &Connection, most: usize) -> rusqlite::Result<(Vec<HeldRequest>, 
     let rows = c
         .prepare_cached(
             "SELECT j.run_id, j.node_id, j.method, j.host, w.name, k.id,
-                    coalesce(nullif(trim(k.first_name || ' ' || k.last_name), ''), k.email, k.phone, '')
+                    coalesce(nullif(trim(k.first_name || ' ' || k.last_name), ''), k.email, k.phone, ''),
+                    w.paused_at IS NOT NULL
              FROM step_jobs j JOIN runs r ON r.id = j.run_id JOIN contacts k ON k.id = r.contact_id
              JOIN workflows w ON w.id = r.workflow_id
              WHERE j.state = 'queued' AND j.due_at = ?1 ORDER BY j.run_id LIMIT ?2",
@@ -1290,6 +1293,7 @@ pub fn held(c: &Connection, most: usize) -> rusqlite::Result<(Vec<HeldRequest>, 
                 workflow: r.get(4)?,
                 contact_id: r.get(5)?,
                 name: r.get(6)?,
+                paused: r.get(7)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -1332,7 +1336,8 @@ pub fn settle(
 /// than a second from now, so one held back by those in flight is not asked about in a loop.
 pub fn next_due(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
     c.query_row(
-        "SELECT min(due_at) FROM step_jobs WHERE due_at < ?1",
+        "SELECT min(due_at) FROM step_jobs WHERE due_at < ?1 AND (state != 'queued'
+           OR workflow_id NOT IN (SELECT id FROM workflows WHERE paused_at IS NOT NULL))",
         [HELD],
         |r| r.get::<_, Option<i64>>(0),
     )
@@ -1454,7 +1459,8 @@ fn claim(c: &Connection, busy: &mut Busy, now: i64) -> rusqlite::Result<Vec<Job>
         .prepare_cached(
             "SELECT run_id, node_id, workflow_id, host, method, attempts, since FROM (
                SELECT *, row_number() OVER (PARTITION BY host, workflow_id ORDER BY due_at, run_id) AS place
-               FROM step_jobs WHERE state = 'queued' AND due_at <= ?1)
+               FROM step_jobs WHERE state = 'queued' AND due_at <= ?1
+                 AND workflow_id NOT IN (SELECT id FROM workflows WHERE paused_at IS NOT NULL))
              WHERE place <= ?2 ORDER BY due_at, run_id LIMIT 100",
         )?
         .query_map(params![now, PER_HOST as i64], |r| {

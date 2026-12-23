@@ -61,7 +61,13 @@ const REPEAT_KEPT: i64 = DAY;
 /// The writes that make a second copy when sent again. Without a repeat value, the same call by
 /// the same caller within `SAME_WITHIN` is taken to be a retry (issue 88). Changes need no
 /// memory: one that changes nothing writes nothing, and A, B, A must all happen.
-const COPIES: [&str; 4] = ["add_note", "add_task", "add_deal", "draft_message"];
+const COPIES: [&str; 5] = [
+    "add_note",
+    "add_task",
+    "add_deal",
+    "draft_message",
+    "copy_workflow",
+];
 const SAME_WITHIN: i64 = 5 * 60_000;
 /// Workflow tests one person or key may ask for in a minute, from the editor or a tool.
 const TESTS_A_MINUTE: usize = 60;
@@ -311,6 +317,13 @@ const TOOLS: &[Entry] = &[
         save_workflow_draft,
     ),
     (
+        "copy_workflow",
+        true,
+        "/workflows",
+        &["workflowId"],
+        copy_workflow,
+    ),
+    (
         "start_workflow",
         true,
         "/workflows",
@@ -464,6 +477,13 @@ const TOOLS: &[Entry] = &[
         "/calendar",
         &["bookingId", "revision"],
         cancel_booking,
+    ),
+    (
+        "mark_no_show",
+        true,
+        "/calendar",
+        &["bookingId", "noShow"],
+        mark_no_show,
     ),
 ];
 
@@ -752,7 +772,7 @@ fn repeated(c: &Connection, ctx: &Ctx, tool: &str, r: &Repeat) -> rusqlite::Resu
     a.status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     // What was kept has none of the words, so it says what it is.
     a.body["repeated"] = true.into();
-    if tool == "save_workflow_draft" && a.status.is_success() {
+    if matches!(tool, "save_workflow_draft" | "copy_workflow") && a.status.is_success() {
         a.body["message"] = "This draft was already saved, so nothing was saved again. Read the workflow with view_workflow to see its problems.".into();
     }
     Ok(Some(a))
@@ -1166,36 +1186,14 @@ fn limit_of(ctx: &Ctx, i: &Input, path: &str) -> Result<usize, Fail> {
     }
 }
 
-/// Tags to add, each as the app would keep it.
-fn new_tags_of(ctx: &Ctx, i: &Input, key: &str, path: &str) -> Result<Vec<String>, Fail> {
-    tags_of(ctx, i, key, path)?
-        .iter()
-        .map(|t| web::whole_tag(t).map_err(|m| bad(ctx, m, path)))
-        .collect()
-}
-
-/// Tags as sent: an old one with a comma can still be taken off.
-fn tags_of(ctx: &Ctx, i: &Input, key: &str, path: &str) -> Result<Vec<String>, Fail> {
-    let Some(v) = i.get(key) else {
-        return Ok(Vec::new());
-    };
-    let refused = || {
-        bad(
-            ctx,
-            "Send tags as a list of up to 20, each under 100 characters.",
-            path,
-        )
-    };
-    let list = v.as_array().filter(|a| a.len() <= 20).ok_or_else(refused)?;
-    list.iter()
-        .map(|t| {
-            let tag = web::tag_name(t.as_str().ok_or_else(refused)?);
-            if tag.is_empty() || tag.chars().count() > 100 {
-                return Err(refused());
-            }
-            Ok(tag)
-        })
-        .collect()
+/// What was sent as tags: a list, or one text, which many apps send. Each may still hold several.
+fn tags_sent<'a>(ctx: &Ctx, i: &'a Input, key: &str, path: &str) -> Result<Vec<&'a str>, Fail> {
+    match i.get(key) {
+        None => Some(Vec::new()),
+        Some(Value::Array(list)) => list.iter().map(Value::as_str).collect(),
+        Some(v) => v.as_str().map(|one| vec![one]),
+    }
+    .ok_or_else(|| bad(ctx, "Send tags as a list of texts.", path))
 }
 
 fn when(ms: i64) -> Value {
@@ -1443,13 +1441,22 @@ fn contact_input(ctx: &Ctx, i: &Input, home: &str) -> Result<ContactForm, Fail> 
     })
 }
 
+/// Tags one call adds to a contact, or takes off.
+const MOST_TAGS: usize = 20;
+
 /// Creates a contact, or returns the one that already has this email or number, as the contract
 /// says. A new contact's source is `agent` and its owner the person; the "Contact added" and
 /// "Tag added" events it writes are caused by an agent, so any message a workflow sends for them
 /// waits on Today.
 fn add_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/contacts";
-    let tags = new_tags_of(ctx, i, "tags", home)?;
+    // A tag that can't be added is left off: a refusal would lose the person.
+    let sent: Vec<_> = tags_sent(ctx, i, "tags", home)?
+        .into_iter()
+        .flat_map(web::split_tags)
+        .collect();
+    let tags: BTreeSet<&String> = sent.iter().flatten().collect();
+    let left_off = tags.len() > MOST_TAGS || sent.iter().any(Result::is_err);
     let custom = custom_of(c, ctx, i.get("fields"), home)?;
     let (n, _) =
         web::validate(&contact_input(ctx, i, home)?).map_err(|(_, m, _)| bad(ctx, m, home))?;
@@ -1480,13 +1487,16 @@ fn add_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     // Before the tags: a workflow a tag starts may use them.
     let trusted = fields::trusted(c, &ctx.actor)?;
     fields::set(c, id, &custom, &ctx.actor, trusted, ctx.now)?;
-    for tag in &tags {
+    for tag in tags.into_iter().take(MOST_TAGS) {
         db::tag_contact(c, id, tag, true, &ctx.actor, ctx.now)?;
     }
     let mut a = answer(json!({
         "url": ctx.url(&format!("/contacts/{id}")),
         "contact": { "id": id, "created": true },
     }));
+    if left_off {
+        a.body["message"] = "The contact was added, but some tags were left off. A contact takes up to 20 at once, each up to 50 characters.".into();
+    }
     a.status = StatusCode::CREATED;
     Ok(a)
 }
@@ -1603,10 +1613,14 @@ fn update_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
 fn tag_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/contacts";
     let id = need_id(ctx, i, "contactId", home)?;
-    let (add, remove) = (
-        new_tags_of(ctx, i, "add", home)?,
-        tags_of(ctx, i, "remove", home)?,
-    );
+    let mut add = Vec::new();
+    for sent in tags_sent(ctx, i, "add", home)? {
+        add.extend(web::new_tags(sent).map_err(|m| bad(ctx, m, home))?);
+    }
+    let remove = tags_sent(ctx, i, "remove", home)?;
+    if add.len().max(remove.len()) > MOST_TAGS {
+        return Err(bad(ctx, "Send up to 20 tags at once.", home));
+    }
     if add.is_empty() && remove.is_empty() {
         return Err(bad(ctx, "Send tags to add or remove.", home));
     }
@@ -1618,9 +1632,12 @@ fn tag_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         [],
         |r| r.get(0),
     )?;
-    for (tags, on) in [(&add, true), (&remove, false)] {
-        for tag in tags {
-            db::tag_contact(c, id, tag, on, &ctx.actor, ctx.now)?;
+    for tag in &add {
+        db::tag_contact(c, id, tag, true, &ctx.actor, ctx.now)?;
+    }
+    for sent in remove {
+        for tag in db::tags_to_remove(c, id, &web::tag_name(sent))? {
+            db::tag_contact(c, id, &tag, false, &ctx.actor, ctx.now)?;
         }
     }
     // Each removed tag queued its own `contact.updated`: one call says it once per webhook.
@@ -1870,6 +1887,7 @@ fn list_workflows(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
                 "id": w["id"],
                 "url": ctx.url(&format!("/workflows/{}", w["id"])),
                 "state": w["state"],
+                "paused": w["paused"],
                 "liveVersion": w["liveVersion"],
                 "draftChangedBy": w["draftChangedBy"],
                 "activeRuns": w["activeRuns"],
@@ -1899,6 +1917,7 @@ fn view_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         "workflow": {
             "id": id,
             "state": v["state"],
+            "paused": v["paused"],
             "settings": v["settings"],
             "draftChangedBy": v["draftChangedBy"],
             "live": v["live"].as_object().map(|l| json!({
@@ -2092,6 +2111,22 @@ fn save_workflow_draft(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     Ok(a)
 }
 
+/// A draft of the agent's own, off and unpublished: an admin publishes it like any other.
+fn copy_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
+    let home = "/workflows";
+    let id = need_id(ctx, i, "workflowId", home)?;
+    // An agent's draft may hold a web request (`save_workflow_draft`).
+    let engine::Copied::Yes(new, problems) = engine::copy(c, id, true, &ctx.actor, ctx.now)? else {
+        return Err(missing(ctx, "That workflow doesn't exist.", home));
+    };
+    let mut a = answer(json!({
+        "url": ctx.url(&format!("/workflows/{new}")),
+        "workflow": { "id": new, "untrusted": { "problems": engine::problems_json(&problems) } },
+    }));
+    a.status = StatusCode::CREATED;
+    Ok(a)
+}
+
 /// One contact in one live workflow, only with the person's approval of exactly this call. The
 /// run's cause is the agent, so every message down that chain waits on Today.
 fn start_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
@@ -2144,6 +2179,13 @@ fn start_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         engine::HandStart::NotOn => Err(bad(
             ctx,
             "Ask an admin to turn this workflow on first.",
+            &path,
+        )),
+        engine::HandStart::Paused => Err(no(
+            ctx,
+            StatusCode::CONFLICT,
+            "paused",
+            "An admin has paused this workflow. Nobody starts until they press Resume.",
             &path,
         )),
         engine::HandStart::WrongTrigger => {
@@ -2629,6 +2671,7 @@ fn booking_json(ctx: &Ctx, e: &calendar::Entry, tz: &TimeZone) -> Value {
         "end": local(e.end, tz),
         "revision": e.revision,
         "cancelled": e.cancelled,
+        "noShow": e.no_show,
     })
 }
 
@@ -2864,6 +2907,23 @@ fn cancel_booking(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     hard_room(c, ctx, "/calendar")?;
     match calendar::cancel(c, id, revision, &ctx.actor, ctx.now)? {
         Ok(()) => changed_booking(c, ctx, id, was.revision),
+        Err(why) => Err(refused_by(ctx, why)),
+    }
+}
+
+/// The customer didn't come, or did after all. Whatever it starts is the agent's doing, so its
+/// messages wait for a person.
+fn mark_no_show(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
+    let home = "/calendar";
+    not_paused(c, ctx)?;
+    let id = need_id(ctx, i, "bookingId", home)?;
+    let Some(missed) = i.get("noShow").and_then(Value::as_bool) else {
+        return Err(bad(ctx, "Send noShow as true or false.", home));
+    };
+    booking_of(c, ctx, id)?;
+    match calendar::mark_no_show(c, id, missed, &ctx.actor, ctx.now)? {
+        Ok(()) => written(c, ctx, id),
+        Err(why) if why.field == "undo" => Err(never(ctx, &why.message, "/calendar")),
         Err(why) => Err(refused_by(ctx, why)),
     }
 }

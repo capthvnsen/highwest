@@ -1,5 +1,6 @@
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -62,6 +63,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0063_visit_tokens.sql"),
     include_str!("../migrations/0064_designed_emails.sql"),
     include_str!("../migrations/0065_contact_numbers.sql"),
+    include_str!("../migrations/0066_workflow_controls.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;
@@ -433,6 +435,49 @@ pub fn staff_list(c: &Connection) -> rusqlite::Result<Vec<StaffRow>> {
 pub fn tags_in_use(c: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut st = c.prepare_cached("SELECT DISTINCT tag FROM contact_tags ORDER BY tag")?;
     st.query_map([], |r| r.get::<_, String>(0))?.collect()
+}
+
+pub fn tag_in_use(c: &Connection, tag: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached("SELECT EXISTS (SELECT 1 FROM contact_tags WHERE tag = ?1)")?
+        .query_row([tag], |r| r.get(0))
+}
+
+pub fn has_tag(c: &Connection, id: i64, tag: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM contact_tags WHERE contact_id = ?1 AND tag = ?2)",
+    )?
+    .query_row(params![id, tag], |r| r.get(0))
+}
+
+/// Whether a contact has all of what `tag` names, and any of it. An old tag kept whole with its
+/// comma and the tags it parts into count as the same, on the contact and in `tag`.
+pub fn tags_held(c: &Connection, id: i64, tag: &str) -> rusqlite::Result<(bool, bool)> {
+    let held: HashSet<String> = c
+        .prepare_cached("SELECT tag FROM contact_tags WHERE contact_id = ?1")?
+        .query_map([id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .flat_map(|t| crate::web::tag_parts(t))
+        .collect();
+    let named: Vec<bool> = crate::web::tag_parts(tag)
+        .map(|t| held.contains(&t))
+        .collect();
+    let any = named.contains(&true);
+    Ok((any && !named.contains(&false), any))
+}
+
+/// What `tag` names on a contact: an old one kept whole with its comma, or each tag it parts into.
+pub fn tags_to_remove(c: &Connection, id: i64, tag: &str) -> rusqlite::Result<Vec<String>> {
+    Ok(if has_tag(c, id, tag)? {
+        vec![tag.to_owned()]
+    } else {
+        crate::web::tag_parts(tag).collect()
+    })
+}
+
+pub fn is_staff(c: &Connection, email: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached("SELECT EXISTS (SELECT 1 FROM staff WHERE email = ?1)")?
+        .query_row([email], |r| r.get(0))
 }
 
 /// One page of `staff_list`, each with the number a workflow names them by, and a row more when
@@ -1575,12 +1620,7 @@ pub fn update_contact(
     };
     if let Some(owner) = owner {
         let unchanged = old.owner_email.as_deref() == Some(owner);
-        let known: Option<i64> = tx
-            .query_row("SELECT 1 FROM staff WHERE email = ?1", [owner], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if !unchanged && known.is_none() {
+        if !unchanged && !is_staff(&tx, owner)? {
             return Ok(UpdateResult::OwnerUnknown);
         }
     }
@@ -1908,7 +1948,7 @@ pub fn archived_contact_with(
 }
 
 pub fn archive_contact(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Result<bool> {
-    let tx = c.unchecked_transaction()?;
+    let tx = unit(c)?;
     let Some(old) = contact(&tx, id)? else {
         return Ok(false);
     };

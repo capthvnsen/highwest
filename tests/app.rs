@@ -13318,6 +13318,8 @@ mod cx;
 mod data_in;
 #[path = "app/data_safety.rs"]
 mod data_safety;
+#[path = "app/import_keeps.rs"]
+mod import_keeps;
 
 #[path = "app/dead_ends.rs"]
 mod dead_ends;
@@ -13377,3 +13379,6 @@ mod rebuild;
 
 #[path = "app/stages.rs"]
 mod stages;
+
+#[path = "app/controls.rs"]
+mod controls;

@@ -1627,7 +1627,7 @@ fn inspector(
                 }
                 @if can_write {
                     form.inline-form method="post" action=(format!("/contacts/{id}/tags")) {
-                        input.input type="text" name="tag" value=(typed_tag) autocomplete="off" maxlength=(TAG_MAX) aria-label="Tag" aria-invalid=[feedback.tag.map(|_| "true")];
+                        input.input type="text" name="tag" value=(typed_tag) autocomplete="off" maxlength="200" aria-label="Tag" aria-invalid=[feedback.tag.map(|_| "true")];
                         input type="hidden" name="action" value="add";
                         button.btn.btn-sm type="submit" { "Add tag" }
                     }
@@ -2736,30 +2736,30 @@ pub async fn tag_contact(
     }
     // Old tags stay removable whatever they hold.
     let adding = f.action == "add";
-    let tag = tag_name(&f.tag);
-    let problem = if adding {
-        new_tag(&f.tag).err()
-    } else if tag.is_empty() {
-        Some("Add a tag.")
-    } else if tag.chars().count() > 100 {
-        Some(LONG_TAG)
+    let tags = if adding {
+        new_tags(&f.tag)
     } else {
-        None
+        Some(vec![tag_name(&f.tag)])
+            .filter(|t| !t[0].is_empty())
+            .ok_or("Add a tag.")
     };
-    if let Some(msg) = problem {
-        return contact_input_problem(
-            &s,
-            &me,
-            &h,
-            id,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            ContactFeedback {
-                tag: Some((msg, &f.tag)),
-                ..Default::default()
-            },
-        )
-        .await;
-    }
+    let tags = match tags {
+        Ok(tags) => tags,
+        Err(msg) => {
+            return contact_input_problem(
+                &s,
+                &me,
+                &h,
+                id,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ContactFeedback {
+                    tag: Some((msg, &f.tag)),
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+    };
     let add = match f.action.as_str() {
         "add" => true,
         "remove" => false,
@@ -2783,19 +2783,14 @@ pub async fn tag_contact(
     match s
         .db
         .call(move |c| {
-            use rusqlite::OptionalExtension;
-            let had = c
-                .query_row(
-                    "SELECT 1 FROM contact_tags WHERE contact_id = ?1 AND tag = ?2",
-                    rusqlite::params![id, tag],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if add && had {
-                return Ok(None);
+            let tx = db::unit(c)?;
+            let (mut had, mut found) = (true, true);
+            for tag in &tags {
+                had &= db::has_tag(&tx, id, tag)?;
+                found &= db::tag_contact(&tx, id, tag, add, &actor, now)?;
             }
-            db::tag_contact(c, id, &tag, add, &actor, now).map(Some)
+            tx.commit()?;
+            Ok((!(add && had)).then_some(found))
         })
         .await
     {
@@ -2832,25 +2827,36 @@ pub(crate) fn tag_name(typed: &str) -> String {
     words.join(" ").to_lowercase()
 }
 
-/// A tag as the app keeps it, or why it is not one tag.
-pub(crate) fn whole_tag(typed: &str) -> Result<String, &'static str> {
-    let tag = tag_name(typed);
-    if tag.is_empty() {
-        Err("Add a tag.")
-    } else if tag.contains([',', ';']) {
-        // The tag filter would show "a,b" as one tag, and an import reads it back as two.
-        Err("Tags can't have commas or semicolons. Add each tag on its own.")
-    } else {
-        Ok(tag)
-    }
+/// The tags in what was typed or sent. A comma or a semicolon parts two, as in a list or a file.
+pub(crate) fn tag_parts(typed: &str) -> impl Iterator<Item = String> {
+    typed
+        .split([',', ';'])
+        .map(tag_name)
+        .filter(|t| !t.is_empty())
 }
 
-/// `whole_tag`, typed or imported.
-pub(crate) fn new_tag(typed: &str) -> Result<String, &'static str> {
-    if tag_name(typed).chars().count() > TAG_MAX {
-        return Err(LONG_TAG);
+/// `tag_parts`, whoever adds them, each with why it can't be added if it can't.
+pub(crate) fn split_tags(
+    typed: &str,
+) -> impl Iterator<Item = Result<String, (String, &'static str)>> {
+    tag_parts(typed).map(|tag| {
+        if tag.chars().count() > TAG_MAX {
+            Err((tag, LONG_TAG))
+        } else {
+            Ok(tag)
+        }
+    })
+}
+
+/// `split_tags` where all have to be fine, and there has to be one.
+pub(crate) fn new_tags(typed: &str) -> Result<Vec<String>, &'static str> {
+    let tags: Vec<String> = split_tags(typed)
+        .collect::<Result<_, _>>()
+        .map_err(|(_, why)| why)?;
+    if tags.is_empty() {
+        return Err("Add a tag.");
     }
-    whole_tag(typed)
+    Ok(tags)
 }
 
 #[derive(Deserialize)]
@@ -4927,17 +4933,17 @@ fn deal_sheet(
                     @if let Some((_, msg)) = edit_feedback {
                         div.notice.notice-danger role="alert" { (icon(ALERT)) div.notice-body { span.notice-title { (msg) } } }
                     }
-                    // `data-saved`: these hold the deal's own words, so Escape only minds a change.
-                    form.stack-sm method="post" action=(format!("/pipeline/deals/{}", d.id)) data-saved[edit_feedback.is_none()] {
-                        div.field {
+                    // `data-saved`: the box holds the deal's own words, so Escape only minds a change.
+                    form.stack-sm method="post" action=(format!("/pipeline/deals/{}", d.id)) {
+                        div.field data-saved[title_value == d.title] {
                             label for="deal-title" { "Title" }
                             input.input id="deal-title" name="title" type="text" autocomplete="off" value=(title_value) aria-invalid=[edit_feedback.filter(|(_, msg)| msg.contains("title")).map(|_| "true")];
                         }
-                        div.field {
+                        div.field data-saved[value_value == money_input(d.value_cents, &d.currency)] {
                             label for="deal-value" { "Value" }
                             input.input id="deal-value" name="value" type="text" inputmode="decimal" autocomplete="off" value=(value_value) aria-invalid=[edit_feedback.filter(|(_, msg)| msg.contains("number")).map(|_| "true")];
                         }
-                        div.field {
+                        div.field data-saved[owner_value == d.owner_email.as_deref().unwrap_or_default()] {
                             label for="deal-owner" { "Owner" }
                             select.select id="deal-owner" name="owner_email" {
                                 option value="" selected[owner_value.is_empty()] { "Unassigned" }
@@ -5296,7 +5302,7 @@ pub async fn add_deal_note(
     }
 }
 
-fn tool_error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+fn tool_error(status: StatusCode, code: &'static str, message: &str) -> Response {
     (
         status,
         Json(serde_json::json!({ "error": code, "message": message })),
@@ -5327,7 +5333,7 @@ pub async fn resume_workflows(State(s): S, Extension(me): Extension<Person>) -> 
 
 // ---- Workflow API (viewers read, members edit drafts, admins publish and switch)
 
-fn api_error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+fn api_error(status: StatusCode, code: &'static str, message: &str) -> Response {
     tool_error(status, code, message)
 }
 
@@ -5358,7 +5364,7 @@ pub(crate) fn need_admin(me: &Person) -> Option<Response> {
         api_error(
             StatusCode::FORBIDDEN,
             "not_allowed",
-            "Only an admin can publish or turn workflows on and off.",
+            "Only an admin can publish, pause or delete workflows, or turn them on and off.",
         )
     })
 }
@@ -5525,14 +5531,47 @@ async fn switch_workflow(s: &AppState, me: &Person, id: i64, on: bool) -> Respon
     }
     let actor = actor_of(me);
     let now = now_ms();
-    match s
-        .db
-        .call(move |c| engine::switch(c, id, on, &actor, now))
-        .await
-    {
-        Ok(engine::Switched::Yes) => {
-            Json(serde_json::json!({ "state": if on { "on" } else { "off" } })).into_response()
-        }
+    let done =
+        s.db.call(move |c| engine::switch(c, id, on, &actor, now))
+            .await;
+    switched(
+        done,
+        serde_json::json!({ "state": if on { "on" } else { "off" } }),
+    )
+}
+
+pub async fn pause_workflow(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    hold_workflow(&s, &me, id, true).await
+}
+
+pub async fn resume_workflow(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    hold_workflow(&s, &me, id, false).await
+}
+
+async fn hold_workflow(s: &AppState, me: &Person, id: i64, hold: bool) -> Response {
+    if let Some(refused) = need_admin(me) {
+        return refused;
+    }
+    let actor = actor_of(me);
+    let now = now_ms();
+    let done =
+        s.db.call(move |c| engine::pause(c, id, hold, &actor, now))
+            .await;
+    switched(done, serde_json::json!({ "state": "on", "paused": hold }))
+}
+
+fn switched(done: Result<engine::Switched, db::DbError>, now: Value) -> Response {
+    match done {
+        Ok(engine::Switched::Yes) => Json(now).into_response(),
+        Ok(engine::Switched::NotOn) => api_error(StatusCode::CONFLICT, "not_on", NOT_ON),
         Ok(engine::Switched::Missing) => api_found(Ok(None)),
         Ok(engine::Switched::NotPublished) => api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -5557,6 +5596,87 @@ pub async fn turn_off_workflow(
     Path(id): Path<i64>,
 ) -> Response {
     switch_workflow(&s, &me, id, false).await
+}
+
+pub(crate) async fn copied(
+    s: &AppState,
+    me: &Person,
+    id: i64,
+) -> Result<engine::Copied, db::DbError> {
+    let (actor, now) = (actor_of(me), now_ms());
+    let admin = me.role == crate::auth::Role::Admin;
+    s.db.call(move |c| engine::copy(c, id, admin, &actor, now))
+        .await
+}
+
+pub async fn copy_workflow(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(refused) = need_member(&me) {
+        return refused;
+    }
+    match copied(&s, &me, id).await {
+        Ok(engine::Copied::Yes(id, problems)) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": id, "problems": engine::problems_json(&problems) })),
+        )
+            .into_response(),
+        Ok(engine::Copied::Missing) => api_found(Ok(None)),
+        Ok(engine::Copied::AdminsStep) => only_admin_changes_web_steps(),
+        Err(_) => oops(),
+    }
+}
+
+/// Deletes a workflow; its webhook address stops answering at once.
+pub(crate) async fn deleted(
+    s: &AppState,
+    me: &Person,
+    id: i64,
+) -> Result<engine::Deleted, db::DbError> {
+    let (actor, now) = (actor_of(me), now_ms());
+    let done =
+        s.db.call(move |c| engine::delete(c, id, &actor, now))
+            .await?;
+    if let engine::Deleted::Yes(Some(address)) = &done {
+        s.known.set(crate::inbox::Class::Flow, address, false);
+    }
+    Ok(done)
+}
+
+pub(crate) const NOT_ON: &str = "Only a workflow that is on can be paused.";
+
+/// Why a workflow was not deleted.
+pub(crate) fn kept_because(refused: &engine::Deleted) -> String {
+    match refused {
+        engine::Deleted::Used(name) => format!(
+            "\u{201c}{name}\u{201d} has a step that stops this workflow. Remove that step, and publish if it is published, then delete this one."
+        ),
+        _ => "Turn the workflow off before deleting it.".into(),
+    }
+}
+
+pub async fn delete_workflow(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(refused) = need_admin(&me) {
+        return refused;
+    }
+    match deleted(&s, &me, id).await {
+        Ok(engine::Deleted::Yes(_)) => Json(serde_json::json!({ "deleted": true })).into_response(),
+        Ok(engine::Deleted::Missing) => api_found(Ok(None)),
+        Ok(refused) => {
+            let code = match refused {
+                engine::Deleted::On => "on",
+                _ => "in_use",
+            };
+            api_error(StatusCode::CONFLICT, code, &kept_because(&refused))
+        }
+        Err(_) => oops(),
+    }
 }
 
 fn json_object_input(
@@ -5605,7 +5725,7 @@ pub async fn save_workflow_settings(
             }
             let settings: Option<(String, String)> = c
                 .query_row(
-                    "SELECT settings, draft FROM workflows WHERE id = ?1",
+                    "SELECT settings, draft FROM workflows WHERE id = ?1 AND deleted_at IS NULL",
                     [id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -5680,6 +5800,11 @@ pub async fn start_workflow_by_hand(
             StatusCode::UNPROCESSABLE_ENTITY,
             "not_on",
             "Turn the workflow on first.",
+        ),
+        Ok(engine::HandStart::Paused) => api_error(
+            StatusCode::CONFLICT,
+            "paused",
+            "This workflow is paused. Resume it first.",
         ),
         Ok(engine::HandStart::WrongTrigger) => api_error(
             StatusCode::UNPROCESSABLE_ENTITY,

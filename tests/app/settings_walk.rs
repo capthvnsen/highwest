@@ -190,7 +190,7 @@ async fn an_import_with_nothing_to_add_says_so_and_names_its_rows() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{page}");
-    assert!(page.contains("<td>Pat Lee</td>"), "{page}");
+    assert!(page.contains(">Pat Lee</td>"), "{page}");
     assert!(
         page.contains("Nothing in this file can be imported."),
         "{page}"
@@ -216,7 +216,7 @@ async fn setup_check_sits_under_settings_and_says_done_once() {
     assert!(!page.contains("<h3"), "{page}");
     assert_eq!(
         page.matches("<h2 class=\"t-section\">").count(),
-        4,
+        6,
         "{page}"
     );
     // Said through `saved`, which the script takes off the address.

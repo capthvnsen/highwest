@@ -1254,7 +1254,8 @@ pub fn reschedule(
     }
     tx.execute(
         "UPDATE bookings SET person_email = ?1, start_at = ?2, end_at = ?3, revision = revision + 1,
-           updated_at = ?4, assigned_at = CASE WHEN person_email = ?1 THEN assigned_at ELSE ?4 END
+           updated_at = ?4, assigned_at = CASE WHEN person_email = ?1 THEN assigned_at ELSE ?4 END,
+           no_show_at = CASE WHEN start_at = ?2 THEN no_show_at END
          WHERE id = ?5",
         params![person, want.start, want.end, now, id],
     )?;
@@ -1362,6 +1363,66 @@ pub fn cancel_telling(
     Ok(Ok(()))
 }
 
+const NO_SHOW: &str = "booking_no_show";
+
+/// Marks a booking that has started as missed by the customer, or takes that back. Marking starts
+/// workflows once for each time the booking is for, however often it is undone and marked again.
+/// Undoing starts nothing, and ends what the mark started.
+pub fn mark_no_show(c: &Connection, id: i64, missed: bool, actor: &str, now: i64) -> Checked<()> {
+    let tx = db::unit(c)?;
+    let Some(e) = entry(&tx, id)?.filter(|e| e.contact_id.is_some()) else {
+        return refuse("form", "That booking is gone.");
+    };
+    if e.cancelled {
+        return refuse("form", "This booking was cancelled, so nobody missed it.");
+    }
+    if e.start > now {
+        return refuse("form", "This booking hasn't started yet.");
+    }
+    if e.no_show == missed {
+        return Ok(Ok(()));
+    }
+    let (contact, by) = (e.contact_id.unwrap_or_default(), Origin::of(actor));
+    tx.execute(
+        "UPDATE bookings SET no_show_at = ?1, updated_at = ?2 WHERE id = ?3",
+        params![missed.then_some(now), now, id],
+    )?;
+    let detail = described(&tx, &e.type_name, e.start, &e.person, &zone(&tx)?)?;
+    let action = if missed {
+        "marked a booking as a no-show"
+    } else {
+        "undid a no-show"
+    };
+    history(&tx, contact, action, &detail, actor, now)?;
+    if !missed {
+        let ended = crate::engine::no_show_undone(&tx, id, now)?;
+        // As with stopping a run: only a person throws away what waits for one.
+        if ended && by.cause == "agent" {
+            return refuse(
+                "undo",
+                "Undoing this would stop a workflow it started. A person does that on the booking.",
+            );
+        }
+    } else if !told_no_show(&tx, &e)? {
+        let data = serde_json::json!({
+            "typeId": e.type_id, "bookingId": id, "startAt": e.start
+        });
+        db::event(&tx, NO_SHOW, contact, None, data.to_string(), &by, now)?;
+    }
+    tx.commit()?;
+    Ok(Ok(()))
+}
+
+/// Whether workflows have already heard that this booking, at this time, was missed.
+pub fn told_no_show(c: &Connection, e: &Entry) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE contact_id = ?1 AND type = ?2
+           AND json_extract(data, '$.bookingId') = ?3 AND json_extract(data, '$.startAt') = ?4)",
+        params![e.contact_id, NO_SHOW, e.id, e.start],
+        |r| r.get(0),
+    )
+}
+
 fn end_row(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Result<()> {
     c.execute(
         "UPDATE bookings SET cancelled_at = ?1, cancelled_by = ?2, revision = revision + 1,
@@ -1458,12 +1519,14 @@ pub struct Entry {
     pub revision: i64,
     pub note: String,
     pub cancelled: bool,
+    pub no_show: bool,
 }
 
 const ENTRY_SELECT: &str = "SELECT b.id, b.type_id, coalesce(t.name, ''), b.person_email,
    coalesce(nullif(s.name, ''), b.person_email), b.contact_id,
    coalesce(nullif(trim(k.first_name || ' ' || k.last_name), ''), k.email, k.phone, ''),
-   k.email, k.phone, b.start_at, b.end_at, b.gap_minutes, b.revision, b.note, b.cancelled_at IS NOT NULL
+   k.email, k.phone, b.start_at, b.end_at, b.gap_minutes, b.revision, b.note, b.cancelled_at IS NOT NULL,
+   b.no_show_at IS NOT NULL
  FROM bookings b
  LEFT JOIN booking_types t ON t.id = b.type_id
  LEFT JOIN staff s ON s.email = b.person_email
@@ -1486,6 +1549,7 @@ fn entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         revision: r.get(12)?,
         note: r.get(13)?,
         cancelled: r.get(14)?,
+        no_show: r.get(15)?,
     })
 }
 
