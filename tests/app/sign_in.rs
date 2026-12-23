@@ -727,6 +727,75 @@ async fn a_removed_person_takes_no_more_bookings_and_their_google_token_goes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_person_takes_bookings_again_only_once_they_are_back() {
+    const SAM: &str = "sam@example.com";
+    const KIM: &str = "kim@example.com";
+    let (mut t, fake) = super::google::rig().await;
+    // Kim never saved hours, so a booking type would give them the usual ones.
+    t.run(|c| super::calendar::team(c, &[SAM])).await;
+    built_in(&mut t, ISS);
+    let admin = admin_session(&t).await;
+    let (sam, _) = t.joins(&admin, SAM, "member").await;
+    let (kim, _) = t.joins(&admin, KIM, "member").await;
+    for id in [sam, kim] {
+        t.post_as(&format!("/settings/people/{id}/remove"), &admin, "")
+            .await;
+    }
+    let takes = async |who: &'static str| {
+        t.run(move |c| highwest::calendar::takes_bookings(c, who).unwrap())
+            .await
+    };
+    let hours = |who: &str, takes: &str| {
+        format!(
+            "who={}&day0=on&a0from=09%3A00&a0to=17%3A00{takes}",
+            who.replace('@', "%40")
+        )
+    };
+    let on = "&takes=on";
+    let kind = "name=Call&minutes=30&gap=0&notice=0&ahead=30&enabled=on&person=kim%40example.com";
+    for (path, form) in [
+        ("/calendar/types", kind.to_owned()),
+        ("/calendar/hours", hours(SAM, on)),
+        ("/calendar/hours", hours(KIM, on)),
+    ] {
+        let (status, _, page) = t.post_as(path, &admin, &form).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {page}");
+    }
+    assert!(!takes(SAM).await && !takes(KIM).await);
+    // Someone removed by an older version may still be on: they can be switched off.
+    let (status, _, _) = t.post_as("/calendar/hours", &admin, &hours(SAM, "")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // Sam is added again; Kim is back through a sign-in service that keeps no list here.
+    let (back, session) = t.joins(&admin, SAM, "member").await;
+    t.run(|c| {
+        c.execute(
+            "UPDATE staff SET last_seen_at = last_seen_at + 9000000000000 WHERE email = ?1",
+            [KIM],
+        )
+        .unwrap()
+    })
+    .await;
+    for (path, form) in [
+        ("/calendar/hours", hours(SAM, on)),
+        ("/calendar/types", kind.to_owned()),
+    ] {
+        let (status, _, page) = t.post_as(path, &admin, &form).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{path}: {page}");
+    }
+    assert!(takes(SAM).await && takes(KIM).await);
+    super::google::connect(&t, SAM, "sam").await;
+
+    // An old tab removes the row they had before, which is nobody now.
+    assert_ne!(sam, back);
+    t.post_as(&format!("/settings/people/{sam}/remove"), &admin, "")
+        .await;
+    assert!(takes(SAM).await);
+    assert_eq!(t.open("/contacts", &session).await.0, StatusCode::OK);
+    assert!(fake.sent("/revoke").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signing_out_everywhere_ends_links_not_used_yet() {
     let (t, _) = setup_built_in(false).await;
     let admin = admin_session(&t).await;
