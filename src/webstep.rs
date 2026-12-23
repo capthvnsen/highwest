@@ -1230,9 +1230,12 @@ pub fn queue(
 /// For `/_bw/wake-at` and the scheduler: the earliest request waiting to be made. Never sooner
 /// than a second from now, so one held back by those in flight is not asked about in a loop.
 pub fn next_due(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
-    c.query_row("SELECT min(due_at) FROM step_jobs", [], |r| {
-        r.get::<_, Option<i64>>(0)
-    })
+    c.query_row(
+        "SELECT min(due_at) FROM step_jobs WHERE state != 'queued'
+           OR workflow_id NOT IN (SELECT id FROM workflows WHERE paused_at IS NOT NULL)",
+        [],
+        |r| r.get::<_, Option<i64>>(0),
+    )
     .map(|at| at.map(|at| at.max(now + 1000)))
 }
 
@@ -1349,7 +1352,8 @@ fn claim(c: &Connection, busy: &mut Busy, now: i64) -> rusqlite::Result<Vec<Job>
         .prepare_cached(
             "SELECT run_id, node_id, workflow_id, host, method, attempts, since FROM (
                SELECT *, row_number() OVER (PARTITION BY host, workflow_id ORDER BY due_at, run_id) AS place
-               FROM step_jobs WHERE state = 'queued' AND due_at <= ?1)
+               FROM step_jobs WHERE state = 'queued' AND due_at <= ?1
+                 AND workflow_id NOT IN (SELECT id FROM workflows WHERE paused_at IS NOT NULL))
              WHERE place <= ?2 ORDER BY due_at, run_id LIMIT 100",
         )?
         .query_map(params![now, PER_HOST as i64], |r| {

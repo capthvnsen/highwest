@@ -74,7 +74,8 @@ impl T {
         let start = ms(&slot(3, 10));
         self.sql(&format!(
             "INSERT INTO bookings (kind, type_id, person_email, contact_id, start_at, end_at, source, created_at, updated_at)
-             VALUES ('booking', {id}, '{SAM}', {contact}, {start}, {start} + 1800000, 'staff', 1, 1)"
+             VALUES ('booking', {id}, '{SAM}', {contact}, {start}, {start} + 1800000, 'staff', 1, 1),
+                    ('booking', {id}, '{SAM}', {contact}, 1000, 1801000, 'staff', 1, 1)"
         ))
         .await;
     }
@@ -297,7 +298,7 @@ async fn a_key_moves_and_cancels_only_what_it_has_read_and_what_has_not_started(
         first["booking"],
         json!({ "id": one, "url": format!("{ISS}/calendar/bookings/{one}"), "typeId": id,
             "contactId": ada, "person": KIM, "start": slot(2, 9), "end": at(2, 9, 30),
-            "revision": 1, "cancelled": false, "created": true })
+            "revision": 1, "cancelled": false, "noShow": false, "created": true })
     );
     let to = |revision: i64, start: String| json!({ "bookingId": one, "revision": revision, "start": start });
     let before = t.records().await;
@@ -713,6 +714,7 @@ async fn mcp_lists_the_calendar_tools_with_schemas_and_calls_each() {
         ("add_booking", true),
         ("move_booking", false),
         ("cancel_booking", false),
+        ("mark_no_show", false),
     ] {
         let tool = offered.iter().find(|o| o["name"] == name).unwrap();
         assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{name}");

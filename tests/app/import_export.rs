@@ -1356,6 +1356,11 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         let added = row.split_off(row.len() - 4);
         assert!(added.iter().all(|v| v == "Null"), "{added:?}");
     }
+    // 0066 appends when a workflow was deleted, paused and resumed, empty on every old one.
+    for row in after.get_mut("workflows").unwrap() {
+        let added = row.split_off(row.len() - 3);
+        assert!(added.iter().all(|v| v == "Null"), "{added:?}");
+    }
     // 0054 adds the missed-call starter after the review request.
     let missed = after.get_mut("workflows").unwrap().pop().unwrap();
     assert_eq!(

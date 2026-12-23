@@ -244,6 +244,16 @@ test("a refused save puts the cursor in the box to fix", () => {
   assert.ok(box.focused);
 });
 
+test("a panel opens with the cursor in it, on a condition just added", () => {
+  const field = new Node();
+  for (const added of [null, field]) {
+    const sheet = new Node({ found: added ? { ".condition-row.scroll-here select": added } : {} });
+    load({ found: { ".deal-sheet, .panel": sheet } });
+    assert.ok((added ?? sheet).focused);
+    assert.ok(!added || !sheet.focused);
+  }
+});
+
 test("a click outside closes an open menu", async () => {
   const menu = new Node({ open: true });
   const page = load({ found: { "details.profile[open], details.actions-menu[open], details.phone-menu[open]": [menu] } });

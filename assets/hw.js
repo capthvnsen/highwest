@@ -48,7 +48,7 @@ if (who && hwStore.get("hw-who") !== who) {
   if (location.search.includes("saved=")) history.replaceState(null, "", place(location.href) + location.hash);
   // A refused save: straight to the box to fix.
   document.querySelector("[aria-invalid=true]")?.focus();
-  if (sheet && !sheet.contains(document.activeElement)) sheet.focus();
+  if (sheet && !sheet.querySelector(":focus")) (sheet.querySelector(".condition-row.scroll-here select") ?? sheet).focus();
   // After styles; moving in a panel renames its link.
   if (!sheet && from) addEventListener("load", () => {
     const link = (to) => [...document.querySelectorAll("a[href]")].find((a) => a.checkVisibility() && place(a.getAttribute("href")) === to);

@@ -265,7 +265,7 @@ fn workflow_row(c: &Connection) -> rusqlite::Result<(Row, bool)> {
     }
     let draft: Option<i64> = c
         .query_row(
-            "SELECT id FROM workflows WHERE name = ?1 ORDER BY id LIMIT 1",
+            "SELECT id FROM workflows WHERE name = ?1 AND deleted_at IS NULL ORDER BY id LIMIT 1",
             [FOLLOW_UP_NAME],
             |r| r.get(0),
         )
