@@ -1384,15 +1384,24 @@ async fn what_follows_a_settled_request_from_before_a_restore_waits_too() {
             "b": call("POST", ORDERS),
         })))
         .await;
-    let (sent, _) = begin(&t, post).await;
-    let (dropped, _) = begin(&t, post).await;
-    let (stopped, _) = begin(&t, post).await;
-    restored(&t, T0 + MIN_MS).await;
+    // Send and Discard go by the clock on the wall.
+    let from = highwest::now_ms() - 10 * HOUR;
+    let mut runs = Vec::new();
+    for who in ["ada@example.com", "bo@example.com", "cy@example.com"] {
+        let contact = t.contact_at(who, ADMIN, from).await;
+        t.db.call(move |c| engine::start_by_hand(c, post, contact, ADMIN, from).map(drop))
+            .await
+            .unwrap();
+        runs.push(t.sql_i64("SELECT max(id) FROM runs").await);
+    }
+    t.drain(from).await;
+    let (sent, dropped, stopped) = (runs[0], runs[1], runs[2]);
+    restored(&t, from + MIN_MS).await;
     for _ in 0..3 {
-        work(&t, T0 + 3 * MIN_MS).await;
+        work(&t, from + 3 * MIN_MS).await;
     }
     assert_eq!(rx.count(), 0);
-    t.db.call(move |c| engine::stop_run(c, stopped, ADMIN, T0 + 3 * MIN_MS).map(drop))
+    t.db.call(move |c| engine::stop_run(c, stopped, ADMIN, from + 3 * MIN_MS).map(drop))
         .await
         .unwrap();
     for (run, what) in [(sent, "send"), (dropped, "discard"), (stopped, "send")] {
@@ -1405,8 +1414,8 @@ async fn what_follows_a_settled_request_from_before_a_restore_waits_too() {
             );
         }
     }
-    for _ in 0..3 {
-        let now = highwest::now_ms();
+    for turn in 0..3 {
+        let now = highwest::now_ms() + turn * 2 * MIN_MS;
         work(&t, now).await;
         t.drain(now + MIN_MS).await;
     }
