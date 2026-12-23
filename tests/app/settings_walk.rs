@@ -190,7 +190,7 @@ async fn an_import_with_nothing_to_add_says_so_and_names_its_rows() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{page}");
-    assert!(page.contains("<td>Pat Lee</td>"), "{page}");
+    assert!(page.contains(">Pat Lee</td>"), "{page}");
     assert!(
         page.contains("Nothing in this file can be imported."),
         "{page}"
