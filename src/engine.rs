@@ -83,14 +83,20 @@ fn merge_problem(
     if !crate::alerts::booked(def) && crate::send::CUSTOMER_FIELDS.iter().any(named) {
         return Ok(Some("The booking values need a booking trigger."));
     }
-    Ok(texts
+    let left: Vec<String> = texts.iter().map(|t| webstep::filled(t, known())).collect();
+    if left.iter().any(|t| t.contains("{business.")) {
+        return Ok(Some(NO_BUSINESS_VALUE));
+    }
+    Ok(left
         .iter()
-        .any(|t| crate::send::unknown_fields(&webstep::filled(t, known())))
+        .any(|t| crate::send::unknown_fields(t))
         .then_some(
             "Use only {first_name}, {last_name}, {full_name}, {phone}, {email}, {company}, {owner_name}, {business_name}, {review_link}, a saved business value, like {business.meeting}, or a custom field, like {field.size}.",
         ))
 }
 
+pub const NO_BUSINESS_VALUE: &str =
+    "A {business.} value in this message isn't saved in Settings yet.";
 const NO_FIELD: &str = "This names a custom field or a business value that isn't in use.";
 
 /// How many fields one "Update field" step sets.
@@ -3609,7 +3615,12 @@ pub fn runs_screen(
     let sql = format!(
         "SELECT r.id, r.workflow_id, v.number, r.contact_id, r.cause, r.state, r.node_id,
                 r.due_at, r.waiting_for, r.started_at, r.ended_at, r.end_reason,
-                c.first_name, c.last_name, c.email, c.phone, e.type, e.actor, e.cause
+                c.first_name, c.last_name, c.email, c.phone, e.type, e.actor, e.cause,
+                (SELECT count(*) FROM run_steps s
+                 LEFT JOIN messages m ON m.run_id = s.run_id AND m.node_id = s.node_id
+                 WHERE s.run_id = r.id AND (s.state = 'skipped' OR m.state = 'failed')
+                   AND json_extract(v.definition, '$.nodes.\"' || s.node_id || '\".type')
+                       IN ('send_email', 'send_text'))
          FROM runs r JOIN workflow_versions v ON v.id = r.version_id
          JOIN contacts c ON c.id = r.contact_id
          JOIN events e ON e.id = r.event_id
@@ -3644,6 +3655,7 @@ pub fn runs_screen(
             "eventType": r.get::<_, String>(16)?,
             "eventActor": r.get::<_, String>(17)?,
             "eventCause": r.get::<_, String>(18)?,
+            "notSent": r.get::<_, i64>(19)?,
         }));
     }
     let next = (runs.len() as i64 > RUN_PAGE).then(|| {

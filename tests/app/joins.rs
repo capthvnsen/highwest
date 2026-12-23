@@ -818,7 +818,7 @@ async fn the_new_steps_and_a_join_are_built_and_read_with_links_and_forms_alone(
     for says in [
         "Assign owner: Kim Roe",
         "Create deal: Talking, Website",
-        "Wait for tag paid, now or later, at most 2 days",
+        "Wait up to 2 days for tag paid, now or later",
         "It happened: goes to step 5",
         "Time ran out: goes to step 5",
         "Add a tag: won",
@@ -827,7 +827,7 @@ async fn the_new_steps_and_a_join_are_built_and_read_with_links_and_forms_alone(
     }
     let changes = page(&t, "admin", &format!("/workflows/{id}/publish")).await;
     assert!(
-        changes.contains("Wait for tag paid, now or later, at most 2 days"),
+        changes.contains("Wait up to 2 days for tag paid, now or later"),
         "{changes}"
     );
     let fields = browser_fields(&changes, "name=\"seen\"");
@@ -941,7 +941,7 @@ async fn a_past_run_draws_the_new_steps_and_the_way_it_took_into_a_join() {
         "Assigned the owner",
         "Create deal: New, Website",
         "Created the deal",
-        "Wait for tag paid, at most 2 days",
+        "Wait up to 2 days for tag paid",
         "It happened",
     ] {
         assert!(done.contains(says), "{says}: {done}");

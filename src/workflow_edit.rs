@@ -424,8 +424,8 @@ fn edit_wait(n: &mut Value, form: &Fields, picks: &Picks) -> Result<(), Refused>
     };
     let shown = shown_wait(n);
     let or = |key: &str, was: &str| form.get(key).map_or(was, String::as_str).to_owned();
-    let value = or("waitValue", &shown.value);
-    let unit = or("waitUnit", &shown.unit);
+    let mut value = or("waitValue", &shown.value);
+    let mut unit = or("waitUnit", &shown.unit);
     let until = or("until", &shown.until);
     let same = *kind == shown.kind
         && if kind == "until" {
@@ -439,6 +439,14 @@ fn edit_wait(n: &mut Value, form: &Fields, picks: &Picks) -> Result<(), Refused>
             "for" | "until" | "reply" | "event" | "before"
         ) {
             return Err(UNREADABLE);
+        }
+        // The 5 minutes a new wait starts with are far too short for a person to do anything.
+        if n["for"] == default_wait()
+            && matches!(kind.as_str(), "reply" | "event" | "before")
+            && value == shown.value
+            && unit == shown.unit
+        {
+            (value, unit) = ("1".into(), "days".into());
         }
         let event = n.get("event").filter(|e| e.is_object()).cloned();
         for key in ["for", "until", "reply", "limit", "event", "before"] {
@@ -536,7 +544,13 @@ fn condition(sent: &Condition) -> Result<Value, Refused> {
     match sent.field.as_str() {
         "owner" if op != "is" => {}
         "tag" | "owner" | "trigger" => out["value"] = cut(&sent.text, 200)?.into(),
-        "reply" => out["value"] = number(&sent.text)?.into(),
+        // Just picked, the days are still empty: unfinished, not wrong.
+        "reply" => {
+            out["value"] = match sent.text.as_str() {
+                "" => Value::Null,
+                raw => number(raw)?.into(),
+            }
+        }
         "value" | "custom" | "post" => {
             let longest = if sent.field == "post" { 200 } else { 40 };
             out["name"] = cut(&sent.name, longest)?.into();
@@ -1136,6 +1150,10 @@ pub fn shown_channel(v: &Value) -> String {
 
 // ---- Adding and removing steps ---------------------------------------------------------------
 
+fn default_wait() -> Value {
+    json!({ "minutes": 5 })
+}
+
 fn default_node(kind: &str, stages: &[Stage]) -> Value {
     let mut n = json!({ "type": kind });
     match kind {
@@ -1160,7 +1178,7 @@ fn default_node(kind: &str, stages: &[Stage]) -> Value {
             n["value"] = "".into();
         }
         "create_deal" => n["title"] = "".into(),
-        "wait" => n["for"] = json!({ "minutes": 5 }),
+        "wait" => n["for"] = default_wait(),
         "web_request" => {
             n["method"] = "POST".into();
             n["url"] = "".into();
