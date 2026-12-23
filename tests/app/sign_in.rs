@@ -267,6 +267,51 @@ async fn the_first_admin_gets_one_setup_link_until_they_use_it() {
     ));
 }
 
+/// The browser drops the first answer and its cookie when the button is clicked twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_click_on_the_same_page_signs_in_too() {
+    let (t, _) = setup_built_in(false).await;
+    let link = setup_link(&t, "boss@example.com").await;
+    let at = path_of(&link);
+    let shown = async || {
+        let (_, _, page) = t.get(at, None).await;
+        let n = page.split("name=\"n\" value=\"").nth(1).unwrap();
+        format!("n={}", n.split('"').next().unwrap())
+    };
+    let press = async |n: &str| {
+        let (status, h, _) = t.send(request("POST", at, None, Some(n))).await;
+        (status == StatusCode::SEE_OTHER).then(|| set_cookie(&h))
+    };
+    let (page, elsewhere) = (shown().await, shown().await);
+    assert_ne!(page, elsewhere);
+
+    let session = press(&page).await.unwrap();
+    assert_eq!(press(&page).await.as_ref(), Some(&session));
+    assert_eq!(t.tally("SELECT count(*) FROM sessions").await, 1);
+    assert_eq!(t.open("/today", &session).await.0, StatusCode::OK);
+
+    // The link stays spent for every other page, and what a log holds, the address, is no way in.
+    assert_eq!(press(&elsewhere).await, None);
+    assert_eq!(press("").await, None);
+    let logged = format!("{at}?{page}");
+    let replay = t.send(request("POST", &logged, None, Some(""))).await;
+    assert_eq!(replay.0, StatusCode::NOT_FOUND);
+
+    // Only a second click: not a minute later, though the session goes on.
+    t.db.call(|c| c.execute("UPDATE sessions SET created_at = created_at - 61000", []))
+        .await
+        .unwrap();
+    assert_eq!(press(&page).await, None);
+    assert_eq!(t.open("/today", &session).await.0, StatusCode::OK);
+
+    // Nor within the minute once the session is ended.
+    t.db.call(|c| c.execute("UPDATE sessions SET created_at = created_at + 61000", []))
+        .await
+        .unwrap();
+    t.post_as("/sign-out", &session, "").await;
+    assert_eq!(press(&page).await, None);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opening_a_link_uses_nothing_and_its_button_uses_it() {
     let (t, _) = setup_built_in(false).await;

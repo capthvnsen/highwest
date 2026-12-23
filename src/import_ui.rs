@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -169,6 +169,18 @@ fn bad_tags_table(tags: &[ie::SkippedRow]) -> Markup {
     }
 }
 
+/// A long list in the preview starts closed, so Import stays in reach on a phone.
+fn folded(count: usize, what: &str, table: Markup) -> Markup {
+    html! {
+        @if count > 5 {
+            details.reveal {
+                summary.btn.btn-sm { "Show " (count) " " (what) }
+                (table)
+            }
+        } @else { (table) }
+    }
+}
+
 /// Says whose contacts go without an owner.
 fn unowned(emails: &ie::Unowned) -> Markup {
     let named: Vec<&str> = emails.keys().take(10).map(String::as_str).collect();
@@ -297,6 +309,9 @@ fn preview_markup(
         .collect();
     let (parsed, plan) = (&planning.parsed, &planning.plan);
     let consents = plan.consents_new + plan.consents_matched;
+    let tags = (parsed.bad_tags.iter().map(|t| &t.who))
+        .collect::<HashSet<_>>()
+        .len();
     let usable = plan.added + plan.matched + plan.email_outs + plan.text_outs > 0;
     html! {
         main.page.page-form {
@@ -343,9 +358,9 @@ fn preview_markup(
                 @if !custom.is_empty() { p { "Custom fields: " (custom.join(", ")) } }
                 (not_imported(&not_read))
                 (column_fields(id, parsed, all))
-                (rows_table(&parsed.bad_values, "Value", "Why it won't be added"))
-                (bad_tags_table(&parsed.bad_tags))
-                (skipped_table(&plan.skipped))
+                (folded(parsed.bad_values.len(), "values that won't be added", rows_table(&parsed.bad_values, "Value", "Why it won't be added")))
+                (folded(tags, "tags that won't be added", bad_tags_table(&parsed.bad_tags)))
+                (folded(plan.skipped.len(), "skipped rows", skipped_table(&plan.skipped)))
                 @if plan.matched > 0 {
                     // Outside the button row, joined to the import form by its id.
                     fieldset.field {

@@ -113,12 +113,10 @@ async fn a_signed_out_visitor_sends_a_form_and_brings_no_rights_with_them() {
     let (code, h, page) = t.send(req).await;
     assert_eq!(code, StatusCode::OK, "{page}");
     assert!(page.contains("Thanks. Your answer was sent."), "{page}");
-    assert!(
-        h[header::CONTENT_SECURITY_POLICY]
-            .to_str()
-            .unwrap()
-            .starts_with("default-src 'none'; style-src 'sha256-")
-    );
+    let policy = h[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(policy.starts_with("default-src 'none'; style-src 'sha256-"));
+    // Without an icon the policy allows, Firefox asks for one and logs the refusal.
+    assert!(policy.contains("img-src data:;") && page.contains(r#"rel="icon" href="data:,""#));
     assert!(!h.contains_key(header::SET_COOKIE) && !page.contains(&key));
     assert_eq!(
         t.sql_text("SELECT actor || ' ' || cause FROM events WHERE type = 'form_submitted'")

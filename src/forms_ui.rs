@@ -783,7 +783,7 @@ pub(crate) fn today_sections(v: &inbox::TodayInbox, can_write: bool, now: i64) -
                             div.row-main {
                                 span.row-title { a href=(format!("/contacts/{}", a.contact_id)) { (a.name) } }
                                 span.row-sub { (a.first_line) }
-                                span.row-sub { span.mono { (a.from) } " · May be asking you to stop texting" }
+                                span.row-sub.row-to { span.mono { (a.from) } " · May be asking you to stop texting" }
                             }
                             div.row-end.inbox-actions {
                                 span.t-meta { (ago(now, a.at)) }
@@ -803,7 +803,7 @@ pub(crate) fn today_sections(v: &inbox::TodayInbox, can_write: bool, now: i64) -
                             span.tile { (initials(&f.form_name)) }
                             div.row-main {
                                 span.row-title { (f.form_name) " is getting a lot of answers." }
-                                span.row-sub {
+                                span.row-sub.row-to {
                                     @if f.held == 1 { "1 is waiting." } @else if f.held > 1 { (f.held) " are waiting." }
                                     @if f.dropped > 0 { @if f.held > 0 { " " } "More arrived than we could keep." }
                                 }
@@ -830,7 +830,7 @@ pub(crate) fn today_sections(v: &inbox::TodayInbox, can_write: bool, now: i64) -
                             span.tile { (initials(name)) }
                             div.row-main {
                                 span.row-title { (name) " got posts it couldn't read." }
-                                span.row-sub { @if *n == 1 { "1 was left out." } @else { (n) " were left out." } " A post is JSON or form fields, up to 16 KB." }
+                                span.row-sub.row-to { @if *n == 1 { "1 was left out." } @else { (n) " were left out." } " A post is JSON or form fields, up to 16 KB." }
                             }
                             div.row-end.inbox-actions {
                                 a.btn.btn-sm href=(format!("/workflows/{workflow}")) { "Open" }
