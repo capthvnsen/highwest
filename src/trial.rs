@@ -274,8 +274,10 @@ fn scratch(taken: Taken, ask: &Ask, seal: &SealKey) -> rusqlite::Result<(Connect
     }
     if ask.contact.is_none() {
         c.execute(
-            "INSERT INTO contacts (id, first_name, last_name, email, phone, company, source, created_at, updated_at)
-             VALUES (?1, 'Sam', 'Sample', 'sam@example.com', '+12025550100', 'Sample Company', 'manual', ?2, ?2)",
+            "INSERT INTO contacts (id, first_name, last_name, email, phone, company, source, created_at, updated_at,
+               text_consent, text_consent_phone, text_consent_at)
+             VALUES (?1, 'Sam', 'Sample', 'sam@example.com', '+12025550100', 'Sample Company', 'manual', ?2, ?2,
+               'yes', '+12025550100', ?2)",
             [contact, now],
         )?;
     }

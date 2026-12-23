@@ -4490,7 +4490,7 @@ fn test_panel(
                     @let pick = |contact: String| page(Test { contact, q: String::new(), ..fresh() });
                     a.picker-button href=(pick("sample".into())) {
                         span.picker-title { "Sample person" }
-                        span.picker-note { "Never saved" }
+                        span.picker-note { "Never saved. Agrees to texts." }
                     }
                     @for row in rows {
                         a.picker-button href=(pick(row.id.to_string())) {
