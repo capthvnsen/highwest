@@ -25,11 +25,17 @@ pub const MAX_DEPTH: i64 = 3;
 /// Runs started in the last hour, across the whole app (one app per workspace).
 pub const RUNS_PER_HOUR: i64 = 500;
 pub const MAX_ACTIVE: i64 = 5_000;
+/// One workflow's share of the active places, so it cannot shut out the others.
+pub const MAX_ACTIVE_WORKFLOW: i64 = MAX_ACTIVE / 2;
 /// A daily start leaves a tenth of the hour to the workflow's other triggers, so a long list
 /// never turns away someone who fills in a form meanwhile.
 const DAILY_PER_HOUR: i64 = RUNS_PER_HOUR / 10 * 9;
+/// The same of the workflow's places.
+const DAILY_ACTIVE: i64 = MAX_ACTIVE_WORKFLOW / 10 * 9;
 /// Contacts one pass looks at for a daily start, so pages never queue long behind it.
 const DAILY_LOOK: usize = 100;
+/// The recorded reason for a start refused because the workflow holds all of its places.
+pub const REFUSED_FULL: &str = "this workflow already has 2,500 people in it";
 /// The recorded reason for a start refused by the hourly cap.
 pub const REFUSED_HOURLY: &str = "paused: too many runs this hour";
 /// Due runs taken per scheduler pass; other requests get the database between passes.
@@ -1207,14 +1213,14 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
                 "SELECT count(*) FROM runs WHERE workflow_id = ?1 AND started_at > ?2 AND state != 'refused'",
             )?
             .query_row(params![workflow_id, now - 60 * MINUTE], |r| r.get(0))?;
-        let running: i64 = c
-            .prepare_cached("SELECT count(*) FROM runs WHERE state IN ('running', 'waiting')")?
-            .query_row([], |r| r.get(0))?;
+        let (running, here) = active_runs(c, workflow_id)?;
         // A refused start is kept as a run that never ran, so run history and Today can show it.
         let refused = if depth > MAX_DEPTH {
             Some("too many workflows in a row")
         } else if last_hour >= most {
             Some(REFUSED_HOURLY)
+        } else if here >= MAX_ACTIVE_WORKFLOW {
+            Some(REFUSED_FULL)
         } else if running >= MAX_ACTIVE {
             Some("too many runs active")
         } else {
@@ -1234,6 +1240,14 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
         };
     }
     Ok(())
+}
+
+/// The runs going on: of every workflow, and of this one.
+fn active_runs(c: &Connection, workflow: i64) -> rusqlite::Result<(i64, i64)> {
+    c.prepare_cached(
+        "SELECT count(*), coalesce(sum(workflow_id = ?1), 0) FROM runs WHERE state IN ('running', 'waiting')",
+    )?
+    .query_row([workflow], |r| Ok((r.get(0)?, r.get(1)?)))
 }
 
 /// A higher number is held more tightly by the sender: an agent's messages wait for a person, a
@@ -2551,10 +2565,8 @@ fn daily_room(c: &Connection, workflow: i64, now: i64) -> rusqlite::Result<(i64,
         .query_row(params![workflow, now - hour], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?;
-    let active: i64 = c
-        .prepare_cached("SELECT count(*) FROM runs WHERE state IN ('running', 'waiting')")?
-        .query_row([], |r| r.get(0))?;
-    let places = MAX_ACTIVE - active;
+    let (active, here) = active_runs(c, workflow)?;
+    let places = (MAX_ACTIVE - active).min(DAILY_ACTIVE - here);
     if places <= 0 {
         return Ok((0, None));
     }

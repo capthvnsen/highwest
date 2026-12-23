@@ -2085,11 +2085,15 @@ fn start_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             a.status = StatusCode::CREATED;
             Ok(a)
         }
-        engine::HandStart::Refused { run, .. } => Err(no(
+        engine::HandStart::Refused { run, reason } => Err(no(
             ctx,
             StatusCode::TOO_MANY_REQUESTS,
             "not_started",
-            "This workflow started too many runs just now. Try again later.",
+            if reason == engine::REFUSED_FULL {
+                "This workflow already has 2,500 people in it. Try again later."
+            } else {
+                "This workflow started too many runs just now. Try again later."
+            },
             &format!("/runs/{run}"),
         )),
         engine::HandStart::MissingWorkflow => {

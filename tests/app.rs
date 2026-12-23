@@ -4655,13 +4655,21 @@ async fn at_most_500_runs_an_hour_and_5000_active() {
         501
     );
 
-    // 5,000 waiting runs, started long ago: the next start is refused anyway.
+    // 5,000 runs in all, the rest started long ago in two other workflows: the next start is
+    // refused anyway.
+    for _ in 0..2 {
+        t.live_workflow(
+            json!({ "v": 1, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
+            "a": { "type": "wait", "for": { "days": 1 }, "next": null } } }),
+        )
+        .await;
+    }
     t.sql(&format!(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4499)
          INSERT INTO events (type, contact_id, data, actor, cause, created_at) SELECT 'bulk', 1, '{{}}', 'system', 'system', 0 FROM n;
          INSERT INTO runs (workflow_id, version_id, contact_id, event_id, cause, state, node_id, due_at, started_at)
-           SELECT {wf}, (SELECT live_version_id FROM workflows WHERE id = {wf}), 1, id, 'system', 'waiting', 'a', {T0} + {DAY_MS} * 9, 0
-           FROM events WHERE type = 'bulk';"
+           SELECT w.id, w.live_version_id, 1, e.id, 'system', 'waiting', 'a', {T0} + {DAY_MS} * 9, 0
+           FROM events e JOIN workflows w ON w.id = {wf} + 1 + e.id % 2 WHERE e.type = 'bulk';"
     ))
     .await;
     assert_eq!(
