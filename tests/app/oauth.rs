@@ -6,16 +6,16 @@ use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-const REDIRECT: &str = "https://tool.example/callback";
-const VERIFIER: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk";
+pub(super) const REDIRECT: &str = "https://tool.example/callback";
+pub(super) const VERIFIER: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk";
 const STATE: &str = "a state with spaces";
 const RESOURCE: &str = "http://localhost:48480/mcp";
 
-fn challenge() -> String {
+pub(super) fn challenge() -> String {
     B64.encode(Sha256::digest(VERIFIER.as_bytes()))
 }
 
-fn encode(fields: &[(&str, &str)]) -> String {
+pub(super) fn encode(fields: &[(&str, &str)]) -> String {
     let mut out = form_urlencoded::Serializer::new(String::new());
     for (name, value) in fields {
         out.append_pair(name, value);
@@ -23,7 +23,7 @@ fn encode(fields: &[(&str, &str)]) -> String {
     out.finish()
 }
 
-fn auth_fields<'a>(
+pub(super) fn auth_fields<'a>(
     client: &'a str,
     redirect: &'a str,
     challenge: &'a str,
@@ -39,7 +39,7 @@ fn auth_fields<'a>(
     ]
 }
 
-fn location_fields(h: &HeaderMap) -> HashMap<String, String> {
+pub(super) fn location_fields(h: &HeaderMap) -> HashMap<String, String> {
     let location = h[header::LOCATION].to_str().unwrap();
     let query = location.split_once('?').unwrap().1;
     form_urlencoded::parse(query.as_bytes())
@@ -60,7 +60,7 @@ async fn register(t: &T, name: &str, redirects: &[&str]) -> (StatusCode, Value) 
     (status, serde_json::from_str(&out).unwrap_or(Value::Null))
 }
 
-async fn client(t: &T) -> String {
+pub(super) async fn client(t: &T) -> String {
     let (status, out) = register(t, "Test Tool", &[REDIRECT]).await;
     assert_eq!(status, StatusCode::CREATED, "{out}");
     assert_eq!(out["client_name"], "Test Tool");
@@ -94,7 +94,7 @@ async fn code_for(t: &T, client: &str, access: &str) -> String {
     fields.get("code").unwrap().to_owned()
 }
 
-async fn token_answer(
+pub(super) async fn token_answer(
     t: &T,
     client: &str,
     code: &str,
@@ -475,4 +475,52 @@ async fn mcp_without_a_valid_credential_points_to_the_protected_resource_metadat
         let out: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(out, json!({ "error": "bad_key" }));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oauth_a_tool_that_also_names_refresh_tokens_is_registered_without_them() {
+    let t = setup().await;
+    let ask = async |grants: Value| {
+        let body = json!({
+            "client_name": "Test Tool",
+            "redirect_uris": [REDIRECT],
+            "grant_types": grants,
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        });
+        let json = [("content-type", "application/json")];
+        let (status, _, out) = t
+            .raw("POST", "/oauth/register", &json, body.to_string())
+            .await;
+        (status, serde_json::from_str::<Value>(&out).unwrap())
+    };
+    let (status, out) = ask(json!(["authorization_code", "refresh_token"])).await;
+    assert_eq!(status, StatusCode::CREATED, "{out}");
+    assert_eq!(out["grant_types"], json!(["authorization_code"]));
+    for no in [
+        json!(["refresh_token"]),
+        json!([]),
+        json!("authorization_code"),
+    ] {
+        let (status, out) = ask(no).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{out}");
+        assert_eq!(out["error"], "invalid_client_metadata");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oauth_posts_that_arrive_slowly_hold_nobody_elses_place() {
+    let t = setup().await;
+    let at = super::public::served(&t).await;
+    let mut slow = Vec::new();
+    for n in 1..=12 {
+        let source = format!("127.0.3.{n}");
+        slow.push(super::public::raw(at, &source, "/oauth/token", "", 100, "").await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let post = super::public::raw(at, "127.0.4.1", "/oauth/token", "", 3, "a=b").await;
+    assert_eq!(
+        super::public::answer(post).await,
+        "HTTP/1.1 400 Bad Request"
+    );
 }

@@ -474,6 +474,16 @@ pub async fn serve(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> R
             return oauth_busy();
         }
         let posting = matches!(req.uri().path(), "/oauth/register" | "/oauth/token");
+        // Read before a place is taken, so posts that arrive slowly hold nobody else's.
+        let req = if posting {
+            let (parts, body) = req.into_parts();
+            match crate::oauth::limited_body(body).await {
+                Ok(body) => Request::from_parts(parts, Body::from(body)),
+                Err(res) => return res,
+            }
+        } else {
+            req
+        };
         let place = posting.then(|| gate.oauth_places.try_acquire());
         if matches!(place, Some(Err(_))) {
             return oauth_unavailable();
@@ -555,12 +565,13 @@ impl Gate {
         if !self.targets.take(format!("f {}", form.id), FORM_EACH) {
             return refuse(class, StatusCode::TOO_MANY_REQUESTS, BUSY_FORM);
         }
-        let Ok(_place) = self.forms.try_acquire() else {
-            return refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN);
-        };
+        // Read before a place is taken, so posts that arrive slowly hold nobody else's.
         let item = match self.read(class, key, req).await {
             Ok(item) => item,
             Err(res) => return res,
+        };
+        let Ok(_place) = self.forms.try_acquire() else {
+            return refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN);
         };
         let typed = inbox::first_values(&item.body);
         let again = |problem: &str| refill(&form, &business, &typed, problem);
