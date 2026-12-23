@@ -292,3 +292,96 @@ async fn turned_on_after_todays_time_it_waits_for_tomorrow() {
     t.drain(MON_9).await;
     assert_eq!(runs(&t, flow).await, 2);
 }
+
+/// `n` leads, there since the day before `at`.
+async fn leads(t: &T, n: i64, at: i64) {
+    let before = at - DAY_MS;
+    t.sql(&format!(
+        "INSERT INTO contacts (first_name, email, source, created_at, updated_at)
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {n})
+         SELECT 'P' || i, 'p' || i || '@example.com', 'manual', {before}, {before} FROM n;
+         INSERT INTO contact_tags (contact_id, tag) SELECT id, 'lead' FROM contacts"
+    ))
+    .await;
+}
+
+/// How many contacts a workflow started, how many runs that took, and how many it refused.
+async fn reached(t: &T, flow: i64) -> (i64, i64, i64) {
+    let n = |what: &'static str, when: &'static str| async move {
+        t.sql_i64(&format!(
+            "SELECT count({what}) FROM runs WHERE workflow_id = {flow} AND state {when} 'refused'"
+        ))
+        .await
+    };
+    (
+        n("DISTINCT contact_id", "!=").await,
+        n("*", "!=").await,
+        n("*", "=").await,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daily_start_of_more_people_than_an_hour_takes_reaches_each_once_over_the_day() {
+    let t = setup().await;
+    let mut def = daily("09:00", None, lead());
+    def["triggers"] = json!([def["triggers"][0], { "type": "started_by_hand" }]);
+    let flow = live_at(&t, def, FRI_9 - DAY_MS).await;
+    // A second start for anyone would show.
+    t.db.call(move |c| engine::set_switch(c, flow, "reentry", true, ADMIN, T0).map(drop))
+        .await
+        .unwrap();
+    leads(&t, 1_200, FRI_9).await;
+    t.drain(FRI_9).await;
+    let (first, ..) = reached(&t, flow).await;
+    assert!((400..500).contains(&first), "{first}");
+    // The hour keeps places for whoever else starts it, and the rest are due when it is over.
+    let late = lead_contact(&t, "late@example.com", FRI_9 + MIN_MS).await;
+    let hand =
+        t.db.call(move |c| engine::start_by_hand(c, flow, late, ADMIN, FRI_9 + MIN_MS))
+            .await
+            .unwrap();
+    assert!(matches!(hand, engine::HandStart::Started { .. }));
+    t.drain(FRI_9 + MIN_MS).await;
+    let wake = t.db.call(|c| engine::next_wake(c, FRI_9 + MIN_MS)).await;
+    assert_eq!(wake.unwrap(), Some(FRI_9 + 60 * MIN_MS));
+    // HighWest stops and starts again: only the database remembers.
+    let (path, key) = (t.path.clone(), t.key.clone());
+    t.db.close().await;
+    let t = setup_at(path, key).await;
+    for pass in 1..=20 {
+        t.drain(FRI_9 + pass * 10 * MIN_MS).await;
+    }
+    // Everyone there at 09:00 once; who came later only by hand.
+    assert_eq!(reached(&t, flow).await, (1_201, 1_201, 0));
+    assert_eq!(t.sql_i64("SELECT count(*) FROM daily_fires").await, 1);
+    // The next day everyone again.
+    for pass in 0..=20 {
+        t.drain(SAT_9 + pass * 10 * MIN_MS).await;
+    }
+    assert_eq!(reached(&t, flow).await, (1_201, 2_402, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daily_start_goes_on_past_midnight_and_ends_when_the_workflow_is_turned_off() {
+    let t = setup().await;
+    let flow = live_at(&t, daily("23:30", None, lead()), FRI_9 - DAY_MS).await;
+    leads(&t, 1_000, FRI_9).await;
+    let start = FRI_9 + 14 * 60 * MIN_MS + 30 * MIN_MS;
+    for pass in 0..=15 {
+        t.drain(start + pass * 10 * MIN_MS).await;
+    }
+    assert_eq!(reached(&t, flow).await, (1_000, 1_000, 0));
+    // Turned off with people still to reach, it does not go on once it is on again.
+    t.drain(start + DAY_MS).await;
+    let (_, half, _) = reached(&t, flow).await;
+    assert!(half < 2_000);
+    for on in [false, true] {
+        t.db.call(move |c| {
+            engine::switch(c, flow, on, ADMIN, start + DAY_MS + 5 * MIN_MS).map(drop)
+        })
+        .await
+        .unwrap();
+    }
+    t.drain(start + DAY_MS + 2 * 60 * MIN_MS).await;
+    assert_eq!(reached(&t, flow).await, (1_000, half, 0));
+}

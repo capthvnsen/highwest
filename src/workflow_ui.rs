@@ -6020,10 +6020,11 @@ pub async fn run_history_page(
             let page = engine::runs_screen(c, id, state_for_query.as_deref(), before)?;
             let time_zone = db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into());
             let staff = db::names_list(c)?;
-            Ok(Some((view, page, time_zone, staff)))
+            let more = engine::daily_waits(c, id, now_ms())?;
+            Ok(Some((view, page, time_zone, staff, more)))
         })
         .await;
-    let Ok(Some((view, page, time_zone, staff))) = result else {
+    let Ok(Some((view, page, time_zone, staff, more))) = result else {
         return if matches!(result, Ok(None)) {
             bare(StatusCode::NOT_FOUND, "This page doesn't exist.")
         } else {
@@ -6044,6 +6045,7 @@ pub async fn run_history_page(
             }
             (tabs(id, "runs"))
             div.toolbar { (run_filter(id, state_now)) }
+            @if more { p.t-meta { "The daily start has more people to reach. They start as places free up." } }
             @if rows.is_empty() {
                 div.state {
                     h2.t-section { "No runs" }
