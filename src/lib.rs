@@ -571,6 +571,11 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/runs/{id}", get(workflow_ui::run_page))
         .route("/runs/{id}/stop", post(workflow_ui::stop_run_page))
         .route("/runs/{id}/retry", post(workflow_ui::retry_run_page))
+        .route("/runs/{id}/request/send", post(outbox_ui::send_request))
+        .route(
+            "/runs/{id}/request/discard",
+            post(outbox_ui::discard_request),
+        )
         .route("/workflows/resume", post(web::resume_workflows))
         .route(
             "/api/workflows",

@@ -52,6 +52,8 @@ pub const TEST: &str = "test.ping";
 pub const MAX_WEBHOOKS: i64 = 10;
 /// A webhook with this many deliveries waiting is turned off.
 pub const MAX_WAITING: i64 = 20_000;
+/// An import waits at this many, which leaves room for one of its steps and everything else.
+pub const NEARLY_FULL: i64 = MAX_WAITING - 2_000;
 pub const PAGE: i64 = 50;
 
 const MINUTE: i64 = 60_000;
@@ -690,6 +692,41 @@ fn stop_full(c: &Connection, now: i64) -> rusqlite::Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+/// Whether an import that began at `since` may queue more without filling a queue. It waits for a
+/// webhook with a long queue until an hour has passed with nothing getting through; that one is
+/// then left to fill up and be turned off.
+pub fn has_room(c: &Connection, since: i64, now: i64) -> rusqlite::Result<bool> {
+    c.prepare_cached(
+        "SELECT NOT EXISTS (SELECT 1 FROM webhooks w WHERE w.state = 'on'
+           AND max(coalesce(w.succeeded_at, 0), ?1) > ?2
+           AND EXISTS (SELECT 1 FROM webhook_deliveries d
+             WHERE d.webhook_id = w.id AND d.state = 'waiting' LIMIT 1 OFFSET ?3))",
+    )?
+    .query_row(params![since, now - HOUR, NEARLY_FULL - 1], |r| r.get(0))
+}
+
+/// The newest delivery there is, for `one_each`.
+pub fn newest(c: &Connection) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT coalesce(max(id), 0) FROM webhook_deliveries",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Of what an imported row queued after `newest`, keeps the first delivery to each webhook about
+/// a contact: its body, built when it is sent, has all the row gave them, tags included. That
+/// they opted out is not in it, so it stays a delivery of its own.
+pub fn one_each(c: &Connection, newest: i64) -> rusqlite::Result<()> {
+    c.prepare_cached(
+        "DELETE FROM webhook_deliveries WHERE id > ?1 AND id NOT IN (
+           SELECT min(id) FROM webhook_deliveries WHERE id > ?1
+           GROUP BY webhook_id, contact_id, type = 'contact.opted_out')",
+    )?
+    .execute([newest])?;
     Ok(())
 }
 

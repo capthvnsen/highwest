@@ -2,6 +2,7 @@
 //! the fake resolver below; no test looks up a real name or sends anything off this machine.
 
 use super::*;
+use highwest::import_export;
 use highwest::webhooks::{self, Hooks, Net, StandIn};
 use hmac::Mac as _;
 use std::collections::{HashMap, VecDeque};
@@ -1912,6 +1913,204 @@ async fn an_import_tells_each_row_once_and_an_unchanged_file_says_nothing() {
     let mut both = told("email,tags,DND\nada@example.com,vip,yes\n".into()).await;
     both.sort();
     assert_eq!(both, ["contact.opted_out", "contact.tagged"]);
+}
+
+/// However much a row does, each webhook hears of it once, with every tag in the one post.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_imported_row_is_one_post_with_its_tags_in_it() {
+    let (t, rx) = all_told().await;
+    t.hook("https://good.example/tags", "contact.tagged=on")
+        .await;
+    let told = async |csv: &str| {
+        let (status, page) = super::import_export::import_csv(&t, csv).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        t.db.call(|c| {
+            c.prepare(
+                "SELECT w.url || ' ' || d.type FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id
+                 WHERE d.state = 'waiting' ORDER BY d.id",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+        })
+        .await
+        .unwrap()
+    };
+    const TAGS: &str = "https://good.example/tags contact.tagged";
+    let to = |kind: &str| format!("{HOOK} {kind}");
+    assert_eq!(
+        told("first_name,email,tags\nAda,ada@example.com,\"vip, warm, west\"\nBo,bo@example.com,vip\n").await,
+        [
+            to("contact.created"),
+            TAGS.into(),
+            to("contact.created"),
+            TAGS.into()
+        ]
+    );
+    t.hook_send_all().await;
+    assert_eq!(rx.count(), 4);
+    for i in 0..4 {
+        let body = rx.body(i);
+        if body["data"]["contact"]["untrusted"]["first_name"] == "Ada" {
+            assert_eq!(
+                body["data"]["contact"]["untrusted"]["tags"],
+                json!(["vip", "warm", "west"])
+            );
+        }
+    }
+    // A contact already here who gains a company and two tags, and opts out of both channels.
+    assert_eq!(
+        told(
+            "email,phone,company,tags,DND\nada@example.com,+14155550123,Bakery,\"new, hot\",yes\n"
+        )
+        .await,
+        [to("contact.updated"), TAGS.into(), to("contact.opted_out")]
+    );
+}
+
+/// Whatever else happens to a row, a webhook that ticked tags alone hears once of its tags. One
+/// that also ticked what else happened hears only that, with the tags in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tagged_row_reaches_a_webhook_that_listens_only_for_tags() {
+    let (t, _, rx) = world().await;
+    for (path, ticks) in [
+        ("tags", "contact.tagged=on"),
+        ("new", "contact.tagged=on&contact.created=on"),
+        ("changed", "contact.tagged=on&contact.updated=on"),
+    ] {
+        t.hook(&format!("https://good.example/{path}"), ticks).await;
+    }
+    let told = async |csv: &str| {
+        let (status, page) = super::import_export::import_csv(&t, csv).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let told = t
+            .sql_text(
+                "SELECT group_concat(replace(w.url, 'https://good.example/', '') || ' ' || d.type, ', ' ORDER BY w.id, d.id)
+                 FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id WHERE d.state = 'waiting'",
+            )
+            .await;
+        let from = rx.count();
+        t.hook_send_all().await;
+        for i in from..rx.count() {
+            let tags = rx.body(i)["data"]["contact"]["untrusted"]["tags"].clone();
+            assert!(tags.as_array().unwrap().len() >= 2, "{tags}");
+        }
+        told
+    };
+    assert_eq!(
+        told("first_name,email,tags\nAda,ada@example.com,\"vip, warm\"\n").await,
+        "tags contact.tagged, new contact.created, changed contact.tagged"
+    );
+    // Already here, and gains a company with two tags.
+    assert_eq!(
+        told("email,company,tags\nada@example.com,Bakery,\"new, hot\"\n").await,
+        "tags contact.tagged, new contact.tagged, changed contact.updated"
+    );
+    // Already here, and gains only a tag.
+    assert_eq!(
+        told("email,tags\nada@example.com,last\n").await,
+        "tags contact.tagged, new contact.tagged, changed contact.tagged"
+    );
+}
+
+/// An import never fills a queue: it waits for a webhook that keeps up, and one that does not
+/// holds it an hour at most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_waits_for_a_long_queue_and_turns_no_webhook_off() {
+    let (t, _, _) = world().await;
+    let t = Arc::new(t);
+    let (id, _) = t.hook(HOOK, "everything=on").await;
+    pile_up(&t, id, webhooks::MAX_WAITING - 10).await;
+    let file: String = std::iter::once("first_name,email,tags\n".to_owned())
+        .chain((0..20).map(|n| format!("P{n},p{n}@example.com,vip\n")))
+        .collect();
+    let importer = t.clone();
+    let import =
+        tokio::spawn(async move { super::import_export::import_csv(&importer, &file).await });
+    let admin = t.person("admin");
+    let waits = async {
+        loop {
+            let page = t.get("/settings/import-export", Some(&admin)).await.2;
+            if page.contains("waiting for your webhooks to catch up") {
+                assert!(
+                    page.contains("Still importing: 0 of 20 rows done."),
+                    "{page}"
+                );
+                return;
+            }
+            assert!(!import.is_finished(), "the import did not wait");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), waits)
+        .await
+        .expect("the page never said it waits");
+    t.hook_pass(later()).await;
+    assert_eq!(t.hook_state(id).await, "on -");
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 0);
+
+    // It got enough of them through.
+    t.sql("DELETE FROM webhook_deliveries WHERE id % 5 = 0")
+        .await;
+    let (status, page) = import.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 20);
+    t.hook_pass(later()).await;
+    assert_eq!(t.hook_state(id).await, "on -");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_webhook_holds_an_import_an_hour_at_most() {
+    const HOUR: i64 = 3_600_000;
+    let (t, _, _) = world().await;
+    let (id, _) = t.hook(HOOK, "everything=on").await;
+    let room = async |since: i64, now: i64| {
+        t.db.call(move |c| webhooks::has_room(c, since, now))
+            .await
+            .unwrap()
+    };
+    pile_up(&t, id, webhooks::NEARLY_FULL - 1).await;
+    assert!(room(HOUR, HOUR).await);
+    pile_up(&t, id, 1).await;
+    // Nothing got through since the import began at one hour.
+    assert!(!room(HOUR, HOUR).await);
+    assert!(!room(HOUR, 2 * HOUR - 1).await);
+    assert!(room(HOUR, 2 * HOUR).await);
+    // Something did, half an hour in.
+    t.sql(&format!(
+        "UPDATE webhooks SET succeeded_at = {}",
+        HOUR * 3 / 2
+    ))
+    .await;
+    assert!(!room(HOUR, 2 * HOUR).await);
+    assert!(room(HOUR, HOUR * 5 / 2).await);
+    // After a restore nothing can get through until Resume, so the hour begins only then.
+    let marker = t.path.with_file_name(".restored-at");
+    std::fs::write(&marker, "x").unwrap();
+    let waits =
+        t.db.call(move |c| {
+            let file = b"first_name,email\nAda,ada@example.com\n";
+            let Ok(parsed) = import_export::parse_file("contacts.csv", file, &[], None) else {
+                panic!("the file was refused");
+            };
+            let skip = import_export::MatchChoice::Skip;
+            let mut import = import_export::Import::new(parsed, skip, false, "owner@example.com");
+            engine::pause_if_restored(c, &marker, 3 * HOUR)?;
+            let mut waits = vec![
+                import.must_wait(c, 3 * HOUR)?,
+                import.must_wait(c, 9 * HOUR)?,
+            ];
+            engine::resume(c, ADMIN, 9 * HOUR)?;
+            for at in [9 * HOUR + 1, 10 * HOUR - 1, 10 * HOUR] {
+                waits.push(import.must_wait(c, at)?);
+            }
+            Ok(waits)
+        })
+        .await
+        .unwrap();
+    assert_eq!(waits, [true, true, true, true, false]);
+    t.sql("UPDATE webhooks SET state = 'off', off_reason = 'person'")
+        .await;
+    assert!(room(HOUR, HOUR).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

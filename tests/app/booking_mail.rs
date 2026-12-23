@@ -7,7 +7,7 @@ use super::public::{behind, from, visitor, with};
 use super::*;
 use axum::http::Method;
 use highwest::calendar::{self, Booked, Customer, Request as Ask, TypeFields};
-use highwest::{booking_mail, inbox, send};
+use highwest::{booking_mail, inbox, send, webstep};
 use jiff::tz::TimeZone;
 
 const SAM: &str = "sam@example.com";
@@ -2445,6 +2445,49 @@ async fn a_run_of_an_undone_no_show_is_not_tried_again() {
     assert_eq!(again(2).await, "That run hasn't failed.");
     t.drain(after + DAY_MS).await;
     assert_eq!(t.sql_i64("SELECT count(*) FROM tasks").await, 0);
+}
+
+/// A web request the mark led to, held since a restore, goes with it, two workflows on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undoing_a_no_show_drops_the_held_web_request_it_led_to() {
+    let (t, _fake, kind) = ready().await;
+    chases_no_shows(&t).await;
+    t.live_workflow(
+        json!({ "v": 2, "triggers": [{ "type": "tag_added", "tag": "missed" }], "start": "a", "nodes": {
+            "a": { "type": "web_request", "method": "POST", "url": "https://good.example/orders" } } }),
+    )
+    .await;
+    let start = NOON + DAY_MS;
+    let booking = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    let after = start + HOUR_MS;
+    t.missed(booking, true, ADMIN, after).await;
+    t.drain(after).await;
+    let marker = t.path.with_file_name(".restored-at");
+    std::fs::write(&marker, "x").unwrap();
+    t.run(move |c| {
+        engine::pause_if_restored(c, &marker, after + 1).unwrap();
+        engine::resume(c, ADMIN, after + 2).unwrap();
+    })
+    .await;
+    webstep::pass(&t.state, after + 3).await.unwrap();
+    let held =
+        "SELECT count(*) FROM runs JOIN step_jobs ON run_id = id WHERE waiting_for = 'person'";
+    assert_eq!(t.sql_i64(held).await, 1);
+    assert_eq!(t.missed(booking, false, ADMIN, after + 4).await, None);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM step_jobs").await, 0);
+    let run = t.sql_i64("SELECT max(id) FROM runs").await;
+    t.page_post(&format!("/runs/{run}/request/send"), "member", "node=a")
+        .await;
+    assert_eq!(
+        webstep::pass(&t.state, after + DAY_MS).await.unwrap(),
+        0,
+        "nothing is left to send"
+    );
+    assert_eq!(
+        t.sql_text("SELECT group_concat(end_reason, ', ') FROM runs")
+            .await,
+        "no-show undone, no-show undone"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

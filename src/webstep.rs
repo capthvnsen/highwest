@@ -1252,16 +1252,121 @@ pub fn queue(
             since
         ],
     )?;
+    // A run held since a restore passes that on however late the request comes (see
+    // `engine::hold_undone`).
+    let held: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM settings s, runs r
+         WHERE s.key = ?1 AND r.id = ?2 AND (r.held = 1 OR ?3 <= CAST(s.value AS INTEGER)))",
+        params![engine::RESTORED_AT, run_id, since],
+        |r| r.get(0),
+    )?;
+    if held && n["method"] != "GET" {
+        hold(c, run_id, node)?;
+    }
     Ok(())
+}
+
+/// When a request is due that a person has to send: never.
+pub(crate) const HELD: i64 = i64::MAX;
+
+/// A change may have been made already in the time a restore undid, so it waits on Today. So may
+/// whatever the run does after it, once a person has settled this one.
+fn hold(c: &Connection, run: i64, node: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE step_jobs SET state = 'queued', due_at = ?1 WHERE run_id = ?2 AND node_id = ?3",
+        params![HELD, run, node],
+    )?;
+    c.execute(
+        "UPDATE runs SET waiting_for = 'person', held = 1, drafts_only = 1 WHERE id = ?1",
+        [run],
+    )?;
+    Ok(())
+}
+
+/// A request held for a person, for its row on Today.
+pub struct HeldRequest {
+    pub run: i64,
+    pub node: String,
+    pub method: String,
+    pub host: String,
+    pub workflow: String,
+    pub contact_id: i64,
+    pub name: String,
+    /// Its workflow is paused: sent, it still goes only once that resumes.
+    pub paused: bool,
+}
+
+/// The first `most` of them, and how many there are.
+pub fn held(c: &Connection, most: usize) -> rusqlite::Result<(Vec<HeldRequest>, i64)> {
+    let all = c.query_row(
+        "SELECT count(*) FROM step_jobs WHERE state = 'queued' AND due_at = ?1",
+        [HELD],
+        |r| r.get(0),
+    )?;
+    let rows = c
+        .prepare_cached(
+            "SELECT j.run_id, j.node_id, j.method, j.host, w.name, k.id,
+                    coalesce(nullif(trim(k.first_name || ' ' || k.last_name), ''), k.email, k.phone, ''),
+                    w.paused_at IS NOT NULL
+             FROM step_jobs j JOIN runs r ON r.id = j.run_id JOIN contacts k ON k.id = r.contact_id
+             JOIN workflows w ON w.id = r.workflow_id
+             WHERE j.state = 'queued' AND j.due_at = ?1 ORDER BY j.run_id LIMIT ?2",
+        )?
+        .query_map(params![HELD, most as i64], |r| {
+            Ok(HeldRequest {
+                run: r.get(0)?,
+                node: r.get(1)?,
+                method: r.get(2)?,
+                host: r.get(3)?,
+                workflow: r.get(4)?,
+                contact_id: r.get(5)?,
+                name: r.get(6)?,
+                paused: r.get(7)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((rows, all))
+}
+
+/// A person sends or discards a held request. One that no longer waits is left alone.
+pub fn settle(
+    c: &Connection,
+    run: i64,
+    node: &str,
+    send: bool,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let tx = c.unchecked_transaction()?;
+    // Dated now, so it is no longer from before the restore.
+    let held = tx.execute(
+        "UPDATE step_jobs SET due_at = ?1, since = ?1 WHERE run_id = ?2 AND node_id = ?3 AND due_at = ?4",
+        params![now, run, node, HELD],
+    )? == 1;
+    if !held {
+        return Ok(());
+    }
+    if send {
+        tx.execute("UPDATE runs SET waiting_for = NULL WHERE id = ?1", [run])?;
+    } else {
+        engine::web_discarded(&tx, run, node, now)?;
+    }
+    let did = if send {
+        "approved web request"
+    } else {
+        "discarded web request"
+    };
+    db::activity(&tx, actor, did, &format!("run:{run}"), "", now)?;
+    tx.commit()
 }
 
 /// For `/_bw/wake-at` and the scheduler: the earliest request waiting to be made. Never sooner
 /// than a second from now, so one held back by those in flight is not asked about in a loop.
 pub fn next_due(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
     c.query_row(
-        "SELECT min(due_at) FROM step_jobs WHERE state != 'queued'
-           OR workflow_id NOT IN (SELECT id FROM workflows WHERE paused_at IS NOT NULL)",
-        [],
+        "SELECT min(due_at) FROM step_jobs WHERE due_at < ?1 AND (state != 'queued'
+           OR workflow_id NOT IN (SELECT id FROM workflows WHERE paused_at IS NOT NULL))",
+        [HELD],
         |r| r.get::<_, Option<i64>>(0),
     )
     .map(|at| at.map(|at| at.max(now + 1000)))
@@ -1365,7 +1470,9 @@ fn claim(c: &Connection, busy: &mut Busy, now: i64) -> rusqlite::Result<Vec<Job>
         if busy.contains_key(&(run, node.clone())) {
             continue;
         }
-        if method == "GET" && attempts < ATTEMPTS {
+        if method != "GET" && restored.is_some_and(|at| since <= at) {
+            hold(&tx, run, &node)?;
+        } else if method == "GET" && attempts < ATTEMPTS {
             tx.execute(
                 "UPDATE step_jobs SET state = 'queued', due_at = ?1 WHERE run_id = ?2 AND node_id = ?3",
                 params![now, run, node],
@@ -1415,9 +1522,8 @@ fn claim(c: &Connection, busy: &mut Busy, now: i64) -> rusqlite::Result<Vec<Job>
         if taken().filter(|of| of.0 == host).count() >= PER_HOST {
             continue;
         }
-        // A change from before a restore may have been made in the time the restore undid.
         if method != "GET" && restored.is_some_and(|at| since <= at) {
-            fail(&tx, run, &node, since, UNCONFIRMED, now)?;
+            hold(&tx, run, &node)?;
             continue;
         }
         if let Some(until) = held_until(&tx, workflow, now)? {

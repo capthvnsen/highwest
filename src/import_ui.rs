@@ -100,7 +100,7 @@ pub async fn import_export_page(
     }
     let state = s.clone();
     let last =
-        s.db.call(move |c| ie::last_import(c, &state.pending_imports))
+        s.db.call(move |c| ie::last_import(c, &state.pending_imports, now_ms()))
             .await;
     let body = match &last {
         Ok(LastImport::Never) => main_markup(None),
@@ -658,14 +658,23 @@ async fn import_response(
         let _turn = turn;
         // As the preview: what each step writes is whole, and the next waits its turn.
         loop {
-            let step =
-                s.db.call(move |c| import.step(c, now_ms()).map(|more| (import, more)))
-                    .await;
-            match step {
-                Ok((done, false)) => return Some(done.done),
-                Ok((next, true)) => import = next,
+            let step = s.db.call(move |c| {
+                let now = now_ms();
+                if import.must_wait(c, now)? {
+                    return Ok((import, None));
+                }
+                let more = import.step(c, now)?;
+                Ok((import, Some(more)))
+            });
+            import = match step.await {
+                Ok((done, Some(false))) => return Some(done.done),
+                Ok((next, Some(true))) => next,
+                Ok((next, None)) => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    next
+                }
                 Err(_) => return None,
-            }
+            };
         }
     });
     match tokio::time::timeout(WAIT, work).await {
