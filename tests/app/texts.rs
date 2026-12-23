@@ -3472,7 +3472,7 @@ async fn the_builder_offers_contact_replied_wait_until_they_reply_and_send_text(
     assert!(
         page.contains("Contact replied")
             && page.contains("By text")
-            && page.contains("Wait until they reply, at most 4 hours")
+            && page.contains("Wait up to 4 hours for a reply")
             && page.contains("If they reply")
             && page.contains("They replied")
             && page.contains("Stop when they reply")
