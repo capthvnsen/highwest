@@ -73,7 +73,7 @@ fn import_markup(problem: Option<&str>, last: Option<&str>) -> Markup {
                     div.field {
                         label for="file" { "CSV file" }
                         input.input id="file" name="file" type="file" accept=".csv,text/csv" required aria-describedby="columns";
-                        p.t-meta id="columns" { "Columns read: Name (or First name and Last name), Email, Phone, Company, Tags, Email opt out, Text opt out, Do not contact, Text consent and any custom field by its name. Up to 5 MB and 50,000 rows." }
+                        p.t-meta id="columns" { "Columns read: Name (or First name and Last name), Email, Phone, Company, Tags, Owner email, Archived at, Email opt out, Text opt out, Do not contact, Text consent and any custom field by its name. Up to 5 MB and 50,000 rows." }
                     }
                     button.btn.btn-primary type="submit" { (icon(UPLOAD)) "Preview import" }
                 }
@@ -128,6 +128,23 @@ fn rows_table(rows: &[ie::SkippedRow], what: &str, why: &str) -> Markup {
 
 fn skipped_table(skipped: &[ie::SkippedRow]) -> Markup {
     rows_table(skipped, "Name, email or phone", "Why it was skipped")
+}
+
+/// Says whose contacts go without an owner.
+fn unowned(emails: &ie::Unowned) -> Markup {
+    let named: Vec<&str> = emails.keys().take(10).map(String::as_str).collect();
+    html! {
+        @if !emails.is_empty() {
+            p {
+                (plural(emails.values().sum(), "contact gets", "contacts get"))
+                " no owner, because nobody on the team has "
+                @if emails.len() == 1 { "this email: " } @else { "these emails: " }
+                (named.join(", "))
+                @if emails.len() > 10 { " and " (emails.len() - 10) " more" }
+                "."
+            }
+        }
+    }
 }
 
 fn count_row(words: &str) -> Markup {
@@ -253,6 +270,9 @@ fn preview_markup(
                 p { "Importing starts no workflows and sends nothing." }
                 div.rows {
                     (count_row(&plural(plan.added, "new contact", "new contacts")))
+                    @if plan.archived > 0 {
+                        (count_row(&plural(plan.archived, "of them stays archived", "of them stay archived")))
+                    }
                     @if plan.matched > 0 {
                         (count_row(&plural(plan.matched, "row matches a contact already in Contacts", "rows match contacts already in Contacts")))
                     }
@@ -277,6 +297,7 @@ fn preview_markup(
                 @if parsed.unclear_consent > 0 {
                     p { (plural(parsed.unclear_consent, "unclear value in the consent column counts as no consent.", "unclear values in the consent column count as no consent.")) }
                 }
+                (unowned(&plan.unowned))
                 @if !custom.is_empty() { p { "Custom fields: " (custom.join(", ")) } }
                 (not_imported(&not_read))
                 (column_fields(id, parsed, all))
@@ -343,6 +364,9 @@ fn result_markup(
                 div.section-head { h2.t-section { "Import finished" } }
                 div.rows {
                     (count_row(&plural(summary.added, "contact added", "contacts added")))
+                    @if summary.archived > 0 {
+                        (count_row(&plural(summary.archived, "of them is archived", "of them are archived")))
+                    }
                     @if summary.matched > 0 {
                         (count_row(&plural(summary.matched, "row matched a contact already in Contacts", "rows matched contacts already in Contacts")))
                     }
@@ -362,6 +386,7 @@ fn result_markup(
                     }
                 }
                 @if consent && !vouched { p.t-meta { "Consent wasn't imported, because the box wasn't ticked." } }
+                (unowned(&summary.unowned))
                 (skipped_table(&summary.skipped))
                 div.form-actions {
                     a.btn.btn-primary href="/contacts" { "Contacts" }

@@ -1166,36 +1166,32 @@ fn limit_of(ctx: &Ctx, i: &Input, path: &str) -> Result<usize, Fail> {
     }
 }
 
-/// Tags to add, each as the app would keep it.
-fn new_tags_of(ctx: &Ctx, i: &Input, key: &str, path: &str) -> Result<Vec<String>, Fail> {
-    tags_of(ctx, i, key, path)?
-        .iter()
-        .map(|t| web::whole_tag(t).map_err(|m| bad(ctx, m, path)))
-        .collect()
-}
-
-/// Tags as sent: an old one with a comma can still be taken off.
-fn tags_of(ctx: &Ctx, i: &Input, key: &str, path: &str) -> Result<Vec<String>, Fail> {
+/// The tags in a list of them, each read by `one`.
+fn tags_of(
+    ctx: &Ctx,
+    i: &Input,
+    key: &str,
+    path: &str,
+    one: fn(&str) -> Result<String, &'static str>,
+) -> Result<Vec<String>, Fail> {
     let Some(v) = i.get(key) else {
         return Ok(Vec::new());
     };
-    let refused = || {
-        bad(
-            ctx,
-            "Send tags as a list of up to 20, each under 100 characters.",
-            path,
-        )
-    };
+    let refused = || bad(ctx, "Send tags as a list of up to 20.", path);
     let list = v.as_array().filter(|a| a.len() <= 20).ok_or_else(refused)?;
     list.iter()
-        .map(|t| {
-            let tag = clean(t.as_str().ok_or_else(refused)?).to_lowercase();
-            if tag.is_empty() || tag.chars().count() > 100 {
-                return Err(refused());
-            }
-            Ok(tag)
-        })
+        .map(|t| one(t.as_str().ok_or_else(refused)?).map_err(|m| bad(ctx, m, path)))
         .collect()
+}
+
+/// A tag to take off, as sent: an old one may be long, or hold a comma.
+fn old_tag(sent: &str) -> Result<String, &'static str> {
+    let tag = clean(sent).to_lowercase();
+    if tag.is_empty() {
+        Err("Name each tag to remove.")
+    } else {
+        Ok(tag)
+    }
 }
 
 fn when(ms: i64) -> Value {
@@ -1449,7 +1445,7 @@ fn contact_input(ctx: &Ctx, i: &Input, home: &str) -> Result<ContactForm, Fail> 
 /// waits on Today.
 fn add_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/contacts";
-    let tags = new_tags_of(ctx, i, "tags", home)?;
+    let tags = tags_of(ctx, i, "tags", home, web::new_tag)?;
     let custom = custom_of(c, ctx, i.get("fields"), home)?;
     let (n, _) =
         web::validate(&contact_input(ctx, i, home)?).map_err(|(_, m, _)| bad(ctx, m, home))?;
@@ -1604,8 +1600,8 @@ fn tag_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/contacts";
     let id = need_id(ctx, i, "contactId", home)?;
     let (add, remove) = (
-        new_tags_of(ctx, i, "add", home)?,
-        tags_of(ctx, i, "remove", home)?,
+        tags_of(ctx, i, "add", home, web::new_tag)?,
+        tags_of(ctx, i, "remove", home, old_tag)?,
     );
     if add.is_empty() && remove.is_empty() {
         return Err(bad(ctx, "Send tags to add or remove.", home));

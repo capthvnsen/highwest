@@ -790,9 +790,12 @@ pub fn validate_for(
                 }
             }
             "stop" => None,
-            "add_tag" => tag_of(&n["tag"]).map_or(Some("Name the tag."), |tag| {
-                crate::web::whole_tag(&tag).err()
-            }),
+            "add_tag" => match tag_of(&n["tag"]) {
+                None => Some("Name the tag."),
+                // One contacts already have, from before the limit, can still be published.
+                Some(tag) if db::tag_in_use(c, &tag)? => None,
+                Some(tag) => crate::web::new_tag(&tag).err(),
+            },
             "remove_tag" => tag_of(&n["tag"]).is_none().then_some("Name the tag."),
             "add_task" => {
                 let due_ok = n["dueInDays"].is_null()

@@ -2831,7 +2831,7 @@ pub async fn tag_contact(
     }
 }
 
-const TAG_MAX: usize = 50;
+pub(crate) const TAG_MAX: usize = 50;
 const LONG_TAG: &str = "Keep tags to 50 characters.";
 
 /// A tag's one spelling: lower case, one space between words.
@@ -2840,25 +2840,19 @@ pub(crate) fn tag_name(typed: &str) -> String {
     clean(&words.join(" ")).to_lowercase()
 }
 
-/// A tag as the app keeps it, or why it is not one tag.
-pub(crate) fn whole_tag(typed: &str) -> Result<String, &'static str> {
+/// A tag as the app keeps it, whoever adds it, or why it can't be added.
+pub(crate) fn new_tag(typed: &str) -> Result<String, &'static str> {
     let tag = tag_name(typed);
     if tag.is_empty() {
         Err("Add a tag.")
+    } else if tag.chars().count() > TAG_MAX {
+        Err(LONG_TAG)
     } else if tag.contains([',', ';']) {
         // The tag filter would show "a,b" as one tag, and an import reads it back as two.
         Err("Tags can't have commas or semicolons. Add each tag on its own.")
     } else {
         Ok(tag)
     }
-}
-
-/// `whole_tag`, typed or imported.
-pub(crate) fn new_tag(typed: &str) -> Result<String, &'static str> {
-    if tag_name(typed).chars().count() > TAG_MAX {
-        return Err(LONG_TAG);
-    }
-    whole_tag(typed)
 }
 
 #[derive(Deserialize)]

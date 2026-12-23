@@ -1,0 +1,260 @@
+//! What an import keeps of a person beside their details: who owns them and that they are
+//! archived. And the headers other spreadsheets use, and the one limit on a tag's length.
+
+use super::import_export::{export_as_admin, import_csv, import_csv_choice, previewed};
+use super::*;
+
+const PEOPLE: &str = "SELECT coalesce(group_concat(first_name || '|' || coalesce(owner_email, '-') || '|' || (archived_at IS NOT NULL), ' '), '')
+     FROM (SELECT * FROM contacts ORDER BY first_name)";
+const PHONES: &str =
+    "SELECT coalesce(group_concat(coalesce(email, '-') || '|' || coalesce(phone, '-'), ' '), '')
+     FROM (SELECT * FROM contacts ORDER BY id)";
+
+fn has(page: &str, words: &[&str]) {
+    for w in words {
+        assert!(page.contains(w), "{w}: {page}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_export_brings_back_who_is_archived_and_who_owns_them() {
+    let from = setup().await;
+    from.sql(
+        "INSERT INTO contacts (first_name, email, phone, owner_email, source, archived_at, text_consent, text_consent_note, text_consent_phone, text_consent_at, created_at, updated_at) VALUES
+           ('Arch', 'arch@example.com', '+13035550101', 'sam@example.com', 'manual', 5, 'yes', 'Form', '+13035550101', 1, 1, 1),
+           ('Left', 'left@example.com', NULL, 'gone@example.com', 'manual', NULL, 'none', NULL, NULL, NULL, 1, 1),
+           ('Nobody', 'nobody@example.com', NULL, NULL, 'manual', NULL, 'none', NULL, NULL, NULL, 1, 1),
+           ('Sams', 'sams@example.com', NULL, 'sam@example.com', 'manual', NULL, 'none', NULL, NULL, NULL, 1, 1);
+         INSERT INTO contact_tags (contact_id, tag) VALUES (1, 'vip')",
+    )
+    .await;
+    let csv = export_as_admin(&from).await;
+    let to = setup().await;
+    to.sql("INSERT INTO staff (email, name, last_seen_at) VALUES ('sam@example.com', 'Sam', 1)")
+        .await;
+    for trigger in [
+        json!({ "type": "contact_added" }),
+        json!({ "type": "tag_added", "tag": "vip" }),
+    ] {
+        to.live_workflow(
+            json!({ "v": 1, "triggers": [trigger], "start": "a", "nodes": {
+            "a": { "type": "add_note", "body": "Hello", "next": null } } }),
+        )
+        .await;
+    }
+    let no_owner =
+        "1 contact gets no owner, because nobody on the team has this email: gone@example.com.";
+    let page = previewed(&to, &csv).await;
+    has(
+        &page,
+        &["4 new contacts", "1 of them stays archived", no_owner],
+    );
+    assert!(!page.contains("owner_email"), "{page}");
+    let (_, result) = import_csv(&to, &csv).await;
+    has(
+        &result,
+        &["4 contacts added", "1 of them is archived", no_owner],
+    );
+    assert_eq!(
+        to.sql_text(PEOPLE).await,
+        "Arch|sam@example.com|1 Left|-|0 Nobody|-|0 Sams|sam@example.com|0"
+    );
+    // Again, over people already there: nobody comes back, and nobody is added.
+    import_csv(&to, &csv).await;
+    // Nor does a file that says they are active, or says nothing.
+    import_csv(
+        &to,
+        "First name,Email,Archived at\nArch,arch@example.com,\n",
+    )
+    .await;
+    import_csv(&to, "First name,Phone\nArch,303-555-0101\n").await;
+    assert_eq!(
+        to.sql_text(PEOPLE).await,
+        "Arch|sam@example.com|1 Left|-|0 Nobody|-|0 Sams|sam@example.com|0"
+    );
+    to.drain(highwest::now_ms()).await;
+    for table in ["runs", "messages", "notes"] {
+        assert_eq!(
+            to.sql_i64(&format!("SELECT count(*) FROM {table}")).await,
+            0,
+            "{table}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_imported_consent_is_kept_for_an_archived_contact() {
+    let t = setup().await;
+    let csv = "Name,Phone,Archived at,Text consent\nArch,303-555-0101,2026-01-02T03:04:05Z,yes\n";
+    let page = previewed(&t, csv).await;
+    has(&page, &["1 text consent to record"]);
+    let id = super::import_export::hidden_import(&page);
+    let (_, result) = t
+        .sends(
+            "/settings/import-export/import",
+            "admin",
+            &[("import", &id), ("consent", "yes")],
+        )
+        .await;
+    has(&result, &["1 text consent recorded"]);
+    assert_eq!(
+        t.sql_i64(
+            "SELECT count(*) FROM contacts WHERE archived_at IS NOT NULL AND text_consent = 'yes'"
+        )
+        .await,
+        1
+    );
+}
+
+/// Anything but an empty cell or a no keeps a person archived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unclear_archived_value_keeps_the_person_archived() {
+    let t = setup().await;
+    import_csv(
+        &t,
+        "Name,Archived at\nA,1/2/2026 3:04\nB,yes\nC,no\nD,\nE,long ago\n",
+    )
+    .await;
+    let me = "admin@example.com";
+    assert_eq!(
+        t.sql_text(PEOPLE).await,
+        format!("A|{me}|1 B|{me}|1 C|{me}|0 D|{me}|0 E|{me}|1")
+    );
+}
+
+/// An owner is an empty field like another: filled when asked, never replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_fills_a_missing_owner_and_never_replaces_one() {
+    let t = setup().await;
+    t.sql(
+        "INSERT INTO staff (email, name, last_seen_at) VALUES ('sam@example.com', 'Sam', 1), ('bo@example.com', 'Bo', 1);
+         INSERT INTO contacts (first_name, email, owner_email, source, created_at, updated_at) VALUES
+           ('Has', 'has@example.com', 'bo@example.com', 'manual', 1, 1),
+           ('None', 'none@example.com', NULL, 'manual', 1, 1)",
+    )
+    .await;
+    let csv =
+        "Email,Owner email\nhas@example.com,sam@example.com\nnone@example.com, SAM@example.com\n";
+    let page = previewed(&t, csv).await;
+    has(&page, &["Filling updates 1 contact"]);
+    import_csv_choice(&t, csv, "skip").await;
+    assert_eq!(t.sql_text(PEOPLE).await, "Has|bo@example.com|0 None|-|0");
+    let (_, result) = import_csv(&t, csv).await;
+    has(&result, &["1 contact updated"]);
+    assert_eq!(
+        t.sql_text(PEOPLE).await,
+        "Has|bo@example.com|0 None|sam@example.com|0"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn common_headers_for_email_and_phone_are_read() {
+    for (headers, row, expected) in [
+        (
+            "Email address,Phone number",
+            "a@example.com,303-555-0101",
+            "a@example.com|+13035550101",
+        ),
+        (
+            "Primary email,Mobile phone",
+            "a@example.com,303-555-0101",
+            "a@example.com|+13035550101",
+        ),
+        (
+            "E-mail 1 - Value,Phone 1 - Value",
+            "a@example.com,303-555-0101",
+            "a@example.com|+13035550101",
+        ),
+        ("Name,Cell", "Ada,303-555-0101", "-|+13035550101"),
+        ("Name,Telephone", "Ada,303-555-0101", "-|+13035550101"),
+        // The more exact column is read, wherever it stands.
+        ("Cell,Phone", "303-555-0199,303-555-0101", "-|+13035550101"),
+        (
+            "Mobile,Phone",
+            "303-555-0199,303-555-0101",
+            "-|+13035550101",
+        ),
+        (
+            "Work email,Email",
+            "b@example.com,a@example.com",
+            "a@example.com|-",
+        ),
+    ] {
+        let t = setup().await;
+        import_csv(&t, &format!("{headers}\n{row}\n")).await;
+        assert_eq!(t.sql_text(PHONES).await, expected, "{headers}");
+    }
+    let t = setup().await;
+    let page = previewed(&t, "Cell,Phone\n303-555-0199,303-555-0101\n").await;
+    has(&page, &["Not imported: Cell"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_custom_field_keeps_the_column_named_after_it() {
+    let t = setup().await;
+    t.db.call(|c| highwest::fields::create(c, "Cell", "text", "", ADMIN, 1))
+        .await
+        .unwrap()
+        .unwrap();
+    let csv = "Name,Cell\nAda,303-555-0101\n";
+    let page = previewed(&t, csv).await;
+    has(&page, &["Custom fields: Cell"]);
+    import_csv(&t, csv).await;
+    assert_eq!(t.sql_text(PHONES).await, "-|-");
+    assert_eq!(
+        t.sql_text("SELECT value FROM contact_fields").await,
+        "303-555-0101"
+    );
+    // Another such column is still read.
+    import_csv(&t, "Name,Cell,Mobile phone\nBo,303-555-0102,303-555-0103\n").await;
+    assert_eq!(t.sql_text(PHONES).await, "-|- -|+13035550103");
+}
+
+// ---- One limit on a tag ------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tag_has_one_limit_and_a_longer_old_one_keeps_working() {
+    let t = setup().await;
+    let ada = t.named("ada@example.com", "Ada", 1).await;
+    let (key, _) = t.key("Writer", true, false).await;
+    let (fits, long, old) = ("x".repeat(50), "y".repeat(51), "o".repeat(70));
+    let add = |tag: &String| json!({ "contactId": ada, "add": [tag] });
+    let (status, out) = t.v1(&key, "tag_contact", add(&fits)).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    for (tool, input) in [
+        ("tag_contact", add(&long)),
+        ("add_contact", json!({ "firstName": "Bo", "tags": [long] })),
+    ] {
+        let (status, out) = t.v1(&key, tool, input).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+        assert_eq!(out["message"], "Keep tags to 50 characters.", "{tool}");
+    }
+    let adds = |tag: &String| {
+        json!({ "v": 1, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
+            "a": { "type": "add_tag", "tag": tag, "next": null } } })
+    };
+    let draft = json!({ "name": "Long", "definition": adds(&old) });
+    let (_, out) = t.v1(&key, "save_workflow_draft", draft).await;
+    assert!(out.to_string().contains("Keep tags to 50"), "{out}");
+
+    t.sql(&format!(
+        "INSERT INTO contact_tags (contact_id, tag) VALUES ({ada}, '{old}')"
+    ))
+    .await;
+    // Published and run, it still adds the tag to someone else.
+    let flow = t.live_workflow(adds(&old)).await;
+    let bo = t.named("bo@example.com", "Bo", 1).await;
+    let now = highwest::now_ms();
+    t.db.call(move |c| engine::start_by_hand(c, flow, bo, ADMIN, now))
+        .await
+        .unwrap();
+    t.drain(now).await;
+    let with = format!("SELECT count(*) FROM contact_tags WHERE tag = '{old}'");
+    assert_eq!(t.sql_i64(&with).await, 2);
+    let (_, out) = t.v1(&key, "list_contacts", json!({ "tag": old })).await;
+    assert_eq!(out["contacts"].as_array().unwrap().len(), 2, "{out}");
+    let off = json!({ "contactId": ada, "remove": [old] });
+    let (status, out) = t.v1(&key, "tag_contact", off).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(t.sql_i64(&with).await, 1);
+}

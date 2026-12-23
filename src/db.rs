@@ -412,6 +412,16 @@ pub fn tags_in_use(c: &Connection) -> rusqlite::Result<Vec<String>> {
     st.query_map([], |r| r.get::<_, String>(0))?.collect()
 }
 
+pub fn tag_in_use(c: &Connection, tag: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached("SELECT EXISTS (SELECT 1 FROM contact_tags WHERE tag = ?1)")?
+        .query_row([tag], |r| r.get(0))
+}
+
+pub fn is_staff(c: &Connection, email: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached("SELECT EXISTS (SELECT 1 FROM staff WHERE email = ?1)")?
+        .query_row([email], |r| r.get(0))
+}
+
 /// One page of `staff_list`, each with the number a workflow names them by, and a row more when
 /// there is another page.
 pub fn staff_page(
@@ -1552,12 +1562,7 @@ pub fn update_contact(
     };
     if let Some(owner) = owner {
         let unchanged = old.owner_email.as_deref() == Some(owner);
-        let known: Option<i64> = tx
-            .query_row("SELECT 1 FROM staff WHERE email = ?1", [owner], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if !unchanged && known.is_none() {
+        if !unchanged && !is_staff(&tx, owner)? {
             return Ok(UpdateResult::OwnerUnknown);
         }
     }
@@ -1885,7 +1890,7 @@ pub fn archived_contact_with(
 }
 
 pub fn archive_contact(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Result<bool> {
-    let tx = c.unchecked_transaction()?;
+    let tx = unit(c)?;
     let Some(old) = contact(&tx, id)? else {
         return Ok(false);
     };

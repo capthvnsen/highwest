@@ -18,7 +18,7 @@
     },
     {
       "name": "add_contact",
-      "input": { "firstName": "string, optional", "lastName": "string, optional", "email": "string, optional", "phone": "E.164, optional", "company": "string, optional", "fields": "custom fields by key, optional; kept only on a new contact", "tags": "up to 20 strings, optional, no commas or semicolons; kept only on a new contact" },
+      "input": { "firstName": "string, optional", "lastName": "string, optional", "email": "string, optional", "phone": "E.164, optional", "company": "string, optional", "fields": "custom fields by key, optional; kept only on a new contact", "tags": "up to 20 strings of up to 50 characters, optional, no commas or semicolons; kept only on a new contact" },
       "never": ["consent", "owner"],
       "effect": "write; returns the existing contact on an exact email or phone match; source agent, owner the person; any message it causes waits on Today",
       "answer": ["url", "contact {id, created}", "message (only when the contact was already there: nothing was changed)"]
@@ -44,7 +44,7 @@
     },
     {
       "name": "tag_contact",
-      "input": { "contactId": "integer", "add": "up to 20 strings, optional, no commas or semicolons", "remove": "up to 20 strings, optional" },
+      "input": { "contactId": "integer", "add": "up to 20 strings of up to 50 characters, optional, no commas or semicolons", "remove": "up to 20 strings, optional" },
       "effect": "write; an added tag is caused by an agent, so any message it causes waits on Today",
       "answer": ["url", "contact {id, untrusted {tags}}"]
     },

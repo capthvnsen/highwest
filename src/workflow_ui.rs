@@ -2031,7 +2031,8 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
     let named: Vec<String> = values.iter().map(|v| format!("{{{v}}}")).collect();
     html! {
         @if kind == "add_tag" || kind == "remove_tag" {
-            (line_field("tag", "Tag", &n["tag"], 100, can_write))
+            // An old tag may be longer, and has to be typed whole to be taken off.
+            (line_field("tag", "Tag", &n["tag"], if kind == "add_tag" { crate::web::TAG_MAX } else { 100 }, can_write))
         }
         @if kind == "send_email" {
             (line_field("subject", "Subject", &n["subject"], 200, can_write))

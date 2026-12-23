@@ -1566,7 +1566,7 @@ async fn bench_export_10000_contacts() {
 
 // ---- H11 review (Opus) ------------------------------------------------------------------------
 
-async fn export_as_admin(t: &T) -> String {
+pub(super) async fn export_as_admin(t: &T) -> String {
     let (status, _, csv) = t
         .post_form(
             "/settings/import-export/export",
