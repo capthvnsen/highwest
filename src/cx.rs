@@ -2481,6 +2481,7 @@ pub enum Step {
 const STEP_DUE: &str =
     "EXISTS (SELECT 1 FROM runs r JOIN workflow_versions v ON v.id = r.version_id
     WHERE r.contact_id = m.contact_id AND r.state = 'running' AND r.due_at <= ?4
+      AND NOT EXISTS (SELECT 1 FROM workflows w WHERE w.id = r.workflow_id AND w.paused_at IS NOT NULL)
       AND instr(v.definition, '\"ai_reply\"') > 0)";
 
 /// Settles an "AI reply" step that needs no more waiting, else takes the oldest message not yet
@@ -2677,7 +2678,9 @@ pub(crate) fn ask_for(
 fn all_may_send(c: &Connection, inbound: i64) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT NOT EXISTS (SELECT 1 FROM step_asks a JOIN runs r ON r.id = a.run_id
+             JOIN workflows w ON w.id = r.workflow_id
            WHERE a.inbound_id = ?1 AND (r.cause NOT IN ('person', 'inbound') OR r.drafts_only IS 1
+             OR w.paused_at IS NOT NULL
              OR a.since <= coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?2), -1)))",
         params![inbound, crate::engine::RESTORED_AT],
         |r| r.get(0),
@@ -2698,7 +2701,7 @@ fn workflow_holds(c: &Connection, turn: i64, inbound: i64) -> rusqlite::Result<b
 
 const SENT_BY_ITSELF: &str = "Sent a reply by itself";
 
-/// Before a run is stopped by a person, its workflow turned off or its booking moved or cancelled:
+/// Before a run is stopped by a person, its workflow turned off or paused, or its booking moved or cancelled:
 /// a reply its "AI reply" step queued and the sender has not taken waits on Today instead of going.
 pub(crate) fn hold_replies(c: &Connection, run: i64, workflow: i64) -> rusqlite::Result<()> {
     c.execute(
@@ -2747,10 +2750,11 @@ fn steps(
     now: i64,
 ) -> rusqlite::Result<Asked> {
     let waiting: Vec<Waits> = c
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT run_id, node_id, inbound_id, goal, turns_before, since FROM step_asks
-             ORDER BY since, run_id",
-        )?
+             WHERE NOT {} ORDER BY since, run_id",
+            crate::engine::on_hold("step_asks.run_id")
+        ))?
         .query_map([], |r| {
             Ok(Waits {
                 run: r.get(0)?,

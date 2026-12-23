@@ -275,17 +275,23 @@ fn call_done(outcome: &'static str) -> CallDone {
     }
 }
 
-/// Whether a live workflow has this trigger. `voicemail`: one only for calls with a message counts too.
-pub(crate) fn workflow_on(c: &Connection, kind: &str, voicemail: bool) -> rusqlite::Result<bool> {
+/// Whether a live workflow has this trigger. `voicemail`: one only for calls with a message counts
+/// too. `paused`: so does one that starts nobody for now.
+pub(crate) fn workflow_on(
+    c: &Connection,
+    kind: &str,
+    voicemail: bool,
+    paused: bool,
+) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS (
            SELECT 1 FROM workflows w JOIN workflow_versions v ON v.id = w.live_version_id
-           WHERE w.state = 'on' AND EXISTS (
+           WHERE w.state = 'on' AND (?3 OR w.paused_at IS NULL) AND EXISTS (
              SELECT 1 FROM json_each(v.definition, '$.triggers') t
              WHERE json_extract(t.value, '$.type') = ?1
                AND (?2 OR json_extract(t.value, '$.voicemail') IS NOT 1)))
         ",
-        params![kind, voicemail],
+        params![kind, voicemail, paused],
         |r| r.get(0),
     )
 }
@@ -324,7 +330,7 @@ pub(crate) fn call_ended(
     voicemail: bool,
     now: i64,
 ) -> rusqlite::Result<()> {
-    if call.is_empty() || !workflow_on(c, "call_ended", voicemail)? {
+    if call.is_empty() || !workflow_on(c, "call_ended", voicemail, true)? {
         return Ok(());
     }
     let by = Origin::of("provider");
@@ -368,11 +374,9 @@ fn caller_can_be_told(c: &Connection, from: &str) -> rusqlite::Result<bool> {
         [&phone],
         |r| r.get(0),
     )?;
-    Ok(
-        crate::send::consented(c, id, &phone)?
-            && !opted_out
-            && workflow_on(c, "call_missed", true)?,
-    )
+    Ok(crate::send::consented(c, id, &phone)?
+        && !opted_out
+        && workflow_on(c, "call_missed", true, false)?)
 }
 
 fn hook_call_item(

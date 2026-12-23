@@ -2209,3 +2209,113 @@ async fn a_crash_after_a_text_with_a_booking_link_is_still_found_at_the_provider
         "sent"
     );
 }
+
+/// A reminder a day before and one an hour before, each an email.
+async fn two_reminders(t: &T) -> i64 {
+    let before = |hours: i64, next: &str| json!({ "type": "wait", "before": { "hours": hours }, "next": next });
+    let mail = |subject: &str, next: Value| json!({ "type": "send_email", "subject": subject, "body": "See you soon", "next": next });
+    t.live_workflow(
+        json!({ "v": 2, "triggers": [{ "type": "booking_made" }], "start": "a", "nodes": {
+            "a": before(24, "b"), "b": mail("Reminder: tomorrow", json!("c")),
+            "c": before(1, "d"), "d": mail("Reminder: in an hour", Value::Null) } }),
+    )
+    .await
+}
+
+fn reminders_sent(fake: &Fake) -> Vec<String> {
+    mails(fake)
+        .into_iter()
+        .map(|m| m.1)
+        .filter(|s| s.starts_with(SENT))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reminder_missed_in_a_pause_is_skipped_and_the_next_still_goes() {
+    let start = NOON + 3 * DAY_MS;
+    // Paused while it waits for the day before, and before it has even begun to wait.
+    for waiting in [true, false] {
+        let (t, fake, kind) = ready().await;
+        let id = two_reminders(&t).await;
+        if !waiting {
+            t.staff_booking(kind, "ada@example.com", start, NOON).await;
+            t.hold(id, true, NOON).await;
+        } else {
+            t.staff_booking(kind, "ada@example.com", start, NOON).await;
+            t.drain(NOON).await;
+            t.hold(id, true, NOON).await;
+        }
+        t.drain(start - 5 * HOUR_MS).await;
+        t.deliver(start - 5 * HOUR_MS).await;
+        t.hold(id, false, start - 5 * HOUR_MS).await;
+        for at in [start - 5 * HOUR_MS, start - HOUR_MS] {
+            t.drain(at).await;
+            t.deliver(at).await;
+        }
+        assert_eq!(reminders_sent(&fake), ["Reminder: in an hour"], "{waiting}");
+        assert_eq!(
+            t.sql_text("SELECT group_concat(node_id || ' ' || state || ' ' || coalesce(result, ''), '; ' ORDER BY node_id) FROM run_steps")
+                .await,
+            "a skipped Its time passed while the workflow was paused; \
+             b skipped Its time passed while the workflow was paused; c done ; d done Queued",
+            "{waiting}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_meant_for_before_a_booking_goes_once_it_began_in_a_pause() {
+    let (t, fake, kind) = ready().await;
+    let id = two_reminders(&t).await;
+    let start = NOON + 3 * DAY_MS;
+    let booking = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    // The first is queued, not sent, when the pause comes.
+    t.drain(NOON).await;
+    t.drain(start - DAY_MS).await;
+    t.hold(id, true, start - DAY_MS).await;
+    t.deliver(start - DAY_MS).await;
+    t.hold(id, false, start + HOUR_MS).await;
+    t.drain(start + HOUR_MS).await;
+    t.deliver(start + HOUR_MS).await;
+    assert_eq!(reminders_sent(&fake), Vec::<String>::new());
+    assert_eq!(t.reminders().await, "discarded -");
+    assert_eq!(t.run_of(booking).await, "stopped booking started");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_booking_ends_a_paused_run_and_one_that_ended_meanwhile_starts_nobody() {
+    let (t, _fake, kind) = ready().await;
+    let reminds = two_reminders(&t).await;
+    let asks = t
+        .live_workflow(
+            json!({ "v": 1, "triggers": [{ "type": "booking_ended" }], "start": "a",
+                "nodes": { "a": { "type": "add_tag", "tag": "done", "next": null } } }),
+        )
+        .await;
+    let start = NOON + 3 * DAY_MS;
+    let booking = t.staff_booking(kind, "ada@example.com", start, NOON).await;
+    t.drain(NOON).await;
+    for id in [reminds, asks] {
+        t.hold(id, true, NOON).await;
+    }
+    t.move_to(booking, Some(SAM), start + HOUR_MS, ADMIN, NOON)
+        .await;
+    assert_eq!(
+        t.sql_text(&format!(
+            "SELECT state FROM runs WHERE workflow_id = {reminds} ORDER BY id LIMIT 1"
+        ))
+        .await,
+        "stopped"
+    );
+    // It ended an hour before Resume, and no pass came in between.
+    let end = start + HOUR_MS + 30 * MIN_MS;
+    t.hold(asks, false, end + HOUR_MS).await;
+    t.drain(end + HOUR_MS).await;
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM runs WHERE workflow_id = {asks}"
+        ))
+        .await,
+        0
+    );
+}

@@ -1883,6 +1883,7 @@ fn list_workflows(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
                 "id": w["id"],
                 "url": ctx.url(&format!("/workflows/{}", w["id"])),
                 "state": w["state"],
+                "paused": w["paused"],
                 "liveVersion": w["liveVersion"],
                 "draftChangedBy": w["draftChangedBy"],
                 "activeRuns": w["activeRuns"],
@@ -1912,6 +1913,7 @@ fn view_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         "workflow": {
             "id": id,
             "state": v["state"],
+            "paused": v["paused"],
             "settings": v["settings"],
             "draftChangedBy": v["draftChangedBy"],
             "live": v["live"].as_object().map(|l| json!({
@@ -2173,6 +2175,13 @@ fn start_workflow(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         engine::HandStart::NotOn => Err(bad(
             ctx,
             "Ask an admin to turn this workflow on first.",
+            &path,
+        )),
+        engine::HandStart::Paused => Err(no(
+            ctx,
+            StatusCode::CONFLICT,
+            "paused",
+            "An admin has paused this workflow. Nobody starts until they press Resume.",
             &path,
         )),
         engine::HandStart::WrongTrigger => {

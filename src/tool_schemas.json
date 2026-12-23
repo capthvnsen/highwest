@@ -429,7 +429,7 @@
     }
   },
   "start_workflow": {
-    "description": "Starts one contact in a workflow that is on and starts by hand. Every message the run would send waits for a person on Today.",
+    "description": "Starts one contact in a workflow that is on, not paused, and starts by hand. Every message the run would send waits for a person on Today.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,

@@ -768,7 +768,7 @@ pub async fn workflows_page(
                             div.row-main {
                                 span.row-title { span { (txt(row, "name")) } }
                                 span.row-sub {
-                                    (if txt(row, "state") == "on" { "On" } else { "Off" })
+                                    (state_of(row))
                                     @if let Some(waiting) = row["waitingRuns"].as_i64().filter(|n| *n > 0) { " · Waiting " (waiting) }
                                     @if let Some((_, _, by)) = drafts.iter().find(|d| row["id"] == d.0) { " · Drafted by " (crate::web::actor_label(by, &staff)) ", not published" }
                                 }
@@ -3322,6 +3322,7 @@ fn editor(
         (list_view(&f, moving.as_ref(), |after, key| edits.then(|| plus(id, &f, after, key, panel, at))))
     };
     let on = txt(view, "state") == "on";
+    let paused = on && view["paused"] == true;
     let name = txt(view, "name");
     // Problems that belong to no box.
     let whole: Vec<&String> = problems
@@ -3363,7 +3364,7 @@ fn editor(
                     // Someone who can't rename it gets the name, not a box.
                     strong.name-form { (name) }
                 }
-                span class=(if on { "state-chip state-running" } else { "state-chip" }) { @if on { "On" } @else { "Off" } }
+                span class=(if on && !paused { "state-chip state-running" } else { "state-chip" }) { (state_of(view)) }
                 @if !changed.is_empty() { span.t-meta { "Changed by " (changed) } }
                 (tabs(id, "builder"))
                 div.workflow-actions data-live="actions" {
@@ -3384,6 +3385,11 @@ fn editor(
                             @if differs {
                                 a.btn.btn-primary href=(format!("/workflows/{id}/publish")) { "Publish changes" }
                             }
+                            @if on {
+                                form method="post" action=(at.post(id, if paused { "resume" } else { "pause" })) {
+                                    button class=(if paused && !differs { "btn btn-primary" } else { "btn" }) type="submit" { @if paused { "Resume" } @else { "Pause" } }
+                                }
+                            }
                             form method="post" action=(at.post(id, if on { "off" } else { "on" })) {
                                 button class=(power) type="submit" { @if on { "Turn off" } @else { "Turn on" } }
                             }
@@ -3396,6 +3402,7 @@ fn editor(
                 }
             }
             @if is_admin && has_live && !on { (sends_itself(&view["live"]["definition"])) }
+            @if paused { (paused_notice(parts.partway)) }
             @if parts.form_gone {
                 div.notice.notice-danger role="status" {
                     (icon(ALERT))
@@ -3458,9 +3465,40 @@ fn editor(
     )
 }
 
+fn state_of(workflow: &Value) -> &'static str {
+    if workflow["state"] != "on" {
+        "Off"
+    } else if workflow["paused"] == true {
+        "Paused"
+    } else {
+        "On"
+    }
+}
+
+/// What a pause holds, and what Resume then does.
+fn paused_notice(partway: i64) -> Markup {
+    html! {
+        div.notice role="status" {
+            div.notice-body {
+                span.notice-title { "This workflow is paused." }
+                span {
+                    "Nobody starts and no messages go. "
+                    @match partway {
+                        0 => {}
+                        1 => { "1 person keeps their place. " }
+                        n => { (n) " people keep their place. " }
+                    }
+                    "On Resume, waits that ran out carry on within your sending hours and limits, and booking reminders whose time has passed are skipped. People who would have started during the pause don't start later."
+                }
+            }
+        }
+    }
+}
+
 /// On, and what is published waits for a person to start it.
 fn starts_by_hand(view: &Value) -> bool {
     view["state"] == "on"
+        && view["paused"] != true
         && view["live"]["definition"]["triggers"]
             .as_array()
             .is_some_and(|triggers| triggers.iter().any(|t| t["type"] == "started_by_hand"))
@@ -3610,6 +3648,7 @@ pub async fn start_for_contact(
         Ok(engine::HandStart::MissingWorkflow) => return not_found().await,
         Ok(engine::HandStart::MissingContact) => "That contact doesn't exist.".into(),
         Ok(engine::HandStart::NotOn) => "Turn the workflow on first.".into(),
+        Ok(engine::HandStart::Paused) => "This workflow is paused. Resume it first.".into(),
         Ok(engine::HandStart::WrongTrigger) => "This workflow does not start by hand.".into(),
         Ok(engine::HandStart::AlreadyRunning) => "This contact is already in the workflow.".into(),
         Err(_) => return oops(),
@@ -6139,20 +6178,22 @@ pub async fn workflow_switch(
     if let Some(no) = admin_page(&me) {
         return no;
     }
-    if !matches!(on.as_str(), "on" | "off") {
+    if !matches!(on.as_str(), "on" | "off" | "pause" | "resume") {
         return bare(StatusCode::NOT_FOUND, "This page doesn't exist.");
     }
     let actor = format!("person:{}", me.email);
-    let on_value = on == "on";
     let confirmed = form.get("confirm").is_some_and(|v| v == "yes");
     let at = At::of(&q);
     // One call, so nobody can join between the count and the switch.
     let result =
         s.db.call(move |c| {
-            if !on_value && !confirmed && engine::partway(c, id)? > 0 {
-                return Ok(None);
+            let now = now_ms();
+            match on.as_str() {
+                "pause" | "resume" => engine::pause(c, id, on == "pause", &actor, now),
+                "off" if !confirmed && engine::partway(c, id)? > 0 => return Ok(None),
+                _ => engine::switch(c, id, on == "on", &actor, now),
             }
-            engine::switch(c, id, on_value, &actor, now_ms()).map(Some)
+            .map(Some)
         })
         .await;
     match result {
@@ -6164,6 +6205,7 @@ pub async fn workflow_switch(
         Ok(Some(engine::Switched::NotPublished)) => {
             bare(StatusCode::UNPROCESSABLE_ENTITY, "Publish it first.")
         }
+        Ok(Some(engine::Switched::NotOn)) => bare(StatusCode::CONFLICT, crate::web::NOT_ON),
         Ok(Some(engine::Switched::Missing)) => {
             bare(StatusCode::NOT_FOUND, "This page doesn't exist.")
         }
@@ -6780,7 +6822,9 @@ pub async fn run_page(
                 @if let Some(reason) = end_reason(&run) {
                     span.run-reason { (end_reason_text(reason, &parts.staff)) }
                 }
-                @if state == "waiting" {
+                @if run["workflowPaused"] == true && matches!(state.as_str(), "running" | "waiting") {
+                    span.t-meta { "Its workflow is paused" }
+                } @else if state == "waiting" {
                     @if let Some(due) = run["dueAt"].as_i64() {
                         span.t-meta { "Next at " (time::moment_label(due, &zone)) }
                     }

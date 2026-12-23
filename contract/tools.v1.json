@@ -89,13 +89,13 @@
       "name": "list_workflows",
       "input": { "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
       "effect": "read",
-      "answer": ["url", "paused", "workflows[] {id, url, state, liveVersion, draftChangedBy, activeRuns, waitingRuns, troubleRuns, untrusted {name}}", "next"]
+      "answer": ["url", "paused", "workflows[] {id, url, state, paused, liveVersion, draftChangedBy, activeRuns, waitingRuns, troubleRuns, untrusted {name}}", "next"]
     },
     {
       "name": "view_workflow",
       "input": { "workflowId": "integer" },
       "effect": "read",
-      "answer": ["url", "workflow {id, state, settings, draftChangedBy, live {version, publishedBy, publishedAt}, untrusted {name, draft, live, problems}}"]
+      "answer": ["url", "workflow {id, state, paused, settings, draftChangedBy, live {version, publishedBy, publishedAt}, untrusted {name, draft, live, problems}}"]
     },
     {
       "name": "save_workflow_draft",
@@ -116,7 +116,7 @@
       "name": "start_workflow",
       "input": { "workflowId": "integer", "contactId": "integer" },
       "needs": "from the relay, the statement's approved claim naming exactly this call; from a key, the key's Can start workflows tick",
-      "effect": "write; one contact in a live workflow that starts by hand; the run's cause is agent, so every message it sends waits on Today",
+      "effect": "write; one contact in a live workflow that starts by hand and is not paused; the run's cause is agent, so every message it sends waits on Today",
       "answer": ["url", "run {id, state, cause}"]
     },
     {

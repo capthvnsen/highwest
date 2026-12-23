@@ -586,6 +586,8 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/api/workflows/{id}/delete", post(web::delete_workflow))
         .route("/api/workflows/{id}/on", post(web::turn_on_workflow))
         .route("/api/workflows/{id}/off", post(web::turn_off_workflow))
+        .route("/api/workflows/{id}/pause", post(web::pause_workflow))
+        .route("/api/workflows/{id}/resume", post(web::resume_workflow))
         .route("/api/workflows/{id}/runs", get(web::workflow_runs))
         .route("/api/runs/{id}", get(web::workflow_run))
         .route("/api/runs/{id}/stop", post(web::stop_workflow_run))

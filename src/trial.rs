@@ -339,7 +339,10 @@ fn scratch(taken: Taken, ask: &Ask, seal: &SealKey) -> rusqlite::Result<(Connect
          VALUES (1, ?1, 1, ?2, ?3, ?4)",
         params![ask.workflow, ask.definition.to_string(), ask.actor, now],
     )?;
-    c.execute("UPDATE workflows SET state = 'on', live_version_id = 1", [])?;
+    c.execute(
+        "UPDATE workflows SET state = 'on', paused_at = NULL, resumed_at = NULL, live_version_id = 1",
+        [],
+    )?;
     let actor = match ask.trigger {
         "form_submitted" => "form:0",
         "contact_replied" | "call_ended" => "provider",

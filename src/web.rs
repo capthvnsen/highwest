@@ -5525,14 +5525,47 @@ async fn switch_workflow(s: &AppState, me: &Person, id: i64, on: bool) -> Respon
     }
     let actor = actor_of(me);
     let now = now_ms();
-    match s
-        .db
-        .call(move |c| engine::switch(c, id, on, &actor, now))
-        .await
-    {
-        Ok(engine::Switched::Yes) => {
-            Json(serde_json::json!({ "state": if on { "on" } else { "off" } })).into_response()
-        }
+    let done =
+        s.db.call(move |c| engine::switch(c, id, on, &actor, now))
+            .await;
+    switched(
+        done,
+        serde_json::json!({ "state": if on { "on" } else { "off" } }),
+    )
+}
+
+pub async fn pause_workflow(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    hold_workflow(&s, &me, id, true).await
+}
+
+pub async fn resume_workflow(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    Path(id): Path<i64>,
+) -> Response {
+    hold_workflow(&s, &me, id, false).await
+}
+
+async fn hold_workflow(s: &AppState, me: &Person, id: i64, hold: bool) -> Response {
+    if let Some(refused) = need_admin(me) {
+        return refused;
+    }
+    let actor = actor_of(me);
+    let now = now_ms();
+    let done =
+        s.db.call(move |c| engine::pause(c, id, hold, &actor, now))
+            .await;
+    switched(done, serde_json::json!({ "state": "on", "paused": hold }))
+}
+
+fn switched(done: Result<engine::Switched, db::DbError>, now: Value) -> Response {
+    match done {
+        Ok(engine::Switched::Yes) => Json(now).into_response(),
+        Ok(engine::Switched::NotOn) => api_error(StatusCode::CONFLICT, "not_on", NOT_ON),
         Ok(engine::Switched::Missing) => api_found(Ok(None)),
         Ok(engine::Switched::NotPublished) => api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -5605,6 +5638,8 @@ pub(crate) async fn deleted(
     }
     Ok(done)
 }
+
+pub(crate) const NOT_ON: &str = "Only a workflow that is on can be paused.";
 
 /// Why a workflow was not deleted.
 pub(crate) fn kept_because(refused: &engine::Deleted) -> String {
@@ -5759,6 +5794,11 @@ pub async fn start_workflow_by_hand(
             StatusCode::UNPROCESSABLE_ENTITY,
             "not_on",
             "Turn the workflow on first.",
+        ),
+        Ok(engine::HandStart::Paused) => api_error(
+            StatusCode::CONFLICT,
+            "paused",
+            "This workflow is paused. Resume it first.",
         ),
         Ok(engine::HandStart::WrongTrigger) => api_error(
             StatusCode::UNPROCESSABLE_ENTITY,

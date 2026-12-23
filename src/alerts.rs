@@ -590,7 +590,10 @@ pub(crate) fn restored(c: &Connection) -> rusqlite::Result<()> {
 
 pub(crate) fn next_due(c: &Connection, channel: &str) -> rusqlite::Result<Option<i64>> {
     c.query_row(
-        "SELECT min(due_at) FROM team_alerts WHERE state = 'queued' AND channel = ?1",
+        &format!(
+            "SELECT min(due_at) FROM team_alerts WHERE state = 'queued' AND channel = ?1 AND NOT {}",
+            engine::on_hold("team_alerts.run_id")
+        ),
         [channel],
         |r| r.get(0),
     )
@@ -627,8 +630,12 @@ pub(crate) fn take(c: &Connection, channel: &str, now: i64) -> rusqlite::Result<
     loop {
         let next: Option<(i64, String, String, String)> = c
             .query_row(
-                "SELECT id, person, subject, body FROM team_alerts
-                 WHERE state = 'queued' AND channel = ?1 AND due_at <= ?2 ORDER BY due_at, id LIMIT 1",
+                &format!(
+                    "SELECT id, person, subject, body FROM team_alerts
+                     WHERE state = 'queued' AND channel = ?1 AND due_at <= ?2 AND NOT {}
+                     ORDER BY due_at, id LIMIT 1",
+                    engine::on_hold("team_alerts.run_id")
+                ),
                 params![channel, now],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )

@@ -126,6 +126,8 @@ The connection caps stop one address from taking HighWest down, not many. About 
 
 Only an admin can publish a workflow or turn it on, and that is the permission to send: once it is on, its emails and texts go by themselves. Every message still keeps to consent, opt-outs, sending hours and the daily limits. One that meets a daily limit goes when the limit lifts, or waits on Today if that is more than 3 days after it was written.
 
+An admin can pause a workflow that is on. Nobody starts, nobody moves on and nothing of it is sent, messages already queued included; replies, bookings and opt-outs still stop people as usual. Resume carries on what fell due meanwhile, within the same limits and hours. A booking reminder whose time passed during the pause is skipped, and whoever would have started during it does not start later.
+
 These wait on Today for a person instead: anything an agent or a key caused, anything more than a day late or from before a restore, and an email to an address nobody has checked. Messages set off by strangers (forms, webhooks, online bookings, website visits, replies and calls) send by themselves up to 60 an hour; past that they wait on Today, and once 200 messages wait there, more are skipped and Today says so.
 
 A “Send email” step can be plain or designed. A designed email has headings, links, lists, pictures and buttons, typed as short marks in the same box, and the step shows how it looks. Your logo, colour and postal address for it are in Settings, Business. HighWest adds no tracking to either.

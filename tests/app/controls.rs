@@ -285,3 +285,374 @@ async fn a_workflow_another_one_stops_is_not_deleted() {
     );
     assert_eq!(does(&t, "admin", &delete).await.0, 200);
 }
+
+// ---- Pause --------------------------------------------------------------------------------------
+
+const HOUR_MS: i64 = 3_600_000;
+
+impl T {
+    /// Pauses a workflow, or resumes it, as an admin does.
+    pub(super) async fn hold(&self, workflow: i64, on: bool, now: i64) {
+        let done = self
+            .db
+            .call(move |c| engine::pause(c, workflow, on, ADMIN, now))
+            .await
+            .unwrap();
+        assert!(matches!(done, engine::Switched::Yes));
+    }
+
+    async fn wakes_at(&self, now: i64) -> Option<i64> {
+        self.db
+            .call(move |c| engine::next_wake(c, now))
+            .await
+            .unwrap()
+    }
+}
+
+fn tagging(nodes: Value) -> Value {
+    flow(json!({ "type": "tag_added", "tag": "go" }), nodes)
+}
+
+fn tag(name: &str, next: Value) -> Value {
+    json!({ "type": "add_tag", "tag": name, "next": next })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_in_a_wait_outlives_a_restart_and_starts_nobody() {
+    let t = setup().await;
+    let id = t
+        .live_workflow(tagging(json!({
+            "a": tag("one", json!("w")),
+            "w": { "type": "wait", "for": { "hours": 1 }, "next": "b" },
+            "b": tag("two", Value::Null),
+        })))
+        .await;
+    let ada = t.contact_at("ada@example.com", ADMIN, T0).await;
+    t.tag_at(ada, "go", ADMIN, T0).await;
+    t.drain(T0).await;
+    assert_eq!(t.wakes_at(T0).await, Some(T0 + HOUR_MS));
+    t.hold(id, true, T0 + MIN_MS).await;
+    t.hold(id, true, T0 + 2 * MIN_MS).await;
+    let bo = t.contact_at("bo@example.com", ADMIN, T0 + MIN_MS).await;
+    t.tag_at(bo, "go", ADMIN, T0 + 3 * MIN_MS).await;
+    assert_eq!(t.drain(T0 + 2 * HOUR_MS).await, 0);
+    // Nothing of it is due: HighWest may sleep.
+    assert_eq!(t.wakes_at(T0 + 2 * HOUR_MS).await, None);
+
+    let t = t.restarted(true).await;
+    assert_eq!(t.drain(T0 + 3 * HOUR_MS).await, 0);
+    assert_eq!(t.tags(ada).await, ["go", "one"]);
+    assert_eq!(
+        t.sql_text("SELECT group_concat(contact_id || ' ' || state) FROM runs")
+            .await,
+        format!("{ada} waiting"),
+    );
+
+    t.hold(id, false, T0 + 3 * HOUR_MS).await;
+    assert_eq!(t.wakes_at(T0 + 3 * HOUR_MS).await, Some(T0 + 3 * HOUR_MS));
+    t.drain(T0 + 3 * HOUR_MS).await;
+    assert_eq!(t.tags(ada).await, ["go", "one", "two"]);
+    // Whoever came during the pause was not kept for later.
+    assert_eq!(t.tags(bo).await, ["go"]);
+    let cy = t.contact_at("cy@example.com", ADMIN, T0).await;
+    t.tag_at(cy, "go", ADMIN, T0 + 3 * HOUR_MS).await;
+    t.drain(T0 + 3 * HOUR_MS).await;
+    assert_eq!(t.tags(cy).await, ["go", "one"]);
+    assert_eq!(
+        t.sql_text("SELECT group_concat(action, ', ' ORDER BY id) FROM activity WHERE action LIKE '%paused%' OR action LIKE '%resumed%'")
+            .await,
+        "paused workflow, resumed workflow"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_between_two_steps_repeats_and_loses_none() {
+    let t = setup().await;
+    let id = t
+        .live_workflow(by_hand(
+            json!({ "a": { "type": "add_note", "body": "first", "next": "b" }, "b": note("second") }),
+        ))
+        .await;
+    let ada = t.contact_at("ada@example.com", ADMIN, T0).await;
+    start(&t, id, ada, T0).await;
+    let notes = "SELECT coalesce(group_concat(body, ', ' ORDER BY id), '') FROM notes";
+    // One pass takes one step of a run.
+    t.db.call(|c| engine::tick(c, T0)).await.unwrap();
+    assert_eq!(t.sql_text(notes).await, "first");
+    t.hold(id, true, T0).await;
+    let t = t.restarted(true).await;
+    t.drain(T0 + DAY_MS).await;
+    assert_eq!(t.sql_text(notes).await, "first");
+    t.hold(id, false, T0 + 3 * DAY_MS).await;
+    t.drain(T0 + 3 * DAY_MS).await;
+    assert_eq!(t.sql_text(notes).await, "first, second");
+    assert_eq!(t.sql_text("SELECT state FROM runs").await, "done");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_message_holds_and_goes_once_at_resume() {
+    let (t, fake) = mail_setup().await;
+    let id = t.live_workflow(mailer("go", "Hi", "Hello")).await;
+    let other = t.live_workflow(mailer("also", "Hey", "Hello")).await;
+    let now = highwest::now_ms() + 1_000;
+    let ada = t.contact_at("ada@example.com", ADMIN, now).await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    assert_eq!(t.outbox().await, ["queued - -"]);
+    t.hold(id, true, now).await;
+    // Another workflow's mail goes as ever.
+    let bo = t.contact_at("bo@example.com", ADMIN, now).await;
+    t.tag_at(bo, "also", ADMIN, now).await;
+    t.drain(now).await;
+    t.pass(now).await;
+    t.pass(now + MIN_MS).await;
+    assert_eq!(fake.sends().len(), 1);
+    assert_eq!(t.outbox().await[0], "queued - -");
+    assert_eq!(t.wakes_at(now + MIN_MS).await, None, "no spinning on it");
+    let _ = other;
+    // Two days on, at the same time of day, it is not left for a person as a late one.
+    let later = now + 2 * DAY_MS;
+    t.hold(id, false, later).await;
+    t.pass(later).await;
+    t.pass(later + MIN_MS).await;
+    assert_eq!(fake.sends().len(), 2);
+    assert_eq!(t.outbox().await[0], "sent - -");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_overdue_message_step_carries_on_at_resume() {
+    let (t, fake) = mail_setup().await;
+    let mut def = mailer("go", "Hi", "Hello");
+    def["start"] = json!("w");
+    def["nodes"]["w"] = json!({ "type": "wait", "for": { "hours": 1 }, "next": "a" });
+    let id = t.live_workflow(def).await;
+    let now = highwest::now_ms() + 1_000;
+    let ada = t.contact_at("ada@example.com", ADMIN, now).await;
+    t.tag_at(ada, "go", ADMIN, now).await;
+    t.drain(now).await;
+    t.hold(id, true, now).await;
+    let later = now + 3 * DAY_MS;
+    t.hold(id, false, later).await;
+    t.drain(later).await;
+    t.pass(later).await;
+    assert_eq!(fake.sends().len(), 1);
+    assert_eq!(t.outbox().await, ["sent - -"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_stops_people_still_stops_them_during_a_pause() {
+    let t = setup().await;
+    let waits = |event: Value| {
+        json!({
+            "w": { "type": "wait", "event": event, "limit": { "hours": 1 }, "happened": "b", "next": "c" },
+            "b": tag("happened", Value::Null),
+            "c": tag("gave-up", Value::Null),
+        })
+    };
+    let mut replies = tagging(json!({
+        "w": { "type": "wait", "for": { "hours": 1 }, "next": "b" }, "b": tag("chased", Value::Null) }));
+    replies["start"] = json!("w");
+    let chase = t.live_workflow(replies).await;
+    let mut events = tagging(waits(json!({ "type": "tag_added", "tag": "paid" })));
+    events["start"] = json!("w");
+    let pays = t.live_workflow(events).await;
+    let stopper = t
+        .live_workflow(flow(
+            json!({ "type": "tag_added", "tag": "enough" }),
+            json!({ "a": { "type": "stop_workflow", "workflowId": chase } }),
+        ))
+        .await;
+    let (ada, bo) = (
+        t.contact_at("ada@example.com", ADMIN, T0).await,
+        t.contact_at("bo@example.com", ADMIN, T0).await,
+    );
+    for id in [ada, bo] {
+        t.tag_at(id, "go", ADMIN, T0).await;
+    }
+    t.drain(T0).await;
+    for id in [chase, pays] {
+        t.hold(id, true, T0).await;
+    }
+    let runs = |t: &T| {
+        let sql = format!(
+            "SELECT group_concat(contact_id || ' ' || state || ' ' || coalesce(end_reason, '-'), ', ' ORDER BY id)
+             FROM runs WHERE workflow_id = {chase}"
+        );
+        let db = t.db.clone();
+        async move {
+            db.call(move |c| c.query_row(&sql, [], |r| r.get::<_, String>(0)))
+                .await
+                .unwrap()
+        }
+    };
+    let day = T0 + DAY_MS;
+    t.db.call(move |c| engine::replied(c, ada, day, day))
+        .await
+        .unwrap();
+    assert_eq!(
+        runs(&t).await,
+        format!("{ada} stopped they replied, {bo} waiting -")
+    );
+    t.tag_at(bo, "enough", ADMIN, day).await;
+    t.drain(day).await;
+    assert!(!runs(&t).await.contains("waiting"), "{}", runs(&t).await);
+    let _ = stopper;
+    // What they waited for happened, though its limit ran out while nothing could move.
+    t.tag_at(bo, "paid", ADMIN, day).await;
+    t.drain(day).await;
+    assert!(!t.tags(bo).await.contains(&"happened".to_owned()));
+    t.hold(pays, false, day + MIN_MS).await;
+    t.drain(day + MIN_MS).await;
+    assert!(t.tags(bo).await.contains(&"happened".to_owned()));
+    assert!(!t.tags(bo).await.contains(&"gave-up".to_owned()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daily_start_missed_in_a_pause_is_not_made_up() {
+    let t = setup().await;
+    t.sql("INSERT OR REPLACE INTO settings (key, value) VALUES ('time_zone', 'Etc/UTC')")
+        .await;
+    let id = t
+        .live_workflow(flow(
+            json!({ "type": "daily", "at": "09:00", "when": { "all": [{ "field": "email", "op": "set" }] } }),
+            json!({ "a": note("Morning") }),
+        ))
+        .await;
+    t.contact_at("ada@example.com", ADMIN, T0).await;
+    let nine = |day: i64| (T0 / DAY_MS + day) * DAY_MS + 9 * HOUR_MS;
+    t.hold(id, true, nine(2) - HOUR_MS).await;
+    t.drain(nine(2) + MIN_MS).await;
+    t.hold(id, false, nine(2) + HOUR_MS).await;
+    t.drain(nine(2) + 2 * HOUR_MS).await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM runs").await, 0);
+    t.drain(nine(3)).await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM runs").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_during_a_pause_saves_the_contact_and_starts_nobody() {
+    let t = setup().await;
+    let id = t
+        .live_workflow(flow(
+            json!({ "type": "webhook", "email": "/email" }),
+            json!({ "a": note("Hello") }),
+        ))
+        .await;
+    let key = t.sql_text("SELECT key FROM workflow_hooks").await;
+    t.hold(id, true, T0).await;
+    let req = from(
+        "203.0.113.9",
+        Method::POST,
+        &format!("/h/{key}"),
+        "application/json",
+        b"{\"email\":\"bo@example.com\"}",
+    );
+    assert_eq!(t.send(req).await.0, StatusCode::OK);
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM contacts WHERE email = 'bo@example.com'")
+            .await,
+        1
+    );
+    t.hold(id, false, highwest::now_ms()).await;
+    t.drain(highwest::now_ms()).await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM runs").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admin_pauses_and_the_pages_say_so() {
+    let t = setup().await;
+    let id = t
+        .live_workflow(by_hand(json!({
+            "a": { "type": "wait", "for": { "days": 1 }, "next": "b" }, "b": note("Hello") })))
+        .await;
+    let ada = t.contact_at("ada@example.com", ADMIN, T0).await;
+    let bo = t.contact_at("bo@example.com", ADMIN, T0).await;
+    start(&t, id, ada, T0).await;
+    t.drain(T0).await;
+    let (pause, resume) = (
+        format!("/api/workflows/{id}/pause"),
+        format!("/api/workflows/{id}/resume"),
+    );
+    for role in ["viewer", "member"] {
+        for path in [&pause, &resume] {
+            assert_eq!(does(&t, role, path).await.0, 403, "{role} {path}");
+            let (status, _, _) = t.submit(role, path.strip_prefix("/api").unwrap(), "").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{role} {path}");
+        }
+    }
+    let editor = format!("/workflows/{id}");
+    let before = page(&t, "admin", &editor).await;
+    assert!(before.contains(">Pause<") && !before.contains("This workflow is paused"));
+    let (status, to, _) = t.submit("admin", &format!("{editor}/pause"), "").await;
+    assert_eq!((status, to.as_str()), (StatusCode::SEE_OTHER, &*editor));
+    let held = page(&t, "admin", &editor).await;
+    for said in [
+        ">Resume<",
+        ">Turn off<",
+        "This workflow is paused",
+        "Nobody starts and no messages go",
+        "1 person keeps their place",
+    ] {
+        assert!(held.contains(said), "{said}: {held}");
+    }
+    assert!(!page(&t, "member", &editor).await.contains(">Resume<"));
+    let list = page(&t, "member", "/workflows").await;
+    assert!(list.contains("Paused"), "{list}");
+    let run = t.sql_i64("SELECT max(id) FROM runs").await;
+    let where_ada_is = page(&t, "member", &format!("/runs/{run}")).await;
+    assert!(where_ada_is.contains("paused"), "{where_ada_is}");
+    let (_, view) = t
+        .api_get(&format!("/api/workflows/{id}"), &t.person("viewer"))
+        .await;
+    assert_eq!(
+        (&view["state"], &view["paused"]),
+        (&json!("on"), &json!(true))
+    );
+    let seen = t
+        .tool_ok("view_workflow", json!({ "workflowId": id }))
+        .await;
+    assert_eq!(seen["workflow"]["paused"], true, "{seen}");
+
+    // Nobody starts someone by hand meanwhile, a person or an agent.
+    assert!(matches!(
+        start(&t, id, bo, T0).await,
+        engine::HandStart::Paused
+    ));
+    let (status, said) = t
+        .api_post(
+            &format!("/api/workflows/{id}/start"),
+            &t.person("member"),
+            json!({ "contactId": bo }),
+        )
+        .await;
+    assert_eq!(
+        (status, &said["error"]),
+        (StatusCode::CONFLICT, &json!("paused"))
+    );
+    for tool in ["pause_workflow", "resume_workflow"] {
+        let (_, said) = t.tool(tool, "member", json!({ "workflowId": id })).await;
+        assert_eq!(said["error"], "unknown_tool");
+    }
+    // Publishing a change leaves it paused.
+    assert_eq!(
+        does(&t, "admin", &format!("/api/workflows/{id}/publish"))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(t.drain(highwest::now_ms()).await, 0);
+
+    assert_eq!(does(&t, "admin", &resume).await.0, 200);
+    assert_eq!(does(&t, "admin", &resume).await.0, 200);
+    assert!(!page(&t, "admin", &editor).await.contains("is paused"));
+
+    // Turned off while paused, it is simply off, and on again afterwards.
+    does(&t, "admin", &pause).await;
+    does(&t, "admin", &format!("/api/workflows/{id}/off")).await;
+    assert_eq!(does(&t, "admin", &pause).await, (409, "not_on".into()));
+    does(&t, "admin", &format!("/api/workflows/{id}/on")).await;
+    assert!(matches!(
+        start(&t, id, bo, highwest::now_ms()).await,
+        engine::HandStart::Started { .. }
+    ));
+}

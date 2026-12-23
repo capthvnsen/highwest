@@ -2183,3 +2183,31 @@ async fn the_web_request_panel_saves_as_it_is_filled_in_and_keeps_its_sealed_val
     assert_eq!(t.sql_i64("SELECT count(*) FROM step_secrets").await, sealed);
     assert!(!dump(&t).await.contains("hidden-value"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_request_holds_while_its_workflow_is_paused() {
+    let (t, _dns, rx) = world().await;
+    let id = draft(&t, &json!({})).await;
+    go_live(
+        &t,
+        id,
+        flow(json!({
+            "a": with(call("GET", "https://good.example/x"), "next", json!("b")),
+            "b": note("asked") })),
+    )
+    .await;
+    let (run, contact) = begin(&t, id).await;
+    t.hold(id, true, T0).await;
+    let later = T0 + DAY_MS;
+    assert_eq!(work(&t, later).await, 0);
+    let wake =
+        t.db.call(move |c| engine::next_wake(c, later))
+            .await
+            .unwrap();
+    assert_eq!(wake, None);
+    t.hold(id, false, later).await;
+    assert_eq!(work(&t, later).await, 1);
+    t.drain(later + MIN_MS).await;
+    assert_eq!((rx.count(), notes(&t, contact).await), (1, "asked".into()));
+    assert_eq!(ended(&t, run).await, "done finished");
+}

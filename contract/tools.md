@@ -47,7 +47,7 @@ Everything a person, a form, a reply, a provider or another agent wrote (names, 
 
 ## Who may do what
 
-The acting role is the statement's `role`, read fresh on every call, or what the key was made for. Reads are open to every role, as the screens are, except `test_workflow`, which like the screen's test needs `member`; writes need `member`. Absent on purpose, so `unknown_tool`: sending, approving or discarding a waiting message, publishing or turning a workflow on or off, connecting email and text providers or reading their settings, setting or clearing consent, archiving, deleting, import, export, business settings, editing stages or forms, and removing an opt-out. No answer contains a provider key, a signing secret, an unsubscribe token, a hook address, a session or a statement.
+The acting role is the statement's `role`, read fresh on every call, or what the key was made for. Reads are open to every role, as the screens are, except `test_workflow`, which like the screen's test needs `member`; writes need `member`. Absent on purpose, so `unknown_tool`: sending, approving or discarding a waiting message, publishing, pausing or resuming a workflow, turning one on or off or deleting one, connecting email and text providers or reading their settings, setting or clearing consent, archiving, deleting, import, export, business settings, editing stages or forms, and removing an opt-out. No answer contains a provider key, a signing secret, an unsubscribe token, a hook address, a session or a statement.
 
 ### What no agent may do
 
