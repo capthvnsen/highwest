@@ -72,7 +72,7 @@ impl T {
         self.key_by(EMAIL, name, writes, starts).await
     }
 
-    async fn key_by(
+    pub(super) async fn key_by(
         &self,
         maker: &str,
         name: &str,

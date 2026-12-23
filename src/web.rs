@@ -4927,17 +4927,17 @@ fn deal_sheet(
                     @if let Some((_, msg)) = edit_feedback {
                         div.notice.notice-danger role="alert" { (icon(ALERT)) div.notice-body { span.notice-title { (msg) } } }
                     }
-                    // `data-saved`: these hold the deal's own words, so Escape only minds a change.
-                    form.stack-sm method="post" action=(format!("/pipeline/deals/{}", d.id)) data-saved[edit_feedback.is_none()] {
-                        div.field {
+                    // `data-saved`: the box holds the deal's own words, so Escape only minds a change.
+                    form.stack-sm method="post" action=(format!("/pipeline/deals/{}", d.id)) {
+                        div.field data-saved[title_value == d.title] {
                             label for="deal-title" { "Title" }
                             input.input id="deal-title" name="title" type="text" autocomplete="off" value=(title_value) aria-invalid=[edit_feedback.filter(|(_, msg)| msg.contains("title")).map(|_| "true")];
                         }
-                        div.field {
+                        div.field data-saved[value_value == money_input(d.value_cents, &d.currency)] {
                             label for="deal-value" { "Value" }
                             input.input id="deal-value" name="value" type="text" inputmode="decimal" autocomplete="off" value=(value_value) aria-invalid=[edit_feedback.filter(|(_, msg)| msg.contains("number")).map(|_| "true")];
                         }
-                        div.field {
+                        div.field data-saved[owner_value == d.owner_email.as_deref().unwrap_or_default()] {
                             label for="deal-owner" { "Owner" }
                             select.select id="deal-owner" name="owner_email" {
                                 option value="" selected[owner_value.is_empty()] { "Unassigned" }

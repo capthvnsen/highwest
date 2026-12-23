@@ -65,7 +65,7 @@ if (who && hwStore.get("hw-who") !== who) {
   document.addEventListener("keydown", (event) => {
     const close = document.querySelector("[data-close]");
     // "held": a refused save, closable once no typed words are left.
-    const lost = close?.dataset.close ? (box) => box.form?.matches("[data-saved]") ? changed(box) : box.value && !/^(hidden|checkbox|radio|select|date)/.test(box.type) : changed;
+    const lost = close?.dataset.close ? (box) => box.closest("[data-saved]") ? changed(box) : box.value && !/^(hidden|checkbox|radio|select|date)/.test(box.type) : changed;
     if (event.key === "Escape" && !event.isComposing && ![...(sheet?.querySelectorAll("input, select, textarea") || [event.target])].some(lost)) close?.click();
     // Panel covers only a narrow screen.
     if (event.key !== "Tab" || !sheet || getComputedStyle(sheet).position !== "fixed") return;

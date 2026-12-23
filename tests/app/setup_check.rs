@@ -100,6 +100,11 @@ async fn settings_and_today_link_to_setup_check_for_admins_while_something_is_un
         "nodes": { "a": { "type": "stop" } } }),
     )
     .await;
+    assert!(t.check().await.undone(), "no form yet");
+    let (status, to) = t
+        .sends("/settings/forms", "admin", &[("name", "Contact us")])
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
     let c = t.check().await;
     assert!(!c.undone());
     let (_, _, today) = t.get("/today", Some(&admin)).await;
@@ -451,4 +456,37 @@ async fn the_workflow_button_makes_one_draft_that_stays_a_draft() {
     assert_eq!(c.workflow.state, Mark::Done);
     t.page_post("/setup/workflow", "admin", "").await;
     assert_eq!(t.count(&made).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn importing_contacts_and_a_first_form_are_ticked_once_done() {
+    let t = setup().await;
+    let c = t.check().await;
+    assert_eq!(
+        (c.contacts.state, c.form.state),
+        (Mark::NotDone, Mark::NotDone)
+    );
+    let page = t.setup_page().await;
+    for words in [
+        "Import your contacts</h2>",
+        "Make your first form</h2>",
+        "href=\"/settings/import-export\"",
+        "href=\"/settings/forms\"",
+    ] {
+        assert!(page.contains(words), "{words}: {page}");
+    }
+
+    // One added by hand is not an import.
+    t.named("ada@example.com", "Ada", 1).await;
+    assert_eq!(t.check().await.contacts.state, Mark::NotDone);
+    t.sql("INSERT INTO activity (at, actor, action, object, detail) VALUES (1, 'import:admin@example.com', 'imported contacts', 'settings', '1 added')").await;
+    assert_eq!(t.check().await.contacts.state, Mark::Done);
+
+    let (status, to) = t
+        .sends("/settings/forms", "admin", &[("name", "Contact us")])
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
+    let c = t.check().await;
+    assert_eq!(c.form.state, Mark::Done);
+    assert!(c.form.said.contains("Contact us"), "{}", c.form.said);
 }
