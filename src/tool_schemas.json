@@ -5,9 +5,9 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "query": { "type": "string", "maxLength": 200, "description": "Words to search for." },
-        "tag": { "type": "string", "maxLength": 100 },
-        "owner": { "type": "string", "maxLength": 200, "description": "A staff email." },
+        "query": { "type": "string", "maxLength": 200, "description": "Words, or parts of words, to find in the name, email, phone number or company. All of them have to match." },
+        "tag": { "type": "string", "maxLength": 100, "description": "Only contacts with this whole tag, in any case, as list_tags gives it." },
+        "owner": { "type": "string", "maxLength": 200, "description": "A staff email, from list_staff." },
         "updatedSince": { "type": "string", "format": "date-time", "description": "Only contacts changed since this time, like 2026-12-01T09:00:00Z." },
         "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
         "cursor": { "type": "string", "description": "next from the last page." }
@@ -15,7 +15,7 @@
     }
   },
   "view_contact": {
-    "description": "One contact with its deals, tasks and latest 20 timeline entries.",
+    "description": "One contact with its deals, tasks and latest 20 timeline entries. A deal's value comes back in cents: 45000 is 450.00. textConsent says yes when the contact agreed to texts at the number they have now; no tool sets it.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -24,7 +24,7 @@
     }
   },
   "add_contact": {
-    "description": "Adds a contact, or returns the one that already has this email or phone number. Any message this causes waits for a person on Today.",
+    "description": "Adds a contact, or returns the one that already has this email or phone number. Send at least a name, an email or a phone number. When created is false nothing was changed, tags and custom fields included: use update_contact and tag_contact on the id it gives. Any message this causes waits for a person on Today.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -40,7 +40,7 @@
     }
   },
   "update_contact": {
-    "description": "Changes a contact's fields. A key can't empty a field. Changing the phone number clears consent to texts.",
+    "description": "Changes a contact's fields. Send only what changes, in patch. Tags change with tag_contact. A key can't empty a field. Changing the phone number clears consent to texts.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -57,7 +57,7 @@
             "email": { "type": "string" },
             "phone": { "type": "string" },
             "company": { "type": "string" },
-            "owner": { "type": "string", "description": "A staff email." },
+            "owner": { "type": "string", "description": "A staff email, from list_staff." },
             "fields": { "type": "object", "maxProperties": 100, "additionalProperties": { "type": ["string", "number", "boolean"], "maxLength": 5000 }, "description": "Custom fields to change, by key, as list_fields gives them: a date like 2026-12-31, one of a choice's options, or true or false for yes or no." }
           }
         }
@@ -66,14 +66,14 @@
     }
   },
   "tag_contact": {
-    "description": "Adds or removes tags on a contact. Any message an added tag causes waits for a person on Today.",
+    "description": "Adds or removes tags on a contact. Send add, remove or both; list_tags gives the tags in use. Tags are kept in lower case, and one the contact already has starts nothing again. Any message an added tag causes waits for a person on Today.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "contactId": { "type": "integer", "minimum": 1 },
-        "add": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 100 } },
-        "remove": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 100 } }
+        "add": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[^,;]*$" }, "description": "One tag an item, with no commas or semicolons." },
+        "remove": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 100 } }
       },
       "required": ["contactId"]
     }
@@ -92,7 +92,7 @@
     }
   },
   "add_task": {
-    "description": "Adds a task to a contact or a deal. Send exactly one of contactId and dealId. Sent again unchanged within 5 minutes without a request id, it counts as a retry: nothing new is made and the answer is the first one's.",
+    "description": "Adds a task for the team to a contact or a deal. It is not sent to anyone. Send exactly one of contactId and dealId. Sent again unchanged within 5 minutes without a request id, it counts as a retry: nothing new is made and the answer is the first one's.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -101,7 +101,7 @@
         "dealId": { "type": "integer", "minimum": 1 },
         "title": { "type": "string", "maxLength": 200 },
         "dueDate": { "type": "string", "format": "date", "description": "YYYY-MM-DD." },
-        "owner": { "type": "string", "description": "A staff email." }
+        "owner": { "type": "string", "description": "A staff email, from list_staff." }
       },
       "required": ["title"]
     }
@@ -116,13 +116,13 @@
     }
   },
   "list_deals": {
-    "description": "Lists deals with their stage, value and contact.",
+    "description": "Lists deals with their stage, value and contact, newest first. value comes back in cents: 45000 is 450.00. add_deal and update_deal take it in whole units, 450.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "stageId": { "type": "integer", "minimum": 1 },
-        "owner": { "type": "string", "maxLength": 200, "description": "A staff email." },
+        "stageId": { "type": "integer", "minimum": 1, "description": "A stage's id from list_stages." },
+        "owner": { "type": "string", "maxLength": 200, "description": "A staff email, from list_staff." },
         "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
         "cursor": { "type": "integer", "minimum": 1, "description": "next from the last page." }
       }
@@ -138,8 +138,8 @@
         "title": { "type": "string" },
         "value": { "type": "number", "description": "In whole units of the currency, like 450 or 450.50." },
         "currency": { "type": "string", "description": "Deals are in US dollars: leave out, or send USD." },
-        "stageId": { "type": "integer", "minimum": 1 },
-        "owner": { "type": "string", "description": "A staff email." }
+        "stageId": { "type": "integer", "minimum": 1, "description": "A stage's id from list_stages." },
+        "owner": { "type": "string", "description": "A staff email, from list_staff." }
       },
       "required": ["contactId", "title", "stageId"]
     }
@@ -151,7 +151,7 @@
       "additionalProperties": false,
       "properties": {
         "dealId": { "type": "integer", "minimum": 1 },
-        "stageId": { "type": "integer", "minimum": 1 }
+        "stageId": { "type": "integer", "minimum": 1, "description": "A stage's id from list_stages." }
       },
       "required": ["dealId", "stageId"]
     }
@@ -177,7 +177,7 @@
     }
   },
   "save_workflow_draft": {
-    "description": "Creates or changes a workflow draft. It never publishes: a person reads the draft and publishes it. To make a new workflow send name and definition. To change one send workflowId and the whole definition, which replaces the draft. A key can rename a workflow, or set reentry, stopOnReply and stopOnBooking, only while it has never been published. The answer's problems list what must be fixed before a person can publish. A key can't write over someone else's unpublished changes.",
+    "description": "Creates or changes a workflow draft. It never publishes: a person reads the draft and publishes it. To make a new workflow send name and definition. To change one, or to fix its problems, send workflowId and the whole definition, which replaces the draft. A key can rename a workflow, or set reentry, stopOnReply and stopOnBooking, only while it has never been published. The answer's problems list what must be fixed before a person can publish. A key can't write over someone else's unpublished changes.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -210,7 +210,7 @@
                   "typeId": { "type": "integer", "description": "For booking_made, booking_moved, booking_cancelled and booking_ended: a booking type. Left out for any." },
                   "at": { "type": "string", "pattern": "^[0-2][0-9]:[0-5][0-9]$", "description": "For daily: the time of day, like 09:00, in the business's time zone." },
                   "days": { "type": "array", "minItems": 1, "maxItems": 7, "items": { "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] }, "description": "For daily: which days. Left out for every day." },
-                  "when": { "type": "object", "description": "For daily: which contacts, as all or any (not both) of 1 to 10 conditions like an if step's, using tag, email, phone, owner, opted_out, text_consent, reply or custom (not deal_stage, value or trigger). A daily trigger needs it. For webhook, optional: which posts start it, as all or any of 1 to 10 conditions on the post itself, each {field: post, name: a JSON pointer such as /event, op: is, not, one_of or set, value}. A post that fails makes no contact and no run.", "properties": { "all": { "type": "array" }, "any": { "type": "array" } } },
+                  "when": { "type": "object", "description": "For daily: which contacts, as all or any (not both) of 1 to 10 conditions like an if step's, using tag, email, phone, owner, opted_out, text_consent, reply or custom (not deal_stage, value or trigger). A daily trigger needs it. For webhook, optional: which posts start it, as all or any of 1 to 10 conditions on the post itself, each {field: post, name: a JSON pointer such as /event, op: is, not, one_of or set, value}. A post that fails makes no contact and no run.", "properties": { "all": { "type": "array", "minItems": 1, "maxItems": 10, "items": { "type": "object", "properties": { "field": { "type": "string" }, "op": { "type": "string" }, "name": { "type": "string" }, "value": { "type": ["string", "integer"] } }, "required": ["field", "op"] } }, "any": { "type": "array", "minItems": 1, "maxItems": 10, "items": { "type": "object", "properties": { "field": { "type": "string" }, "op": { "type": "string" }, "name": { "type": "string" }, "value": { "type": ["string", "integer"] } }, "required": ["field", "op"] } } } },
                   "email": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the email in the post, like /email. Name email, phone or both." },
                   "phone": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the phone number in the post." },
                   "name": { "type": "string", "maxLength": 200, "description": "For webhook: a JSON pointer to the person's name in the post. With lastName, the first name." },
@@ -368,7 +368,7 @@
               }
             }
           },
-          "required": ["v"],
+          "required": ["v", "triggers", "start", "nodes"],
           "examples": [
             {
               "v": 1,
@@ -452,14 +452,14 @@
     }
   },
   "draft_message": {
-    "description": "Writes an email or text for a person to read on Today and send. It never sends by itself. Sent again unchanged within 5 minutes without a request id, it counts as a retry: nothing new is made and the answer is the first one's.",
+    "description": "Writes an email or text for a person to read on Today and send. It never sends by itself. Write the words as they should arrive: {first_name} and the like are filled in only in a workflow's messages. An email needs a subject, and a text needs the contact's consent to texts. Sent again unchanged within 5 minutes without a request id, it counts as a retry: nothing new is made and the answer is the first one's.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "contactId": { "type": "integer", "minimum": 1 },
         "channel": { "enum": ["email", "text"] },
-        "subject": { "type": "string", "maxLength": 200, "description": "For email only, where it is needed." },
+        "subject": { "type": "string", "maxLength": 200, "description": "Needed for an email. Left out for a text." },
         "body": { "type": "string", "maxLength": 10000, "description": "A text is at most 1,600 characters." }
       },
       "required": ["contactId", "channel", "body"]
@@ -554,7 +554,7 @@
       "properties": {
         "contactId": { "type": "integer", "minimum": 1 },
         "dealId": { "type": "integer", "minimum": 1 },
-        "owner": { "type": "string", "maxLength": 200, "description": "A staff email." },
+        "owner": { "type": "string", "maxLength": 200, "description": "A staff email, from list_staff." },
         "done": { "type": "boolean", "description": "false when left out." },
         "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
         "cursor": { "type": "integer", "minimum": 1, "description": "next from the last page." }
@@ -574,7 +574,7 @@
     }
   },
   "update_deal": {
-    "description": "Changes a deal's title, value or owner. The currency stays and move_deal changes the stage. A key can't remove the owner or set the value to zero. What was there before is kept on the contact's timeline.",
+    "description": "Changes a deal's title, value or owner. The currency stays and move_deal changes the stage. A key can't remove the owner or set the value to zero. The value comes back in cents. What was there before is kept on the contact's timeline.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -587,8 +587,8 @@
           "description": "Only the fields to change.",
           "properties": {
             "title": { "type": "string" },
-            "value": { "type": "number", "description": "In whole units of the deal's currency, like 450 or 450.50." },
-            "owner": { "type": "string", "description": "A staff email." }
+            "value": { "type": "number", "description": "In whole units of the deal's currency, like 450 or 450.50, not the cents that list_deals gives." },
+            "owner": { "type": "string", "description": "A staff email, from list_staff." }
           }
         }
       },
@@ -655,7 +655,7 @@
       "additionalProperties": false,
       "properties": {
         "from": { "type": "string", "format": "date", "description": "A day in the business time zone, like 2026-12-07. Today when left out." },
-        "person": { "type": "string", "maxLength": 200, "description": "A staff email." },
+        "person": { "type": "string", "maxLength": 200, "description": "A staff email, from list_staff." },
         "contactId": { "type": "integer", "minimum": 1 },
         "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "50 when left out." },
         "cursor": { "type": "string", "description": "next from the last page." }

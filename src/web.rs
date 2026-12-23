@@ -725,7 +725,7 @@ pub async fn contacts(
         from,
         before: before.is_some(),
         q: q.q.trim().to_owned(),
-        tag: q.tag.trim().to_lowercase(),
+        tag: tag_name(&q.tag),
         owner: match q.owner.as_str() {
             "mine" => me.email.clone(),
             other => other.to_owned(),
@@ -2742,9 +2742,9 @@ pub async fn tag_contact(
     if !me.role.can_write() {
         return viewer_refused();
     }
-    let tag = clean(&f.tag).to_lowercase();
     // Old tags stay removable whatever they hold.
     let adding = f.action == "add";
+    let tag = tag_name(&f.tag);
     let problem = if adding {
         new_tag(&f.tag).err()
     } else if tag.is_empty() {
@@ -2830,19 +2830,35 @@ pub async fn tag_contact(
 const TAG_MAX: usize = 50;
 const LONG_TAG: &str = "Keep tags to 50 characters.";
 
-/// A tag as the app keeps it, typed or imported, or why it can't be added.
-pub(crate) fn new_tag(typed: &str) -> Result<String, &'static str> {
-    let tag = clean(typed).to_lowercase();
+/// A tag's one spelling: lower case, one space between words.
+pub(crate) fn tag_name(typed: &str) -> String {
+    let words: Vec<String> = typed
+        .split_whitespace()
+        .map(clean)
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.join(" ").to_lowercase()
+}
+
+/// A tag as the app keeps it, or why it is not one tag.
+pub(crate) fn whole_tag(typed: &str) -> Result<String, &'static str> {
+    let tag = tag_name(typed);
     if tag.is_empty() {
         Err("Add a tag.")
-    } else if tag.chars().count() > TAG_MAX {
-        Err(LONG_TAG)
-    } else if tag.contains(',') {
-        // The tag filter would show "a,b" as one tag, never as a and b.
-        Err("Tags can't have commas. Add each tag on its own.")
+    } else if tag.contains([',', ';']) {
+        // The tag filter would show "a,b" as one tag, and an import reads it back as two.
+        Err("Tags can't have commas or semicolons. Add each tag on its own.")
     } else {
         Ok(tag)
     }
+}
+
+/// `whole_tag`, typed or imported.
+pub(crate) fn new_tag(typed: &str) -> Result<String, &'static str> {
+    if tag_name(typed).chars().count() > TAG_MAX {
+        return Err(LONG_TAG);
+    }
+    whole_tag(typed)
 }
 
 #[derive(Deserialize)]

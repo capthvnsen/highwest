@@ -265,8 +265,19 @@ async fn api_add_contact_returns_the_existing_contact_on_a_match() {
         assert_eq!(status, StatusCode::OK, "{out}");
         assert_eq!(out["contact"], json!({ "id": ada, "created": false }));
         assert_eq!(out["url"], format!("{ISS}/contacts/{ada}"));
+        let message = out["message"].as_str().unwrap();
+        assert!(message.contains("Nothing was changed: use"), "{message}");
         assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, before);
     }
+    t.sql(&format!(
+        "UPDATE contacts SET archived_at = 1 WHERE id = {ada}"
+    ))
+    .await;
+    let (_, out) = t
+        .v1(&key, "add_contact", json!({ "email": "ada@example.com" }))
+        .await;
+    let message = out["message"].as_str().unwrap();
+    assert!(message.contains("Only a person can restore"), "{message}");
 }
 
 // ---- The table in CRM 5.2: every tool, through a key of each kind --------------------------
@@ -2466,25 +2477,32 @@ async fn get_api_v1_lists_what_each_key_may_call_with_its_schemas() {
     assert_eq!(out, json!({ "error": "bad_key" }));
 }
 
+pub(super) const NOT_TAKEN: &str = "That input isn't one this tool takes.";
+
+fn not_taken(out: &Value) -> bool {
+    out["message"]
+        .as_str()
+        .is_some_and(|m| m.starts_with(NOT_TAKEN))
+}
+
 /// Every input a schema names is one the API takes, and no other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_api_takes_exactly_the_inputs_each_schema_names() {
     let t = setup().await;
     let (key, _) = t.key("Everything", true, true).await;
     let (_, _, list) = listed(&t, &key).await;
-    const NOT_TAKEN: &str = "That input isn't one this tool takes.";
     let mut asked = 0;
     for tool in list["tools"].as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();
         let (_, out) = t.v1(&key, name, json!({ "somethingElse": null })).await;
-        assert_eq!(out["message"], NOT_TAKEN, "{name}");
+        assert!(not_taken(&out), "{name}: {out}");
         for property in tool["inputSchema"]["properties"]
             .as_object()
             .unwrap()
             .keys()
         {
             let (_, out) = t.v1(&key, name, json!({ property: null })).await;
-            assert_ne!(out["message"], NOT_TAKEN, "{name} {property}");
+            assert!(!not_taken(&out), "{name} {property}");
             asked += 1;
         }
     }
@@ -2917,10 +2935,7 @@ async fn the_relay_does_not_take_a_keys_workflow_settings() {
         let mut input = json!({ "name": "Relayed", "definition": { "v": 1 } });
         input[setting] = true.into();
         let (_, out) = t.tool("save_workflow_draft", "member", input).await;
-        assert_eq!(
-            out["message"], "That input isn't one this tool takes.",
-            "{out}"
-        );
+        assert!(not_taken(&out), "{out}");
     }
     assert_eq!(
         t.sql_i64("SELECT count(*) FROM workflows WHERE name = 'Relayed'")

@@ -41,7 +41,7 @@ impl T {
     }
 }
 
-fn hidden_import(page: &str) -> String {
+pub(super) fn hidden_import(page: &str) -> String {
     let marker = "name=\"import\" value=\"";
     let start = page
         .find(marker)
@@ -669,7 +669,7 @@ async fn export_is_inert_has_no_secret_and_is_recorded() {
 }
 
 /// Previews as the admin, and answers with the page.
-async fn previewed(t: &T, csv: &str) -> String {
+pub(super) async fn previewed(t: &T, csv: &str) -> String {
     let (status, _, page) = t
         .post_csv(
             "/settings/import-export/preview",
