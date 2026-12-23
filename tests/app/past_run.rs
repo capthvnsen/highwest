@@ -26,7 +26,7 @@ async fn start(t: &T, workflow: i64, at: i64) -> (i64, i64) {
 }
 
 async fn replied(t: &T, contact: i64, at: i64) {
-    t.db.call(move |c| engine::replied(c, contact, at))
+    t.db.call(move |c| engine::replied(c, contact, at, at))
         .await
         .unwrap();
 }

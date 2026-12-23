@@ -557,7 +557,7 @@ pub fn run(taken: Taken, ask: &Ask) -> rusqlite::Result<Walk> {
                 let event = &ask.definition["nodes"][&was.node]["event"];
                 match was.waiting_for.as_deref() {
                     Some("reply") => {
-                        engine::replied(&c, contact, now)?;
+                        engine::replied(&c, contact, now, now)?;
                         continue;
                     }
                     Some("time") if !event.is_null() => {
@@ -1220,7 +1220,7 @@ mod tests {
             while engine::tick(c, now).unwrap() > 0 {}
             let is = at(c, run).unwrap();
             if is.waiting_for.as_deref() == Some("reply") && replied.contains(&is.node) {
-                engine::replied(c, 1, now).unwrap();
+                engine::replied(c, 1, now, now).unwrap();
                 continue;
             }
             if is.waiting_for.as_deref() == Some("time") && replied.contains(&is.node) {
