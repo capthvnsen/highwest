@@ -2551,6 +2551,10 @@ pub fn move_deal_in(
         renumber_stage_order(tx, &order)?;
         position = ((insert_index + 1) * 1024) as f64;
     }
+    // A new place in the same stage is not a move: workflows and webhooks hear nothing.
+    if moving.stage_id == stage_id {
+        return Ok(MoveResult::Yes);
+    }
     tx.execute(
         "UPDATE contacts SET updated_at = ?1 WHERE id = ?2",
         params![now, moving.contact_id],

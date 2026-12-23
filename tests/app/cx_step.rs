@@ -53,9 +53,25 @@ impl T {
 
     /// The scheduler and the agent, each as far as it can go.
     pub(crate) async fn through(&self) {
+        self.clock_on().await;
         self.drain(highwest::now_ms()).await;
         self.cx_pass().await;
+        self.clock_on().await;
         self.drain(highwest::now_ms()).await;
+    }
+
+    /// Lets the machine's clock pass the last message written. Set back meanwhile, it would read
+    /// as earlier than that, and what was just queued would not be due yet.
+    async fn clock_on(&self) {
+        let ahead = "SELECT count(*) FROM messages
+                     WHERE created_at BETWEEN :now + 1 AND :now + 5000";
+        while self
+            .sql_i64(&ahead.replace(":now", &highwest::now_ms().to_string()))
+            .await
+            > 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Every turn was one an "AI reply" step asked for, and none is still waited for.

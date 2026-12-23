@@ -334,7 +334,7 @@ async fn a_reply_a_stop_an_archive_or_turning_off_takes_a_finished_runs_message_
     assert!(page.contains(&format!("/runs/{run}/stop")), "{page}");
     t.db.call(move |c| {
         for id in [reply, keep, sending] {
-            engine::replied(c, id, night)?;
+            engine::replied(c, id, night, night)?;
         }
         assert!(matches!(
             engine::stop_run(c, run, ADMIN, night)?,

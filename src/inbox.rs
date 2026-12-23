@@ -2260,7 +2260,7 @@ pub fn receive_reply(c: &Connection, r: &Reply, now: i64) -> rusqlite::Result<Op
         )?;
         if r.checked && !keyword && !r.auto_reply {
             // Runs already waiting hear of the reply before it can start new ones.
-            crate::engine::replied(c, id, now)?;
+            crate::engine::replied(c, id, r.at, now)?;
             let mut data = json!({ "channel": channel });
             let words = if channel == "text" && crate::texts::WORDLESS.contains(&r.body) {
                 Vec::new()
@@ -2270,7 +2270,7 @@ pub fn receive_reply(c: &Connection, r: &Reply, now: i64) -> rusqlite::Result<Op
             if !words.is_empty() {
                 data["words"] = words.into();
             }
-            db::event(
+            let event = db::event(
                 c,
                 "contact_replied",
                 id,
@@ -2279,6 +2279,10 @@ pub fn receive_reply(c: &Connection, r: &Reply, now: i64) -> rusqlite::Result<Op
                 &Origin::of("provider"),
                 now,
             )?;
+            // The provider's list brings in again what was answered in the time a restore undid.
+            if let Some(at) = crate::engine::undone_since(c, r.at)?.filter(|at| r.at <= *at) {
+                crate::engine::hold_undone(c, "event_id", event, at)?;
+            }
         }
     }
     Ok(contact)

@@ -115,6 +115,15 @@ impl Field {
     }
 }
 
+/// Lower-case "true" and "false" as the yes and no they are kept as; anything else as it is.
+pub(crate) fn yes_or_no(v: &str) -> &str {
+    match v {
+        "true" => "yes",
+        "false" => "no",
+        v => v,
+    }
+}
+
 /// Plain digits, a sign and a point; commas only where they group thousands.
 fn number(v: &str) -> Option<String> {
     let (sign, rest) = match v.strip_prefix('-') {
@@ -557,7 +566,11 @@ pub fn holds(c: &Connection, contact: i64, cond: &Value) -> rusqlite::Result<boo
         let (a, b) = (number(&have)?, number(want)?);
         Some(a.parse::<f64>().ok()? == b.parse::<f64>().ok()?)
     };
-    let same = |want: &str| have == want || kind == "number" && same_number(want) == Some(true);
+    let same = |want: &str| match kind.as_str() {
+        "number" => have == want || same_number(want) == Some(true),
+        "yesno" => have == yes_or_no(want),
+        _ => have == want,
+    };
     Ok(match op {
         "set" => true,
         "is" => same(&want),

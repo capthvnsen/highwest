@@ -795,3 +795,79 @@ async fn deal_steps_name_their_stage_wherever_they_are_listed() {
     save_step(&t, &admin, id, "b", &[]).await;
     assert_eq!(draft(&t, id).await, before);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reordering_a_deal_inside_its_stage_is_not_a_move() {
+    let t = setup().await;
+    let (new, talking) = (stage_id(&t, "New").await, stage_id(&t, "Talking").await);
+    let flow = json!({ "v": 1, "triggers": [{ "type": "deal_moved", "stageId": talking }], "start": "a",
+        "nodes": { "a": { "type": "add_note", "body": "Welcome", "next": null } } });
+    let id = t.live_workflow(flow).await;
+    t.db.call(move |c| engine::set_switch(c, id, "reentry", true, ADMIN, T0).map(|_| ()))
+        .await
+        .unwrap();
+    let ada = t.contact_at("ada@example.com", ADMIN, T0).await;
+    let bo = t.contact_at("bo@example.com", ADMIN, T0).await;
+    let first = deal(&t, ada, "First", talking, T0).await;
+    let second = deal(&t, bo, "Second", new, T0).await;
+    let order = "SELECT group_concat(title, ' ' ORDER BY position) FROM deals";
+    let path = format!("/pipeline/deals/{second}/move");
+    let mut now = highwest::now_ms();
+    for (place, want) in [
+        (String::new(), "First Second"),
+        (format!("&before={first}"), "Second First"),
+        (format!("&after={first}"), "First Second"),
+        (String::new(), "First Second"),
+    ] {
+        let (status, _) = t
+            .page_post(&path, "admin", &format!("stage_id={talking}{place}"))
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(t.sql_text(order).await, want);
+        now += MIN_MS;
+        t.drain(now).await;
+        assert_eq!(t.sql_i64("SELECT count(*) FROM notes").await, 1, "{place}");
+    }
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM activity WHERE action = 'moved deal'")
+            .await,
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_true_or_false_answer_passes_a_condition_that_says_true_or_yes() {
+    let t = setup().await;
+    super::fields::field(&t, "Paid", "yesno", "").await;
+    let is = |field: &str, name: &str, op: &str, value: &str| json!({ "all": [{ "field": field, "name": name, "op": op, "value": value }] });
+    let mut def = hooked(
+        json!([{ "name": "paid", "path": "/paid" }]),
+        json!({
+            "a": { "type": "if", "when": is("value", "paid", "is", "True"), "yes": "b", "no": "e" },
+            "b": { "type": "update_field", "field": "paid", "value": "yes", "next": "c" },
+            "c": { "type": "if", "when": is("custom", "paid", "one_of", "maybe, true"), "yes": "d", "no": "e" },
+            "d": { "type": "add_note", "body": "paid" },
+            "e": { "type": "add_note", "body": "not paid" } }),
+    );
+    def["triggers"][0]["when"] = is("post", "/paid", "not", "false");
+    let id = t.live_workflow(def).await;
+    let now = highwest::now_ms() + 1_000;
+    for (n, paid) in [
+        json!(true),
+        json!(false),
+        json!("true"),
+        json!("yes"),
+        json!(1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = json!({ "email": format!("p{n}@example.com"), "paid": paid });
+        arrive(&t, id, body, now + n as i64).await;
+    }
+    assert_eq!(
+        t.sql_text("SELECT group_concat(body, '|' ORDER BY id) FROM notes")
+            .await,
+        "paid|paid|paid|not paid"
+    );
+}
