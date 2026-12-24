@@ -24,6 +24,8 @@ pub mod flowhook;
 mod forms_ui;
 pub mod google;
 mod google_ui;
+pub mod groups;
+mod groups_ui;
 pub mod import_export;
 mod import_ui;
 pub mod inbox;
@@ -456,6 +458,18 @@ pub fn app(state: Arc<AppState>) -> Router {
             "/conversations/{id}/hand-back",
             post(conversations::hand_back),
         )
+        .route("/groups", get(groups_ui::list).post(groups_ui::create))
+        .route("/groups/new", get(groups_ui::new_page))
+        .route("/groups/{id}", get(groups_ui::page).post(groups_ui::save))
+        .route("/groups/{id}/frame", get(groups_ui::frame))
+        .route("/groups/{id}/test", post(groups_ui::send_test))
+        .route(
+            "/groups/{id}/confirm",
+            get(groups_ui::confirm_page).post(groups_ui::confirm),
+        )
+        .route("/groups/{id}/stop", post(groups_ui::stop))
+        .route("/groups/{id}/resume", post(groups_ui::resume))
+        .route("/groups/{id}/delete", post(groups_ui::delete))
         .route("/contacts", get(web::contacts).post(web::add_contact))
         .route("/pipeline", get(web::pipeline))
         .route("/pipeline/deals", post(web::add_deal))

@@ -820,6 +820,13 @@ pub async fn contacts(
                 }
                 button.btn type="submit" { "Search" }
             } }
+            @if !empty && !no_match && q.state != "archived" && me.role == crate::auth::Role::Admin && me.agent.is_none() {
+                p.t-meta {
+                    @if filtering {
+                        a.link-quiet href=(crate::groups_ui::new_path("", &q.q, &q.tag, &q.owner)) { "Message this group" }
+                    } @else { a.link-quiet href="/groups" { "Group messages" } }
+                }
+            }
             @if empty {
                 div.state {
                     h2.t-section { "No contacts yet" }
@@ -1418,6 +1425,8 @@ pub(crate) fn actor_label(actor: &str, staff: &[db::StaffRow]) -> String {
         }
     } else if actor.starts_with("workflow:") {
         "A workflow".to_owned()
+    } else if actor.starts_with("group:") {
+        "A group message".to_owned()
     } else if actor.starts_with("form:") {
         "A form".to_owned()
     } else if actor.starts_with("hook:") {
@@ -3829,9 +3838,9 @@ fn settings_markup(
                         input.input id="email_colour" name="email_colour" type="color" value=(b.colour) aria-invalid=[bad("email_colour")];
                     }
                     div.field {
-                        label for="email_footer" { "Postal address (optional)" }
+                        label for="email_footer" { "Postal address" }
                         input.input id="email_footer" name="email_footer" type="text" autocomplete="off" maxlength=(crate::design::FOOTER_MAX) placeholder="Lane Bakery, 1 High Street, Springfield" value=(b.footer) aria-invalid=[bad("email_footer")];
-                        span.t-meta { "Small print at the bottom. Many countries ask for it in marketing email." }
+                        span.t-meta { "Small print at the bottom of designed emails and group emails. Group emails can't go without it." }
                     }
                 }
                 div.field {
