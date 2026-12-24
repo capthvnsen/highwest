@@ -1319,6 +1319,7 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         "web_sends",
         "workflow_examples",
         "workflow_hooks",
+        "workflow_moves",
         "hook_posts",
         "hook_reviews",
         "google_connections",

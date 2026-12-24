@@ -1,0 +1,68 @@
+{
+ "workflowId": "wf-alert",
+ "status": "published",
+ "warnings": [],
+ "definition": {
+  "name": "Tell the team about a lead",
+  "source": {
+   "system": "builder"
+  },
+  "version": 7,
+  "triggers": [
+   {
+    "type": "contact_created",
+    "name": "New contact"
+   }
+  ],
+  "triggerRelation": "or",
+  "actions": [
+   {
+    "id": "e",
+    "type": "internal_notification",
+    "name": "Email the office",
+    "attributes": {
+     "type": "email",
+     "users": [
+      "user-ana",
+      "assigned_user"
+     ],
+     "subject": "New lead: {{contact.name}}",
+     "html": "<p>{{contact.name}} on {{contact.phone}}</p><p><a href=\"https://fernhill-roofing.example/rota\">Rota</a></p>"
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "s",
+    "type": "internal_notification",
+    "name": "Text Ana",
+    "attributes": {
+     "type": "sms",
+     "users": [
+      "user-ana"
+     ],
+     "body": "New lead: {{contact.name}} {{contact.phone}}"
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   }
+  ],
+  "edges": [
+   {
+    "from": "e",
+    "to": "s"
+   }
+  ],
+  "settings": {
+   "allowReEntry": true,
+   "stopOnResponse": true,
+   "allowMultipleOpportunities": false,
+   "isConversationsMarkAsRead": false,
+   "timezone": "account"
+  }
+ }
+}
