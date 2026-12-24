@@ -494,3 +494,32 @@ test("a photo added to a reply is left to the browser to send, and the reply its
   assert.equal(add.prevented, undefined);
   assert.equal(posts(), 1);
 });
+
+test("a tapped notification goes to its conversation, in the page that has it open when one does", async () => {
+  const on = {};
+  const shown = [];
+  const opened = [];
+  const open = { url: "https://crm.example/conversations/7?from=1", said: [], postMessage(m) { this.said.push(m); }, focus() { this.focused = true; } };
+  const self = {
+    location: { origin: "https://crm.example" },
+    addEventListener: (type, heard) => { on[type] = heard; },
+    registration: { showNotification: async (title, options) => { shown.push({ title, ...options }); } },
+    clients: { matchAll: async () => [open], openWindow: async (url) => { opened.push(url); } },
+  };
+  vm.runInNewContext(read("sw.js"), { self, URL });
+  assert.deepEqual(Object.keys(on).sort(), ["install", "notificationclick", "push"]);
+  const fire = async (type, event) => {
+    let work;
+    on[type]({ ...event, waitUntil: (w) => { work = w; } });
+    await work;
+  };
+  await fire("push", { data: { json: () => ({ title: "Ada", body: "New text", tag: "/conversations/7", url: "/conversations/7" }) } });
+  // Phones end a page's notifications when one push shows none.
+  await fire("push", { data: null });
+  assert.deepEqual(shown.map((n) => [n.title, n.data]), [["Ada", "/conversations/7"], ["HighWest", "/conversations"]]);
+  const tap = (data) => fire("notificationclick", { notification: { data, close() {} } });
+  await tap("/conversations/7");
+  assert.deepEqual([open.said, open.focused, opened], [["news"], true, []]);
+  await tap("/conversations/8");
+  assert.deepEqual(opened, ["https://crm.example/conversations/8"]);
+});

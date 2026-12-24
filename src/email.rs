@@ -314,6 +314,15 @@ impl SealKey {
         Some(SealKey(key))
     }
 
+    /// Another key, for a use of its own.
+    pub(crate) fn derive(&self, use_: &str) -> [u8; 32] {
+        let mut key = [0u8; 32];
+        hkdf::Hkdf::<Sha256>::new(None, &self.0)
+            .expand(use_.as_bytes(), &mut key)
+            .expect("32 bytes are few enough");
+        key
+    }
+
     fn aad(row: i64) -> String {
         format!("connection:{row}")
     }

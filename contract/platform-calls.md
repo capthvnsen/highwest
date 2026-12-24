@@ -11,7 +11,7 @@ Asked before the platform puts HighWest to sleep. Answer within 2 s, at most 1 K
 - `{"at": null}`: nothing scheduled.
 - `{"at": "<RFC 3339 time>"}`: wake HighWest then. The platform clamps it to 24 hours ahead.
 
-HighWest answers the earliest time a workflow run or a workflow's web request is due, or an email (booking emails included), text or webhook delivery is queued, or a photo in a text is to be fetched from the text provider, and never a time already past: a run that is due, or overdue after a sleep, answers now. Runs waiting for a person need no alarm. It answers `{"at": null}` when nothing is due, and while workflows are paused after a restore (`/data/.restored-at`) until an admin resumes them.
+HighWest answers the earliest time a workflow run or a workflow's web request is due, or an email (booking emails included), text or webhook delivery is queued, or a photo in a text is to be fetched from the text provider, or a person's phone is to be told of a message, and never a time already past: a run that is due, or overdue after a sleep, answers now. Runs waiting for a person need no alarm. It answers `{"at": null}` when nothing is due, and while workflows are paused after a restore (`/data/.restored-at`) until an admin resumes them.
 
 ## `POST /_bw/keys`
 
@@ -162,6 +162,20 @@ A post carrying its provider's good signature is not held to the connection's li
 
 A request that needs a person and has no good statement gets a short HighWest page (`401`) that asks for its style sheets, `/a/<hash>/bw.css` and `/a/<hash>/hw.css`, and its logo, `/a/<hash>/logo-tile.svg` (`<hash>` is 12 hex characters and changes when the files do). A host may let a signed-out `GET` or `HEAD` of these files, and nothing else under `/a/`, through without signing in. They hold no customer data and no keys, though they show that a site runs HighWest. HighWest itself still answers them only with a person statement, so the page stays unstyled until a HighWest release opens them.
 
+## The app on a phone
+
+A person can put HighWest on their phone's home screen and turn on notifications there. This adds no public path. Three signed-in addresses serve it, each with an ordinary person statement:
+
+| Path | What asks for it | Cookies |
+|---|---|---|
+| `/app.webmanifest` | the browser, for the home screen; it holds the icons itself, since some phones fetch icons without cookies | sent: the page asks with `crossorigin="use-credentials"` |
+| `/sw.js` | the browser, for the script that shows notifications, and again now and then to update it | sent, as for any script of the page's own origin |
+| `/phone` | the person | sent |
+
+Signed out, all three answer like any other page. A platform must not answer `/sw.js` with a script of its own: a browser would run it in place of HighWest's until the person's next signed-in visit, and their phone would show nothing. With another sign-in in front, HighWest is not told when someone signs out or is removed there: their phone hears on until 14 days after their last visit.
+
+HighWest posts each notification to the address the person's browser gave, by the same rules as a webhook: https, a public address, checked again at every send.
+
 ## Calls to the platform (optional)
 
 Only for Google Calendar, and only on a host that offers its own Google client. With `HW_PLATFORM_URL` (`scheme://host[:port]`), `HW_PLATFORM_KEY` (64 hex characters) and `HW_SECRET` set, HighWest may make these two calls to that address. A server may instead use its operator's own Google client (`HW_GOOGLE_CLIENT_ID` and `HW_GOOGLE_CLIENT_SECRET`, return address `<HW_PUBLIC_URL>/calendar/google/return`), which wins if both are set and never calls a platform. With neither, Google Calendar appears nowhere.
@@ -194,5 +208,5 @@ HighWest records its start time before it takes requests, and sends no email or 
 
 The two `/sign-in` paths exist only with `HW_SIGN_IN=built-in` (statements.md); otherwise they are like any other unknown path. A `POST` to either must carry `origin` equal to the origin of `HW_PUBLIC_URL`, and `sec-fetch-site`, if sent, `same-origin`; a host must forward both unchanged. Their pages send the strict policy of the other public pages, with `frame-ancestors 'none'`.
 
-`POST /sign-in` always answers the same sentence, "If that address can sign in, a link is on its way.", whether or not the address is a person, is over a limit or was sent a link; only while email is not connected does it say so instead. A link is made only for a current person within the limits above, works once, for 15 minutes, and is emailed through the connected provider without waiting for approval. A link is a `<token>` of 43 characters, kept only as SHA-256; opening it uses nothing, so a mail scanner that fetches it cannot spend it, and only the `POST` from its button signs in. Neither a link nor a session id is ever written to a log, with one exception: on a start with nobody in the list, HighWest adds `HW_ADMIN_EMAIL` as the first admin and prints one setup link, valid for 24 hours. Each start until that link is used prints a new one and voids the one before; once it is used, no link is ever printed again.
+`POST /sign-in` always answers the same sentence, "If that address can sign in, a link is on its way.", whether or not the address is a person, is over a limit or was sent a link; only while email is not connected does it say so instead. One that carries `link`, the whole emailed link pasted into the app on a phone's home screen, looks nothing up and answers `303` to that link's page here, whatever host was pasted. A link is made only for a current person within the limits above, works once, for 15 minutes, and is emailed through the connected provider without waiting for approval. A link is a `<token>` of 43 characters, kept only as SHA-256; opening it uses nothing, so a mail scanner that fetches it cannot spend it, and only the `POST` from its button signs in. Neither a link nor a session id is ever written to a log, with one exception: on a start with nobody in the list, HighWest adds `HW_ADMIN_EMAIL` as the first admin and prints one setup link, valid for 24 hours. Each start until that link is used prints a new one and voids the one before; once it is used, no link is ever printed again.
 

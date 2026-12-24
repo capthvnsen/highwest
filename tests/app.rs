@@ -13342,6 +13342,8 @@ mod sign_in;
 
 #[path = "app/photos.rs"]
 mod photos;
+#[path = "app/push.rs"]
+mod push;
 #[path = "app/public.rs"]
 mod public;
 #[path = "app/removals.rs"]

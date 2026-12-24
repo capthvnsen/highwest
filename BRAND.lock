@@ -1,6 +1,9 @@
 # Brand files. Fonts: SIL OFL 1.1 (licences beside them).
 c30924714278ce5b2c01d38c714b6c9f0cdc3491b89b4a9fd21e5db1cf5f2431  assets/bw.css
 1cac5694c4188ede2403b5984914814511c0f664eefe309c6d84e880939c686d  assets/logo-tile.svg
+# The same mark for phones, edge to edge.
+f1ec9daf7e1daeb1fd8ebf2bb29c84bf720488b05d99244251fe2a722b809556  assets/icon-192.png
+dbb92212d9fa57c4bffb02cf2221c2dad0bca32a201800bc2b4f1e5edba928ee  assets/icon-512.png
 96468ae7727580c804f679aa5d29c75389e605fb2e41ae6a067ad86e5e9a86a9  assets/fonts/funnel-display.woff2
 db04420f79a43edcd72f8222ffc13411933e52d50b08020bd045197a62516092  assets/fonts/funnel-sans.woff2
 52de70091213c9eab340e2a7ac59e7b6b2b94e089bf69ef38479b22cfde4274c  assets/fonts/plex-mono-400.woff2

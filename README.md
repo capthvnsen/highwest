@@ -31,7 +31,7 @@ With a sign-in service, HighWest does not start without these four. It stops wit
 
 Optional:
 
-- `HW_SECRET`: at least 16 characters, needed to connect email, texts or Google Calendar. Make one once, for example with `openssl rand -hex 32`, keep a copy somewhere safe, and `export HW_SECRET=...` before the command above. A different value later cannot open what was saved, and each connection has to be made again.
+- `HW_SECRET`: at least 16 characters, needed to connect email, texts or Google Calendar, and for phone notifications. Make one once, for example with `openssl rand -hex 32`, keep a copy somewhere safe, and `export HW_SECRET=...` before the command above. A different value later cannot open what was saved, and each connection has to be made again.
 - `HW_LISTEN` (default `0.0.0.0:8080`) and `HW_DATA_DIR` (default `/data`): the address and port HighWest listens on, and the folder it keeps everything in.
 - `HW_TRUSTED_PROXY` ([Behind a proxy](#behind-a-proxy)), `HW_PUBLIC_API` ([Keys and the API](#keys-and-the-api)), `HW_GOOGLE_CLIENT_ID` and `HW_GOOGLE_CLIENT_SECRET` ([Google Calendar](#google-calendar)).
 - `HW_HOME_URL`: where the "Back to" link goes, if not `HW_ISSUER`.
@@ -163,6 +163,14 @@ Photos people text you show in Conversations, and you can add one photo to a tex
 All photos together may take 500 MB. When that is full nothing is deleted: a new photo is not kept and the conversation says so, and no photo can be sent. Deleting a contact deletes their photos.
 
 Your text provider fetches a photo you send from `HW_PUBLIC_URL`, at a random address that works for an hour, so it must be able to reach HighWest, as it already does to deliver texts.
+
+## Phone notifications
+
+HighWest can tell a person's phone when a customer writes, or when a message waits for their approval. Each person turns it on for their own phone, under their letter at the top, then Phone notifications: that page has the steps. An iPhone needs HighWest on its Home Screen first (iOS 16.4 or later); Android and computers do not. The contact's owner hears; when a contact has no owner, or the owner has it off, the people your live workflows alert hear, and if none of them has it on, everyone who has.
+
+The phone shows the contact's name, and the message only for a person who chose that. It needs `HW_SECRET` and an https `HW_PUBLIC_URL`; with a new `HW_SECRET` each person turns it on again. Notifications travel through the phone maker's own push service (Apple, Google, Mozilla or Microsoft), encrypted so only that phone can read them, and HighWest must be able to reach it.
+
+A phone stops hearing when its person turns it off or signs out, when they are removed under built-in sign-in, and when they have not opened HighWest for 14 days.
 
 ## Google Calendar
 

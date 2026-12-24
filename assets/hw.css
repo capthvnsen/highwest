@@ -414,3 +414,4 @@ a.row:active, .menu-item:active { background: var(--hover); }
 /* A list clips what spills out of it, so its rows draw the ring inside. */
 .rows :is(a.row, .row > a):focus-visible { outline-offset: -2px; }
 .today-empty, .board-empty, .conv-empty { color: var(--text-2); }
+.numbered { list-style: decimal; padding-left: var(--s5); }

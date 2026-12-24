@@ -134,6 +134,7 @@ async fn main() {
     highwest::cx::spawn(state.clone());
     highwest::webstep::spawn(state.clone());
     highwest::photos::spawn(state.clone());
+    highwest::push::spawn(state.clone());
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .unwrap_or_else(|e| {

@@ -193,6 +193,7 @@ pub async fn guard(State(s): S, mut req: Request, next: Next) -> Response {
         s.outbox.notify_one();
         s.hooks.wake.notify_one();
         s.hooks.photos.notify_one();
+        s.hooks.phones.notify_one();
         s.cx.wake.notify_one();
     }
     res
@@ -418,6 +419,7 @@ fn profile(me: &Person, theme: Theme, back: &str) -> Markup {
                     }
                 }
                 div.menu-sep {}
+                @if me.role.can_write() { a.menu-item href="/phone" { "Phone notifications" } }
                 @if me.own_session {
                     @if me.role == crate::auth::Role::Admin {
                         a.menu-item href="/settings/people" { "People" }
@@ -499,6 +501,8 @@ fn shell_parts(
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (title) " · HighWest" }
+                // Asked for with the sign-in, which browsers leave out unless told.
+                link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials";
                 link rel="icon" href=(assets::url("logo-tile.svg"));
                 link rel="stylesheet" href=(assets::url("bw.css"));
                 link rel="stylesheet" href=(assets::url("hw.css"));

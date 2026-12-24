@@ -45,3 +45,53 @@ document.querySelectorAll("[data-photo]").forEach((box) => {
 document.addEventListener("submit", (event) => {
   if (event.submitter?.formEnctype === "multipart/form-data") event.target.dataset.native = "";
 }, true);
+
+// Turning notifications on for this phone. Without what this needs, the page shows only the steps.
+const alerts = document.querySelector("[data-phone]");
+if (alerts && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window) {
+  const say = alerts.querySelector("[role=status]");
+  const button = alerts.querySelector("button");
+  const known = JSON.parse(alerts.dataset.on);
+  const packed = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const blocked = () => { say.textContent = "Notifications are blocked. Allow them for HighWest in this phone's settings, then open this page again."; };
+  const look = async () => {
+    const worker = await navigator.serviceWorker.getRegistration("/");
+    const here = await worker?.pushManager.getSubscription();
+    const on = here && here.endpoint in known;
+    if (Notification.permission === "denied") return blocked();
+    say.textContent = on ? "Notifications are on for this phone." : "Notifications are off for this phone.";
+    button.textContent = on ? "Save" : "Turn on notifications";
+    alerts.elements.words.checked = Boolean(on && known[here.endpoint]);
+    button.hidden = false;
+  };
+  look();
+  alerts.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (button.getAttribute("aria-busy")) return;
+    button.setAttribute("aria-busy", "true");
+    try {
+      if (await Notification.requestPermission() !== "granted") return blocked();
+      await navigator.serviceWorker.register("/sw.js");
+      const { pushManager } = await navigator.serviceWorker.ready;
+      const key = alerts.dataset.phone;
+      let here = await pushManager.getSubscription();
+      // Made under another key, or dropped here before: a new one takes its place.
+      if (here && !(here.endpoint in known)) here = await here.unsubscribe() && null;
+      here ||= await pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+      alerts.elements.endpoint.value = here.endpoint;
+      for (const name of ["p256dh", "auth"]) alerts.elements[name].value = packed(here.getKey(name));
+      alerts.submit();
+    } catch {
+      say.textContent = "This phone couldn't turn notifications on. Check your connection and try again.";
+    } finally {
+      button.removeAttribute("aria-busy");
+    }
+  });
+}
+
+// A notification for the conversation already open was tapped: show what came, unless they are typing.
+navigator.serviceWorker?.addEventListener("message", () => {
+  const typing = [...document.querySelectorAll("textarea")].some((box) => box.value !== box.defaultValue);
+  if (!typing) location.reload();
+});
+navigator.serviceWorker?.startMessages();

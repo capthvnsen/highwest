@@ -201,6 +201,11 @@ fn session_id(origin: &str, h: &HeaderMap) -> Option<String> {
         .map(|(_, v)| v.to_owned())
 }
 
+/// What a request's session is kept as.
+pub(crate) fn session_hash(origin: &str, h: &HeaderMap) -> Option<[u8; 32]> {
+    session_id(origin, h).map(|id| hash(&id))
+}
+
 /// The person a session cookie belongs to, read fresh from `people` on every request, and the
 /// cookie to send again when the session's 30 days were moved on.
 pub async fn person(
@@ -289,6 +294,9 @@ pub async fn sign_in_page() -> Response {
 pub struct AskForm {
     #[serde(default)]
     email: String,
+    /// The whole emailed link, pasted.
+    #[serde(default)]
+    link: String,
 }
 
 enum Asked {
@@ -303,6 +311,14 @@ pub async fn ask(State(s): S, h: HeaderMap, Form(f): Form<AskForm>) -> Response 
             StatusCode::FORBIDDEN,
             "This came from another site, so nothing was saved.",
         );
+    }
+    if !f.link.is_empty() {
+        return match f.link.trim().rsplit_once("/sign-in/") {
+            Some((_, link)) if crate::inbox::token_ok(link) => {
+                Redirect::to(&format!("/sign-in/{link}")).into_response()
+            }
+            _ => gone(),
+        };
     }
     let Some(email) = email_ok(&f.email) else {
         return page(
@@ -358,7 +374,17 @@ pub async fn ask(State(s): S, h: HeaderMap, Form(f): Form<AskForm>) -> Response 
             }
             page(
                 StatusCode::OK,
-                html! { h1 { (SENT) } p { a href="/sign-in" { "Use another address" } } },
+                html! {
+                    h1 { (SENT) }
+                    p { a href="/sign-in" { "Use another address" } }
+                    // A link opened on an iPhone opens Safari, which signs in Safari alone.
+                    p { "Opened HighWest from your Home Screen? Copy the link in the email and paste it here." }
+                    form method="post" action="/sign-in" {
+                        label for="link" { "Link from the email" }
+                        input id="link" name="link" type="url" autocomplete="off" required maxlength="500";
+                        button type="submit" { "Continue" }
+                    }
+                },
             )
         }
         Err(_) => oops(),

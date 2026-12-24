@@ -36,6 +36,7 @@ pub mod openrouter;
 mod outbox_ui;
 pub mod photos;
 pub mod public;
+pub mod push;
 pub mod receptionist;
 pub mod report;
 pub mod send;
@@ -133,6 +134,7 @@ impl AppState {
             self.hooks.wake.clone(),
             self.hooks.web.wake.clone(),
             self.hooks.photos.clone(),
+            self.hooks.phones.clone(),
             self.cx.wake.clone(),
         ]
     }
@@ -453,6 +455,10 @@ pub fn app(state: Arc<AppState>) -> Router {
             post(conversations::add_photo).route_layer(DefaultBodyLimit::max(25_000_000)),
         )
         .route("/conversations/{id}/photos/{photo}", get(photos::serve))
+        .route("/phone", get(push::page).post(push::turn_on))
+        .route("/phone/{id}/remove", post(push::turn_off))
+        .route("/app.webmanifest", get(push::manifest))
+        .route("/sw.js", get(push::worker))
         .route("/conversations/{id}/reply", post(conversations::reply))
         .route("/conversations/{id}/read", post(conversations::mark_read))
         .route("/conversations/{id}/done", post(conversations::finish))

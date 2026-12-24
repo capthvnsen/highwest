@@ -388,6 +388,17 @@ async fn asking_for_a_link_never_says_who_can_sign_in() {
     assert_eq!(known, unknown);
     assert_eq!(known.0, StatusCode::OK);
     assert!(known.1.contains(sign_in::SENT));
+    // Pasted where it was asked for, the link opens its page there and is not used up.
+    for (pasted, status, to) in [
+        (" http://localhost:48480/sign-in/abc_-9 ", StatusCode::SEE_OTHER, "/sign-in/abc_-9"),
+        ("https://evil.example/sign-in/../x", StatusCode::NOT_FOUND, ""),
+        ("//evil.example", StatusCode::NOT_FOUND, ""),
+    ] {
+        let form = form_body(&[("link", pasted)]);
+        let (got, h, _) = t.send(request("POST", "/sign-in", None, Some(&form))).await;
+        assert_eq!(got, status, "{pasted}");
+        assert_eq!(h.get(header::LOCATION).map_or("", |v| v.to_str().unwrap()), to);
+    }
 
     let link = emailed_link(&fake, 0).await;
     let sent = &fake.sends()[0]["msg"];
@@ -557,6 +568,10 @@ async fn signing_out_ends_the_session_on_the_server() {
     let session = admin_session(&t).await;
     let (_, _, page) = t.open("/today", &session).await;
     assert!(page.contains("action=\"/sign-out\"") && !page.contains("/_tent/signout"));
+    let phone = push::Phone::start("push-s.example", "93.184.216.69").await;
+    let (status, _, page) = t.post_as("/phone", &session, &phone.form(false)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    assert_eq!(t.tally("SELECT count(*) FROM phones").await, 1);
     let (status, h, _) = t.post_as("/sign-out", &session, "").await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(h[header::LOCATION], "/sign-in");
@@ -567,6 +582,7 @@ async fn signing_out_ends_the_session_on_the_server() {
             .starts_with("hw_session=; Path=/; Max-Age=0")
     );
     assert_eq!(t.tally("SELECT count(*) FROM sessions").await, 0);
+    assert_eq!(t.tally("SELECT count(*) FROM phones").await, 0, "it would still ring");
     assert_eq!(t.open("/today", &session).await.0, StatusCode::UNAUTHORIZED);
     // The style files need a session too, so the page a stranger meets asks for none of them.
     let (status, _, page) = t.get("/", None).await;

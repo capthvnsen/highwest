@@ -1296,6 +1296,9 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
     for table in [
         "photos",
         "photo_links",
+        "phones",
+        "phone_news",
+        "phone_notices",
         "booking_notices",
         "booking_type_people",
         "booking_types",
