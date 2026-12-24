@@ -331,7 +331,10 @@ async fn a_push_address_is_held_to_a_webhooks_rules_when_kept_and_each_time() {
         DNS.name("push-g.example", &[&[ip]]);
         let (status, page) = t.phone_on("max@example.com", &max, false).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{ip}");
-        assert!(page.contains("isn&#39;t a public one") || page.contains("isn't a public one"));
+        assert!(
+            page.contains("notification service didn't answer"),
+            "{page}"
+        );
     }
     assert!(
         !DNS.dialled()

@@ -623,8 +623,9 @@ pub async fn turn_on(
     if p256dh.len() != 65 || auth.len() != 16 || PublicKey::from_sec1_bytes(&p256dh).is_err() {
         return show(&s, &me, &h, Some(UNREADABLE)).await;
     }
-    if let Err(problem) = webhooks::check_address(&s, &f.endpoint).await {
-        return show(&s, &me, &h, Some(problem)).await;
+    // Nobody typed the address, so what is wrong with it is not theirs to put right.
+    if webhooks::check_address(&s, &f.endpoint).await.is_err() {
+        return show(&s, &me, &h, Some(REFUSED)).await;
     }
     let phone = Phone {
         endpoint: f.endpoint,
