@@ -730,6 +730,13 @@ pub fn one_each(c: &Connection, newest: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Tells no webhook of what the same transaction wrote after `newest`.
+pub fn say_nothing(c: &Connection, newest: i64) -> rusqlite::Result<()> {
+    c.prepare_cached("DELETE FROM webhook_deliveries WHERE id > ?1")?
+        .execute([newest])?;
+    Ok(())
+}
+
 pub fn turn_off(c: &Connection, id: i64, actor: &str, now: i64) -> rusqlite::Result<()> {
     let tx = c.unchecked_transaction()?;
     if stop(&tx, id, "person", now)? {

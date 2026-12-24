@@ -224,6 +224,7 @@ async fn setup_parts(
         endpoints,
         outbox: Arc::default(),
         pending_imports: Default::default(),
+        moving: highwest::move_data::Moving::at("http://127.0.0.1:9"),
         pending_texts: Default::default(),
         hooks: offline_hooks(),
         cx: offline_cx(),
@@ -5402,6 +5403,7 @@ async fn the_scheduler_runs_a_step_soon_after_a_page_post() {
         endpoints: closed_endpoints(),
         outbox: Arc::default(),
         pending_imports: Default::default(),
+        moving: highwest::move_data::Moving::at("http://127.0.0.1:9"),
         pending_texts: Default::default(),
         hooks: Default::default(),
         cx: offline_cx(),
@@ -12324,6 +12326,7 @@ async fn an_unknown_outcome_waits_for_a_person_and_temporary_failures_back_off()
         },
         outbox: Arc::default(),
         pending_imports: Default::default(),
+        moving: highwest::move_data::Moving::at("http://127.0.0.1:9"),
         pending_texts: Default::default(),
         hooks: Default::default(),
         cx: offline_cx(),
@@ -13393,3 +13396,5 @@ mod runs;
 
 #[path = "app/controls.rs"]
 mod controls;
+#[path = "app/move_in.rs"]
+mod move_in;

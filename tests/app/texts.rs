@@ -5197,6 +5197,7 @@ fn install_voice(t: &mut T, model: Arc<VoiceModel>) {
         endpoints: t.state.endpoints.clone(),
         outbox: Arc::default(),
         pending_imports: Default::default(),
+        moving: highwest::move_data::Moving::at("http://127.0.0.1:9"),
         pending_texts: Default::default(),
         hooks: offline_hooks(),
         cx: cx::Agent::new(model),

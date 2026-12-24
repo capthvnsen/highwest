@@ -242,6 +242,7 @@ pub(super) async fn boot_at(
         endpoints,
         outbox: Arc::default(),
         pending_imports: Default::default(),
+        moving: highwest::move_data::Moving::at("http://127.0.0.1:9"),
         pending_texts: Default::default(),
         hooks: Hooks::new(net),
         cx: super::offline_cx(),

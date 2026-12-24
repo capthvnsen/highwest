@@ -115,6 +115,7 @@ async fn main() {
         endpoints: highwest::email::Endpoints::default(),
         outbox: Arc::default(),
         pending_imports: Default::default(),
+        moving: Default::default(),
         pending_texts: Default::default(),
         hooks: Default::default(),
         cx: Default::default(),
@@ -133,6 +134,7 @@ async fn main() {
     highwest::webhooks::spawn(state.clone());
     highwest::cx::spawn(state.clone());
     highwest::webstep::spawn(state.clone());
+    highwest::move_data::spawn(state.clone());
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .unwrap_or_else(|e| {

@@ -219,6 +219,7 @@ impl T {
                 endpoints: closed_endpoints(),
                 outbox: Arc::default(),
                 pending_imports: Default::default(),
+                moving: highwest::move_data::Moving::at("http://127.0.0.1:9"),
                 pending_texts: Default::default(),
                 hooks: offline_hooks(),
                 cx: offline_cx(),

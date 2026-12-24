@@ -362,7 +362,7 @@ pub fn save_type(
     actor: &str,
     now: i64,
 ) -> Checked<i64> {
-    let tx = c.unchecked_transaction()?;
+    let tx = db::unit(c)?;
     if f.name.is_empty() || f.name.chars().count() > 100 {
         return refuse("name", "Give it a name of up to 100 characters.");
     }
@@ -1631,10 +1631,12 @@ pub fn starting(c: &Connection, from: i64, to: i64) -> rusqlite::Result<Vec<Entr
 
 pub const NEEDS_PAGE: i64 = 25;
 
-/// Bookings still to come whose person no longer takes bookings: the first few and how many.
+/// Bookings still to come whose person no longer takes bookings: the first few and how many. One
+/// that came with an old account is with whoever had it there, so it asks for nobody.
 pub fn needs_person(c: &Connection, now: i64) -> rusqlite::Result<(Vec<Entry>, i64)> {
     const WHERE: &str = "b.cancelled_at IS NULL AND b.end_at > ?1 AND b.kind = 'booking'
-       AND NOT EXISTS (SELECT 1 FROM calendar_people p WHERE p.email = b.person_email AND p.takes_bookings = 1)";
+       AND NOT EXISTS (SELECT 1 FROM calendar_people p WHERE p.email = b.person_email AND p.takes_bookings = 1)
+       AND NOT EXISTS (SELECT 1 FROM moved m WHERE m.kind = 'booking' AND m.new_id = b.id)";
     let count = c.query_row(
         &format!("SELECT count(*) FROM bookings b WHERE {WHERE}"),
         [now],

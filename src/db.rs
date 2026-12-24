@@ -66,6 +66,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0066_workflow_controls.sql"),
     include_str!("../migrations/0067_daily_batches.sql"),
     include_str!("../migrations/0068_unread_posts.sql"),
+    include_str!("../migrations/0069_move_in.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;
@@ -801,7 +802,7 @@ pub fn contact_view(
                     || ':' || CASE WHEN m.direction = 'in' AND m.sender_checked = 0 THEN 'unchecked' ELSE '' END
                     || ':' || coalesce(m.booking_id, ''),
                   substr(m.body, 1, 2000), coalesce(m.subject, ''), 3
-           FROM messages m WHERE m.contact_id = ?1 AND m.state != 'discarded'
+           FROM messages m WHERE m.contact_id = ?1 AND (m.state != 'discarded' OR m.moved IS NOT NULL)
          )",
     );
     if from.is_some() {
@@ -1181,7 +1182,7 @@ pub fn open_replies(c: &Connection, id: i64, through: i64) -> rusqlite::Result<i
     )
 }
 
-/// One backward page of a contact's non-discarded messages, rendered oldest to newest.
+/// One backward page of a contact's messages, moved ones among them, rendered oldest to newest.
 /// Only clipped previews leave the database thread; a whole body is read by its own route.
 pub fn conversation_thread(
     c: &Connection,
@@ -1200,7 +1201,7 @@ pub fn conversation_thread(
                 substr(body, 1, 500), length(body), coalesce(sent_at, created_at), created_at, sent_at,
                 coalesce(flag, ''), sender_checked, booking_id
          FROM messages m
-         WHERE contact_id = ?1 AND state != 'discarded'",
+         WHERE contact_id = ?1 AND (state != 'discarded' OR moved IS NOT NULL)",
     );
     let mut args = vec![Value::Integer(id)];
     if let Some((at, message)) = before {
@@ -1294,7 +1295,7 @@ pub fn conversation_whole_message(
                     coalesce(subject, ''), length(coalesce(subject, '')), body, length(body),
                     coalesce(sent_at, created_at), created_at, sent_at, coalesce(flag, ''), sender_checked, booking_id
              FROM messages
-             WHERE id = ?1 AND contact_id = ?2 AND state != 'discarded'",
+             WHERE id = ?1 AND contact_id = ?2 AND (state != 'discarded' OR moved IS NOT NULL)",
             params![message_id, contact_id],
             conversation_message_row,
         )

@@ -41,14 +41,15 @@ fn count(c: &Connection, sql: &str, from: i64, to: i64) -> rusqlite::Result<i64>
     c.query_row(sql, params![from, to], |r| r.get(0))
 }
 
-/// Deals that entered a won or lost stage in the window, by a move or by being added there.
+/// Deals that entered a won or lost stage in the window, by a move or by being added there. None
+/// that came with an old account: those closed there.
 fn closed(c: &Connection, kind: &str, from: i64, to: i64) -> rusqlite::Result<i64> {
     c.query_row(
         "SELECT count(*) FROM events e
          JOIN stages s ON s.id = CASE e.type WHEN 'deal_moved' THEN json_extract(e.data, '$.toStage')
                                              ELSE json_extract(e.data, '$.stage') END
          WHERE e.type IN ('deal_moved', 'deal_created') AND s.kind = ?3
-           AND e.created_at >= ?1 AND e.created_at < ?2",
+           AND e.created_at >= ?1 AND e.created_at < ?2 AND substr(e.actor, 1, 7) != 'import:'",
         params![from, to, kind],
         |r| r.get(0),
     )
@@ -89,13 +90,15 @@ fn week(c: &Connection, from: i64, to: i64) -> rusqlite::Result<Week> {
         bookings: count(
             c,
             "SELECT count(*) FROM bookings WHERE kind = 'booking' AND cancelled_at IS NULL
-               AND created_at >= ?1 AND created_at < ?2",
+               AND created_at >= ?1 AND created_at < ?2
+               AND NOT EXISTS (SELECT 1 FROM moved m WHERE m.kind = 'booking' AND m.new_id = bookings.id)",
             from,
             to,
         )?,
         leads: count(
             c,
-            "SELECT count(*) FROM contacts WHERE created_at >= ?1 AND created_at < ?2",
+            "SELECT count(*) FROM contacts WHERE created_at >= ?1 AND created_at < ?2
+               AND NOT EXISTS (SELECT 1 FROM moved m WHERE m.kind = 'contact' AND m.new_id = contacts.id AND m.made = 1)",
             from,
             to,
         )?,

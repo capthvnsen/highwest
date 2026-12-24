@@ -29,6 +29,9 @@ mod import_ui;
 pub mod inbox;
 mod keys_ui;
 mod mcp;
+pub mod move_client;
+pub mod move_data;
+mod move_ui;
 mod oauth;
 mod once;
 pub mod openrouter;
@@ -92,6 +95,8 @@ pub struct AppState {
     pub outbox: Arc<tokio::sync::Notify>,
     /// Uploads staged between their preview and the second click; never written to the database.
     pub pending_imports: import_export::PendingImports,
+    /// The move from an old account: where that account is, and what wakes the move.
+    pub moving: move_data::Moving,
     /// Provider keys sealed between listing a text account's numbers and the pick; memory only.
     pub pending_texts: texts::PendingTextConnections,
     /// Outgoing webhooks: how they reach the network and what is in flight.
@@ -382,6 +387,12 @@ pub fn app(state: Arc<AppState>) -> Router {
             "/settings/import-export/export",
             post(import_ui::export_contacts),
         )
+        .route("/settings/move", get(move_ui::page))
+        .route("/settings/move/check", post(move_ui::check))
+        .route("/settings/move/start", post(move_ui::start))
+        .route("/settings/move/again", post(move_ui::again))
+        .route("/settings/move/carry-on", post(move_ui::carry_on))
+        .route("/settings/move/finish", post(move_ui::finish))
         .route("/today/answers/{id}", post(forms_ui::settle_answer))
         .route("/today/hooks/{id}", post(forms_ui::settle_hook))
         .route("/today/senders/{id}", post(forms_ui::settle_sender))
