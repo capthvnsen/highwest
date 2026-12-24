@@ -77,6 +77,8 @@ struct TextState {
     odd_next: Option<String>,
     /// What Telnyx's block list answers in place of its own page.
     odd_blocks: Option<Value>,
+    /// What Telnyx answers about the number's texting campaign: the status and the body.
+    campaign: (u16, Value),
 }
 
 /// A local stand-in for Twilio and Telnyx, speaking just enough of each API.
@@ -114,6 +116,7 @@ impl TextFake {
                 paged: false,
                 odd_next: None,
                 odd_blocks: None,
+                campaign: (404, json!({ "errors": [{ "code": "10005" }] })),
             })),
             url: format!("http://{}", l.local_addr().unwrap()),
         };
@@ -124,6 +127,10 @@ impl TextFake {
         });
         tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
         fake
+    }
+
+    pub(super) fn campaign(&self, status: u16, body: Value) {
+        self.state.lock().unwrap().campaign = (status, body);
     }
 
     pub(super) fn endpoints(&self) -> highwest::email::Endpoints {
@@ -161,7 +168,7 @@ impl TextFake {
         ]
     }
 
-    fn calls(&self) -> Vec<String> {
+    pub(super) fn calls(&self) -> Vec<String> {
         self.state.lock().unwrap().calls.clone()
     }
 
@@ -397,6 +404,9 @@ impl TextFake {
                         200,
                         json!({ "data": data, "meta": { "page_number": 1, "page_size": 250, "total_pages": 1, "total_results": data.len() } }),
                     )
+                }
+                ("GET", "/v2/10dlc/phone_number_campaigns/%2B14155550100") => {
+                    json(st.campaign.0, st.campaign.1.clone())
                 }
                 ("GET", "/v2/messaging_optouts") => {
                     if st.list_status != 200 {
@@ -1865,21 +1875,19 @@ async fn existing_numbers_are_listed_and_one_can_be_picked_or_typed(provider: &s
     let (_, settings, _, _) = t.connection().await.unwrap();
     assert!(settings.contains(OURS), "{settings}");
 
-    // Once connected the move is not explained; before connecting it is, without a key.
+    // Before connecting, the page leads to the move; both name the way without a key.
     let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
     assert!(!page.contains("Keep your current number"), "{page}");
     t.email_post("/settings/texts/remove", "admin", &[]).await;
     let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
     assert!(
-        page.contains("Keep your current number")
-            && page.contains("GoHighLevel")
-            && page.contains("LeadConnector Phone")
-            && page.contains("port-out PIN")
-            && page.contains("Twilio porting guide")
-            && page.contains("Telnyx porting guide"),
+        page.contains("Keep your current number") && page.contains("/settings/texts/move"),
         "{page}"
     );
-    assert!(!page.contains(TW_TOKEN) && !page.contains(TX_KEY));
+    assert!(
+        !page.contains("GoHighLevel"),
+        "named only where the move is"
+    );
 }
 
 #[test]

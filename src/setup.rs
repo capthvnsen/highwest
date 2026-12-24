@@ -5,7 +5,9 @@
 
 use crate::auth::{Person, Role};
 use crate::email;
-use crate::web::{actor_of, bare, clean, icon, oops, shell, shown_phone, theme_of, typed_phone};
+use crate::web::{
+    actor_of, bare, clean, icon, oops, shell, shown_phone, theme_of, typed_phone, valid_email,
+};
 use crate::{AppState, calendar, db, engine, now_ms, send, texts};
 use axum::extract::{Extension, Form, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -20,14 +22,15 @@ use std::time::Duration;
 type S = State<Arc<AppState>>;
 
 const HOUR: i64 = 3_600_000;
-/// Test texts an admin may send in an hour, whoever they send to.
-pub const TEXTS_AN_HOUR: i64 = 3;
+/// Test texts, and test emails, an admin may send in an hour, whoever they send to.
+pub const TESTS_AN_HOUR: i64 = 3;
 /// The longest the page waits for the email provider.
 const ASK_MOST: Duration = Duration::from_secs(15);
-const SENT_TEST: &str = "sent a test text";
 const BOOKING_NAME: &str = "30-minute meeting";
 const FOLLOW_UP_NAME: &str = "Follow up with new leads";
-const TEST_BODY: &str = "This is a test text from {business}. Texting works.";
+const TEST_TEXT: &str = "This is a test text from {business}. Texting works.";
+const TEST_EMAIL: &str =
+    "This is a test email from {business}. Reply to it to check where replies arrive.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mark {
@@ -168,17 +171,83 @@ fn email_rows(c: &Connection) -> rusqlite::Result<Mail> {
     ))
 }
 
-/// The newest test text: its state, its error code and the number it went to.
-fn last_test(c: &Connection) -> rusqlite::Result<Option<(String, Option<String>, String)>> {
+fn sent_test(channel: &str) -> &'static str {
+    if channel == "text" {
+        "sent a test text"
+    } else {
+        "sent a test email"
+    }
+}
+
+/// The newest test on a channel: its state, its error code, where it went, and whether its
+/// contact has answered on that channel since.
+#[allow(clippy::type_complexity)]
+fn last_test(
+    c: &Connection,
+    channel: &str,
+) -> rusqlite::Result<Option<(String, Option<String>, String, bool)>> {
     use rusqlite::OptionalExtension;
     c.query_row(
-        "SELECT m.state, m.error_code, m.to_addr FROM activity a
-         JOIN messages m ON m.id = CAST(substr(a.object, 9) AS INTEGER)
+        "SELECT m.state, m.error_code, m.to_addr, EXISTS (SELECT 1 FROM messages i
+           WHERE i.contact_id = m.contact_id AND i.direction = 'in' AND i.channel = m.channel AND i.id > m.id)
+         FROM activity a JOIN messages m ON m.id = CAST(substr(a.object, 9) AS INTEGER)
          WHERE a.action = ?1 ORDER BY a.id DESC LIMIT 1",
-        [SENT_TEST],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        [sent_test(channel)],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )
     .optional()
+}
+
+/// What became of the newest test on a channel, and of the reply to it.
+pub(crate) fn test_row(c: &Connection, channel: &str) -> rusqlite::Result<Row> {
+    let Some((state, code, to, replied)) = last_test(c, channel)? else {
+        let what = if channel == "text" {
+            "a number"
+        } else {
+            "an address"
+        };
+        return Ok(row(
+            Mark::NotDone,
+            format!(
+                "No test {channel} sent yet. Type {what} you can read and press Send test {channel}."
+            ),
+        ));
+    };
+    let to = shown_phone(&to).into_owned();
+    Ok(match state.as_str() {
+        "sent" | "delivered" => row(
+            Mark::Done,
+            format!(
+                "A test {channel} went to {to}. {}",
+                if replied {
+                    "A reply from there has arrived."
+                } else {
+                    "No reply from there has arrived yet."
+                }
+            ),
+        ),
+        "failed" => row(
+            Mark::Failed,
+            format!(
+                "The test {channel} to {to} didn't go: {}.",
+                send::reason(channel, code.as_deref().unwrap_or(""))
+            ),
+        ),
+        "unconfirmed" => row(
+            Mark::NotDone,
+            format!(
+                "The test {channel} to {to} may not have gone. Look for it there, then send another."
+            ),
+        ),
+        "discarded" => row(
+            Mark::NotDone,
+            format!("The test {channel} to {to} was cancelled. Send another."),
+        ),
+        _ => row(
+            Mark::NotDone,
+            format!("The test {channel} to {to} is on its way. Reload in a moment."),
+        ),
+    })
 }
 
 fn text_row(c: &Connection) -> rusqlite::Result<(Row, bool)> {
@@ -199,40 +268,10 @@ fn text_row(c: &Connection) -> rusqlite::Result<(Row, bool)> {
             false,
         ));
     }
-    let r = match last_test(c)? {
-        None => row(
-            Mark::NotDone,
-            "No test text sent yet. Type a number you can read and press Send test text.",
-        ),
-        Some((state, code, to)) => {
-            let to = shown_phone(&to).into_owned();
-            match state.as_str() {
-                "sent" | "delivered" => row(Mark::Done, format!("A test text went to {to}.")),
-                "failed" => row(
-                    Mark::Failed,
-                    format!(
-                        "The test text to {to} didn't go: {}.",
-                        send::reason("text", code.as_deref().unwrap_or(""))
-                    ),
-                )
-                .fix("Open text settings", "/settings/texts"),
-                "unconfirmed" => row(
-                    Mark::NotDone,
-                    format!(
-                        "The test text to {to} may not have gone. Look at the phone, then send another."
-                    ),
-                ),
-                "discarded" => row(
-                    Mark::NotDone,
-                    format!("The test text to {to} was cancelled. Send another."),
-                ),
-                _ => row(
-                    Mark::NotDone,
-                    format!("The test text to {to} is on its way. Reload in a moment."),
-                ),
-            }
-        }
-    };
+    let mut r = test_row(c, "text")?;
+    if r.state == Mark::Failed {
+        r = r.fix("Open text settings", "/settings/texts");
+    }
     Ok((r, true))
 }
 
@@ -351,7 +390,7 @@ fn chip(state: Mark) -> Markup {
     html! { span class=(class) { (word) } }
 }
 
-fn item(title: &str, r: &Row, top: bool) -> Markup {
+pub(crate) fn item(title: &str, r: &Row, top: bool) -> Markup {
     html! {
         div.section-head {
             @if top { h2.t-section { (title) } } @else { h3.t-section { (title) } }
@@ -410,7 +449,7 @@ fn view(c: &Check, said: &Said, typed: &str) -> Markup {
                         div.field {
                             label for="phone" { "Send it to this number" }
                             input.input id="phone" name="phone" type="tel" autocomplete="tel" required maxlength="40" value=(typed);
-                            span.t-meta { "Your own phone is best. A number that isn't in Contacts is added there as Setup test. Up to " (TEXTS_AN_HOUR) " test texts an hour." }
+                            span.t-meta { "Your own phone is best. A number that isn't in Contacts is added there as Setup test. Up to " (TESTS_AN_HOUR) " test texts an hour." }
                         }
                         div.form-actions { button.btn type="submit" { "Send test text" } }
                     }
@@ -513,15 +552,15 @@ pub async fn page(
     show(&s, &me, &h, StatusCode::OK, said, "").await
 }
 
-/// "Check email records": asks the provider about the sending domain, and keeps what it said.
-pub async fn check_records(
-    State(s): S,
-    Extension(me): Extension<Person>,
-    h: HeaderMap,
-) -> Response {
-    if me.role != Role::Admin {
-        return admin_only();
-    }
+pub(crate) enum Asked {
+    Kept,
+    NotConnected,
+    NoAnswer,
+    Broke,
+}
+
+/// Asks the provider about the sending domain's records, and keeps what it said.
+pub(crate) async fn ask_records(s: &Arc<AppState>) -> Asked {
     let seal = s.seal.clone();
     let loaded =
         s.db.call(move |c| {
@@ -534,17 +573,16 @@ pub async fn check_records(
         .await;
     let (conn, secret) = match loaded {
         Ok(Some(found)) => found,
-        Ok(None) => return Redirect::to("/setup").into_response(),
-        Err(_) => return oops(),
+        Ok(None) => return Asked::NotConnected,
+        Err(_) => return Asked::Broke,
     };
     let Some(p) = email::provider(&conn.provider, &conn.settings, &secret, &s.endpoints) else {
-        return Redirect::to("/setup").into_response();
+        return Asked::NotConnected;
     };
     let asked =
         tokio::time::timeout(ASK_MOST, tokio::task::spawn_blocking(move || p.sending())).await;
     let Ok(Ok(Some(found))) = asked else {
-        let said = Said::Bad("HighWest couldn't ask the email provider. Try again in a minute.");
-        return show(&s, &me, &h, StatusCode::BAD_GATEWAY, said, "").await;
+        return Asked::NoAnswer;
     };
     let id = conn.id;
     let kept =
@@ -552,12 +590,34 @@ pub async fn check_records(
             for (key, v) in [("sendSpf", found.spf), ("sendDkim", found.dkim)] {
                 email::set_setting(c, id, key, v.map_or(Value::Null, Value::Bool))?;
             }
+            email::set_setting(c, id, "sendRecords", found.records.into())?;
             email::set_setting(c, id, "sendCheckedAt", now_ms().into())
         })
         .await;
     match kept {
-        Ok(()) => Redirect::to("/setup?saved=records").into_response(),
-        Err(_) => oops(),
+        Ok(()) => Asked::Kept,
+        Err(_) => Asked::Broke,
+    }
+}
+
+/// "Check email records".
+pub async fn check_records(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+) -> Response {
+    if me.role != Role::Admin {
+        return admin_only();
+    }
+    match ask_records(&s).await {
+        Asked::Kept => Redirect::to("/setup?saved=records").into_response(),
+        Asked::NotConnected => Redirect::to("/setup").into_response(),
+        Asked::NoAnswer => {
+            let said =
+                Said::Bad("HighWest couldn't ask the email provider. Try again in a minute.");
+            show(&s, &me, &h, StatusCode::BAD_GATEWAY, said, "").await
+        }
+        Asked::Broke => oops(),
     }
 }
 
@@ -566,81 +626,119 @@ pub struct TextForm {
     phone: String,
 }
 
-enum Tried {
+pub(crate) enum Tried {
     Queued,
     TooMany,
-    BadNumber,
+    BadAddress,
     Refused(send::Refusal),
 }
 
-/// Queues one test text through the same path a person's own text takes, so opt-outs, consent,
+/// Queues one test through the same path a person's own message takes, so opt-outs, consent,
 /// the day's limits, the outbox and the records all apply.
-fn queue_test(c: &Connection, who: &Person, phone: &str, now: i64) -> rusqlite::Result<Tried> {
+pub(crate) fn queue_test(
+    c: &Connection,
+    who: &Person,
+    channel: &str,
+    typed: &str,
+    now: i64,
+) -> rusqlite::Result<Tried> {
+    let text = channel == "text";
     let recent: i64 = c.query_row(
         "SELECT count(*) FROM activity WHERE action = ?1 AND at > ?2",
-        rusqlite::params![SENT_TEST, now - HOUR],
+        rusqlite::params![sent_test(channel), now - HOUR],
         |r| r.get(0),
     )?;
-    if recent >= TEXTS_AN_HOUR {
+    if recent >= TESTS_AN_HOUR {
         return Ok(Tried::TooMany);
     }
-    let Some(number) = typed_phone(phone)
-        .ok()
-        .flatten()
-        .filter(|n| texts::textable(n))
-    else {
-        return Ok(Tried::BadNumber);
+    let to = if text {
+        typed_phone(typed)
+            .ok()
+            .flatten()
+            .filter(|n| texts::textable(n))
+    } else {
+        Some(typed.to_lowercase()).filter(|a| crate::email_ui::plain_address(a) && valid_email(a))
     };
-    if email::active(c, "text")?.is_none() {
+    let Some(to) = to else {
+        return Ok(Tried::BadAddress);
+    };
+    if email::active(c, channel)?.is_none() {
         return Ok(Tried::Refused(send::Refusal::NoConnection));
     }
     let actor = actor_of(who);
+    let (mail, phone) = ((!text).then(|| to.clone()), text.then(|| to.clone()));
     // A number already in Contacts keeps whatever consent it has: only a person's own test
     // number, which this makes, is consented here.
-    let contact = match db::contact_with(c, None, Some(&number), 0)? {
+    let contact = match db::contact_with(c, mail.as_deref(), phone.as_deref(), 0)? {
         Some(known) => known.id,
         None => {
             let new = db::NewContact {
                 first_name: "Setup".into(),
                 last_name: "test".into(),
-                email: None,
-                phone: Some(number.clone()),
+                email: mail,
+                phone,
                 company: String::new(),
             };
             let db::Added::Yes(id) = db::add_contact(c, &new, &who.email, &actor, now)? else {
-                return Ok(Tried::BadNumber);
+                return Ok(Tried::BadAddress);
             };
-            db::set_consent(
-                c,
-                id,
-                true,
-                "The number an admin typed on Setup check to test texting",
-                &actor,
-                now,
-            )?;
+            if text {
+                db::set_consent(
+                    c,
+                    id,
+                    true,
+                    "The number an admin typed on Setup check to test texting",
+                    &actor,
+                    now,
+                )?;
+            }
             id
         }
     };
     let business = db::setting(c, "business_name")?
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| "HighWest".into());
-    let body = TEST_BODY.replace("{business}", &business);
+    let body = if text { TEST_TEXT } else { TEST_EMAIL }.replace("{business}", &business);
+    let subject = (!text).then(|| format!("Test email from {business}"));
     match send::queue_person(
         c,
-        "text",
+        channel,
         contact,
-        None,
+        subject.as_deref(),
         &body,
         &actor,
         &send::Shown::default(),
         now,
     )? {
         Ok(id) => {
-            db::activity(c, &actor, SENT_TEST, &format!("message:{id}"), &number, now)?;
+            let object = format!("message:{id}");
+            db::activity(c, &actor, sent_test(channel), &object, &to, now)?;
             Ok(Tried::Queued)
         }
         Err(refusal) => Ok(Tried::Refused(refusal)),
     }
+}
+
+/// Why a test was not queued; None when it was.
+pub(crate) fn not_sent(channel: &str, tried: &Tried) -> Option<String> {
+    Some(match tried {
+        Tried::Queued => return None,
+        Tried::TooMany => {
+            format!("That's {TESTS_AN_HOUR} test {channel}s in the last hour. Try again later.")
+        }
+        Tried::BadAddress if channel == "text" => {
+            "Check the number. It must be a US or Canadian number.".to_owned()
+        }
+        Tried::BadAddress => "Check the email address.".to_owned(),
+        Tried::Refused(r) => {
+            let hint = if *r == send::Refusal::NoConsent {
+                " Record consent on its contact, or test with your own number."
+            } else {
+                ""
+            };
+            format!("Not sent. {}.{hint}", send::reason(channel, r.code()))
+        }
+    })
 }
 
 pub async fn send_text(
@@ -655,26 +753,14 @@ pub async fn send_text(
     let phone = clean(&f.phone);
     let (who, typed) = (me.clone(), phone.clone());
     let tried =
-        s.db.call(move |c| queue_test(c, &who, &typed, now_ms()))
+        s.db.call(move |c| queue_test(c, &who, "text", &typed, now_ms()))
             .await;
-    let said = match tried {
-        Ok(Tried::Queued) => {
-            s.outbox.notify_one();
-            return Redirect::to("/setup?saved=text").into_response();
-        }
-        Ok(Tried::TooMany) => {
-            format!("That's {TEXTS_AN_HOUR} test texts in the last hour. Try again later.")
-        }
-        Ok(Tried::BadNumber) => "Check the number. It must be a US or Canadian number.".to_owned(),
-        Ok(Tried::Refused(r)) => {
-            let hint = if r == send::Refusal::NoConsent {
-                " Record consent on its contact, or test with your own number."
-            } else {
-                ""
-            };
-            format!("Not sent. {}.{hint}", send::reason("text", r.code()))
-        }
-        Err(_) => return oops(),
+    let Ok(tried) = tried else {
+        return oops();
+    };
+    let Some(said) = not_sent("text", &tried) else {
+        s.outbox.notify_one();
+        return Redirect::to("/setup?saved=text").into_response();
     };
     show(
         &s,
