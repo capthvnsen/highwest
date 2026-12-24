@@ -65,6 +65,8 @@ pub struct Replies {
 pub struct Sending {
     pub spf: Option<bool>,
     pub dkim: Option<bool>,
+    /// Every record it asks for, as `{type, name, value, seen}`.
+    pub records: Vec<Value>,
 }
 
 pub struct OutEmail<'a> {
@@ -842,7 +844,6 @@ impl EmailProvider for Mailgun {
         let seen = |is: fn(&str, &str) -> bool| {
             records
                 .iter()
-                .filter(|r| r["record_type"] == "TXT")
                 .filter(|r| {
                     is(
                         r["name"].as_str().unwrap_or(""),
@@ -854,7 +855,20 @@ impl EmailProvider for Mailgun {
         };
         Some(Sending {
             spf: seen(|_, value| value.to_ascii_lowercase().starts_with("v=spf1")),
+            // A TXT record, or two CNAMEs when Mailgun looks after the keys itself.
             dkim: seen(|name, _| name.contains("_domainkey")),
+            records: records
+                .iter()
+                .take(20)
+                .map(|r| {
+                    json!({
+                        "type": r["record_type"],
+                        "name": r["name"],
+                        "value": r["value"],
+                        "seen": r["valid"] == "valid",
+                    })
+                })
+                .collect(),
         })
     }
 

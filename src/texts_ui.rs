@@ -265,19 +265,13 @@ fn connect_form(kind: &str, typed: &Typed) -> Markup {
     }
 }
 
-/// How to keep a number the business already uses, in the one place those providers are named.
-fn keep_number_card() -> Markup {
+/// The way to the page that walks through bringing a number over.
+fn move_card() -> Markup {
     html! {
         section.card.section id="keep-number" {
             div.section-head { h2.t-section { "Keep your current number" } }
-            p { "If it is already in your own Twilio or Telnyx account, connect that account and pick it; no move is needed." }
-            p { "If it is in GoHighLevel or LeadConnector Phone, ask the current provider for the account number and any port-out PIN, the exact account name and service address, a recent bill or Customer Service Record, and its port-out instructions. For a move from LeadConnector Phone to Twilio, GoHighLevel says its support coordinates the move. Otherwise open a port request with Twilio or Telnyx and sign its Letter of Authorization." }
-            p { "Keep the old service active until the move completes; texting and calling stay with the old provider until then. Twilio says standard US ports usually take 5–15 days once the needed information is in, longer after a rejection. Telnyx estimates 7 business days for a simple US port, and 15 business days or more for a non-simple one." }
-            div {
-                a href="https://www.twilio.com/docs/numbers-and-senders/port-host" target="_blank" rel="noopener noreferrer" { "Twilio porting guide" }
-                " · "
-                a href="https://support.telnyx.com/en/articles/1130630-porting-policy-procedure" target="_blank" rel="noopener noreferrer" { "Telnyx porting guide" }
-            }
+            p { "If it is already in your own Twilio or Telnyx account, connect that account and pick it; no move is needed. If it is anywhere else, it has to move there first." }
+            div { a.btn href="/settings/texts/move" { "Move a number" } }
         }
     }
 }
@@ -355,6 +349,11 @@ fn connected_markup(conn: &Conn, origin: &str, typed: &Typed, types: &[(i64, Str
                 }
             }
         }
+        section.card.section {
+            div.section-head { h2.t-section { "Moving a number" } }
+            p { "Bring a number over from another phone service, or see where US texting registration stands." }
+            div { a.btn href="/settings/texts/move" { "Move a number" } }
+        }
         div { a.btn.btn-danger href="/settings/texts/remove" { "Remove texts" } }
     }
 }
@@ -378,7 +377,7 @@ fn page(me: &Person, h: &HeaderMap, body: Markup) -> Markup {
 }
 
 /// Loads the text connection and its key, marking it as needing attention when that key no longer opens.
-async fn load_with_secret(
+pub(crate) async fn load_with_secret(
     s: &Arc<AppState>,
 ) -> Result<Option<(Conn, Option<Value>)>, crate::db::DbError> {
     let seal = s.seal.clone();
@@ -441,7 +440,7 @@ async fn render(
     let body = match &conn {
         Some(conn) => connected_markup(conn, &s.origin, &typed, &types),
         None if s.seal.is_none() => crate::email_ui::needs_secret(NOT_HERE, true),
-        None => html! { (connect_form(kind, &typed)) (keep_number_card()) },
+        None => html! { (connect_form(kind, &typed)) (move_card()) },
     };
     let body = html! {
         @if saved.is_some() && conn.is_some() { p.notice role="status" { "Saved." } }
@@ -497,7 +496,14 @@ fn number_of(f: &HashMap<String, String>) -> Result<String, (&'static str, &'sta
     }
 }
 
-/// Twilio account ids are AC and 32 hex characters; Telnyx public keys are 32 bytes, base64.
+/// Twilio account ids are AC and 32 hex characters.
+pub(crate) fn account_ok(account: &str) -> bool {
+    account.len() == 34
+        && account.starts_with("AC")
+        && account[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Telnyx public keys are 32 bytes, base64.
 fn settings_of(
     kind: &str,
     f: &HashMap<String, String>,
@@ -509,10 +515,7 @@ fn settings_of(
         .unwrap_or_else(|| json!({ "hookManual": false, "callHookManual": false }));
     if kind == "twilio" {
         let account = get("account");
-        let ok = account.len() == 34
-            && account.starts_with("AC")
-            && account[2..].bytes().all(|b| b.is_ascii_hexdigit());
-        if !ok {
+        if !account_ok(&account) {
             return Err(("account", "Check the Account SID."));
         }
         settings["account"] = account.into();
