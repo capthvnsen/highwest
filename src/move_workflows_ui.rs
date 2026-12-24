@@ -397,7 +397,7 @@ async fn show_list(s: &AppState, me: &Person, h: &HeaderMap, problem: Option<&st
             @if let Some(problem) = problem {
                 p.notice.notice-bad role="alert" { (problem) }
             }
-            p { "Bring your workflows over one at a time. Each becomes a draft here. Nothing is sent and nothing starts until you read a draft and publish it. Turn the old workflow off when you publish the new one, so nobody hears from both." }
+            p { "Each of your old workflows becomes a draft here. Nothing is sent and nothing starts until you read a draft and publish it. Turn the old workflow off when you publish the new one, so nobody hears from both." }
             (how_it_stands(held.as_ref(), todo.len()))
             section.card.section {
                 div.section-head { h2.t-section { "Your workflows" } }
@@ -433,7 +433,7 @@ async fn show_list(s: &AppState, me: &Person, h: &HeaderMap, problem: Option<&st
             }
             section.card.section {
                 div.section-head { h2.t-section { "With an agent" } }
-                p { "For what HighWest can't read itself, your own AI agent can read the workflows in a browser and build the drafts here. " a.link-quiet href="/settings/apps" { "Connect it to HighWest" } " first, then give it these instructions." }
+                p { "For what HighWest can't read itself, your own AI agent can read the workflows in a browser and build the drafts here. " a href="/settings/apps" { "Connect it to HighWest" } " first, then give it these instructions." }
                 div.field {
                     label for="agent" { "Instructions for your agent" }
                     textarea.textarea id="agent" rows="8" readonly { (instructions(&todo)) }
@@ -463,7 +463,7 @@ async fn show_list(s: &AppState, me: &Person, h: &HeaderMap, problem: Option<&st
 
 /// Where the old account's own workflows are, in the move that reads them.
 fn how_it_stands(held: Option<&move_data::Move>, waiting: usize) -> Markup {
-    let to_move = |label: &str| html! { a.link-quiet href="/settings/move" { (label) } };
+    let to_move = |label: &str| html! { a href="/settings/move" { (label) } };
     let state = held.map_or("", |m| m.state.as_str());
     html! {
         @match held {

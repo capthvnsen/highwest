@@ -278,7 +278,7 @@ fn preview(m: &Move, team: &HashSet<String>, problem: Option<&str>) -> Markup {
                         p.t-meta { "If you leave this empty, consent isn't recorded, and workflows won't text them until it is." }
                     }
                 } @else {
-                    p { "No consent to texts comes over, so workflows won't text these people until consent is recorded. If the old account has a record of who agreed, pick it below before you move in." }
+                    p { "No consent to texts comes over unless you pick it below, before you move in. Workflows only text people whose consent is recorded." }
                 }
             }
             div.form-actions {
@@ -478,7 +478,7 @@ fn done(m: &Move, list: &Tally) -> Markup {
                         @if m.data.workflows_off { (WHY_OFF) } @else {
                             "Once the key is deleted, HighWest can't read them. Bring in changes tries again."
                         }
-                        " " a.link-quiet href="/settings/move/workflows" { "See the list and the instructions for an agent" }
+                        " " a href="/settings/move/workflows" { "See the list and the instructions for an agent" }
                     } }
                 }
             }
@@ -520,7 +520,10 @@ fn parts(held: Option<&Move>, list: &Tally, connected: &[Option<bool>; 2]) -> Ma
         ));
     }
     let workflows = match (list.all, workflows.is_empty()) {
-        (0, _) => "None on the list yet".to_owned(),
+        (0, _) => match held.map_or(0, |m| m.data.workflows.len()) {
+            0 => "None on the list yet".to_owned(),
+            n => format!("{n} found in the old account"),
+        },
         (_, true) => "Nothing left to do".to_owned(),
         _ => workflows.join(", "),
     };
