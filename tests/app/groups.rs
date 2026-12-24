@@ -448,7 +448,7 @@ async fn a_typed_answer_and_a_workflow_go_ahead_of_a_large_group() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn it_stops_by_itself_when_failures_or_complaints_run_high() {
+async fn it_stops_by_itself_when_failures_run_high() {
     let (t, fake) = ready().await;
     t.crowd(40).await;
     let id = t.group("email", "Hi").await;
@@ -475,20 +475,128 @@ async fn it_stops_by_itself_when_failures_or_complaints_run_high() {
         today.contains("too many messages failed or bounced"),
         "{today}"
     );
+}
 
-    let id = t.group("email", "Hi again").await;
+/// What Mailgun tells of one email in a group, read as its webhook or, `listed`, as its list of
+/// events, and applied.
+async fn mailgun_says(t: &T, fake: &Fake, event: &str, to: &str, listed: bool, at: i64) {
+    let our = t
+        .sql_text(&format!(
+            "SELECT our_id FROM messages WHERE to_addr = '{to}' ORDER BY id DESC"
+        ))
+        .await;
+    let post = mailgun_event(event, at / 1000, "tok", MG_SIGNING);
+    let mut post: Value = serde_json::from_slice(&post).unwrap();
+    post["event-data"]["recipient"] = to.into();
+    post["event-data"]["user-variables"]["our_id"] = our.into();
+    fake.set(|s| s.events = vec![post["event-data"].clone()]);
+    let mg = mailgun(fake);
+    let items = off(move || {
+        if listed {
+            return mg.since(at - 1_000, None).unwrap().unwrap().0;
+        }
+        let headers = [("content-type".to_owned(), "application/json".to_owned())].into();
+        let body = post.to_string().into_bytes();
+        mg.read_hook(&held(&headers, &body, at)).unwrap().items
+    })
+    .await;
+    assert!(!items.is_empty());
+    t.db.call(move |c| {
+        let conn = highwest::email::active(c, "email")?.unwrap();
+        inbox::apply_incoming(c, &conn, &items, at)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spam_complaints_stop_it_and_ordinary_unsubscribes_do_not() {
+    let (t, fake) = ready().await;
+    t.crowd(40).await;
+    let id = t.group("email", "Hi").await;
     t.confirm_group(id).await;
-    let now = end + 10 * PACE;
-    let end = t.sender_turns(now, 3).await;
-    for address in ["g1@example.com", "g2@example.com"] {
-        assert_eq!(t.group_state(id).await, "sending");
-        t.db.call(move |c| inbox::opt_out(c, "email", address, "provider", end, end))
-            .await
-            .unwrap();
+    let end = t.sender_turns(soon(), 5).await;
+    for n in 1..4 {
+        mailgun_says(
+            &t,
+            &fake,
+            "unsubscribed",
+            &format!("g{n}@example.com"),
+            n == 1,
+            end,
+        )
+        .await;
     }
-    t.sender_turns(end + PACE, 3).await;
+    t.pass(end + PACE).await;
+    assert_eq!(
+        t.group_state(id).await,
+        "sending",
+        "leaving isn't complaining"
+    );
+    // They pressed the link first, and reported it as spam after that.
+    t.db.call(move |c| inbox::opt_out(c, "email", "g4@example.com", "unsubscribe", end + 9, end))
+        .await
+        .unwrap();
+    mailgun_says(&t, &fake, "complained", "g4@example.com", false, end).await;
+    t.pass(end + 2 * PACE).await;
+    assert_eq!(t.group_state(id).await, "sending", "one can be bad luck");
+    mailgun_says(&t, &fake, "complained", "g5@example.com", true, end).await;
+    t.sender_turns(end + 3 * PACE, 3).await;
     assert_eq!(t.group_state(id).await, "stopped complaints");
-    assert_eq!(fake.sends().len(), 14);
+    assert_eq!(fake.sends().len(), 7);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_after_a_restore_takes_the_message_that_waits_on_today() {
+    let (t, fake) = ready().await;
+    t.crowd(3).await;
+    let id = t.group("email", "Hi").await;
+    t.confirm_group(id).await;
+    let now = soon();
+    // One is in the outbox, to be tried again, when the backup is restored.
+    fake.set(|s| s.send_status = 429);
+    t.pass(now).await;
+    fake.set(|s| s.send_status = 200);
+    t.restored().await;
+    t.sql("UPDATE inbox_state SET started_at = 1").await;
+    let waits = "SELECT count(*) FROM messages WHERE state = 'waiting'";
+    assert_eq!(t.sql_i64(waits).await, 1);
+    t.page_post(&format!("/groups/{id}/stop"), "admin", "")
+        .await;
+    assert_eq!(t.sql_i64(waits).await, 0);
+    t.sender_turns(now + HOUR_MS, 3).await;
+    assert!(fake.sends().is_empty());
+    assert_eq!(t.went(id).await.to_go, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_text_is_told_apart_from_one_that_only_shouts_stop_and_keeps_room_for_the_line() {
+    let (t, _fake): (T, TextFake) = text_setup("twilio").await;
+    t.crowd(1).await;
+    for (body, added) in [
+        ("STOP by today!", true),
+        ("Reply now. STOP waiting", true),
+        ("Open. Reply STOP to end.", false),
+        ("Open. Reply with \"STOP\" to end.", false),
+    ] {
+        let id = t.group("text", body).await;
+        let page = t.see(&format!("/groups/{id}")).await;
+        assert_eq!(
+            page.contains("\nReply STOP to opt out."),
+            added,
+            "{body}: {page}"
+        );
+    }
+    // Ten texts hold 1,530 characters, the added line's 23 among them.
+    let post = async |n: usize| {
+        let body = "a".repeat(n);
+        t.email_post("/groups", "admin", &[("channel", "text"), ("body", &body)])
+            .await
+    };
+    assert_eq!(post(1_507).await.0, StatusCode::SEE_OTHER);
+    let (status, _, page) = post(1_508).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(page.contains("with the line on how to opt out"), "{page}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

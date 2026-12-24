@@ -41,4 +41,6 @@ WHERE message_id IS NULL AND skipped IS NULL;
 CREATE INDEX group_people_contact ON group_people (contact_id);
 
 ALTER TABLE messages ADD COLUMN group_id INTEGER;
+-- When its reader reported it as spam, which an ordinary unsubscribe is not.
+ALTER TABLE messages ADD COLUMN complained_at INTEGER;
 CREATE INDEX messages_group ON messages (group_id, to_addr, state) WHERE group_id IS NOT NULL;

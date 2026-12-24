@@ -232,6 +232,30 @@ fn step(g: &Group) -> Value {
     })
 }
 
+/// Whether a text's own words tell people to reply or text STOP. The word alone may mean
+/// anything: "STOP by today!"
+fn says_stop(body: &str) -> bool {
+    let words: Vec<&str> = body.split_whitespace().collect();
+    words.iter().enumerate().any(|(i, w)| {
+        let before = |n: usize| {
+            i.checked_sub(n)
+                .map_or(String::new(), |at| words[at].to_lowercase())
+        };
+        w.trim_matches(|c: char| !c.is_alphanumeric()) == "STOP"
+            && (matches!(before(1).as_str(), "reply" | "text")
+                || before(1) == "with" && before(2) == "reply")
+    })
+}
+
+/// A text's words with how to opt out.
+fn text_body(g: &Group) -> String {
+    if says_stop(&g.body) {
+        g.body.clone()
+    } else {
+        format!("{}\n{STOP_WORDS}", g.body.trim_end())
+    }
+}
+
 /// What is wrong with the words, if anything.
 pub fn problem(c: &Connection, g: &Group) -> rusqlite::Result<Option<&'static str>> {
     let uses = |what: &str| {
@@ -247,10 +271,14 @@ pub fn problem(c: &Connection, g: &Group) -> rusqlite::Result<Option<&'static st
     }
     let def = json!({ "v": 1, "triggers": [{ "type": "tag_added", "tag": "group" }],
                       "start": "a", "nodes": { "a": step(g) } });
-    Ok(engine::validate(c, &def)?
+    let wrong = engine::validate(c, &def)?
         .into_iter()
         .find(|(node, _)| node == "a")
-        .map(|(_, p)| p))
+        .map(|(_, p)| p);
+    let long = || g.channel == "text" && texts::segments(&text_body(g)).1 > texts::MAX_SEGMENTS;
+    Ok(wrong.or_else(|| {
+        long().then_some("Keep the text to 10 texts or fewer, with the line on how to opt out.")
+    }))
 }
 
 /// The message for one contact: a plain email ends with the postal address, as a designed one
@@ -262,20 +290,12 @@ pub(crate) fn written(
 ) -> rusqlite::Result<Result<Written, &'static str>> {
     let text = g.channel == "text";
     let mut n = step(g);
-    let foot = if text {
-        let says = g
-            .body
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|w| w == "STOP");
-        (!says).then(|| STOP_WORDS.to_owned())
-    } else if g.designed {
-        None
-    } else {
-        db::setting(c, "email_footer")?
-    };
-    if let Some(foot) = foot {
-        let gap = if text { "\n" } else { "\n\n" };
-        n["body"] = format!("{}{gap}{foot}", g.body.trim_end()).into();
+    if text {
+        n["body"] = text_body(g).into();
+    } else if !g.designed
+        && let Some(foot) = db::setting(c, "email_footer")?
+    {
+        n["body"] = format!("{}\n\n{foot}", g.body.trim_end()).into();
     }
     let mut values = send::values_for(c, contact)?;
     let [name, phone, email] = alerts::who(contact);
@@ -461,7 +481,8 @@ pub fn confirm(
     Ok(Confirmed::Yes)
 }
 
-/// Ends one that is going or paused. What the provider has stays sent; nobody else gets it.
+/// Ends one that is going or paused. What the provider has stays sent; nobody else gets it, nor
+/// does one that waits on Today since a restore.
 fn end(c: &Connection, id: i64, why: Option<&str>, now: i64) -> rusqlite::Result<bool> {
     let ended = c.execute(
         "UPDATE group_messages SET state = 'stopped', why = ?2, ended_at = ?3
@@ -471,7 +492,7 @@ fn end(c: &Connection, id: i64, why: Option<&str>, now: i64) -> rusqlite::Result
     if ended {
         c.execute(
             "UPDATE messages SET state = 'discarded'
-             WHERE group_id = ?1 AND state = 'queued' AND approved_by IS NULL",
+             WHERE group_id = ?1 AND state IN ('waiting', 'queued')",
             [id],
         )?;
     }
@@ -580,28 +601,16 @@ pub(crate) enum Fed {
 
 /// Whether what came back says to stop.
 fn gone_wrong(c: &Connection, g: &Group) -> rusqlite::Result<Option<&'static str>> {
-    let (tried, failed): (i64, i64) = c
+    let (tried, failed, complained): (i64, i64, i64) = c
         .prepare_cached(
             "SELECT count(*) FILTER (WHERE state NOT IN ('waiting', 'queued', 'discarded')),
-                    count(*) FILTER (WHERE state IN ('failed', 'unconfirmed'))
+                    count(*) FILTER (WHERE state IN ('failed', 'unconfirmed')), count(complained_at)
              FROM messages WHERE group_id = ?1",
         )?
-        .query_row([g.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        .query_row([g.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     if failed >= FAILED_LEAST && failed * 100 >= tried * FAILED_PERCENT {
         return Ok(Some("failed"));
     }
-    if g.channel == "text" {
-        return Ok(None);
-    }
-    // An email provider reports a spam complaint as an opt-out of its own. One it wouldn't send
-    // to is among the failed.
-    let complained: i64 = c
-        .prepare_cached(
-            "SELECT count(*) FROM opt_outs o WHERE o.channel = 'email' AND o.state = 'out' AND o.source = 'provider'
-               AND o.event_at >= ?2 AND EXISTS (SELECT 1 FROM messages m WHERE m.group_id = ?1
-                 AND m.to_addr = o.address AND m.state IN ('sent', 'delivered'))",
-        )?
-        .query_row(params![g.id, g.confirmed_at], |r| r.get(0))?;
     Ok(
         (complained >= COMPLAINED_LEAST && complained * 1000 >= tried * COMPLAINED_PER_1000)
             .then_some("complaints"),
