@@ -3,7 +3,8 @@
 
 use crate::auth::{Person, Role};
 use crate::email::{self, Conn, PROVIDERS, SealKey};
-use crate::web::{bare, clean, icon, oops, shell, theme_of, valid_email};
+use crate::setup::{Asked, Mark, Row, TESTS_AN_HOUR, ask_records, not_sent, queue_test};
+use crate::web::{ago, bare, clean, icon, oops, shell, theme_of, valid_email};
 use crate::{AppState, now_ms};
 use axum::extract::{Extension, Form, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -64,6 +65,123 @@ pub(crate) fn copied(id: &str, label: &str, value: &str) -> Markup {
                 button.btn.btn-sm type="button" data-copy=(id) hidden { "Copy" }
             }
             input.input.mono id=(id) type="text" readonly value=(value);
+        }
+    }
+}
+
+/// A numbered list of things to do, in order.
+pub(crate) fn steps(all: &[Markup]) -> Markup {
+    html! {
+        ol.stack-sm {
+            @for (n, step) in all.iter().enumerate() { li { strong { (n + 1) ". " } (step) } }
+        }
+    }
+}
+
+/// How to bring a sending address over with nothing lost. Open until a test email has gone.
+fn moving_card(kind: &str, open: bool) -> Markup {
+    let name = provider_name(kind);
+    let records = if kind == "postmark" {
+        html! { "In Postmark, open Sender Signatures, then DNS Settings for the domain. Add what it lists where you manage the domain's DNS." }
+    } else {
+        html! { "Under DNS records on this page, get the records and add each one where you manage the domain's DNS." }
+    };
+    html! {
+        details.card.note-box id="moving" open[open] {
+            summary { "Moving your sending address here" }
+            p { "Your old system keeps sending and receiving until you switch it off yourself. Do these in order." }
+            (steps(&[
+                html! { "In your own " (name) " account, add the sending domain your old system uses. If " (name) " won't take it because another account holds it, add a new one such as mg.yourbusiness.com." },
+                html! { "Connect that account on this page. Keep the same From address, so customers see no change." },
+                records,
+                html! { "Leave your old system's records where they are. Never remove the MX records of your ordinary mailbox: they bring in your email." },
+                html! { "Choose where replies go: into Conversations, or to a mailbox you give as the Reply-to address. Replies on this page says what is in place. If your old system takes replies on the same domain, its MX records and new ones can't both stay: change them when you switch, not before." },
+                html! { "Send a test email from this page, and reply to it." },
+                html! { "Switch: stop sending from the old system, then turn on your workflows here. A new setup has no history with Gmail and the others, so start small, with people who heard from you lately, and send a little more each day. Postmark says it usually takes 3 to 6 weeks to reach full volume: "
+                    a href="https://postmarkapp.com/guides/how-to-warm-up-a-domain" target="_blank" rel="noopener noreferrer" { "warm-up guide" } "." },
+                html! { "Keep looking in the old system for late replies to emails it sent. Remove its records only when they have stopped." },
+            ]))
+        }
+    }
+}
+
+/// The records the provider asks for, each with whether it sees it. Only Mailgun's key can say.
+fn records_card(conn: &Conn) -> Markup {
+    let s = &conn.settings;
+    let checked = s["sendCheckedAt"].as_i64();
+    let records = s["sendRecords"].as_array().filter(|_| checked.is_some());
+    html! {
+        section.card.section id="records" {
+            div.section-head {
+                h2.t-section { "DNS records" }
+                @if let (Some(at), Some(_)) = (checked, records) { span.t-meta { "Checked " (ago(now_ms(), at)) } }
+            }
+            @if conn.provider != "mailgun" {
+                p { "HighWest's Postmark key can't read DNS records, so check them in Postmark: open Sender Signatures, then DNS Settings for the domain. DKIM and Return-Path should both say Verified. If one doesn't, add the record shown there where you manage the domain's DNS." }
+                p { "Add them next to the records you have. Don't remove your old system's records yet, and never the MX records of your ordinary mailbox." }
+                div { a href="https://postmarkapp.com/support/article/1046-how-do-i-verify-a-domain" target="_blank" rel="noopener noreferrer" { "Postmark's guide" } }
+            } @else {
+                @match records {
+                    None => p { "Mailgun lists the records this domain needs. Get them here, then add them where you manage the domain's DNS." },
+                    Some(all) if all.is_empty() => p { "Mailgun listed no records for this domain. Look at the domain in Mailgun." },
+                    Some(all) => {
+                        p { "Add these next to the records you have. Don't remove your old system's records yet, and never the MX records of your ordinary mailbox. If your DNS page adds the domain to names by itself, leave it off the name." }
+                        @for (n, r) in all.iter().enumerate() {
+                            @let get = |k: &str| r[k].as_str().unwrap_or("");
+                            @let spf = get("value").to_ascii_lowercase().starts_with("v=spf1");
+                            @let dkim = get("name").contains("_domainkey");
+                            @let tracking = get("type") == "CNAME" && !dkim;
+                            div.section-head {
+                                h3.t-section { @if spf { "SPF" } @else if dkim { "DKIM" } @else if tracking { "Tracking" } @else { "Record" } }
+                                @if r["seen"] == true { span.state-chip.state-running { "Seen" } } @else { span.state-chip { "Not seen yet" } }
+                            }
+                            @if tracking { p.t-meta { "Only for tracking opens and clicks, which HighWest doesn't do. You can skip it." } }
+                            p.t-meta { "Type " (get("type")) }
+                            (copied(&format!("rec{n}-name"), "Name", get("name")))
+                            (copied(&format!("rec{n}-value"), "Value", get("value")))
+                            @if spf { p.t-meta { "Only one SPF record may stand on a name; a second one breaks both. If this name already has a TXT record that starts v=spf1, don't add this one: put its include: part into the one you have, before the ending." } }
+                        }
+                        p.t-meta { "New records can take a day or two to be seen. One more, DMARC, is on " a href="/setup" { "Setup check" } "." }
+                    }
+                }
+                @if conn.state == "connected" {
+                    form method="post" action="/settings/email/records" data-land="#records" {
+                        button.btn type="submit" { @if records.is_some() { "Check the records again" } @else { "Get the records" } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One test email, what became of it, and whether its reply came back.
+fn test_card(conn: &Conn, test: &Row, typed: &Typed) -> Markup {
+    let s = &conn.settings;
+    let own = s["replyTo"].as_str().filter(|r| !r.is_empty());
+    let here = if conn.provider == "mailgun" {
+        own.is_none() && email::replies_ready(s)
+    } else {
+        own.is_some_and(|r| email::domain_of(r) == "inbound.postmarkapp.com")
+            && s["hookManual"] != true
+    };
+    html! {
+        section.card.section id="test" {
+            (crate::setup::item("Test email", test, true))
+            @if here {
+                p { "Reply to it from that inbox. The reply should arrive in Conversations." }
+            } @else {
+                p { "Reply to it from that inbox. The reply goes to " span.mono { (own.or(s["fromAddress"].as_str()).unwrap_or("")) } ", so look for it there." }
+            }
+            @if conn.state == "connected" {
+                form.stack-sm method="post" action="/settings/email/test" data-land="#test" {
+                    div.field {
+                        label for="to" { "Send it to this address" }
+                        input.input.mono id="to" name="to" type="email" autocomplete="email" required maxlength="254" value=(typed.get("to")) aria-invalid=[typed.bad("to")] aria-describedby="to_help";
+                        div.t-meta id="to_help" { "Your own address, at another email service if you have one. If it isn't in Contacts, it is added there as Setup test. Up to " (TESTS_AN_HOUR) " an hour." }
+                    }
+                    div.form-actions { button.btn type="submit" { "Send test email" } }
+                }
+            }
         }
     }
 }
@@ -136,7 +254,7 @@ fn replies_card(conn: &Conn, origin: &str, checked: bool) -> Markup {
 /// What the screen shows after a refused post: the message, and what was typed (never a key).
 #[derive(Default)]
 pub(crate) struct Typed<'a> {
-    pub(crate) problem: Option<(&'static str, &'static str)>,
+    pub(crate) problem: Option<(&'static str, &'a str)>,
     pub(crate) fields: Option<&'a HashMap<String, String>>,
 }
 
@@ -232,6 +350,7 @@ fn connected_markup(
     origin: &str,
     typed: &Typed,
     checked: bool,
+    test: &Row,
 ) -> Markup {
     let s = &conn.settings;
     let text = |k: &str| s[k].as_str().unwrap_or("").to_owned();
@@ -263,6 +382,8 @@ fn connected_markup(
                 @if !reply.is_empty() { dt { "Reply-to" } dd.mono { (reply) } }
             }
         }
+        (moving_card(&conn.provider, test.state != Mark::Done))
+        (records_card(conn))
         (replies_card(conn, origin, checked))
         // Closed once set up, never gone: a provider can accept it and still deliver elsewhere.
         @let manual = s["hookManual"] != false;
@@ -276,6 +397,7 @@ fn connected_markup(
             input.input.mono id="hook" type="text" readonly value=(hook) aria-label="Address for your provider";
             div { button.btn.btn-sm type="button" data-copy="hook" hidden { "Copy" } }
         }
+        (test_card(conn, test, typed))
         section.card.section {
             div.section-head { h2.t-section { @if attention { "Reconnect" } @else { "Replace key" } } }
             form.stack-sm method="post" action="/settings/email/key" {
@@ -335,7 +457,7 @@ pub struct PickQuery {
     checked: Option<String>,
     /// Email was removed, but its Mailgun route may be left.
     route: Option<String>,
-    /// Email was just connected.
+    /// What was just done: connected, records checked, or a test queued.
     saved: Option<String>,
 }
 
@@ -359,6 +481,9 @@ async fn render(
         Ok(conn) => conn,
         Err(_) => return oops(),
     };
+    let Ok(test) = s.db.call(|c| crate::setup::test_row(c, "email")).await else {
+        return oops();
+    };
     let body = match &conn {
         Some((conn, password)) => connected_markup(
             conn,
@@ -366,6 +491,7 @@ async fn render(
             &s.origin,
             &typed,
             after.checked.is_some(),
+            &test,
         ),
         None if s.seal.is_none() => needs_secret("Email isn't available yet.", true),
         None => html! {
@@ -376,10 +502,15 @@ async fn render(
                 }
             }
             (connect_form(kind, &typed))
+            (moving_card(kind, true))
         },
     };
     let body = html! {
-        @if after.saved.is_some() && conn.is_some() { p.notice role="status" { "Saved." } }
+        @if let (Some(what), true) = (after.saved.as_deref(), conn.is_some()) {
+            p.notice role="status" {
+                @match what { "records" => "Checked just now.", "test" => "Test email queued. It goes out in a moment.", _ => "Saved." }
+            }
+        }
         @if after.saved.as_deref() == Some("removed") && conn.is_none() { p.notice role="status" { "Email removed." } }
         (body)
     };
@@ -722,6 +853,61 @@ pub async fn check_replies(
         &after,
     )
     .await
+}
+
+/// "Get the records" and "Check the records again".
+pub async fn check_records(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+) -> Response {
+    if me.role != Role::Admin {
+        return admin_only();
+    }
+    match ask_records(&s).await {
+        Asked::Kept => Redirect::to("/settings/email?saved=records#records").into_response(),
+        Asked::NotConnected => Redirect::to("/settings/email").into_response(),
+        Asked::NoAnswer => {
+            let typed = Typed {
+                problem: Some((
+                    "",
+                    "HighWest couldn't get the records from your provider. Try again in a minute.",
+                )),
+                fields: None,
+            };
+            let (status, after) = (StatusCode::BAD_GATEWAY, PickQuery::default());
+            render(&s, &me, &h, "", typed, status, &after).await
+        }
+        Asked::Broke => oops(),
+    }
+}
+
+pub async fn send_test(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Form(f): Form<HashMap<String, String>>,
+) -> Response {
+    if me.role != Role::Admin || me.agent.is_some() {
+        return admin_only();
+    }
+    let (who, to) = (me.clone(), f.get("to").map_or(String::new(), |v| clean(v)));
+    let tried =
+        s.db.call(move |c| queue_test(c, &who, "email", &to, now_ms()))
+            .await;
+    let Ok(tried) = tried else {
+        return oops();
+    };
+    let Some(said) = not_sent("email", &tried) else {
+        s.outbox.notify_one();
+        return Redirect::to("/settings/email?saved=test#test").into_response();
+    };
+    let typed = Typed {
+        problem: Some(("to", &said)),
+        fields: Some(&f),
+    };
+    let (status, after) = (StatusCode::UNPROCESSABLE_ENTITY, PickQuery::default());
+    render(&s, &me, &h, "", typed, status, &after).await
 }
 
 pub async fn connect(

@@ -31,6 +31,7 @@ mod keys_ui;
 mod mcp;
 pub mod move_client;
 pub mod move_data;
+mod move_number;
 mod move_ui;
 pub mod move_workflows;
 mod move_workflows_ui;
@@ -283,6 +284,8 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/settings/email/key", post(email_ui::replace_key))
         .route("/settings/email/replies", post(email_ui::check_replies))
+        .route("/settings/email/records", post(email_ui::check_records))
+        .route("/settings/email/test", post(email_ui::send_test))
         .route(
             "/settings/texts",
             get(texts_ui::texts_page).post(texts_ui::connect),
@@ -290,6 +293,14 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/settings/texts/key", post(texts_ui::replace_key))
         .route("/settings/texts/calls", post(texts_ui::save_calls))
         .route("/settings/texts/numbers", post(texts_ui::numbers))
+        .route(
+            "/settings/texts/move",
+            get(move_number::page).post(move_number::write_message),
+        )
+        .route(
+            "/settings/texts/registration",
+            post(move_number::check_registration),
+        )
         .route(
             "/settings/texts/remove",
             get(texts_ui::remove_page).post(texts_ui::remove),

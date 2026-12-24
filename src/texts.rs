@@ -303,6 +303,12 @@ pub trait TextProvider: Send + Sync {
     fn read_hook(&self, held: &HeldRequest) -> Result<Hook, ProviderError>;
     /// The same for a call-status report or incoming-call webhook.
     fn read_call(&self, held: &HeldRequest) -> Result<CallHook, ProviderError>;
+    /// The provider's own word for where the number stands on a US texting campaign, "" when it
+    /// is on none. None when one question can't tell: Twilio would have to be asked about every
+    /// Messaging Service in the account.
+    fn registration(&self) -> Option<Result<String, ProviderError>> {
+        None
+    }
     /// Rejects the call at the provider. Only Telnyx needs one; Twilio's answer carries it.
     fn reject_call(&self, _reject: &CallReject) -> Result<(), ProviderError> {
         Ok(())
@@ -1163,6 +1169,25 @@ fn telnyx_code(code: &str) -> &'static str {
 impl TextProvider for Telnyx {
     fn check(&self) -> Result<(), ProviderError> {
         self.number_row().map(|_| ())
+    }
+
+    fn registration(&self) -> Option<Result<String, ProviderError>> {
+        let path = format!(
+            "/v2/10dlc/phone_number_campaigns/{}",
+            crate::web::url_encode(&self.number)
+        );
+        Some(match self.req("GET", &path).call() {
+            Err(ureq::Error::Status(404, _)) => Ok(String::new()),
+            r => answer(r, false).map_err(|(e, _)| e).and_then(|res| {
+                let v = json_of(res);
+                // Telnyx's reference shows the bare record; its guides show it under `data`.
+                v["assignmentStatus"]
+                    .as_str()
+                    .or(v["data"]["assignmentStatus"].as_str())
+                    .map(str::to_owned)
+                    .ok_or(ProviderError::Temporary("unreadable"))
+            }),
+        })
     }
 
     fn numbers(&self) -> Result<Vec<String>, ProviderError> {
