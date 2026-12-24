@@ -579,10 +579,14 @@ async fn signing_out_ends_the_session_on_the_server() {
     let session = admin_session(&t).await;
     let (_, _, page) = t.open("/today", &session).await;
     assert!(page.contains("action=\"/sign-out\"") && !page.contains("/_tent/signout"));
-    let phone = push::Phone::start("push-s.example", "93.184.216.69").await;
-    let (status, _, page) = t.post_as("/phone", &session, &phone.form(false)).await;
-    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
-    assert_eq!(t.tally("SELECT count(*) FROM phones").await, 1);
+    // The stand-in network a phone is told through exists only in debug builds.
+    #[cfg(debug_assertions)]
+    {
+        let phone = push::Phone::start("push-s.example", "93.184.216.69").await;
+        let (status, _, page) = t.post_as("/phone", &session, &phone.form(false)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        assert_eq!(t.tally("SELECT count(*) FROM phones").await, 1);
+    }
     let (status, h, _) = t.post_as("/sign-out", &session, "").await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(h[header::LOCATION], "/sign-in");

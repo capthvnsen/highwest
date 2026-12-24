@@ -170,12 +170,23 @@ fn closed_endpoints() -> highwest::email::Endpoints {
 }
 
 /// No test name is ever looked up for real: a webhook test brings its own resolver.
+#[cfg(debug_assertions)]
 fn offline_hooks() -> highwest::webhooks::Hooks {
     highwest::webhooks::Hooks::new(DNS.net(Duration::from_secs(30), false))
 }
 
 /// The names `offline_hooks` finds: none, until a test adds one no other test uses.
+#[cfg(debug_assertions)]
 static DNS: std::sync::LazyLock<webhooks::Dns> = std::sync::LazyLock::new(Default::default);
+
+/// A release build, which only the benches use, has no stand-in for the network.
+#[cfg(not(debug_assertions))]
+fn offline_hooks() -> highwest::webhooks::Hooks {
+    highwest::webhooks::Hooks::new(highwest::webhooks::Net {
+        resolve: Arc::new(|_| Err(std::io::ErrorKind::NotFound.into())),
+        ..Default::default()
+    })
+}
 
 /// A model nothing can reach: a test that asks without its fake makes no outside connection.
 fn offline_cx() -> highwest::cx::Agent {
@@ -13340,10 +13351,12 @@ mod owner_rules;
 #[path = "app/sign_in.rs"]
 mod sign_in;
 
+#[cfg(debug_assertions)]
 #[path = "app/photos.rs"]
 mod photos;
 #[path = "app/public.rs"]
 mod public;
+#[cfg(debug_assertions)]
 #[path = "app/push.rs"]
 mod push;
 #[path = "app/removals.rs"]
