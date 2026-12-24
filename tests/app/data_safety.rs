@@ -81,14 +81,20 @@ fn an_upgrade_from_v0_2_1_puts_numbers_given_out_twice_right() {
         [],
     )
     .unwrap();
-    let lines = |c: &rusqlite::Connection| -> Vec<String> {
-        let view = db::contact_view(c, 900, None, None).unwrap().unwrap();
-        view.timeline.into_iter().filter_map(|t| t.action).collect()
-    };
-    assert_eq!(lines(&c), ["added tag", "deleted contact"]);
+    // Read as v0.2.1 kept it: today's page needs today's columns.
+    let before: String = c
+        .query_row(
+            "SELECT group_concat(action, ', ' ORDER BY at DESC) FROM activity WHERE object = 'contact:900'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(before, "added tag, deleted contact");
     let kept = every_table_dump(&c)["activity"].len();
     db::migrate(&mut c, &path, db::MIGRATIONS).unwrap();
-    assert_eq!(lines(&c), ["added tag"]);
+    let view = db::contact_view(&c, 900, None, None).unwrap().unwrap();
+    let lines: Vec<String> = view.timeline.into_iter().filter_map(|t| t.action).collect();
+    assert_eq!(lines, ["added tag"]);
     assert_eq!(every_table_dump(&c)["activity"].len(), kept);
     c.execute(NEW, []).unwrap();
     assert_eq!(c.last_insert_rowid(), 902);
