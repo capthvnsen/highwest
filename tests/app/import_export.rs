@@ -1333,6 +1333,7 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         "visit_tokens",
         "moves",
         "moved",
+        "move_consents",
     ] {
         assert_eq!(after.remove(table), Some(Vec::new()), "{table}");
     }

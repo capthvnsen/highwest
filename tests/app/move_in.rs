@@ -19,6 +19,12 @@ struct Old {
     pipelines: Vec<Value>,
     deals: Vec<Value>,
     events: Vec<Value>,
+    /// More custom fields than the ones every account has.
+    fields: Vec<Value>,
+    forms: Vec<Value>,
+    /// Each with its `definition`, which `export_off` keeps back as the real one does.
+    workflows: Vec<Value>,
+    export_off: bool,
     /// Answers given instead of the next ones asked for whose path holds the word.
     instead: Vec<(&'static str, u16, Headers, Value)>,
 }
@@ -123,10 +129,15 @@ impl Fake {
             ("GET", ["users", "search"]) => json!({ "users": [
                 { "id": "u1", "name": "Ada Lane", "email": "Member@example.com" },
                 { "id": "u2", "name": "Gone: Bob", "email": "bob@example.com" } ] }),
-            ("GET", ["locations", "loc1", "customFields"]) => json!({ "customFields": [
-                { "id": "f1", "name": "Roof", "dataType": "SINGLE_OPTIONS", "picklistOptions": ["Tile", "Slate"] },
+            ("GET", ["locations", "loc1", "customFields"]) => {
+                let mut found = json!({ "customFields": [
+                { "id": "f1", "fieldKey": "contact.roof", "name": "Roof", "dataType": "SINGLE_OPTIONS", "picklistOptions": ["Tile", "Slate"] },
                 { "id": "f2", "name": "Contract", "dataType": "FILE_UPLOAD" },
-                { "id": "f3", "name": "SMS opt out", "dataType": "TEXT" } ] }),
+                { "id": "f3", "name": "SMS opt out", "dataType": "TEXT" } ] });
+                let all = found["customFields"].as_array_mut().unwrap();
+                all.extend(old.fields.iter().cloned());
+                found
+            }
             ("POST", ["contacts", "search"]) => {
                 let marked = |v: &&Value| v["dnd"] == true;
                 let total = if body["filters"][0].is_null() {
@@ -164,11 +175,19 @@ impl Fake {
             ("GET", ["calendars"]) => json!({ "calendars": [
                 { "id": "k1", "name": "Site visit", "slotDuration": 1, "slotDurationUnit": "hours" } ] }),
             ("GET", ["calendars", "events"]) => json!({ "events": old.events }),
+            ("GET", ["forms"]) => json!({ "forms": old.forms, "total": old.forms.len() }),
             ("GET", ["workflows"]) => {
-                json!({ "workflows": [{ "id": "w1", "name": "Hello", "status": "published" }] })
+                let each = old.workflows.iter();
+                let each = each.map(|w| json!({ "id": w["id"], "name": w["name"], "status": "published" }));
+                json!({ "workflows": each.collect::<Vec<_>>() })
             }
-            ("GET", ["workflows", "w1", "definition"]) => {
-                json!({ "workflowId": "w1", "status": "published", "definition": { "a": 1 }, "warnings": [] })
+            ("GET", ["workflows", id, "definition"]) => {
+                if old.export_off {
+                    let code = json!({ "statusCode": 403, "code": "WORKFLOW_API_NOT_ENABLED_FOR_LOCATION" });
+                    return (StatusCode::FORBIDDEN, Json(code)).into_response();
+                }
+                let w = old.workflows.iter().find(|w| w["id"] == *id).unwrap();
+                json!({ "workflowId": id, "status": "published", "definition": w["definition"], "warnings": [] })
             }
             other => panic!("not a call the move may make: {other:?}"),
         };
@@ -192,6 +211,14 @@ fn contact(id: &str, first: &str, email: &str, more: Value) -> Value {
         v[k] = more.clone();
     }
     v
+}
+
+/// A workflow of the old account that tags whoever is added.
+fn workflow(id: &str, name: &str) -> Value {
+    json!({ "id": id, "name": name, "definition": {
+        "name": name, "settings": {}, "edges": [],
+        "triggers": [{ "type": "contact_created", "name": "Contact created" }],
+        "actions": [{ "id": "t", "type": "add_contact_tag", "name": "Tag it", "attributes": { "tags": ["seen"] } }] } })
 }
 
 fn text(id: &str, contact: &str, at: i64, direction: &str, body: &str) -> Value {
@@ -298,6 +325,7 @@ fn an_account() -> Old {
             event("a2", "c1", hour + 600_000, "confirmed"),
             event("a3", "c1", hour + DAY, "cancelled"),
         ],
+        workflows: vec![workflow("w1", "Hello")],
         ..Default::default()
     }
 }
@@ -916,7 +944,10 @@ async fn workflows_are_read_and_not_allowed_is_told_from_a_bad_key() {
     let client = move_data::client(&t.state).await.ok().unwrap().unwrap();
     let found = tokio::task::spawn_blocking(move || {
         assert_eq!(client.workflows().unwrap()[0]["name"], "Hello");
-        assert_eq!(client.workflow("w1").unwrap()["definition"]["a"], 1);
+        assert_eq!(
+            client.workflow("w1").unwrap()["definition"]["name"],
+            "Hello"
+        );
         assert_eq!(client.workflow("../users"), Err(Trouble::NotFound));
         // A redirect is never followed.
         assert_eq!(client.workflow("w4"), Err(Trouble::Temporary));
@@ -927,5 +958,465 @@ async fn workflows_are_read_and_not_allowed_is_told_from_a_bad_key() {
     assert_eq!(
         found,
         (Err(Trouble::WorkflowsNotEnabled), Err(Trouble::NoAccess))
+    );
+}
+
+// ---- Workflows, in the same move ----------------------------------------------------------------
+
+const LIST: &str = "/settings/move/workflows";
+/// How many workflows a new HighWest starts with.
+const STARTERS: i64 = 6;
+
+async fn admin_page(t: &T, path: &str) -> String {
+    let (status, _, page) = t.get(path, Some(&t.person("admin"))).await;
+    assert_eq!(status, StatusCode::OK, "{path}");
+    page
+}
+
+async fn moved_in(t: &T) {
+    connect(t).await;
+    go(t).await;
+    run(t, 1000).await;
+    assert_eq!(state(t).await, "done");
+}
+
+async fn once_more(t: &T) {
+    t.sends("/settings/move/again", "admin", &[]).await;
+    run(t, 1000).await;
+    go(t).await;
+    run(t, 1000).await;
+    assert_eq!(state(t).await, "done");
+}
+
+/// Nothing a move brings is on, has run, or has sent.
+async fn nothing_began(t: &T) {
+    t.drain(highwest::now_ms() + 60_000).await;
+    for none in [
+        "SELECT count(*) FROM workflows WHERE state = 'on' OR live_version_id IS NOT NULL",
+        "SELECT count(*) FROM runs",
+        "SELECT count(*) FROM messages WHERE state != 'discarded' OR sent_at IS NOT NULL",
+        "SELECT count(*) FROM webhook_deliveries",
+        "SELECT count(*) FROM team_alerts",
+    ] {
+        assert_eq!(t.sql_i64(none).await, 0, "{none}");
+    }
+}
+
+async fn draft(t: &T, name: &str) -> Value {
+    let draft = t
+        .sql_text(&format!(
+            "SELECT draft FROM workflows WHERE name = '{name}' AND deleted_at IS NULL"
+        ))
+        .await;
+    serde_json::from_str(&draft).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflows_come_last_as_drafts_that_name_what_came_before_them() {
+    let mut old = an_account();
+    let from = |id: &str, file: &str| {
+        let v = super::move_workflows::fixture(file)["definition"].clone();
+        json!({ "id": id, "name": v["name"], "definition": v })
+    };
+    old.workflows = vec![from("w1", "new_lead"), from("w2", "cold_email")];
+    old.forms = vec![json!({ "id": "form-quote", "name": "Quote form" })];
+    old.fields = vec![
+        json!({ "id": "f8", "name": "Where from", "fieldKey": "contact.campaign", "dataType": "TEXT" }),
+        json!({ "id": "f9", "name": "Last reply", "fieldKey": "contact.last_reply", "dataType": "TEXT" }),
+    ];
+    // Its stage is in the pipeline that comes; one of the same name in the other never counts.
+    let stage = |id: &str| json!({ "id": id, "name": "Site survey", "position": 7 });
+    for (n, id) in ["stage-talking", "stage-other"].into_iter().enumerate() {
+        old.pipelines[n]["stages"]
+            .as_array_mut()
+            .unwrap()
+            .push(stage(id));
+    }
+    let mut other = from("w3", "cold_email");
+    other["name"] = "Other pipeline".into();
+    other["definition"]["name"] = "Other pipeline".into();
+    for a in other["definition"]["actions"].as_array_mut().unwrap() {
+        if a["type"] == "update_opportunity" {
+            a["attributes"]["pipelineStageId"] = "stage-other".into();
+        }
+    }
+    old.workflows.push(other);
+    let (t, _fake) = setup_move(old).await;
+    t.sql("INSERT INTO forms (id, key, name, fields, created_at, updated_at) VALUES (7, 'AAAAAAAAAAAAAAAAAAAAAA', 'Quote form', '{}', 1, 1)").await;
+    connect(&t).await;
+    let seen = page(&t).await;
+    assert!(
+        seen.contains("3 workflows, as drafts that are off"),
+        "{seen}"
+    );
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM workflow_moves").await,
+        0,
+        "nothing is written before the button"
+    );
+    go(&t).await;
+    run(&t, 1000).await;
+    assert_eq!(state(&t).await, "done");
+    nothing_began(&t).await;
+
+    let lead = draft(&t, "New website lead").await;
+    assert_eq!(lead["triggers"][0]["formId"], 7, "{lead}");
+    let cold = draft(&t, "Cold email reply").await.to_string();
+    let survey = t
+        .sql_i64("SELECT id FROM stages WHERE name = 'Site survey'")
+        .await;
+    assert!(cold.contains(&format!("\"stageId\":{survey}")), "{cold}");
+    assert!(
+        cold.contains("where_from") && cold.contains("last_reply"),
+        "{cold}"
+    );
+    let other = draft(&t, "Other pipeline").await.to_string();
+    assert!(
+        !other.contains(&format!("\"stageId\":{survey}")),
+        "{other}"
+    );
+    let row = t
+        .sql_i64("SELECT id FROM workflow_moves WHERE old_id = 'w3'")
+        .await;
+    let one = admin_page(&t, &format!("{LIST}/{row}")).await;
+    assert!(one.contains("Repairs: Site survey"), "{one}");
+
+    let hub = page(&t).await;
+    assert!(hub.contains("3 drafts to check and publish"), "{hub}");
+    assert!(!hub.contains("Before you finish"), "{hub}");
+    for link in [LIST, "/settings/texts/move", "/settings/email#moving"] {
+        assert!(hub.contains(&format!("href=\"{link}\"")), "{link}: {hub}");
+    }
+    let list = admin_page(&t, LIST).await;
+    assert!(
+        list.contains("href=\"/settings/move\"") && !list.contains("Not moved"),
+        "{list}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflows_the_old_account_keeps_back_are_listed_for_an_agent_and_it_says_why() {
+    let mut old = an_account();
+    old.export_off = true;
+    old.workflows.push(workflow("w2", "Quote chaser"));
+    let (t, fake) = setup_move(old).await;
+    connect(&t).await;
+    let why = "GoHighLevel doesn't let HighWest read this account's workflows";
+    let says = |page: &str| page.replace("&#39;", "'").contains(why);
+    let seen = page(&t).await;
+    assert!(says(&seen) && !seen.contains("as drafts that are off"), "{seen}");
+    go(&t).await;
+    run(&t, 1000).await;
+    assert_eq!(state(&t).await, "done", "everything else came");
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 7);
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM workflows").await,
+        STARTERS
+    );
+    let hub = page(&t).await;
+    assert!(says(&hub) && hub.contains("Before you finish"), "{hub}");
+    assert!(hub.contains("2 of 2 not moved"), "{hub}");
+    let list = admin_page(&t, LIST).await;
+    assert!(
+        says(&list) && list.contains("- Hello\n- Quote chaser"),
+        "{list}"
+    );
+    assert_eq!(list.matches("Not moved").count(), 2, "{list}");
+    let asked = |fake: &Fake| {
+        let calls = &fake.old.lock().unwrap().calls;
+        calls.iter().filter(|c| c.ends_with("/definition")).count()
+    };
+    assert_eq!(asked(&fake), 1, "once is enough to know");
+    // Switched on later, they come.
+    fake.set(|o| o.export_off = false);
+    once_more(&t).await;
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM workflows").await,
+        STARTERS + 2
+    );
+    assert!(!page(&t).await.contains("Before you finish"));
+    nothing_began(&t).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_workflow_that_fails_holds_back_no_other_and_twice_adds_nothing() {
+    let mut old = an_account();
+    old.workflows = [
+        ("w1", "One"),
+        ("w2", "Two"),
+        ("w3", "Three"),
+        ("w4", "Four"),
+        ("w5", "Five"),
+    ]
+    .map(|(id, name)| workflow(id, name))
+    .into();
+    old.workflows[4]["definition"] = json!({ "name": "Five" });
+    let (t, fake) = setup_move(old).await;
+    // One typed by hand before is the same one, not another.
+    t.sends(&format!("{LIST}/names"), "admin", &[("names", "four")])
+        .await;
+    connect(&t).await;
+    fake.set(|o| {
+        o.instead.push(("workflows/w2", 404, vec![], Value::Null));
+        for _ in 0..4 {
+            o.instead.push(("workflows/w3", 500, vec![], Value::Null));
+        }
+    });
+    go(&t).await;
+    run(&t, 1000).await;
+    assert_eq!(state(&t).await, "done");
+    assert!(fake.old.lock().unwrap().instead.is_empty());
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM workflows").await,
+        STARTERS + 2
+    );
+    assert_eq!(t.sql_i64("SELECT count(*) FROM workflow_moves").await, 5);
+    let hub = page(&t).await;
+    for said in ["3 of 5 not moved", "Three", "Before you finish"] {
+        assert!(hub.contains(said), "{said}: {hub}");
+    }
+
+    // Again: what failed comes, and what a person did to the first is kept.
+    t.sql("UPDATE workflows SET name = 'Mine' WHERE name = 'One'")
+        .await;
+    once_more(&t).await;
+    let all = "SELECT group_concat(id || name, ', ') FROM (SELECT * FROM workflows ORDER BY id)";
+    let whole = t.sql_text(all).await;
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM workflows").await,
+        STARTERS + 4
+    );
+    assert!(whole.contains("Mine") && !whole.contains("One"), "{whole}");
+    once_more(&t).await;
+    assert_eq!(t.sql_text(all).await, whole);
+    assert!(page(&t).await.contains("1 of 5 not moved"));
+    nothing_began(&t).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_the_key_what_is_left_still_shows_and_nothing_more_comes() {
+    let (t, fake) = setup_move(an_account()).await;
+    assert!(page(&t).await.contains("None on the list yet"));
+    connect(&t).await;
+    go(&t).await;
+    run(&t, 2).await;
+    let hub = page(&t).await;
+    assert!(
+        hub.contains("Workflows come last: 1 workflow hasn&#39;t moved")
+            || hub.contains("Workflows come last: 1 workflow hasn't moved"),
+        "{hub}"
+    );
+    t.sends("/settings/move/finish", "admin", &[]).await;
+    let calls = fake.old.lock().unwrap().calls.len();
+    run(&t, 1000).await;
+    assert_eq!(fake.old.lock().unwrap().calls.len(), calls);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM workflows").await, STARTERS);
+    let hub = page(&t).await;
+    assert!(
+        hub.contains("1 of 1 not moved") && hub.contains("Cancelled partway"),
+        "{hub}"
+    );
+    let list = admin_page(&t, LIST).await;
+    assert!(
+        list.contains("- Hello") && list.contains("with a key to the old account"),
+        "{list}"
+    );
+    // The same key again picks it up, and finishing after that leaves the draft.
+    moved_in(&t).await;
+    t.sends("/settings/move/finish", "admin", &[]).await;
+    assert_eq!(
+        t.sql_i64("SELECT secret_sealed IS NULL FROM moves").await,
+        1
+    );
+    let hub = page(&t).await;
+    assert!(
+        hub.contains("Moved in") && hub.contains("1 draft to check and publish"),
+        "{hub}"
+    );
+    nothing_began(&t).await;
+}
+
+// ---- Who agreed to texts --------------------------------------------------------------------
+
+/// People whose tag says yes, and why it can't count for most of them.
+fn who_agreed() -> Old {
+    let yes = |id: &str, phone: &str, more: Value| {
+        let mut v = contact(id, id, &format!("{id}@example.com"), more);
+        v["phone"] = phone.into();
+        v["tags"] = json!(["Texts OK"]);
+        v
+    };
+    let mut plain = yes("quiet", "+13035550117", json!({}));
+    plain["tags"] = json!([]);
+    Old {
+        contacts: vec![
+            yes("fine", "+13035550111", json!({})),
+            yes("stopped", "+13035550112", json!({ "dnd": true })),
+            yes("decided", "+13035550113", json!({})),
+            yes("abroad", "+442079460000", json!({})),
+            yes("out", "+13035550115", json!({})),
+            yes(
+                "field",
+                "+13035550116",
+                json!({ "customFields": [{ "id": "f1", "value": "Slate" }] }),
+            ),
+            plain,
+        ],
+        ..Default::default()
+    }
+}
+
+const DECISIONS: &str = "INSERT INTO contacts (first_name, phone, source, text_consent_note, created_at, updated_at)
+      VALUES ('Decided', '+13035550113', 'manual', 'Said no at the counter', 1, 1);
+    INSERT INTO opt_outs (channel, address, state, source, event_at, created_at)
+      VALUES ('text', '+13035550115', 'out', 'keyword', 1, 1)";
+
+const AGREED: &str = "SELECT coalesce(group_concat(phone, ' '), '') FROM (SELECT phone FROM contacts WHERE text_consent = 'yes' ORDER BY phone)";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consent_to_texts_comes_only_when_picked_and_vouched_for() {
+    // Nothing picked, picked and not ticked, and ticked.
+    for (picked, ticked, want) in [
+        (false, true, ""),
+        (true, false, ""),
+        (true, true, "+13035550111 +13035550116"),
+    ] {
+        let (t, _fake) = setup_move(who_agreed()).await;
+        t.sql(DECISIONS).await;
+        let before = everything(&t).await;
+        connect(&t).await;
+        let seen = page(&t).await;
+        assert!(
+            seen.contains("No consent to texts comes over") && !seen.contains("name=\"consent\""),
+            "{seen}"
+        );
+        if picked {
+            let (status, _) = t
+                .sends("/settings/move/consent", "admin", &[("tag", " texts ok ")])
+                .await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            run(&t, 1000).await;
+            assert_eq!(state(&t).await, "ready");
+            let seen = page(&t).await;
+            assert!(
+                seen.contains("2 text consents to record") && seen.contains("name=\"consent\""),
+                "{seen}"
+            );
+            assert_eq!(everything(&t).await, before, "counting records nothing");
+            assert_eq!(t.sql_text(AGREED).await, "");
+        }
+        let tick: &[(&str, &str)] = if ticked { &[("consent", "yes")] } else { &[] };
+        t.sends("/settings/move/start", "admin", tick).await;
+        run(&t, 1000).await;
+        assert_eq!(state(&t).await, "done");
+        assert_eq!(t.sql_text(AGREED).await, want, "{picked} {ticked}");
+        assert_eq!(t.sql_i64("SELECT count(*) FROM move_consents").await, 0);
+        assert_eq!(
+            t.sql_text(
+                "SELECT text_consent_note FROM contacts WHERE phone = '+13035550113'"
+            )
+            .await,
+            "Said no at the counter"
+        );
+        if !want.is_empty() {
+            let note = t
+                .sql_text("SELECT text_consent_note FROM contacts WHERE phone = '+13035550111'")
+                .await;
+            assert!(
+                note.starts_with("Moved in by admin@example.com, ")
+                    && note.ends_with(": the tag \u{201c}texts ok\u{201d} in the old account"),
+                "{note}"
+            );
+        }
+        nothing_began(&t).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consent_can_be_a_custom_fields_value_and_is_never_guessed() {
+    let mut old = who_agreed();
+    old.contacts[0]["customFields"] = json!([{ "id": "f1", "value": ["Tile", "slate"] }]);
+    old.contacts[6]["customFields"] = json!([{ "id": "f1", "value": "Tile" }]);
+    let (t, fake) = setup_move(old).await;
+    connect(&t).await;
+    for wrong in [
+        &[][..],
+        &[("tag", "x"), ("field", "f1"), ("yes", "y")],
+        &[("field", "f1")],
+    ] {
+        let (status, _) = t.sends("/settings/move/consent", "admin", wrong).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{wrong:?}");
+    }
+    for role in ["member", "viewer"] {
+        let (status, _) = t
+            .sends("/settings/move/consent", role, &[("tag", "x")])
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let form = [("field", "f1"), ("yes", "Slate")];
+    t.sends("/settings/move/consent", "admin", &form).await;
+    run(&t, 1000).await;
+    assert!(page(&t).await.contains("2 text consents to record"));
+    // One of them says otherwise there before the button is pressed.
+    fake.set(|o| o.contacts[0]["customFields"] = json!([]));
+    t.sends("/settings/move/start", "admin", &[("consent", "yes")])
+        .await;
+    run(&t, 1000).await;
+    assert_eq!(state(&t).await, "done");
+    assert_eq!(t.sql_text(AGREED).await, "+13035550116");
+}
+
+// ---- A contact's own details ----------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn addresses_birthdays_and_second_numbers_come_as_custom_fields_when_in_use() {
+    let account = || Old {
+        contacts: vec![
+            contact(
+                "c1",
+                "Ada",
+                "ada@example.com",
+                json!({ "address": "1 Mill Lane", "city": "Denver", "state": "CO", "postalCode": "80014",
+                    "country": "US", "dateOfBirth": "1965-09-25T00:00:00.000Z", "phone": "+13035550101",
+                    "additionalEmails": [{ "email": "ada@example.com" }, { "email": "ada@work.example" }],
+                    "additionalPhones": [{ "phone": "+13035550102", "phoneLabel": "Home" }] }),
+            ),
+            contact("c2", "Bo", "bo@example.com", json!({ "country": "US" })),
+        ],
+        ..Default::default()
+    };
+    let (t, _fake) = setup_move(account()).await;
+    moved_in(&t).await;
+    let values = "SELECT group_concat(v, '|') FROM (SELECT k.first_name || ' ' || f.name || ' ' || f.kind || ': ' || v.value AS v
+        FROM contact_fields v JOIN custom_fields f ON f.id = v.field_id JOIN contacts k ON k.id = v.contact_id ORDER BY f.name)";
+    assert_eq!(
+        t.sql_text(values).await,
+        "Ada Address text: 1 Mill Lane, Denver, CO 80014, US|Ada Birthday date: 1965-09-25|\
+         Ada Other contact details long: Email: ada@work.example\nPhone: +13035550102"
+    );
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM custom_fields WHERE name = 'Website'")
+            .await,
+        0,
+        "nobody has one"
+    );
+    let after = everything(&t).await;
+    once_more(&t).await;
+    assert_eq!(everything(&t).await, after);
+
+    // No room for another field: the contact comes, and the report says what stayed.
+    let (t, _fake) = setup_move(account()).await;
+    t.sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 99)
+         INSERT INTO custom_fields (key, name, kind, created_at) SELECT 'k' || i, 'K' || i, 'text', 1 FROM n",
+    )
+    .await;
+    moved_in(&t).await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 2);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM custom_fields").await, 100);
+    let hub = page(&t).await;
+    assert!(
+        hub.contains("There is room for 100 fields") && hub.contains("Address; Birthday"),
+        "{hub}"
     );
 }

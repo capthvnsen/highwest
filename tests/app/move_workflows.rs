@@ -7,7 +7,7 @@ use highwest::move_workflows::{Here, Moved, convert};
 
 const HOME: &str = "/settings/move/workflows";
 
-fn fixture(name: &str) -> Value {
+pub fn fixture(name: &str) -> Value {
     let path = format!(
         "{}/tests/fixtures/moves/{name}.json",
         env!("CARGO_MANIFEST_DIR")

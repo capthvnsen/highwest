@@ -1,11 +1,11 @@
-//! Settings, Move, Workflows: the workflows being moved from the old system, each one's draft
+//! Settings, Import, Move to HighWest, Workflows: the workflows being moved from the old system, each one's draft
 //! beside what is still to check, and the words to give an agent that moves them by hand.
 
 use crate::auth::{Person, Role};
 use crate::move_workflows::{self as convert, Here, Note};
 use crate::web::{actor_of, bare, clean, oops, shell, theme_of};
 use crate::workflow_ui::{Outline, outline};
-use crate::{AppState, alerts, calendar, db, engine, fields, inbox, now_ms, send};
+use crate::{AppState, alerts, calendar, db, engine, fields, inbox, move_data, now_ms, send};
 use axum::extract::{Extension, Form, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -30,7 +30,12 @@ fn page(me: &Person, h: &HeaderMap, title: &str, body: Markup) -> Response {
         theme_of(h),
         HOME,
         title,
-        &[("Settings", "/settings"), ("Move workflows", HOME)],
+        &[
+            ("Settings", "/settings"),
+            ("Import", "/settings/import-export"),
+            ("Move to HighWest", "/settings/move"),
+            ("Workflows", HOME),
+        ],
         body,
     )
     .into_response()
@@ -75,6 +80,62 @@ fn rows(c: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<Row>> {
         })
     })?
     .collect()
+}
+
+/// Puts one of the old account's workflows on the list, once: a name typed by hand becomes it.
+pub(crate) fn expect(c: &Connection, old_id: &str, name: &str, now: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE workflow_moves SET old_id = ?1 WHERE id =
+           (SELECT id FROM workflow_moves WHERE old_id IS NULL AND name = ?2 COLLATE NOCASE ORDER BY id LIMIT 1)
+         AND NOT EXISTS (SELECT 1 FROM workflow_moves WHERE old_id = ?1)",
+        [old_id, name],
+    )?;
+    c.execute(
+        "INSERT INTO workflow_moves (name, old_id, created_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (old_id) DO NOTHING",
+        params![name, old_id, now],
+    )?;
+    Ok(())
+}
+
+/// Whether one of the old account's workflows is a workflow here by now.
+pub(crate) fn has_come(c: &Connection, old_id: &str) -> rusqlite::Result<bool> {
+    let row: Option<i64> = c
+        .query_row(
+            "SELECT id FROM workflow_moves WHERE old_id = ?1",
+            [old_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match row {
+        Some(id) => rows(c, Some(id))?.iter().any(|r| r.workflow.is_some()),
+        None => false,
+    })
+}
+
+/// How the whole list stands.
+pub(crate) struct Tally {
+    pub all: usize,
+    /// The names of those not moved.
+    pub waiting: Vec<String>,
+    /// Moved, and never published.
+    pub drafts: usize,
+}
+
+pub(crate) fn tally(c: &Connection) -> rusqlite::Result<Tally> {
+    let rows = rows(c, None)?;
+    Ok(Tally {
+        all: rows.len(),
+        drafts: rows
+            .iter()
+            .filter(|r| matches!(r.workflow, Some((_, false, false))))
+            .count(),
+        waiting: rows
+            .into_iter()
+            .filter(|r| r.workflow.is_none())
+            .map(|r| r.name)
+            .collect(),
+    })
 }
 
 /// What is still to check: every open note, and every problem of the draft that no open note is
@@ -297,7 +358,7 @@ pub async fn list_page(State(s): S, Extension(me): Extension<Person>, h: HeaderM
 async fn show_list(s: &AppState, me: &Person, h: &HeaderMap, problem: Option<&str>) -> Response {
     let found =
         s.db.call(|c| {
-            rows(c, None)?
+            let rows = rows(c, None)?
                 .into_iter()
                 .map(|r| {
                     let n = match r.workflow {
@@ -306,10 +367,11 @@ async fn show_list(s: &AppState, me: &Person, h: &HeaderMap, problem: Option<&st
                     };
                     Ok((r, n))
                 })
-                .collect::<rusqlite::Result<Vec<_>>>()
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((rows, move_data::load(c)?))
         })
         .await;
-    let Ok(found) = found else {
+    let Ok((found, held)) = found else {
         return oops();
     };
     let todo: Vec<&str> = found
@@ -324,6 +386,7 @@ async fn show_list(s: &AppState, me: &Person, h: &HeaderMap, problem: Option<&st
                 p.notice.notice-bad role="alert" { (problem) }
             }
             p { "Bring your workflows over one at a time. Each becomes a draft here. Nothing is sent and nothing starts until you read a draft and publish it. Turn the old workflow off when you publish the new one, so nobody hears from both." }
+            (how_it_stands(held.as_ref(), todo.len()))
             section.card.section {
                 div.section-head { h2.t-section { "Your workflows" } }
                 @if found.is_empty() {
@@ -358,7 +421,7 @@ async fn show_list(s: &AppState, me: &Person, h: &HeaderMap, problem: Option<&st
             }
             section.card.section {
                 div.section-head { h2.t-section { "With an agent" } }
-                p { "Most accounts can't download their workflows. Your own AI agent can read them in a browser and build the drafts here. " a.link-quiet href="/settings/apps" { "Connect it to HighWest" } " first, then give it these instructions." }
+                p { "For what HighWest can't read itself, your own AI agent can read the workflows in a browser and build the drafts here. " a.link-quiet href="/settings/apps" { "Connect it to HighWest" } " first, then give it these instructions." }
                 div.field {
                     label for="agent" { "Instructions for your agent" }
                     textarea.textarea id="agent" rows="8" readonly { (instructions(&todo)) }
@@ -368,7 +431,7 @@ async fn show_list(s: &AppState, me: &Person, h: &HeaderMap, problem: Option<&st
             section.card.section {
                 div.section-head { h2.t-section { "From a definition file" } }
                 form.stack method="post" action=(HOME) enctype="multipart/form-data" {
-                    p.t-meta { "If HighLevel has switched on the workflow API for your account, it can give you each workflow as a JSON file." }
+                    p.t-meta { "If you have a workflow as a JSON file from GoHighLevel's workflow API, bring it in here." }
                     div.field {
                         label for="file" { "JSON file" }
                         input.input id="file" name="file" type="file" accept=".json,application/json";
@@ -385,6 +448,33 @@ async fn show_list(s: &AppState, me: &Person, h: &HeaderMap, problem: Option<&st
     };
     page(me, h, "Move workflows", body)
 }
+
+/// Where the old account's own workflows are, in the move that reads them.
+fn how_it_stands(held: Option<&move_data::Move>, waiting: usize) -> Markup {
+    let to_move = |label: &str| html! { a.link-quiet href="/settings/move" { (label) } };
+    let state = held.map_or("", |m| m.state.as_str());
+    html! {
+        @match held {
+            Some(m) if m.data.workflows_off => { p.notice { (WHY_OFF) " Give it the instructions below." } }
+            _ if matches!(state, "checking" | "ready" | "moving" | "stopped") => {
+                p.notice { span { "They come last in the move, after contacts, stages and fields. " (to_move("See how far it is")) "." } }
+            }
+            Some(m) if state == "done" => { @if waiting > 0 && !m.data.workflows.is_empty() {
+                p.notice {
+                    span { "HighWest couldn't bring every workflow. To try again, press Bring in changes on " (to_move("Move to HighWest")) ", or give the instructions below to your agent." }
+                }
+            } }
+            _ => { @if waiting > 0 || held.is_none() {
+                p.notice {
+                    span { "HighWest can bring them itself with a key to the old account. Start on " (to_move("Move to HighWest")) "." }
+                }
+            } }
+        }
+    }
+}
+
+/// Why the old account's workflows don't come by themselves, and what to do.
+pub(crate) const WHY_OFF: &str = "GoHighLevel doesn't let HighWest read this account's workflows. It has that switched on for some accounts only, and nothing is wrong with your key. Your own agent can move them instead.";
 
 #[derive(Deserialize)]
 pub struct Names {

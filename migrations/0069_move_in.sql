@@ -25,6 +25,14 @@ CREATE TABLE moved (
   made INTEGER NOT NULL DEFAULT 1,
   UNIQUE (kind, old_id)
 ) STRICT;
+-- Who the old account says agreed to texts, by the tag or field the admin picked: read before the
+-- move starts, recorded once every opt-out is in, and emptied then. 0 is a number whose answers
+-- there differ, or that can't be recorded.
+CREATE TABLE move_consents (
+  phone TEXT PRIMARY KEY,
+  old_contact TEXT NOT NULL,
+  agreed INTEGER NOT NULL
+) STRICT;
 CREATE INDEX moved_new ON moved (kind, new_id);
 CREATE TRIGGER moved_contact_deleted AFTER DELETE ON contacts
 BEGIN

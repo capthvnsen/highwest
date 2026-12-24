@@ -425,6 +425,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/settings/move", get(move_ui::page))
         .route("/settings/move/check", post(move_ui::check))
         .route("/settings/move/start", post(move_ui::start))
+        .route("/settings/move/consent", post(move_ui::consent))
         .route("/settings/move/again", post(move_ui::again))
         .route("/settings/move/carry-on", post(move_ui::carry_on))
         .route("/settings/move/finish", post(move_ui::finish))

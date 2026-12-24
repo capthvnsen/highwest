@@ -9,7 +9,7 @@ use crate::fields::{self, Field};
 use crate::import_export::{self as ie, Brought, Channels, OldContact};
 use crate::move_client::{Answer, BASE, Client, Pace, Search, Trouble, plain_id};
 use crate::web::{self, ContactForm, clean, clean_note};
-use crate::{AppState, calendar, inbox, now_ms, stages, time, webhooks};
+use crate::{AppState, calendar, inbox, move_workflows_ui, now_ms, stages, time, webhooks};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,6 +32,10 @@ const BODY_MAX: usize = 20_000;
 const NOTE_MAX: usize = 10_000;
 /// Failures in a row before it stops and waits for a person: over an hour of trying.
 const TRIES: u32 = 12;
+/// Failures in a row on one workflow before it is left on the list and the next one is read.
+const WORKFLOW_TRIES: u32 = 3;
+const MOST_WORKFLOWS: usize = 500;
+const CONSENTS_PAGE: i64 = 500;
 /// Names kept for each reason something didn't come.
 const NAMES: usize = 20;
 
@@ -79,6 +83,8 @@ pub struct Calendar {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OldField {
     pub id: String,
+    /// Its name inside braces there, such as `contact.job_type`.
+    pub key: String,
     pub name: String,
     /// What it is here, or none for one that doesn't come.
     pub kind: Option<String>,
@@ -97,12 +103,60 @@ pub struct Missed {
     pub names: Vec<String>,
 }
 
+/// What the admin says records in the old account who agreed to texts: a tag, or the value of a
+/// custom field that means yes.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Consent {
+    /// The custom field's id there. None for a tag.
+    pub field: Option<String>,
+    pub yes: String,
+    /// The old account's own mark of the last contact read for the count.
+    pub after: Option<Value>,
+    /// How many can be recorded, once every contact is read.
+    pub found: Option<i64>,
+}
+
+impl Consent {
+    /// What a contact there says: nothing when it hasn't the tag, or the field is empty.
+    fn agreed(&self, k: &Value, tags: &[String]) -> Option<bool> {
+        let yes = |v: &String| clean(v).to_lowercase() == self.yes.to_lowercase();
+        let Some(field) = &self.field else {
+            return tags.iter().any(yes).then_some(true);
+        };
+        let held = list(k, "customFields")
+            .iter()
+            .find(|v| v["id"] == field.as_str())?;
+        let mut said: Vec<String> = match &held["value"] {
+            Value::Array(all) => all.iter().map(|v| field_words(v, "text")).collect(),
+            one => vec![field_words(one, "text")],
+        };
+        said.retain(|v| !clean(v).is_empty());
+        (!said.is_empty()).then(|| said.iter().any(yes))
+    }
+
+    pub fn source(&self, data: &Data) -> String {
+        match &self.field {
+            None => format!("the tag \u{201c}{}\u{201d}", self.yes),
+            Some(id) => {
+                let name = data.fields.iter().find(|f| f.id == *id);
+                format!(
+                    "\u{201c}{}\u{201d} in the custom field \u{201c}{}\u{201d}",
+                    self.yes,
+                    name.map_or("", |f| &f.name)
+                )
+            }
+        }
+    }
+}
+
 /// How far a move is.
 #[derive(Clone, Serialize, Deserialize)]
 pub enum At {
     Fields,
     /// The old account's own mark of the last contact read.
     Contacts(Option<Value>),
+    /// Who agreed to texts, after this number.
+    Consents(String),
     /// Notes and tasks, after this row of `moved`.
     Notes(i64),
     Stages,
@@ -114,6 +168,7 @@ pub enum At {
         read: i64,
     },
     Appointments(usize),
+    Workflows(usize),
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -123,6 +178,12 @@ pub struct Data {
     pub fields: Vec<OldField>,
     pub pipelines: Vec<Pipeline>,
     pub calendars: Vec<Calendar>,
+    /// Each form's and each workflow's id and name.
+    pub forms: Vec<(String, String)>,
+    pub workflows: Vec<(String, String)>,
+    /// The old account doesn't let its workflows be read.
+    pub workflows_off: bool,
+    pub consent: Option<Consent>,
     pub contacts: i64,
     pub do_not_contact: i64,
     pub texts: i64,
@@ -135,6 +196,8 @@ pub struct Data {
     /// When the last whole move began: contacts not changed there since only bring opt-outs.
     pub last: Option<i64>,
     pub counts: BTreeMap<String, i64>,
+    /// The contact's own details that couldn't get a custom field here.
+    pub unmade: Vec<String>,
     /// By reason.
     pub missed: BTreeMap<String, Missed>,
     /// Failures in a row.
@@ -283,10 +346,40 @@ fn turn(c: &Connection, m: &Move, from: &[&str], state: &str, now: i64) -> rusql
     Ok(true)
 }
 
-/// Starts writing what the preview showed. `Err` when a pipeline has to be picked first.
+/// Reads every contact there for who agreed to texts, to say how many before anything is written.
+pub fn count_consent(
+    c: &Connection,
+    field: Option<String>,
+    yes: String,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let Some(mut m) = load(c)? else {
+        return Ok(false);
+    };
+    m.data.consent = Some(Consent {
+        field,
+        yes,
+        after: None,
+        found: None,
+    });
+    if !turn(c, &m, &["ready"], "checking", now)? {
+        return Ok(false);
+    }
+    forget_consents(c)?;
+    Ok(true)
+}
+
+fn forget_consents(c: &Connection) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM move_consents", [])?;
+    Ok(())
+}
+
+/// Starts writing what the preview showed. `Err` when a pipeline has to be picked first. Consent
+/// to texts is recorded only when `vouched`: the person said it is the business's record of it.
 pub fn start(
     c: &Connection,
     pipeline: Option<&str>,
+    vouched: bool,
     by: &str,
     now: i64,
 ) -> rusqlite::Result<Result<(), &'static str>> {
@@ -305,6 +398,10 @@ pub fn start(
             None => return Ok(Err("Pick which pipeline to bring.")),
         },
     };
+    if !vouched {
+        m.data.consent = None;
+        forget_consents(c)?;
+    }
     m.data.at = Some(At::Fields);
     m.data.began = now;
     m.started_by = by.to_owned();
@@ -321,7 +418,11 @@ pub fn again(c: &Connection, now: i64) -> rusqlite::Result<bool> {
         last: m.data.last,
         ..Default::default()
     };
-    turn(c, &m, &["done", "ready"], "checking", now)
+    let turned = turn(c, &m, &["done", "ready"], "checking", now)?;
+    if turned {
+        forget_consents(c)?;
+    }
+    Ok(turned)
 }
 
 /// Goes on with a stopped move, with another key if one is given.
@@ -352,6 +453,7 @@ pub fn seal_for(s: &AppState, location: &str, token: &Secret) -> Option<Vec<u8>>
 
 /// Finished or cancelled: the key goes. What came in stays, and so does the record of it.
 pub fn finish(c: &Connection, now: i64) -> rusqlite::Result<()> {
+    forget_consents(c)?;
     c.execute(
         "UPDATE moves SET state = 'finished', secret_sealed = NULL, problem = NULL, round = round + 1,
            updated_at = ?1",
@@ -540,6 +642,33 @@ async fn write(
 
 async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Result<(), Halt> {
     let by = m.started_by.clone();
+    let counting = m.data.consent.clone().filter(|w| w.found.is_none());
+    if let (None, Some(mut consent)) = (&m.data.at, counting) {
+        let after = consent.after.take();
+        let page = ask(&client, move |c| contacts_page(c, after)).await?;
+        write(s, m, move |c, data| {
+            let page = list(&page, "contacts");
+            for k in page {
+                note_consent(c, data, &consent, k)?;
+            }
+            consent.after = page
+                .last()
+                .map(|k| k["searchAfter"].clone())
+                .filter(|n| !n.is_null());
+            if consent.after.is_none() {
+                consent.found = Some(c.query_row(
+                    "SELECT count(*) FROM move_consents WHERE agreed = 1",
+                    [],
+                    |r| r.get(0),
+                )?);
+                c.execute("UPDATE moves SET state = 'ready'", [])?;
+            }
+            data.consent = Some(consent);
+            Ok(())
+        })
+        .await?;
+        return Ok(());
+    }
     let Some(at) = m.data.at.clone() else {
         let found = ask(&client, move |c| look(c, now)).await?;
         write(s, m, move |c, data| {
@@ -557,28 +686,22 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
         At::Fields => {
             write(s, m, move |c, data| {
                 write_fields(c, data, &actor(&by), now)?;
+                // On the list from the start, so what is left to do shows whatever happens.
+                for (id, name) in &data.workflows {
+                    move_workflows_ui::expect(c, id, name, now)?;
+                }
                 data.at = Some(At::Contacts(None));
                 Ok(())
             })
             .await?;
         }
         At::Contacts(after) => {
-            let page = ask(&client, move |c| {
-                let mut body = json!({
-                    "locationId": c.location, "pageLimit": CONTACTS_PAGE,
-                    "sort": [{ "field": "dateAdded", "direction": "asc" }],
-                });
-                if let Some(after) = after {
-                    body["searchAfter"] = after;
-                }
-                c.search(Search::Contacts, &body)
-            })
-            .await?;
+            let page = ask(&client, move |c| contacts_page(c, after)).await?;
             write(s, m, move |c, data| {
-                let fields = brought_fields(c, data)?;
+                let mut fields = brought_fields(c, data)?;
                 let page = list(&page, "contacts");
                 for k in page {
-                    write_contact(c, data, &fields, k, &by, now)?;
+                    write_contact(c, data, &mut fields, k, &by, now)?;
                 }
                 let next = page.last().map(|k| k["searchAfter"].clone());
                 data.at = Some(match next.filter(|n| !n.is_null()) {
@@ -588,8 +711,22 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
                         if read < said {
                             data.miss(&format!("The old account counts {said} contacts and gave {read}. Run it again to look for the rest"), "");
                         }
-                        At::Notes(0)
+                        // Every opt-out is in before the first consent is.
+                        match data.consent {
+                            Some(_) => At::Consents(String::new()),
+                            None => At::Notes(0),
+                        }
                     }
+                });
+                Ok(())
+            })
+            .await?;
+        }
+        At::Consents(after) => {
+            write(s, m, move |c, data| {
+                data.at = Some(match write_consents(c, data, &after, &by, now)? {
+                    Some(last) => At::Consents(last),
+                    None => At::Notes(0),
                 });
                 Ok(())
             })
@@ -729,6 +866,26 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
         }
         At::Appointments(n) => {
             let Some(cal) = m.data.calendars.get(n).cloned() else {
+                write(s, m, |_, data| {
+                    data.at = Some(At::Workflows(0));
+                    Ok(())
+                })
+                .await?;
+                return Ok(());
+            };
+            let id = cal.id.clone();
+            let events = ask(&client, move |c| events_of(c, &id, now)).await?;
+            write(s, m, move |c, data| {
+                write_appointments(c, data, &cal, list(&events, "events"), &by, now)?;
+                data.at = Some(At::Appointments(n + 1));
+                Ok(())
+            })
+            .await?;
+        }
+        // Last, so that each finds its stages, fields and calendars here.
+        At::Workflows(n) => {
+            let next = m.data.workflows.get(n).cloned();
+            let Some((id, name)) = next.filter(|_| !m.data.workflows_off) else {
                 write(s, m, move |c, data| {
                     data.last = Some(data.began);
                     c.execute("UPDATE moves SET state = 'done'", [])?;
@@ -745,11 +902,35 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
                 .await?;
                 return Ok(());
             };
-            let id = cal.id.clone();
-            let events = ask(&client, move |c| events_of(c, &id, now)).await?;
+            let old = id.clone();
+            let here = s.db.call(move |c| move_workflows_ui::has_come(c, &old)).await?;
+            let old = id.clone();
+            let found = if here {
+                None
+            } else {
+                match ask(&client, move |c| c.workflow(&old)).await {
+                    Ok(found) => Some(found),
+                    Err(Trouble::WorkflowsNotEnabled) => {
+                        write(s, m, |_, data| {
+                            data.workflows_off = true;
+                            Ok(())
+                        })
+                        .await?;
+                        return Ok(());
+                    }
+                    Err(Trouble::NotFound | Trouble::NoAccess | Trouble::Refused(_)) => {
+                        Some(Value::Null)
+                    }
+                    // One that keeps failing doesn't hold the others back.
+                    Err(Trouble::Temporary) if m.data.tries >= WORKFLOW_TRIES => Some(Value::Null),
+                    Err(e) => return Err(e.into()),
+                }
+            };
             write(s, m, move |c, data| {
-                write_appointments(c, data, &cal, list(&events, "events"), &by, now)?;
-                data.at = Some(At::Appointments(n + 1));
+                if let Some(found) = found {
+                    write_workflow(c, data, found, &id, &name, &by, now)?;
+                }
+                data.at = Some(At::Workflows(n + 1));
                 Ok(())
             })
             .await?;
@@ -828,6 +1009,17 @@ fn events_of(c: &Client, calendar: &str, now: i64) -> Answer<Value> {
         ],
         "calendars/events.readonly",
     )
+}
+
+fn contacts_page(c: &Client, after: Option<Value>) -> Answer<Value> {
+    let mut body = json!({
+        "locationId": c.location, "pageLimit": CONTACTS_PAGE,
+        "sort": [{ "field": "dateAdded", "direction": "asc" }],
+    });
+    if let Some(after) = after {
+        body["searchAfter"] = after;
+    }
+    c.search(Search::Contacts, &body)
 }
 
 /// Whether an appointment is still to come and still on.
@@ -912,6 +1104,7 @@ fn look(c: &Client, now: i64) -> Answer<Data> {
         let (kind, options) = kind_of(f);
         data.fields.push(OldField {
             id: id.to_owned(),
+            key: short(words(f, "fieldKey"), 100),
             name: short(words(f, "name"), fields::NAME_MAX),
             kind: kind.map(str::to_owned),
             options,
@@ -975,6 +1168,48 @@ fn look(c: &Client, now: i64) -> Answer<Data> {
                 .filter(|e| coming(e, now))
                 .count() as i64,
         });
+    }
+    for page in 0..20 {
+        let skip = (page * 50).to_string();
+        let found = c.get(
+            "/forms/",
+            &[
+                ("locationId", c.location.as_str()),
+                ("skip", &skip),
+                ("limit", "50"),
+            ],
+            "forms.readonly",
+        )?;
+        let forms = list(&found, "forms");
+        let named = |f: &Value| Some((id_of(f)?.to_owned(), short(words(f, "name"), 100)));
+        data.forms.extend(forms.iter().filter_map(named));
+        if forms.len() < 50 {
+            break;
+        }
+    }
+    match c.workflows() {
+        Ok(all) => {
+            for w in all.iter().take(MOST_WORKFLOWS) {
+                let Some(id) = id_of(w) else { continue };
+                let name = match short(words(w, "name"), 100) {
+                    name if name.is_empty() => "Workflow with no name".into(),
+                    name => name,
+                };
+                data.workflows.push((id.to_owned(), name));
+            }
+            // The names may be read where the workflows themselves may not.
+            if let Some((id, _)) = data.workflows.first() {
+                data.workflows_off = c.workflow(id) == Err(Trouble::WorkflowsNotEnabled);
+            }
+        }
+        // Its contacts can still come.
+        Err(
+            Trouble::WorkflowsNotEnabled
+            | Trouble::NoAccess
+            | Trouble::NotFound
+            | Trouble::Refused(_),
+        ) => data.workflows_off = true,
+        Err(e) => return Err(e),
     }
     Ok(data)
 }
@@ -1233,9 +1468,10 @@ fn stops(k: &Value) -> Channels {
 /// A custom field's value as words `Field::read` can take.
 fn field_words(v: &Value, kind: &str) -> String {
     match v {
-        Value::String(s) if kind == "date" => match ms(v) {
-            Some(_) => s.chars().take(10).collect(),
-            None => s.clone(),
+        // The day of an ISO moment, however long ago.
+        Value::String(s) if kind == "date" => match s.split_at_checked(10) {
+            Some((day, rest)) if rest.starts_with('T') => day.to_owned(),
+            _ => s.clone(),
         },
         Value::Number(_) if kind == "date" => ms(v)
             .map(|at| iso(at).chars().take(10).collect())
@@ -1350,13 +1586,305 @@ fn brought_fields(c: &Connection, data: &Data) -> rusqlite::Result<HashMap<Strin
             out.insert(f.id.clone(), field.clone());
         }
     }
+    for (old, ..) in OWN {
+        if let Some(Some(id)) = new_id(c, "field", old)?
+            && let Some(field) = active.iter().find(|a| a.id == id)
+        {
+            out.insert(old.to_owned(), field.clone());
+        }
+    }
     Ok(out)
+}
+
+/// What a contact there has a place of its own for, and here a custom field, made when the first
+/// contact needs it. No id of the old account has a colon.
+const OWN: [(&str, &str, &str); 4] = [
+    ("own:address", "Address", "text"),
+    ("own:website", "Website", "text"),
+    ("own:birthday", "Birthday", "date"),
+    ("own:other", "Other contact details", "long"),
+];
+
+/// A contact's own details there, in the order of `OWN`.
+fn own_details(k: &Value) -> [String; 4] {
+    let join = |all: &[&str], by: &str| {
+        let all = all.iter().map(|v| clean(v)).filter(|v| !v.is_empty());
+        all.collect::<Vec<_>>().join(by)
+    };
+    let region = join(&[words(k, "state"), words(k, "postalCode")], " ");
+    let place = [
+        words(k, "address"),
+        words(k, "city"),
+        &region,
+        words(k, "country"),
+    ];
+    let mut other: Vec<String> = Vec::new();
+    for (all, one, label) in [
+        ("additionalEmails", "email", "Email"),
+        ("additionalPhones", "phone", "Phone"),
+    ] {
+        for v in list(k, all) {
+            let v = clean(v.as_str().unwrap_or(words(v, one)));
+            let line = format!("{label}: {v}");
+            if !v.is_empty() && !v.eq_ignore_ascii_case(words(k, one)) && !other.contains(&line) {
+                other.push(line);
+            }
+        }
+    }
+    [
+        // A country alone, which the old account fills in by itself, is no address.
+        if place[..3].iter().all(|v| clean(v).is_empty()) {
+            String::new()
+        } else {
+            join(&place, ", ")
+        },
+        clean(words(k, "website")),
+        field_words(&k["dateOfBirth"], "date"),
+        other.join("\n"),
+    ]
+}
+
+/// The custom field here for one of `OWN`, made if there is none.
+fn own_field(
+    c: &Connection,
+    data: &mut Data,
+    fields: &mut HashMap<String, Field>,
+    (old, name, kind): (&str, &str, &str),
+    by: &str,
+    now: i64,
+) -> rusqlite::Result<Option<Field>> {
+    if let Some(field) = fields.get(old) {
+        return Ok(Some(field.clone()));
+    }
+    // Archived here since, or refused already.
+    if was_moved(c, "field", old)? || data.unmade.iter().any(|o| o == old) {
+        return Ok(None);
+    }
+    let held = fields::named(&fields::active(c)?, name).cloned();
+    let made = held.is_none();
+    let field = match held {
+        Some(field) => field,
+        None => match fields::create(c, name, kind, "", &actor(by), now)? {
+            Ok(field) => field,
+            Err(why) => {
+                data.miss(&format!("Custom fields not added: {why}"), name);
+                data.unmade.push(old.to_owned());
+                return Ok(None);
+            }
+        },
+    };
+    mark(c, "field", old, field.id, made)?;
+    data.add("fields", made.into());
+    fields.insert(old.to_owned(), field.clone());
+    Ok(Some(field))
+}
+
+/// Every opt-out a contact there has: its marks, its tags and its custom fields.
+fn all_stops(data: &Data, k: &Value, tags: &[String]) -> Channels {
+    let mut out = stops(k);
+    for tag in tags {
+        out.add(ie::says_stop(tag, None));
+    }
+    for v in list(k, "customFields") {
+        let old = data.fields.iter().find(|f| v["id"] == f.id.as_str());
+        if let Some(f) = old {
+            out.add(ie::says_stop(
+                &f.name,
+                Some(&field_words(&v["value"], "text")),
+            ));
+        }
+    }
+    out
+}
+
+fn tags_of(k: &Value) -> Vec<String> {
+    list(k, "tags")
+        .iter()
+        .filter_map(|t| Some(clean(t.as_str()?)))
+        .collect()
+}
+
+/// Keeps what one contact there says about texts, for its number. As in a file, one other answer
+/// for the same number means nobody agreed.
+fn note_consent(
+    c: &Connection,
+    data: &Data,
+    consent: &Consent,
+    k: &Value,
+) -> rusqlite::Result<()> {
+    let (Some(old), Some(phone)) = (id_of(k), read_phone(words(k, "phone"))) else {
+        return Ok(());
+    };
+    let tags = tags_of(k);
+    let out = all_stops(data, k, &tags).text;
+    let said = consent.agreed(k, &tags);
+    if said.is_none() && !out {
+        return Ok(());
+    }
+    let agreed = said == Some(true) && !out && can_agree(c, k, old, &phone)?;
+    c.prepare_cached(
+        "INSERT INTO move_consents (phone, old_contact, agreed) VALUES (?1, ?2, ?3)
+         ON CONFLICT (phone) DO UPDATE SET agreed = min(agreed, excluded.agreed)",
+    )?
+    .execute(params![phone, old, agreed])?;
+    Ok(())
+}
+
+/// Whether the contact this one is or becomes here may have consent recorded for the number, by
+/// the rules a file's rows go by.
+fn can_agree(c: &Connection, k: &Value, old: &str, phone: &str) -> rusqlite::Result<bool> {
+    let held: Vec<i64> = match new_id(c, "contact", old)? {
+        Some(Some(id)) => vec![id],
+        Some(None) => return Ok(false),
+        None => c
+            .prepare_cached("SELECT id FROM contacts WHERE phone = ?1 OR email = ?2")?
+            .query_map(params![phone, read_email(words(k, "email"))], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?,
+    };
+    match held[..] {
+        [] => ie::may_consent(c, None, phone),
+        [id] => match db::contact(c, id)? {
+            Some(k) if k.archived_at.is_none() && k.phone.as_deref().is_none_or(|p| p == phone) => {
+                ie::may_consent(c, Some(&k), phone)
+            }
+            _ => Ok(false),
+        },
+        _ => Ok(false),
+    }
+}
+
+/// Records some of the consents after this number, and the last of them, or none at the end.
+fn write_consents(
+    c: &Connection,
+    data: &mut Data,
+    after: &str,
+    by: &str,
+    now: i64,
+) -> rusqlite::Result<Option<String>> {
+    let some: Vec<(String, String)> = c
+        .prepare_cached(
+            "SELECT phone, old_contact FROM move_consents WHERE agreed = 1 AND phone > ?1
+             ORDER BY phone LIMIT ?2",
+        )?
+        .query_map(params![after, CONSENTS_PAGE], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let Some(consent) = data.consent.clone().filter(|_| !some.is_empty()) else {
+        forget_consents(c)?;
+        return Ok(None);
+    };
+    let zone = db::setting(c, "time_zone")?.unwrap_or_else(|| time::UNCHOSEN_ZONE.into());
+    let note = format!(
+        "Moved in by {by}, {}: {} in the old account",
+        time::moment_label(now, &zone),
+        consent.source(data)
+    );
+    for (phone, old) in &some {
+        let Some(id) = new_id(c, "contact", old)?.flatten() else {
+            continue;
+        };
+        let Some(k) = db::contact(c, id)?.filter(|k| k.archived_at.is_none()) else {
+            continue;
+        };
+        if k.phone.as_ref() == Some(phone) && ie::may_consent(c, Some(&k), phone)? {
+            db::set_consent(c, id, true, &note, &actor(by), now)?;
+            data.add("consents", 1);
+        }
+    }
+    Ok(some.into_iter().next_back().map(|s| s.0))
+}
+
+/// The old account's names by its ids, for what a workflow's definition points at. What came here
+/// goes by the name it has here now.
+fn old_names(c: &Connection, data: &Data) -> rusqlite::Result<HashMap<String, String>> {
+    let mut out = HashMap::new();
+    let pairs = data.forms.iter().chain(&data.workflows);
+    out.extend(pairs.cloned());
+    for (id, p) in &data.people {
+        let who = if p.email.is_empty() {
+            &p.name
+        } else {
+            &p.email
+        };
+        out.insert(id.clone(), who.clone());
+    }
+    let brought = brought_fields(c, data)?;
+    for f in &data.fields {
+        let name = brought.get(&f.id).map_or(&f.name, |b| &b.name);
+        // In a message it goes by its key, with or without what comes before the dot.
+        let short = f.key.strip_prefix("contact.").unwrap_or(&f.key);
+        for old in [f.id.as_str(), &f.key, short] {
+            if !old.is_empty() {
+                out.insert(old.to_owned(), name.clone());
+            }
+        }
+    }
+    for cal in &data.calendars {
+        let here = match new_id(c, "calendar", &cal.id)?.flatten() {
+            Some(id) => calendar::booking_types(c)?.into_iter().find(|t| t.id == id),
+            None => None,
+        };
+        out.insert(
+            cal.id.clone(),
+            here.map_or(cal.name.clone(), |t| t.fields.name),
+        );
+    }
+    for p in &data.pipelines {
+        out.insert(p.id.clone(), p.name.clone());
+        let chosen = Some(&p.id) == data.pipeline.as_ref();
+        for (id, name) in &p.stages {
+            let here = match new_id(c, "stage", id)?.flatten() {
+                Some(id) => db::stage(c, id)?,
+                None => None,
+            };
+            // Another pipeline's stage is never the one of the same name here.
+            let name = match here {
+                Some(s) if chosen => s.name,
+                _ if chosen => name.clone(),
+                _ => format!("{}: {name}", p.name),
+            };
+            out.insert(id.clone(), name);
+        }
+    }
+    Ok(out)
+}
+
+/// One workflow as a draft that is off. One that can't be read stays on the list as not moved.
+fn write_workflow(
+    c: &Connection,
+    data: &mut Data,
+    mut found: Value,
+    id: &str,
+    name: &str,
+    by: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    if !found["definition"].is_object() {
+        data.miss(
+            "Workflows the old account wouldn't give. They are on the list as not moved",
+            name,
+        );
+        return Ok(());
+    }
+    found["workflowId"] = id.into();
+    if words(&found["definition"], "name").trim().is_empty() {
+        found["definition"]["name"] = name.into();
+    }
+    let names = old_names(c, data)?;
+    match move_workflows_ui::bring(c, &found, names, &format!("person:{by}"), now)? {
+        move_workflows_ui::Brought::Yes { again, .. } => data.add("workflows", (!again).into()),
+        move_workflows_ui::Brought::No(why) => {
+            data.miss(&format!("Workflows not moved: {why}"), name);
+        }
+    }
+    Ok(())
 }
 
 fn write_contact(
     c: &Connection,
     data: &mut Data,
-    fields: &HashMap<String, Field>,
+    fields: &mut HashMap<String, Field>,
     k: &Value,
     by: &str,
     now: i64,
@@ -1386,22 +1914,15 @@ fn write_contact(
     .unwrap_or("A contact with no name")
     .to_owned();
 
-    let mut out = stops(k);
-    let tags: Vec<String> = list(k, "tags")
-        .iter()
-        .filter_map(|t| Some(clean(t.as_str()?)))
-        .collect();
-    for tag in &tags {
-        out.add(ie::says_stop(tag, None));
-    }
-    for v in list(k, "customFields") {
-        let old = data.fields.iter().find(|f| v["id"] == f.id.as_str());
-        if let Some(f) = old {
-            out.add(ie::says_stop(
-                &f.name,
-                Some(&field_words(&v["value"], "text")),
-            ));
-        }
+    let tags = tags_of(k);
+    let out = all_stops(data, k, &tags);
+    // Counted before the button was pressed, but no longer said there.
+    if let Some(consent) = &data.consent
+        && let Some(old) = id_of(k)
+        && consent.agreed(k, &tags) != Some(true)
+    {
+        c.prepare_cached("UPDATE move_consents SET agreed = 0 WHERE old_contact = ?1")?
+            .execute([old])?;
     }
     // Recorded last, so each is on its contact's timeline, and whatever becomes of the rest.
     let mut addresses: Vec<(&str, String)> = Vec::new();
@@ -1440,7 +1961,7 @@ fn read_phone(v: &str) -> Option<String> {
 fn bring_contact(
     c: &Connection,
     data: &mut Data,
-    fields: &HashMap<String, Field>,
+    fields: &mut HashMap<String, Field>,
     k: &Value,
     (mut form, tags, out): (ContactForm, Vec<String>, Channels),
     who: &str,
@@ -1518,6 +2039,22 @@ fn bring_contact(
             Ok(v) if v.is_empty() => {}
             Ok(v) => kept.push((field.clone(), v)),
             Err(_) => data.miss(
+                "Values that don't fit their custom field here",
+                &format!("{who}: {}", field.name),
+            ),
+        }
+    }
+    for (own, value) in OWN.into_iter().zip(own_details(k)) {
+        if value.is_empty() {
+            continue;
+        }
+        let Some(field) = own_field(c, data, fields, own, by, now)? else {
+            continue;
+        };
+        let taken = kept.iter().any(|(f, _): &(Field, String)| f.id == field.id);
+        match field.read(&value) {
+            Ok(v) if !taken => kept.push((field, v)),
+            _ => data.miss(
                 "Values that don't fit their custom field here",
                 &format!("{who}: {}", field.name),
             ),
