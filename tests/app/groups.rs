@@ -480,15 +480,18 @@ async fn it_stops_by_itself_when_failures_run_high() {
 /// What Mailgun tells of one email in a group, read as its webhook or, `listed`, as its list of
 /// events, and applied.
 async fn mailgun_says(t: &T, fake: &Fake, event: &str, to: &str, listed: bool, at: i64) {
-    let our = t
-        .sql_text(&format!(
-            "SELECT our_id FROM messages WHERE to_addr = '{to}' ORDER BY id DESC"
+    let id = async |which: &str| {
+        t.sql_text(&format!(
+            "SELECT {which} FROM messages WHERE to_addr = '{to}' ORDER BY id DESC"
         ))
-        .await;
+        .await
+    };
+    let (our, theirs) = (id("our_id").await, id("provider_id").await);
     let post = mailgun_event(event, at / 1000, "tok", MG_SIGNING);
     let mut post: Value = serde_json::from_slice(&post).unwrap();
     post["event-data"]["recipient"] = to.into();
     post["event-data"]["user-variables"]["our_id"] = our.into();
+    post["event-data"]["message"]["headers"]["message-id"] = theirs.into();
     fake.set(|s| s.events = vec![post["event-data"].clone()]);
     let mg = mailgun(fake);
     let items = off(move || {
