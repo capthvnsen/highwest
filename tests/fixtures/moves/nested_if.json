@@ -1,0 +1,239 @@
+{
+ "workflowId": "wf-nested",
+ "status": "published",
+ "warnings": [],
+ "definition": {
+  "name": "Sort new leads",
+  "source": {
+   "system": "builder"
+  },
+  "version": 7,
+  "triggers": [
+   {
+    "type": "contact_created"
+   }
+  ],
+  "triggerRelation": "or",
+  "actions": [
+   {
+    "id": "vip",
+    "type": "if_else",
+    "name": "Is it a customer?",
+    "attributes": {
+     "version": 2,
+     "conditionName": "Customer?",
+     "operator": "and",
+     "if": true,
+     "noneBranchName": "None",
+     "branches": [
+      {
+       "id": "4f3f2898-69e3-5a0d-820a-c4e87987dbce",
+       "name": "Customer",
+       "operator": "and",
+       "segments": [
+        {
+         "operator": "and",
+         "conditions": [
+          {
+           "conditionType": "contact_detail",
+           "conditionSubType": "tags",
+           "conditionOperator": "contains",
+           "conditionValue": [
+            "customer"
+           ]
+          },
+          {
+           "conditionType": "contact_detail",
+           "conditionSubType": "email",
+           "conditionOperator": "has_value"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "job",
+    "type": "if_else",
+    "name": "What job?",
+    "attributes": {
+     "version": 2,
+     "conditionName": "Job?",
+     "operator": "and",
+     "if": true,
+     "noneBranchName": "None",
+     "branches": [
+      {
+       "id": "3f10dbe8-4cbd-5e31-9b1f-af0cb9dda9cf",
+       "name": "Roof",
+       "operator": "and",
+       "segments": [
+        {
+         "operator": "and",
+         "conditions": [
+          {
+           "conditionType": "contact_detail",
+           "conditionSubType": "contact.job_type",
+           "conditionOperator": "is",
+           "conditionValue": "Roof"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "b72f1bcd-e229-57e2-bb24-d01077785f16",
+       "name": "Gutter or repair",
+       "operator": "and",
+       "segments": [
+        {
+         "operator": "or",
+         "conditions": [
+          {
+           "conditionType": "contact_detail",
+           "conditionSubType": "contact.job_type",
+           "conditionOperator": "is",
+           "conditionValue": "Gutter"
+          },
+          {
+           "conditionType": "contact_detail",
+           "conditionSubType": "contact.job_type",
+           "conditionOperator": "is",
+           "conditionValue": "Repair"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "a",
+    "type": "add_contact_tag",
+    "name": "Customer",
+    "attributes": {
+     "tags": [
+      "returning"
+     ]
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "b",
+    "type": "add_contact_tag",
+    "name": "Roof",
+    "attributes": {
+     "tags": [
+      "roof"
+     ]
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "c",
+    "type": "add_contact_tag",
+    "name": "Small job",
+    "attributes": {
+     "tags": [
+      "small job"
+     ]
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "n",
+    "type": "add_note",
+    "name": "Unsure",
+    "attributes": {
+     "body": "No job type given."
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "z",
+    "type": "sms",
+    "name": "All meet here",
+    "attributes": {
+     "body": "Thanks, we'll be in touch."
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   }
+  ],
+  "edges": [
+   {
+    "from": "vip",
+    "to": "a",
+    "branch": "4f3f2898-69e3-5a0d-820a-c4e87987dbce"
+   },
+   {
+    "from": "vip",
+    "to": "job",
+    "branch": "no"
+   },
+   {
+    "from": "job",
+    "to": "b",
+    "branch": "3f10dbe8-4cbd-5e31-9b1f-af0cb9dda9cf"
+   },
+   {
+    "from": "job",
+    "to": "c",
+    "branch": "b72f1bcd-e229-57e2-bb24-d01077785f16"
+   },
+   {
+    "from": "job",
+    "to": "n",
+    "branch": "no"
+   },
+   {
+    "from": "a",
+    "to": "z"
+   },
+   {
+    "from": "b",
+    "to": "z"
+   },
+   {
+    "from": "c",
+    "to": "z"
+   },
+   {
+    "from": "n",
+    "to": "z"
+   }
+  ],
+  "settings": {
+   "allowReEntry": true,
+   "stopOnResponse": true,
+   "allowMultipleOpportunities": false,
+   "isConversationsMarkAsRead": false,
+   "timezone": "account"
+  }
+ }
+}

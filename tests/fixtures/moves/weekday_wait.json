@@ -1,0 +1,92 @@
+{
+ "workflowId": "wf-week",
+ "status": "published",
+ "warnings": [],
+ "definition": {
+  "name": "Follow up on weekdays",
+  "source": {
+   "system": "builder"
+  },
+  "version": 7,
+  "triggers": [
+   {
+    "type": "contact_created"
+   }
+  ],
+  "triggerRelation": "or",
+  "actions": [
+   {
+    "id": "w",
+    "type": "wait",
+    "name": "Two days",
+    "attributes": {
+     "type": "time",
+     "startAfter": {
+      "when": "after",
+      "type": "days",
+      "value": 2
+     }
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "s",
+    "type": "sms",
+    "name": "Follow up",
+    "attributes": {
+     "body": "Still interested?"
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "t",
+    "type": "add_contact_tag",
+    "name": "Tag",
+    "attributes": {
+     "tags": [
+      "followed up"
+     ]
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   }
+  ],
+  "edges": [
+   {
+    "from": "w",
+    "to": "s"
+   },
+   {
+    "from": "s",
+    "to": "t"
+   }
+  ],
+  "settings": {
+   "allowReEntry": true,
+   "stopOnResponse": true,
+   "allowMultipleOpportunities": false,
+   "isConversationsMarkAsRead": false,
+   "timezone": "account",
+   "window": {
+    "condition": "when",
+    "start": "09:00",
+    "end": "17:00",
+    "days": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  }
+ }
+}

@@ -1,0 +1,94 @@
+{
+ "workflowId": "wf-remind",
+ "status": "published",
+ "warnings": [],
+ "definition": {
+  "name": "Survey reminder",
+  "source": {
+   "system": "builder"
+  },
+  "version": 7,
+  "triggers": [
+   {
+    "type": "customer_appointment",
+    "name": "Survey booked",
+    "conditions": [
+     {
+      "field": "appointment.status",
+      "operator": "eq",
+      "value": [
+       "new",
+       "confirmed"
+      ]
+     },
+     {
+      "field": "calendar.id",
+      "operator": "eq",
+      "value": "cal-survey"
+     }
+    ]
+   }
+  ],
+  "triggerRelation": "or",
+  "actions": [
+   {
+    "id": "ok",
+    "type": "sms",
+    "name": "Confirm",
+    "attributes": {
+     "body": "Booked: {{appointment.start_time}}. Change it here: {{appointment.reschedule_link}}"
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "w",
+    "type": "wait",
+    "name": "A day before",
+    "attributes": {
+     "type": "time",
+     "startAfter": {
+      "when": "before",
+      "type": "hours",
+      "value": 24
+     }
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "rem",
+    "type": "sms",
+    "name": "Remind",
+    "attributes": {
+     "body": "See you {{appointment.start_time}}, {{contact.first_name}}."
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   }
+  ],
+  "edges": [
+   {
+    "from": "ok",
+    "to": "w"
+   },
+   {
+    "from": "w",
+    "to": "rem"
+   }
+  ],
+  "settings": {
+   "allowReEntry": true,
+   "stopOnResponse": true,
+   "allowMultipleOpportunities": false,
+   "isConversationsMarkAsRead": false,
+   "timezone": "account"
+  }
+ }
+}

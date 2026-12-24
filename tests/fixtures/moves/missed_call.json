@@ -1,0 +1,53 @@
+{
+ "workflowId": "wf-call",
+ "status": "published",
+ "warnings": [],
+ "definition": {
+  "name": "Missed call text",
+  "source": {
+   "system": "builder"
+  },
+  "version": 7,
+  "triggers": [
+   {
+    "type": "call_status",
+    "name": "Missed call",
+    "conditions": [
+     {
+      "field": "call.status",
+      "operator": "eq",
+      "value": "no-answer"
+     },
+     {
+      "field": "call.direction",
+      "operator": "eq",
+      "value": "inbound"
+     }
+    ]
+   }
+  ],
+  "triggerRelation": "or",
+  "actions": [
+   {
+    "id": "s",
+    "type": "sms",
+    "name": "Text back",
+    "attributes": {
+     "body": "Sorry we missed your call. How can we help?"
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   }
+  ],
+  "edges": [],
+  "settings": {
+   "allowReEntry": true,
+   "stopOnResponse": true,
+   "allowMultipleOpportunities": false,
+   "isConversationsMarkAsRead": false,
+   "timezone": "account"
+  }
+ }
+}

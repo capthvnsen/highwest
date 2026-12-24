@@ -108,6 +108,9 @@ fn merge_problem(
         ))
 }
 
+/// A step of another system that has no match here, kept in its place so it can't be forgotten.
+const NOT_MOVED: &str =
+    "This couldn't be carried over. Build it another way, then remove this step.";
 pub const NO_BUSINESS_VALUE: &str =
     "A {business.} value in this message isn't saved in Settings yet.";
 const NO_FIELD: &str = "This names a custom field or a business value that isn't in use.";
@@ -810,6 +813,7 @@ pub fn validate_for(
                 }
             }
             "stop" => None,
+            "not_moved" => Some(NOT_MOVED),
             "add_tag" => match tag_of(&n["tag"]) {
                 None => Some("Name the tag."),
                 // One contacts already have, from before the limit, can still be published.

@@ -32,6 +32,8 @@ mod mcp;
 pub mod move_client;
 pub mod move_data;
 mod move_ui;
+pub mod move_workflows;
+mod move_workflows_ui;
 mod oauth;
 mod once;
 pub mod openrouter;
@@ -362,6 +364,28 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/settings/stages/{id}/move", post(stages::shift_page))
         .route("/settings/stages/{id}/remove", post(stages::remove_page))
+        .route(
+            "/settings/move/workflows",
+            get(move_workflows_ui::list_page)
+                .post(move_workflows_ui::bring_in)
+                .route_layer(DefaultBodyLimit::max(move_workflows_ui::MAX_FILE + 100_000)),
+        )
+        .route(
+            "/settings/move/workflows/names",
+            post(move_workflows_ui::add_names),
+        )
+        .route(
+            "/settings/move/workflows/{id}",
+            get(move_workflows_ui::one_page),
+        )
+        .route(
+            "/settings/move/workflows/{id}/note",
+            post(move_workflows_ui::check_note),
+        )
+        .route(
+            "/settings/move/workflows/{id}/remove",
+            post(move_workflows_ui::remove),
+        )
         .route(
             "/settings/import-export/fields",
             post(import_ui::map_columns),
