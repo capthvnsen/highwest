@@ -273,7 +273,7 @@ impl<'a> Bag<'a> {
 }
 
 /// The one row with this name or id, whatever its case. Two that fit are no match.
-fn one<'a, T>(rows: &'a [T], fits: impl Fn(&T) -> bool) -> Option<&'a T> {
+fn one<T>(rows: &[T], fits: impl Fn(&T) -> bool) -> Option<&T> {
     let mut found = rows.iter().filter(|r| fits(r));
     let first = found.next()?;
     found.next().is_none().then_some(first)
