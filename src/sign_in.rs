@@ -373,6 +373,7 @@ async fn mail(opened: send::Opened, to: String, url: String, now: i64) {
         id: 0,
         queue: send::Queue::Notices,
         our_id: crate::email::random_token(),
+        media_url: None,
         to,
         subject: "Your HighWest sign-in link".into(),
         text: format!(

@@ -192,6 +192,7 @@ pub async fn guard(State(s): S, mut req: Request, next: Next) -> Response {
         s.wake.notify_one();
         s.outbox.notify_one();
         s.hooks.wake.notify_one();
+        s.hooks.photos.notify_one();
         s.cx.wake.notify_one();
     }
     res

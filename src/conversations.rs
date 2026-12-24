@@ -6,19 +6,22 @@ use crate::auth::Person;
 use crate::db::{self, ConversationMode, ConversationSettle};
 use crate::email_ui::ALERT;
 use crate::google::{self, Seen};
+use crate::photos::{self, Photo};
 use crate::send::{self, Reach};
+use crate::texts::WORDLESS;
 use crate::web::{
     TextConfirm, actor_label, actor_of, ago, bare, clean, clean_note, email_problem, icon,
     initials, message_flag, not_found, oops, shell, shown_fields, shown_phone, text_confirm,
     text_problem, theme_of, title_of, url_encode,
 };
 use crate::{AppState, cx, cx_ui, db::PAGE, now_ms, time};
+use axum::extract::multipart::{Field, Multipart, MultipartError, MultipartRejection};
 use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 type S = State<Arc<AppState>>;
@@ -477,6 +480,8 @@ struct Draft<'a> {
     body: &'a str,
     /// The box to also book was ticked.
     book: bool,
+    /// The photo that goes with it.
+    photo: Option<i64>,
 }
 
 /// "Re: " and the subject of the email being answered, not doubled; none when it had none.
@@ -593,7 +598,7 @@ fn reply_box(
     me: &Person,
     contact: &db::Contact,
     composer: &Composer,
-    action: &str,
+    (action, photo_action): (&str, &str),
     through: i64,
     draft: Option<&Draft>,
     note: Option<&cx::Note>,
@@ -714,17 +719,36 @@ fn reply_box(
                     @if let Some((turn, label)) = booking {
                         (cx_ui::booking_choice(*turn, label, draft.is_none_or(|d| d.book)))
                     }
+                    @let photo = draft.and_then(|d| d.photo);
+                    @if let Some(photo) = photo {
+                        input type="hidden" name="photo" value=(photo);
+                        img.photo src=(photo_href(contact.id, photo)) alt="The photo to send";
+                    }
                     div.form-actions.conv-send {
                         @if text.is_some() { output.t-meta.conv-for-text id="reply-count" aria-live="polite" { (crate::texts::length_words(body)) } }
                         button.btn.btn-primary type="submit" { "Send reply" }
+                        // After Send, so Enter in a box above presses that.
+                        @if photo.is_some() {
+                            button.btn type="submit" name="drop" value="1" formaction=(photo_action) formenctype="multipart/form-data" formnovalidate { "Remove photo" }
+                        } @else if text.is_some() {
+                            div.conv-for-text data-photo="" {
+                                input type="file" name="file" accept="image/jpeg,image/png,image/gif,image/webp" aria-label="Photo";
+                                button.btn type="submit" formaction=(photo_action) formenctype="multipart/form-data" formnovalidate { "Add photo" }
+                            }
+                        }
                     }
                 }
             } @else if draft.is_some() {
                 textarea.textarea rows="4" readonly aria-label="Message" { (body) }
             }
             @if !first { (why) }
+            @if text.is_some() { script src=(crate::assets::url("phone.js")) defer {} }
         }
     }
+}
+
+fn photo_href(contact: i64, photo: i64) -> String {
+    format!("/conversations/{contact}/photos/{photo}")
 }
 
 fn retry_href(
@@ -806,11 +830,15 @@ fn message_card(
     row: &db::ConversationMessage,
     me: &Person,
     contact: &db::Contact,
-    thread: &db::ConversationThread,
+    open: &Open,
     viewer: bool,
     whole: &str,
     retry: String,
 ) -> Markup {
+    let thread = &open.thread;
+    let photos = open.photos.get(&row.id).map_or(&[][..], Vec::as_slice);
+    // HighWest's own words for a text that came or went as a photo alone, once it shows one.
+    let alone = row.body == WORDLESS[0] && photos.iter().any(|p| p.state == "kept");
     let failed = row.direction == "out" && row.state == "failed";
     let meta = message_meta(row, me, contact, &thread.names, &thread.time_zone);
     let writes = !viewer && me.agent.is_none() && contact.archived_at.is_none();
@@ -830,10 +858,21 @@ fn message_card(
                     @if row.subject_len > 200 { "…" }
                 }
             }
-            @if !row.body.is_empty() {
+            @if !row.body.is_empty() && !alone {
                 div.note-body.conv-body {
                     (clean_note(&row.body))
                     @if row.body_len > 500 { "…" }
+                }
+            }
+            @if !photos.is_empty() {
+                div.photos {
+                    @for photo in photos {
+                        @match photo.state.as_str() {
+                            "kept" => a href=(photo_href(contact.id, photo.id)) { img.photo src=(photo_href(contact.id, photo.id)) alt="Photo" loading="lazy"; },
+                            "waiting" => div.photo.t-meta { "Getting the photo. Open this page again in a minute." },
+                            _ => div.t-meta { (photos::why(&photo.error)) },
+                        }
+                    }
                 }
             }
             @if row.body_len > 500 {
@@ -859,6 +898,8 @@ struct Open {
     cx: Option<cx::Thread>,
     /// Messages that carried a booking and didn't certainly go.
     booked: HashSet<i64>,
+    /// The photos in the messages shown, by message.
+    photos: HashMap<i64, Vec<Photo>>,
 }
 
 fn conversation_thread_markup(
@@ -909,10 +950,10 @@ fn conversation_thread_markup(
                     @if row.direction == "in" {
                         div.conv-line {
                             span.tile.tile-32 { (initials(&contact.first_name, &contact.last_name, &title)) }
-                            (message_card(row, me, contact, thread, viewer, &whole, String::new()))
+                            (message_card(row, me, contact, open, viewer, &whole, String::new()))
                         }
                     } @else {
-                        (message_card(row, me, contact, thread, viewer, &whole, retry_href(id, &search, mode, q.from.as_deref(), row.id)))
+                        (message_card(row, me, contact, open, viewer, &whole, retry_href(id, &search, mode, q.from.as_deref(), row.id)))
                         @if open.booked.contains(&row.id) { div.t-meta.flag { (cx::STANDS) } }
                     }
                 }
@@ -923,7 +964,7 @@ fn conversation_thread_markup(
             // No box for an agent: it would offer the answer past the limit that only a person gets.
             @if let Some(composer) = open.composer.as_ref().filter(|_| me.agent.is_none()) {
                 // As Done: a reply from an older page settles nothing.
-                (reply_box(me, contact, composer, &action_href(id, "reply", q, &search, mode), thread.through.unwrap_or(0), draft, note))
+                (reply_box(me, contact, composer, (&action_href(id, "reply", q, &search, mode), &action_href(id, "photo", q, &search, mode)), thread.through.unwrap_or(0), draft, note))
             }
             span id="latest" {}
         }
@@ -1018,7 +1059,9 @@ async fn load_open(
             None => cx::thread(c, id, now, google)?,
             Some(_) => None,
         };
+        let ids: Vec<i64> = thread.messages.iter().map(|m| m.id).collect();
         Ok(Some(Open {
+            photos: photos::shown(c, &ids)?,
             thread,
             composer,
             cx,
@@ -1094,22 +1137,27 @@ pub async fn conversation_page(
     let Some(message) = q.retry.filter(|_| open.composer.is_some()) else {
         return render_open(&s, &me, &h, &q, id, open, None).await;
     };
-    let (channel, subject, body) =
-        match s.db.call(move |c| db::failed_message(c, id, message)).await {
-            // A booking email's words hold a private link's place; the booking sends its own.
-            Ok(Some((.., Some(booking)))) => {
-                return Redirect::to(&format!("/calendar/bookings/{booking}")).into_response();
-            }
-            Ok(Some((channel, subject, body, None))) => (channel, subject, body),
-            Ok(None) => return render_open(&s, &me, &h, &q, id, open, None).await,
-            Err(_) => return oops(),
-        };
+    let failed =
+        s.db.call(move |c| Ok((db::failed_message(c, id, message)?, photos::of(c, message)?)));
+    let (channel, subject, mut body, photo) = match failed.await {
+        // A booking email's words hold a private link's place; the booking sends its own.
+        Ok((Some((.., Some(booking))), _)) => {
+            return Redirect::to(&format!("/calendar/bookings/{booking}")).into_response();
+        }
+        Ok((Some((channel, subject, body, None)), photo)) => (channel, subject, body, photo),
+        Ok((None, _)) => return render_open(&s, &me, &h, &q, id, open, None).await,
+        Err(_) => return oops(),
+    };
+    if photo.is_some() && body == WORDLESS[0] {
+        body.clear();
+    }
     let draft = Draft {
         problem: String::new(),
         channel: &channel,
         subject: &subject,
         body: &body,
         book: false,
+        photo,
     };
     render_open(&s, &me, &h, &q, id, open, Some(&draft)).await
 }
@@ -1135,6 +1183,8 @@ pub struct ReplyForm {
     seen: String,
     /// The Cx Agent turn whose booking goes with this reply, where its box was ticked.
     book: Option<i64>,
+    /// The photo added to it.
+    photo: Option<i64>,
 }
 
 /// The conversation again, with why the reply was not sent and everything typed.
@@ -1154,7 +1204,19 @@ async fn refused(
         Ok(None) => return not_found().await,
         Err(_) => return oops(),
     };
+    let photo = match f.photo {
+        Some(photo) => {
+            s.db.call(move |c| Ok(photos::usable(c, id, photo)?.then_some(photo)))
+                .await
+        }
+        None => Ok(None),
+    };
+    let Ok(photo) = photo else {
+        return oops();
+    };
+    let again = !problem.is_empty();
     let draft = Draft {
+        photo,
         problem,
         channel: &f.channel,
         subject: &f.subject,
@@ -1162,7 +1224,7 @@ async fn refused(
         book: f.book.is_some(),
     };
     let mut res = render_open(s, me, h, &q, id, open, Some(&draft)).await;
-    if res.status() == StatusCode::OK {
+    if again && res.status() == StatusCode::OK {
         *res.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     }
     res
@@ -1236,7 +1298,8 @@ pub async fn reply(
         return refused(&s, &me, &h, q, id, &f, why.to_owned()).await;
     }
     let text = f.channel == "text";
-    let body = clean_note(&f.body);
+    let photo = f.photo;
+    let mut body = clean_note(&f.body);
     // Words of a suggestion that no longer stands may say "booked": left in the box as they
     // were, one more press would send them with nothing booked.
     let stale = gone.is_some_and(|words| clean_note(&words) == body);
@@ -1249,6 +1312,10 @@ pub async fn reply(
         Some("Not sent. This contact is archived.")
     } else if !send::CHANNELS.contains(&f.channel.as_str()) {
         Some("Choose Text or Email.")
+    } else if !text && photo.is_some() {
+        Some("A photo can only go by text. Choose Text, or remove the photo.")
+    } else if text && photo.is_some() && body.is_empty() {
+        None
     } else if text {
         text_problem(&f.body, &body)
     } else {
@@ -1282,6 +1349,10 @@ pub async fn reply(
                 input type="hidden" name="channel" value="text";
                 // The number the box named, so Send refuses if it has changed since.
                 input type="hidden" name="to_text" value=(f.to_text);
+                @if let Some(photo) = photo {
+                    input type="hidden" name="photo" value=(photo);
+                    img.photo src=(photo_href(id, photo)) alt="The photo to send";
+                }
                 @if let Some((turn, label)) = &books { (cx_ui::booking_choice(*turn, label, true)) }
             },
             back: &back,
@@ -1292,7 +1363,10 @@ pub async fn reply(
         };
         return text_confirm(&me, &h, ask).into_response();
     }
-    let shown = send::Shown {
+    if photo.is_some() && body.is_empty() {
+        body = WORDLESS[0].to_owned();
+    }
+    let mut shown = send::Shown {
         after: Some(f.after),
         through: f.through,
         to: Some(if text { &f.to_text } else { &f.to_email }.clone()),
@@ -1309,9 +1383,20 @@ pub async fn reply(
         {
             return Ok(Err(format!("Not sent and nothing booked. {why}")));
         }
+        // A photo that has not gone yet makes this a new text, whatever its words.
+        if let Some(photo) = photo
+            && photos::unsent(&both, id, photo)?
+        {
+            shown.after = None;
+        }
         let queued = send::queue_person(&both, channel, id, subject, &body, &actor, &shown, now)?;
         Ok(match queued {
             Ok(message) => {
+                if let Some(photo) = photo
+                    && !photos::attach(&both, id, photo, message)?
+                {
+                    return Ok(Err("Not sent. The photo is gone. Add it again.".to_owned()));
+                }
                 if let Some(turn) = book {
                     cx::booked_with(&both, turn, message)?;
                 }
@@ -1346,6 +1431,121 @@ pub async fn reply(
             }
             refused(&s, &me, &h, q, id, &f, why).await
         }
+        Err(_) => oops(),
+    }
+}
+
+/// One field of a posted form, None once it is past `most`; the rest is read and let go, so the
+/// browser hears why instead of a cut connection.
+async fn field_of(mut field: Field<'_>, most: usize) -> Result<Option<Vec<u8>>, MultipartError> {
+    let mut bytes = Vec::new();
+    let mut over = false;
+    while let Some(piece) = field.chunk().await? {
+        over |= bytes.len() + piece.len() > most;
+        if !over {
+            bytes.extend_from_slice(&piece);
+        }
+    }
+    Ok((!over).then_some(bytes))
+}
+
+/// A photo chosen for a reply, or taken out of it again. Nothing is sent: the conversation comes
+/// back with what was typed and the photo beside it.
+pub async fn add_photo(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<ConversationQuery>,
+    form: Result<Multipart, MultipartRejection>,
+) -> Response {
+    if !me.role.can_write() {
+        return bare(
+            StatusCode::FORBIDDEN,
+            "You can see conversations but not change them.",
+        );
+    }
+    if q.q.contains('\0') {
+        return bare(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Search text is not valid.",
+        );
+    }
+    let mut form = match form {
+        Ok(form) => form,
+        Err(e) => return bare(e.status(), "That couldn't be read. Try again."),
+    };
+    let mut typed: HashMap<String, String> = HashMap::new();
+    let mut file = None;
+    let unread = |e: MultipartError| bare(e.status(), "That couldn't be read. Try again.");
+    loop {
+        let field = match form.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(e) => return unread(e),
+        };
+        let name = field.name().unwrap_or("").to_owned();
+        let most = if name == "file" {
+            photos::MAX_OUT
+        } else {
+            64 * 1024
+        };
+        let value = match field_of(field, most).await {
+            Ok(value) => value,
+            Err(e) => return unread(e),
+        };
+        if name == "file" {
+            file = Some(value);
+        } else if typed.len() < 20 {
+            let value = String::from_utf8_lossy(&value.unwrap_or_default()).into_owned();
+            typed.insert(name, value);
+        }
+    }
+    let mut take = |name: &str| typed.remove(name).unwrap_or_default();
+    let mut f = ReplyForm {
+        channel: take("channel"),
+        subject: take("subject"),
+        body: take("body"),
+        after: 0,
+        through: 0,
+        answers: None,
+        to_text: String::new(),
+        to_email: String::new(),
+        seen: String::new(),
+        book: take("book").parse().ok(),
+        photo: take("photo").parse().ok(),
+    };
+    if !take("drop").is_empty() {
+        if let Some(photo) = f.photo.take()
+            && s.db
+                .call(move |c| photos::drop_unsent(c, id, photo))
+                .await
+                .is_err()
+        {
+            return oops();
+        }
+        return refused(&s, &me, &h, q, id, &f, String::new()).await;
+    }
+    let added = match file {
+        None => Ok(Err("Choose a photo first.")),
+        Some(None) => Ok(Err("That photo is over 1 MB. Choose a smaller one.")),
+        Some(Some(bytes)) if bytes.is_empty() => Ok(Err("Choose a photo first.")),
+        Some(Some(bytes)) => {
+            s.db.call(move |c| {
+                if db::contact(c, id)?.is_none_or(|k| k.archived_at.is_some()) {
+                    return Ok(Err("Not added. This contact is archived."));
+                }
+                photos::add(c, id, &bytes, now_ms())
+            })
+            .await
+        }
+    };
+    match added {
+        Ok(Ok(photo)) => {
+            f.photo = Some(photo);
+            refused(&s, &me, &h, q, id, &f, String::new()).await
+        }
+        Ok(Err(why)) => refused(&s, &me, &h, q, id, &f, why.to_owned()).await,
         Err(_) => oops(),
     }
 }
@@ -1555,6 +1755,7 @@ pub(crate) fn thread_html(c: &rusqlite::Connection, me: &Person, id: i64) -> Str
         composer: Some(composer),
         cx: None,
         booked: HashSet::new(),
+        photos: HashMap::new(),
     };
     conversation_thread_markup(me, &ConversationQuery::default(), id, &open, None).into_string()
 }

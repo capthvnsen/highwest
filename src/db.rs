@@ -66,6 +66,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0066_workflow_controls.sql"),
     include_str!("../migrations/0067_daily_batches.sql"),
     include_str!("../migrations/0068_unread_posts.sql"),
+    include_str!("../migrations/0069_photos.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;

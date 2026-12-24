@@ -48,7 +48,7 @@ docker cp highwest:/data "highwest-backup-$(date +%Y%m%d-%H%M%S)"
 docker start highwest
 ```
 
-If the copy holds a `highwest.db-wal` or `highwest.db-journal` file, HighWest did not stop cleanly: start it, then back up again. The copy holds all your customers' data, so keep it private. `HW_SECRET` is not in it; keep that too. The CSV export is not a backup.
+If the copy holds a `highwest.db-wal` or `highwest.db-journal` file, HighWest did not stop cleanly: start it, then back up again. The copy holds all your customers' data, the photos in their texts included, so keep it private. `HW_SECRET` is not in it; keep that too. The CSV export is not a backup.
 
 To restore, follow [After restoring a backup](#after-restoring-a-backup): old backups can bring revoked keys back. With the volume above, this does its steps 1 to 4 (put your backup folder's name on the first line):
 
@@ -155,6 +155,14 @@ Export contacts writes the same columns, so an export can be imported again. An 
 An admin adds fields to contacts in Settings, Custom fields: short text, long text, number, date, choice or yes/no, up to 100. Each gets a fixed key from its first name, and archiving one keeps every value. Fields show on the contact's page and can be shown on forms, filled from a file, read and written over the API, and used in workflows: in conditions, in the Update field step, and in messages, team alerts, tasks, notes and deal titles as `{field.<key>}`.
 
 A form or an import never overwrites a value a contact already has. A message keeps the links and line breaks in a value only when a person, or a key an admin made by hand, wrote it. What came from a form, a webhook, an import or an agent goes in as one line of up to 60 characters, and not at all if it holds a link.
+
+## Photos in texts
+
+Photos people text you show in Conversations, and you can add one photo to a text you send. HighWest keeps them in `highwest.db`, so a backup of it holds them too. It takes JPEG, PNG, GIF and WebP up to 5 MB each, at most 50 a day from one contact; one you send is a JPEG, PNG or GIF up to 1 MB, and on most phones it is made smaller for you.
+
+All photos together may take 500 MB. When that is full nothing is deleted: a new photo is not kept and the conversation says so, and no photo can be sent. Deleting a contact deletes their photos.
+
+Your text provider fetches a photo you send from `HW_PUBLIC_URL`, at a random address that works for an hour, so it must be able to reach HighWest, as it already does to deliver texts.
 
 ## Google Calendar
 

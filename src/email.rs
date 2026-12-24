@@ -186,6 +186,8 @@ pub enum Incoming {
         no_auto: bool,
         provider_id: Option<String>,
         at: i64,
+        /// The files with a text: the provider's address and the kind it names, empty when unknown.
+        media: Vec<(String, String)>,
         /// The sender was confirmed: an email whose sender checks passed for its From domain,
         /// or a signed text. Only a confirmed reply acts on workflows.
         checked: bool,
@@ -1138,6 +1140,7 @@ impl EmailProvider for Mailgun {
                 provider_id: Some(get("Message-Id").trim_matches(['<', '>']).to_owned())
                     .filter(|s| !s.is_empty()),
                 at: held.received_at,
+                media: Vec::new(),
                 checked: spf || dkim,
             }],
         })
@@ -1460,6 +1463,7 @@ impl EmailProvider for Postmark {
                     no_auto: no_auto(v["Subject"].as_str().unwrap_or(""), head),
                     provider_id,
                     at: held.received_at,
+                    media: Vec::new(),
                     checked: dkim || spf,
                 }]
             }

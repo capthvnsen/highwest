@@ -3139,6 +3139,7 @@ pub fn next_wake(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
     };
     let hooks = crate::webhooks::next_due(c)?;
     let calls = webstep::next_due(c, now)?;
+    let photos = crate::photos::next_due(c)?;
     // Cx Agent answers these at once; one still here is waiting for it.
     let asks: bool = c.query_row(
         &format!(
@@ -3153,6 +3154,7 @@ pub fn next_wake(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
         mail,
         hooks,
         calls,
+        photos,
         daily,
         going,
         ending,

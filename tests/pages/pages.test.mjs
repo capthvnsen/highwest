@@ -482,3 +482,15 @@ test("the visit script does nothing under a privacy signal and never breaks the 
   assert.equal(full.submit("https://crm.example/f/abc"), undefined);
   site({ kept: new Map([["hw_visit", "x"]]), fetch: () => { throw new Error("blocked"); } });
 });
+
+test("a photo added to a reply is left to the browser to send, and the reply itself is not", async () => {
+  const form = formOf("/conversations/1/reply", [input("body", "Hi")]);
+  const page = load({ forms: [form], answer: ours(200), scripts: ["hw.js", "phone.js"] });
+  const posts = () => page.seen.sent.filter(({ options }) => options.method === "POST").length;
+  const send = await page.fire("submit", { target: form, submitter: new Node({ formEnctype: "" }) });
+  assert.equal(send.prevented, true);
+  assert.equal(posts(), 1);
+  const add = await page.fire("submit", { target: form, submitter: new Node({ formEnctype: "multipart/form-data" }) });
+  assert.equal(add.prevented, undefined);
+  assert.equal(posts(), 1);
+});

@@ -34,6 +34,7 @@ mod oauth;
 mod once;
 pub mod openrouter;
 mod outbox_ui;
+pub mod photos;
 pub mod public;
 pub mod receptionist;
 pub mod report;
@@ -131,6 +132,7 @@ impl AppState {
         vec![
             self.hooks.wake.clone(),
             self.hooks.web.wake.clone(),
+            self.hooks.photos.clone(),
             self.cx.wake.clone(),
         ]
     }
@@ -445,6 +447,12 @@ pub fn app(state: Arc<AppState>) -> Router {
             "/conversations/{id}/messages/{message_id}",
             get(conversations::whole_message_page),
         )
+        .route(
+            "/conversations/{id}/photo",
+            // A phone's photo as it was taken; what is over the limit is read and let go.
+            post(conversations::add_photo).route_layer(DefaultBodyLimit::max(25_000_000)),
+        )
+        .route("/conversations/{id}/photos/{photo}", get(photos::serve))
         .route("/conversations/{id}/reply", post(conversations::reply))
         .route("/conversations/{id}/read", post(conversations::mark_read))
         .route("/conversations/{id}/done", post(conversations::finish))
