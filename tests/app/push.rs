@@ -5,11 +5,11 @@ use super::texts::{ADA_PHONE, text_parts};
 use super::*;
 use aes_gcm::Aes128Gcm;
 use aes_gcm::aead::{Aead, KeyInit};
-use hkdf::Hkdf;
 use highwest::push;
-use p256::elliptic_curve::group::Curve;
+use hkdf::Hkdf;
 use p256::elliptic_curve::point::AffineCoordinates;
 use p256::{PublicKey, SecretKey};
+use sha2::Sha256;
 
 type Posted = (axum::http::HeaderMap, Vec<u8>);
 
@@ -56,12 +56,17 @@ impl Phone {
         let mut form = vec![
             ("endpoint", endpoint),
             ("p256dh", B64.encode(self.key.public_key().to_sec1_bytes())),
-            ("auth", B64.encode([3; 16])),
+            ("auth", B64.encode([3u8; 16])),
         ];
         if words {
             form.push(("words", "yes".into()));
         }
-        form_body(&form.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>())
+        form_body(
+            &form
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// What it was sent since the last look, opened with its key (RFC 8291).
@@ -84,8 +89,10 @@ impl Phone {
                 let open = Hkdf::<Sha256>::new(Some(&[3; 16]), &shared);
                 open.expand(&info, &mut ikm).unwrap();
                 let open = Hkdf::<Sha256>::new(Some(salt), &ikm);
-                open.expand(b"Content-Encoding: aes128gcm\0", &mut key).unwrap();
-                open.expand(b"Content-Encoding: nonce\0", &mut nonce).unwrap();
+                open.expand(b"Content-Encoding: aes128gcm\0", &mut key)
+                    .unwrap();
+                open.expand(b"Content-Encoding: nonce\0", &mut nonce)
+                    .unwrap();
                 let plain = Aes128Gcm::new(&key.into())
                     .decrypt(&nonce.into(), sealed)
                     .unwrap();
@@ -97,7 +104,9 @@ impl Phone {
 
     fn titles(&self) -> Vec<String> {
         let read = self.read();
-        read.iter().map(|n| n["title"].as_str().unwrap().into()).collect()
+        read.iter()
+            .map(|n| n["title"].as_str().unwrap().into())
+            .collect()
     }
 }
 
@@ -164,8 +173,11 @@ async fn a_text_rings_with_the_name_and_with_the_words_only_when_chosen() {
     let (t, ada) = setup_phones().await;
     let max = Phone::start("push-a.example", "93.184.216.61").await;
     t.has_on("max@example.com", &max, false).await;
-    t.message(Some(ada), "received", "my gate code is 4411").await;
-    let wake = t.db.call(|c| engine::next_wake(c, highwest::now_ms())).await;
+    t.message(Some(ada), "received", "my gate code is 4411")
+        .await;
+    let wake =
+        t.db.call(|c| engine::next_wake(c, highwest::now_ms()))
+            .await;
     assert!(wake.unwrap().is_some(), "HighWest would sleep on it");
     assert_eq!(t.tell(0).await, 1);
     let url = format!("/conversations/{ada}#latest");
@@ -176,7 +188,10 @@ async fn a_text_rings_with_the_name_and_with_the_words_only_when_chosen() {
     assert_eq!(t.tell(0).await, 0, "once is enough");
 
     // Saving the choice again sends no second hello.
-    assert_eq!(t.phone_on("max@example.com", &max, true).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(
+        t.phone_on("max@example.com", &max, true).await.0,
+        StatusCode::SEE_OTHER
+    );
     t.message(Some(ada), "received", "are you\nopen?").await;
     t.tell(0).await;
     let read = max.read();
@@ -186,7 +201,10 @@ async fn a_text_rings_with_the_name_and_with_the_words_only_when_chosen() {
     t.message(None, "received", "hello").await;
     t.tell(0).await;
     let read = max.read();
-    assert_eq!((&read[0]["title"], &read[0]["url"]), (&json!("+1 415 555 0123"), &json!("/today")));
+    assert_eq!(
+        (&read[0]["title"], &read[0]["url"]),
+        (&json!("(415) 555-0123"), &json!("/today"))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -204,25 +222,33 @@ async fn the_owner_hears_else_the_people_team_alerts_go_to_else_everyone() {
         (max.titles().len(), bo.titles().len())
     };
     assert_eq!(hear().await, (1, 1));
-    let bo_id = t
-        .db
-        .call(|c| c.query_row("SELECT id FROM staff WHERE email = 'bo@example.com'", [], |r| r.get::<_, i64>(0)))
+    let bo_id =
+        t.db.call(|c| {
+            c.query_row(
+                "SELECT id FROM staff WHERE email = 'bo@example.com'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        })
         .await
         .unwrap();
     let def = json!({ "v": 2, "triggers": [{ "type": "tag_added", "tag": "go" }], "start": "a", "nodes": {
         "a": { "type": "alert_team", "channel": "email", "people": [bo_id], "toOwner": false,
                "subject": "Lead", "body": "New lead", "next": null } } });
     t.sql(&format!(
-        "INSERT INTO workflows (id, name, state, created_by, created_at, updated_at) VALUES (900, 'Alert', 'on', 'person:max@example.com', 1, 1);
-         INSERT INTO workflow_versions (id, workflow_id, number, definition, published_by, published_at) VALUES (900, 900, 1, '{def}', 'person:max@example.com', 1);
-         UPDATE workflows SET live_version_id = 900 WHERE id = 900"
+        "INSERT INTO workflows (id, name, draft, created_at, updated_at) VALUES (900, 'Alert', '{{}}', 1, 1);
+         INSERT INTO workflow_versions (id, workflow_id, number, definition, published_by, published_at)
+           VALUES (900, 900, 1, '{def}', 'person:max@example.com', 1);
+         UPDATE workflows SET state = 'on', live_version_id = 900 WHERE id = 900"
     ))
     .await;
     assert_eq!(hear().await, (0, 1));
-    t.sql("UPDATE contacts SET owner_email = 'max@example.com'").await;
+    t.sql("UPDATE contacts SET owner_email = 'max@example.com'")
+        .await;
     assert_eq!(hear().await, (1, 0));
     // An owner away for weeks may be off the team where HighWest can't see it.
-    t.sql("UPDATE staff SET last_seen_at = 1 WHERE email = 'max@example.com'").await;
+    t.sql("UPDATE staff SET last_seen_at = 1 WHERE email = 'max@example.com'")
+        .await;
     assert_eq!(hear().await, (0, 1));
 }
 
@@ -242,7 +268,10 @@ async fn messages_to_approve_ring_once_and_then_together() {
         t.message(Some(ada), "waiting", body).await;
     }
     assert_eq!(t.tell(0).await, 0);
-    t.sql(&format!("UPDATE messages SET state = 'discarded' WHERE id = {sent}")).await;
+    t.sql(&format!(
+        "UPDATE messages SET state = 'discarded' WHERE id = {sent}"
+    ))
+    .await;
     assert_eq!(t.tell(16 * 60_000).await, 1);
     let read = max.read();
     assert_eq!(read[0]["title"], "2 messages wait for your approval");
@@ -304,7 +333,11 @@ async fn a_push_address_is_held_to_a_webhooks_rules_when_kept_and_each_time() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{ip}");
         assert!(page.contains("isn&#39;t a public one") || page.contains("isn't a public one"));
     }
-    assert!(!DNS.dialled().iter().any(|a| a.ip().to_string() == "10.0.0.5"));
+    assert!(
+        !DNS.dialled()
+            .iter()
+            .any(|a| a.ip().to_string() == "10.0.0.5")
+    );
     let tok = t.named_person("max@example.com");
     for (what, form) in [
         ("plain", max.form(false).replace("https", "http")),
@@ -317,7 +350,10 @@ async fn a_push_address_is_held_to_a_webhooks_rules_when_kept_and_each_time() {
     // One whose service says no is not kept.
     DNS.name("push-g.example", &[&["93.184.216.67"]]);
     max.answers(400);
-    assert_eq!(t.phone_on("max@example.com", &max, false).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        t.phone_on("max@example.com", &max, false).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     assert_eq!(t.phones().await, 0);
     max.answers(201);
     max.read();
@@ -325,7 +361,13 @@ async fn a_push_address_is_held_to_a_webhooks_rules_when_kept_and_each_time() {
     DNS.name("push-g.example", &[&["10.0.0.5"]]);
     t.message(Some(ada), "received", "hello").await;
     t.tell(0).await;
-    assert!(max.read().is_empty() && !DNS.dialled().iter().any(|a| a.ip().to_string() == "10.0.0.5"));
+    assert!(
+        max.read().is_empty()
+            && !DNS
+                .dialled()
+                .iter()
+                .any(|a| a.ip().to_string() == "10.0.0.5")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -333,24 +375,40 @@ async fn each_person_turns_on_and_off_only_their_own_phone() {
     let (t, _) = setup_phones().await;
     let max = Phone::start("push-h.example", "93.184.216.68").await;
     let viewer = t.person("viewer");
-    assert_eq!(t.get("/phone", Some(&viewer)).await.0, StatusCode::FORBIDDEN);
-    let (status, _, _) = t.post_form("/phone", &viewer, Some(ISS), None, &max.form(false)).await;
+    assert_eq!(
+        t.get("/phone", Some(&viewer)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _, _) = t
+        .post_form("/phone", &viewer, Some(ISS), None, &max.form(false))
+        .await;
     assert_eq!((status, t.phones().await), (StatusCode::FORBIDDEN, 0));
     t.has_on("max@example.com", &max, false).await;
     let id = t.string("SELECT id FROM phones").await;
     let off = format!("/phone/{id}/remove");
-    let (bo, own) = (t.named_person("bo@example.com"), t.named_person("max@example.com"));
+    let (bo, own) = (
+        t.named_person("bo@example.com"),
+        t.named_person("max@example.com"),
+    );
     let (_, _, page) = t.get("/phone", Some(&bo)).await;
     assert!(page.contains("Turn on notifications") && !page.contains("push-h.example"));
     t.post_form(&off, &bo, Some(ISS), None, "").await;
     assert_eq!(t.phones().await, 1);
-    assert!(t.get("/phone", Some(&own)).await.2.contains("push-h.example"));
+    assert!(
+        t.get("/phone", Some(&own))
+            .await
+            .2
+            .contains("push-h.example")
+    );
     t.post_form(&off, &own, Some(ISS), None, "").await;
     assert_eq!(t.phones().await, 0);
     // Whoever turns it on in the same browser next is the only one who hears there.
     t.has_on("max@example.com", &max, false).await;
     t.has_on("bo@example.com", &max, false).await;
-    assert_eq!(t.string("SELECT group_concat(email) FROM phones").await, "bo@example.com");
+    assert_eq!(
+        t.string("SELECT group_concat(email) FROM phones").await,
+        "bo@example.com"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -358,7 +416,11 @@ async fn the_home_screen_files_need_a_sign_in_and_hold_nothing_private() {
     let (t, _) = setup_phones().await;
     let tok = t.person("member");
     for path in ["/app.webmanifest", "/sw.js", "/phone"] {
-        assert_eq!(t.get(path, None).await.0, StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(
+            t.get(path, None).await.0,
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
     }
     let (_, h, said) = t.get("/app.webmanifest", Some(&tok)).await;
     assert_eq!(h[header::CONTENT_TYPE], "application/manifest+json");
@@ -367,12 +429,17 @@ async fn the_home_screen_files_need_a_sign_in_and_hold_nothing_private() {
     for icon in said["icons"].as_array().unwrap() {
         let src = icon["src"].as_str().unwrap();
         let png = src.strip_prefix("data:image/png;base64,").unwrap();
-        let png = base64::engine::general_purpose::STANDARD.decode(png).unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(png)
+            .unwrap();
         assert!(png.starts_with(b"\x89PNG"));
     }
     let (_, h, js) = t.get("/sw.js", Some(&tok)).await;
     assert_eq!(h[header::CACHE_CONTROL], "no-cache");
-    assert!(!js.contains("\"fetch\"") && !js.contains("caches"), "it keeps no page");
+    assert!(
+        !js.contains("\"fetch\"") && !js.contains("caches"),
+        "it keeps no page"
+    );
     let (_, _, page) = t.get("/today", Some(&tok)).await;
     assert!(page.contains("rel=\"manifest\"") && page.contains("crossorigin=\"use-credentials\""));
     assert!(page.contains("href=\"/phone\""));

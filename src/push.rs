@@ -18,7 +18,6 @@ use hkdf::Hkdf;
 use maud::html;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::elliptic_curve::group::Curve;
 use p256::elliptic_curve::point::AffineCoordinates;
 use p256::{PublicKey, SecretKey};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -398,10 +397,8 @@ fn sent(c: &Connection, due: &Due, outcome: Outcome) -> rusqlite::Result<()> {
 /// Tells every phone that is due. Returns how many it posted to.
 pub async fn pass(s: &Arc<AppState>, now: i64) -> Result<usize, db::DbError> {
     let Some(key) = s.seal.as_ref().map(signer) else {
-        s.db.call(|c| {
-            c.execute_batch("DELETE FROM phone_news; DELETE FROM phone_notices;")
-        })
-        .await?;
+        s.db.call(|c| c.execute_batch("DELETE FROM phone_news; DELETE FROM phone_notices;"))
+            .await?;
         return Ok(0);
     };
     let mut told = 0;
@@ -656,7 +653,11 @@ pub async fn turn_on(
     };
     // Kept only once the phone's own service has taken one.
     if !known {
-        let (net, own, origin) = (s.hooks.net.clone(), webhooks::own_hosts(&s), s.origin.clone());
+        let (net, own, origin) = (
+            s.hooks.net.clone(),
+            webhooks::own_hosts(&s),
+            s.origin.clone(),
+        );
         let to = phone.clone();
         let hello = json!({
             "title": "Notifications are on",
@@ -780,7 +781,9 @@ mod tests {
         let of = |s: &str| B64.decode(s).unwrap();
         let once = SecretKey::from_slice(&of("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"));
         let sealed = encrypt(
-            &of("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"),
+            &of(
+                "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+            ),
             &of("BTBZMqHH6r4Tts7J_aSIgg"),
             &once.unwrap(),
             &of("DGv6ra1nlYgDCS1FRnbzlw").try_into().unwrap(),
@@ -804,7 +807,11 @@ mod tests {
         let (jwt, public) = said["vapid t=".len()..].split_once(", k=").unwrap();
         let (signed, signature) = jwt.rsplit_once('.').unwrap();
         let signature = Signature::from_slice(&B64.decode(signature).unwrap()).unwrap();
-        assert!(key.verifying_key().verify(signed.as_bytes(), &signature).is_ok());
+        assert!(
+            key.verifying_key()
+                .verify(signed.as_bytes(), &signature)
+                .is_ok()
+        );
         assert_eq!(public, public_key(&key));
         let claims = B64.decode(signed.split_once('.').unwrap().1).unwrap();
         assert_eq!(
