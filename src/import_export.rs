@@ -818,7 +818,11 @@ fn stops(
 
 /// Whether consent for this number may be recorded: never over a decision already recorded, for
 /// a number that said stop, or for one that can't get texts. `held` is the contact, if there is one.
-pub(crate) fn may_consent(c: &Connection, held: Option<&db::Contact>, phone: &str) -> rusqlite::Result<bool> {
+pub(crate) fn may_consent(
+    c: &Connection,
+    held: Option<&db::Contact>,
+    phone: &str,
+) -> rusqlite::Result<bool> {
     Ok(crate::texts::textable(phone)
         && held.is_none_or(|k| k.text_consent != "yes" && k.text_consent_note.is_none())
         && !inbox::opted_out(c, "text", phone)?)

@@ -521,7 +521,7 @@ fn parts(held: Option<&Move>, list: &Tally, connected: &[Option<bool>; 2]) -> Ma
     }
     let workflows = match (list.all, workflows.is_empty()) {
         (0, _) => "None on the list yet".to_owned(),
-        (_, true) => "All moved and published".to_owned(),
+        (_, true) => "Nothing left to do".to_owned(),
         _ => workflows.join(", "),
     };
     let stands = |on: Option<bool>, name: &str| match on {

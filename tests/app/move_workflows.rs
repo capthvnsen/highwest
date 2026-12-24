@@ -595,12 +595,13 @@ async fn a_file_becomes_one_draft_that_is_off_with_its_notes_beside_it() {
     .await
     .unwrap();
     assert!(!t.page_of_admin(HOME).await.contains("Not moved"));
-    // A deleted draft is no longer moved, and can come again.
+    // A deleted draft says so, and comes again only from its file.
     t.db.call(move |c| engine::delete(c, id, ADMIN, 5).map(|_| ()))
         .await
         .unwrap();
     let list = t.page_of_admin(HOME).await;
-    assert_eq!(list.matches("Not moved").count(), 1, "{list}");
+    assert_eq!(list.matches("Deleted here").count(), 1, "{list}");
+    assert!(!list.contains("Not moved"), "{list}");
     let (_, to, _) = upload(&t, "admin", &file).await;
     assert!(!to.contains("again"), "{to}");
 

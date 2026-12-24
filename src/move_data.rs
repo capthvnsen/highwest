@@ -903,7 +903,9 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
                 return Ok(());
             };
             let old = id.clone();
-            let here = s.db.call(move |c| move_workflows_ui::has_come(c, &old)).await?;
+            let here =
+                s.db.call(move |c| move_workflows_ui::has_come(c, &old))
+                    .await?;
             let old = id.clone();
             let found = if here {
                 None
@@ -1706,12 +1708,7 @@ fn tags_of(k: &Value) -> Vec<String> {
 
 /// Keeps what one contact there says about texts, for its number. As in a file, one other answer
 /// for the same number means nobody agreed.
-fn note_consent(
-    c: &Connection,
-    data: &Data,
-    consent: &Consent,
-    k: &Value,
-) -> rusqlite::Result<()> {
+fn note_consent(c: &Connection, data: &Data, consent: &Consent, k: &Value) -> rusqlite::Result<()> {
     let (Some(old), Some(phone)) = (id_of(k), read_phone(words(k, "phone"))) else {
         return Ok(());
     };

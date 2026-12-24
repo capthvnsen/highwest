@@ -178,7 +178,8 @@ impl Fake {
             ("GET", ["forms"]) => json!({ "forms": old.forms, "total": old.forms.len() }),
             ("GET", ["workflows"]) => {
                 let each = old.workflows.iter();
-                let each = each.map(|w| json!({ "id": w["id"], "name": w["name"], "status": "published" }));
+                let each = each
+                    .map(|w| json!({ "id": w["id"], "name": w["name"], "status": "published" }));
                 json!({ "workflows": each.collect::<Vec<_>>() })
             }
             ("GET", ["workflows", id, "definition"]) => {
@@ -1071,10 +1072,7 @@ async fn workflows_come_last_as_drafts_that_name_what_came_before_them() {
         "{cold}"
     );
     let other = draft(&t, "Other pipeline").await.to_string();
-    assert!(
-        !other.contains(&format!("\"stageId\":{survey}")),
-        "{other}"
-    );
+    assert!(!other.contains(&format!("\"stageId\":{survey}")), "{other}");
     let row = t
         .sql_i64("SELECT id FROM workflow_moves WHERE old_id = 'w3'")
         .await;
@@ -1104,15 +1102,15 @@ async fn workflows_the_old_account_keeps_back_are_listed_for_an_agent_and_it_say
     let why = "GoHighLevel doesn't let HighWest read this account's workflows";
     let says = |page: &str| page.replace("&#39;", "'").contains(why);
     let seen = page(&t).await;
-    assert!(says(&seen) && !seen.contains("as drafts that are off"), "{seen}");
+    assert!(
+        says(&seen) && !seen.contains("as drafts that are off"),
+        "{seen}"
+    );
     go(&t).await;
     run(&t, 1000).await;
     assert_eq!(state(&t).await, "done", "everything else came");
     assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 7);
-    assert_eq!(
-        t.sql_i64("SELECT count(*) FROM workflows").await,
-        STARTERS
-    );
+    assert_eq!(t.sql_i64("SELECT count(*) FROM workflows").await, STARTERS);
     let hub = page(&t).await;
     assert!(says(&hub) && hub.contains("Before you finish"), "{hub}");
     assert!(hub.contains("2 of 2 not moved"), "{hub}");
@@ -1190,6 +1188,31 @@ async fn one_workflow_that_fails_holds_back_no_other_and_twice_adds_nothing() {
     once_more(&t).await;
     assert_eq!(t.sql_text(all).await, whole);
     assert!(page(&t).await.contains("1 of 5 not moved"));
+
+    // One deleted here stays deleted, until it is taken off the list.
+    t.db.call(|c| {
+        let id = c.query_row("SELECT id FROM workflows WHERE name = 'Two'", [], |r| {
+            r.get(0)
+        })?;
+        highwest::engine::delete(c, id, "person:admin@example.com", 5).map(|_| ())
+    })
+    .await
+    .unwrap();
+    let live = "SELECT count(*) FROM workflows WHERE deleted_at IS NULL";
+    once_more(&t).await;
+    assert_eq!(t.sql_i64(live).await, STARTERS + 3);
+    let list = admin_page(&t, LIST).await;
+    assert!(
+        list.contains("Deleted here") && !list.contains("- Two"),
+        "{list}"
+    );
+    assert!(page(&t).await.contains("1 of 5 not moved"));
+    let row = t
+        .sql_i64("SELECT id FROM workflow_moves WHERE old_id = 'w2'")
+        .await;
+    t.sends(&format!("{LIST}/{row}/remove"), "admin", &[]).await;
+    once_more(&t).await;
+    assert_eq!(t.sql_i64(live).await, STARTERS + 4);
     nothing_began(&t).await;
 }
 
@@ -1266,7 +1289,8 @@ fn who_agreed() -> Old {
     }
 }
 
-const DECISIONS: &str = "INSERT INTO contacts (first_name, phone, source, text_consent_note, created_at, updated_at)
+const DECISIONS: &str =
+    "INSERT INTO contacts (first_name, phone, source, text_consent_note, created_at, updated_at)
       VALUES ('Decided', '+13035550113', 'manual', 'Said no at the counter', 1, 1);
     INSERT INTO opt_outs (channel, address, state, source, event_at, created_at)
       VALUES ('text', '+13035550115', 'out', 'keyword', 1, 1)";
@@ -1312,10 +1336,8 @@ async fn consent_to_texts_comes_only_when_picked_and_vouched_for() {
         assert_eq!(t.sql_text(AGREED).await, want, "{picked} {ticked}");
         assert_eq!(t.sql_i64("SELECT count(*) FROM move_consents").await, 0);
         assert_eq!(
-            t.sql_text(
-                "SELECT text_consent_note FROM contacts WHERE phone = '+13035550113'"
-            )
-            .await,
+            t.sql_text("SELECT text_consent_note FROM contacts WHERE phone = '+13035550113'")
+                .await,
             "Said no at the counter"
         );
         if !want.is_empty() {

@@ -54,13 +54,22 @@ struct Row {
     notes: Vec<Note>,
     /// The workflow it became, while that isn't deleted, and whether it is on and published.
     workflow: Option<(i64, bool, bool)>,
+    /// It came, and its draft was deleted here since.
+    deleted: bool,
+}
+
+impl Row {
+    fn waiting(&self) -> bool {
+        self.workflow.is_none() && !self.deleted
+    }
 }
 
 /// The rows of the list. One an agent built by hand is found by its name, if it was made after
 /// the name went on the list.
 fn rows(c: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<Row>> {
     c.prepare_cached(
-        "SELECT m.id, m.name, m.notes, w.id, w.state = 'on', w.live_version_id IS NOT NULL
+        "SELECT m.id, m.name, m.notes, w.id, w.state = 'on', w.live_version_id IS NOT NULL,
+           m.workflow_id IS NOT NULL AND w.id IS NULL
          FROM workflow_moves m LEFT JOIN workflows w ON w.id = coalesce(
            (SELECT id FROM workflows WHERE id = m.workflow_id AND deleted_at IS NULL),
            (SELECT max(id) FROM workflows WHERE m.workflow_id IS NULL AND deleted_at IS NULL
@@ -77,6 +86,7 @@ fn rows(c: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<Row>> {
             name: r.get(1)?,
             notes: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
             workflow,
+            deleted: r.get(6)?,
         })
     })?
     .collect()
@@ -98,7 +108,8 @@ pub(crate) fn expect(c: &Connection, old_id: &str, name: &str, now: i64) -> rusq
     Ok(())
 }
 
-/// Whether one of the old account's workflows is a workflow here by now.
+/// Whether one of the old account's workflows is a workflow here by now, or was until it was
+/// deleted here: it doesn't come back.
 pub(crate) fn has_come(c: &Connection, old_id: &str) -> rusqlite::Result<bool> {
     let row: Option<i64> = c
         .query_row(
@@ -108,7 +119,7 @@ pub(crate) fn has_come(c: &Connection, old_id: &str) -> rusqlite::Result<bool> {
         )
         .optional()?;
     Ok(match row {
-        Some(id) => rows(c, Some(id))?.iter().any(|r| r.workflow.is_some()),
+        Some(id) => !rows(c, Some(id))?.iter().any(Row::waiting),
         None => false,
     })
 }
@@ -132,7 +143,7 @@ pub(crate) fn tally(c: &Connection) -> rusqlite::Result<Tally> {
             .count(),
         waiting: rows
             .into_iter()
-            .filter(|r| r.workflow.is_none())
+            .filter(Row::waiting)
             .map(|r| r.name)
             .collect(),
     })
@@ -285,6 +296,7 @@ fn things(n: usize) -> String {
 
 fn state_words(row: &Row, left: usize) -> String {
     match row.workflow {
+        None if row.deleted => "Deleted here. Take it off the list to have it moved again".into(),
         None => "Not moved".into(),
         Some((_, on, published)) => {
             let state = match (on, published) {
@@ -376,7 +388,7 @@ async fn show_list(s: &AppState, me: &Person, h: &HeaderMap, problem: Option<&st
     };
     let todo: Vec<&str> = found
         .iter()
-        .filter(|(r, _)| r.workflow.is_none())
+        .filter(|(r, _)| r.waiting())
         .map(|(r, _)| r.name.as_str())
         .collect();
     let body = html! {
