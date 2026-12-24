@@ -384,7 +384,7 @@ async fn each_person_turns_on_and_off_only_their_own_phone() {
         .await;
     assert_eq!((status, t.phones().await), (StatusCode::FORBIDDEN, 0));
     t.has_on("max@example.com", &max, false).await;
-    let id = t.string("SELECT id FROM phones").await;
+    let id = t.sql_i64("SELECT id FROM phones").await;
     let off = format!("/phone/{id}/remove");
     let (bo, own) = (
         t.named_person("bo@example.com"),
