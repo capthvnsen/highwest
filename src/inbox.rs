@@ -620,6 +620,7 @@ pub fn apply_incoming(
                 provider_id,
                 at,
                 media,
+                files,
                 checked,
             } => {
                 let repeat: bool = c.query_row(
@@ -670,11 +671,57 @@ pub fn apply_incoming(
                             params![name, conn.id, provider_id.as_deref().map(|p| cut(p, 300))],
                         )?;
                     }
+                    // Above the words, where a long email's cut never hides it, and only now: a
+                    // file's name is no word of theirs that starts a workflow.
+                    if let Some(said) = files_said(files) {
+                        c.execute(
+                            "UPDATE messages SET body = ?1 || iif(body = '', '', char(10, 10) || body)
+                             WHERE connection_id = ?2 AND direction = 'in' AND provider_id = ?3",
+                            params![said, conn.id, kept_as],
+                        )?;
+                    }
                 }
             }
         }
     }
     Ok(())
+}
+
+/// How the line about an email's files ends. With no words after it, the email had none.
+pub(crate) const NOT_KEPT: &str = "Ask them to text a photo or share a link.";
+
+/// What a conversation says of the files that came with an email. Their names are a stranger's:
+/// only plain characters of them, cut in the middle, and of the first five.
+fn files_said(files: &[String]) -> Option<String> {
+    let names: Vec<String> = files
+        .iter()
+        .map(|name| {
+            let name: String = clean(name)
+                .chars()
+                .filter(|c| c.is_alphanumeric() || " .-_()".contains(*c))
+                .collect();
+            let name = name.trim();
+            match name.chars().count() {
+                n if n > 40 => {
+                    let end: String = name.chars().skip(n - 9).collect();
+                    format!("{}…{end}", cut(name, 30))
+                }
+                _ => name.to_owned(),
+            }
+        })
+        .filter(|name| !name.is_empty())
+        .take(5)
+        .collect();
+    let named = match (names.join(", "), files.len() - names.len()) {
+        (names, _) if names.is_empty() => names,
+        (names, 0) => format!(": {names}"),
+        (names, more) => format!(": {names} and {more} more"),
+    };
+    Some(match files.len() {
+        0 => return None,
+        1 => format!("1 file came with this email and wasn't kept{named}. {NOT_KEPT}"),
+        n => format!("{n} files came with this email and weren't kept{named}. {NOT_KEPT}"),
+    })
 }
 
 // ---- Unsubscribes -------------------------------------------------------------------------

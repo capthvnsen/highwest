@@ -1754,3 +1754,175 @@ async fn a_signed_post_sent_again_counts_against_its_connections_limit() {
     // Another signed post is not held to anything.
     assert_eq!(status(&t, live(&w.held[1])).await, StatusCode::OK);
 }
+
+fn multipart(fields: &[(&str, &str)], files: &[(&str, &str, &str, usize)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        let part = "--XX\r\nContent-Disposition: form-data; name=";
+        body.extend(format!("{part}\"{name}\"\r\n\r\n{value}\r\n").into_bytes());
+    }
+    for (field, name, kind, size) in files {
+        let head = format!("form-data; name=\"{field}\"; filename=\"{name}\"");
+        let head = format!("--XX\r\nContent-Disposition: {head}\r\nContent-Type: {kind}\r\n\r\n");
+        body.extend(head.into_bytes());
+        body.extend(vec![b'z'; *size]);
+        body.extend(b"\r\n");
+    }
+    body.extend(b"--XX--\r\n");
+    body
+}
+
+const LOGO_AND_PHOTO: &str = "<img src=\"cid:logo@x\"><img src=\"cid:roof@x\">";
+const SAID: &str = "2 files came with this email and weren't kept: signed bquoteb.pdf, IMG_1.jpg. Ask them to text a photo or share a link.";
+
+/// The message is there with the line above its words, on the page and, as a stranger's words,
+/// for an agent.
+async fn says_what_came(t: &T, ada: i64) {
+    let body = t.sql_text("SELECT body FROM messages").await;
+    assert_eq!(body, format!("{SAID}\n\nHere is the quote"));
+    let page = t.thread("member", ada).await;
+    assert!(
+        page.contains("signed bquoteb.pdf, IMG_1.jpg. Ask them to text a photo"),
+        "{page}"
+    );
+    let (key, _) = t.key("Reader", false, false).await;
+    let (status, seen) = t
+        .v1(&key, "view_contact", json!({ "contactId": ada }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    let told = |v: &Value| {
+        let text = v["untrusted"]["text"].as_str();
+        text.is_some_and(|text| text.starts_with(SAID))
+    };
+    assert!(any(&seen, &told), "{seen}");
+}
+
+fn any(v: &Value, is: &dyn Fn(&Value) -> bool) -> bool {
+    is(v)
+        || match v {
+            Value::Array(all) => all.iter().any(|v| any(v, is)),
+            Value::Object(all) => all.values().any(|v| any(v, is)),
+            _ => false,
+        }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_email_with_large_files_through_mailgun_arrives_and_names_them() {
+    let (t, _fake) = mail_setup().await;
+    let ada = t.named("ada@example.com", "Ada", 1).await;
+    let (_, _, key, _) = t.connection().await.unwrap();
+    let path = format!("/h/{key}");
+    let ts = (highwest::now_ms() / 1000).to_string();
+    let signature = mailgun_signature(MG_SIGNING, &ts, "tok-1");
+    let fields = vec![
+        ("timestamp", ts.as_str()),
+        ("token", "tok-1"),
+        ("signature", signature.as_str()),
+        ("from", "Ada <ada@example.com>"),
+        ("recipient", "hello@lanebakery.example"),
+        ("subject", "Quote"),
+        ("body-plain", "Here is the quote"),
+        ("body-html", LOGO_AND_PHOTO),
+        ("Message-Id", "<files-1@mail.example.com>"),
+        (
+            "content-id-map",
+            r#"{"<logo@x>":"attachment-2","<roof@x>":"attachment-3"}"#,
+        ),
+    ];
+    // The files come first, so what is read of the rest is after what was let go.
+    let files = [
+        (
+            "attachment-1",
+            "signed <b>quote</b>.pdf",
+            "application/pdf",
+            3 << 20,
+        ),
+        ("attachment-2", "logo.png", "image/png", 20_000),
+        ("attachment-3", "IMG_1.jpg", "image/jpeg", 2 << 20),
+    ];
+    let kind = "multipart/form-data; boundary=XX";
+    let mut body = multipart(&[], &files);
+    body.truncate(body.len() - b"--XX--\r\n".len());
+    body.extend(multipart(&fields, &[]));
+    let req = from("203.0.113.1", Method::POST, &path, kind, &body);
+    assert_eq!(status(&t, req).await, StatusCode::OK);
+    says_what_came(&t, ada).await;
+
+    // An email of nothing but its signature's logo has no files, and one of nothing but a file
+    // with no name still says so.
+    for (n, file, said) in [
+        ("2", files[1], ""),
+        (
+            "3",
+            ("attachment-2", "", "application/pdf", 9),
+            "1 file came with this email and wasn't kept. Ask them to text a photo or share a link.",
+        ),
+    ] {
+        let mut fields = fields.clone();
+        let signature = mailgun_signature(MG_SIGNING, &ts, n);
+        let id = format!("<files-{n}@mail.example.com>");
+        fields[1].1 = n;
+        fields[2].1 = &signature;
+        fields[6].1 = "";
+        fields[8].1 = &id;
+        let body = multipart(&fields, &[file]);
+        let req = from("203.0.113.1", Method::POST, &path, kind, &body);
+        assert_eq!(status(&t, req).await, StatusCode::OK);
+        assert_eq!(
+            t.sql_text("SELECT body FROM messages ORDER BY id DESC LIMIT 1")
+                .await,
+            said
+        );
+    }
+    // Words without end are still too much.
+    let endless = format!("body-plain={}", "a".repeat(6 << 20));
+    let req = post("203.0.113.1", &path, &endless);
+    assert_eq!(status(&t, req).await, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_email_with_large_files_through_postmark_arrives_and_names_them() {
+    let (t, _fake) = setup_email().await;
+    let (code, _, _) = t
+        .email_post("/settings/email", "admin", POSTMARK_FORM)
+        .await;
+    assert_eq!(code, StatusCode::SEE_OTHER);
+    let ada = t.named("ada@example.com", "Ada", 1).await;
+    let (_, _, key, sealed) = t.connection().await.unwrap();
+    let id = t.sql_i64("SELECT id FROM connections").await;
+    let secret = highwest::email::SealKey::from_secret(TEST_SECRET)
+        .unwrap()
+        .unseal(id, &sealed.unwrap())
+        .unwrap();
+    let secret: Value = serde_json::from_slice(&secret).unwrap();
+    let password = secret["hookPassword"].as_str().unwrap();
+    let file = |name: &str, kind: &str, id: &str, size: usize| {
+        json!({ "Name": name, "Content": "eHh4".repeat(size / 3), "ContentType": kind,
+                "ContentLength": size, "ContentID": id })
+    };
+    let body = json!({
+        "Attachments": [
+            file("signed <b>quote</b>.pdf", "application/pdf", "", 3 << 20),
+            file("logo.png", "image/png", "logo@x", 20_000),
+            file("IMG_1.jpg", "image/jpeg", "roof@x", 2 << 20),
+        ],
+        "FromFull": { "Email": "ada@example.com", "Name": "Ada" },
+        "To": "f00d@inbound.postmarkapp.com", "Subject": "Quote", "MessageID": "in-files",
+        "TextBody": "Here is the quote", "HtmlBody": LOGO_AND_PHOTO, "Headers": [],
+    })
+    .to_string();
+    let mut req = from(
+        "203.0.113.1",
+        Method::POST,
+        &format!("/h/{key}"),
+        "application/json",
+        body.as_bytes(),
+    );
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("highwest:{password}"));
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Basic {auth}").parse().unwrap(),
+    );
+    assert_eq!(status(&t, req).await, StatusCode::OK);
+    says_what_came(&t, ada).await;
+}
