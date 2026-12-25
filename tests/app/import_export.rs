@@ -1332,6 +1332,7 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         "visit_tokens",
         "group_messages",
         "group_people",
+        "clients",
     ] {
         assert_eq!(after.remove(table), Some(Vec::new()), "{table}");
     }

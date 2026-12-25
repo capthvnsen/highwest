@@ -408,6 +408,7 @@ const TOOLS: &[Entry] = &[
         &[],
         view_connections,
     ),
+    ("view_attention", false, "/today", &[], view_attention),
     (
         "list_tasks",
         false,
@@ -2017,6 +2018,28 @@ fn view_connections(c: &Connection, ctx: &Ctx, _: &Input) -> Out {
             "email": engine::connected(c, "email")?,
             "text": engine::connected(c, "text")?,
         },
+    })))
+}
+
+/// How much waits for a person, in counts alone, for somebody who looks after several HighWests.
+fn view_attention(c: &Connection, ctx: &Ctx, _: &Input) -> Out {
+    let trouble = |channel: &str| -> rusqlite::Result<bool> {
+        c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM connections WHERE channel = ?1 AND state = 'needs_attention')",
+            [channel],
+            |r| r.get(0),
+        )
+    };
+    let [unanswered, waiting, messages, runs] = crate::outbox_ui::counts(c, ctx.now)?;
+    Ok(answer(json!({
+        "url": ctx.url("/today"),
+        "unanswered": unanswered,
+        "waiting": waiting,
+        "failedMessages": messages,
+        "failedRuns": runs,
+        "emailNeedsAttention": trouble("email")?,
+        "textsNeedAttention": trouble("text")?,
+        "canChange": ctx.role.can_write(),
     })))
 }
 

@@ -171,6 +171,7 @@ pub async fn apps_page(
                 }
             }
             @if let Some(keys) = &keys { (crate::keys_ui::section(&me, &s.origin, paused, keys)) }
+            p.t-meta { "Looking after other businesses with their own HighWest? " a.link href=(crate::clients::HOME) { "See your clients" } "." }
         }
     };
     page(&me, &h, ("Apps", "/settings/apps"), body).into_response()

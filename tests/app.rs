@@ -13402,3 +13402,6 @@ mod groups;
 
 #[path = "app/setup_copy.rs"]
 mod setup_copy;
+
+#[path = "app/clients.rs"]
+mod clients;

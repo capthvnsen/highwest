@@ -187,6 +187,10 @@ With the same switch, the hosting platform can make and rotate a key for one of 
 
 A write may carry an `Idempotency-Key` header (1 to 255 plain characters). For 24 hours the same key and value get the first answer's result and ids again, marked `"repeated": true`, and nothing is done twice; what the first answer had under `untrusted` is not kept. The same value with a different tool or body is refused with `idempotency_mismatch`.
 
+### Several HighWests
+
+If you look after several businesses, each with a HighWest of its own, one of them can list the others in Settings, Apps, "See your clients". Add each by its https address and a key made there with "Read only" picked. The list says how many conversations, messages and workflow runs need a person in each, whether its email or texts need attention and when it was last seen, those who need somebody first. It asks for counts only (`view_attention`), when an admin opens the page, and can change nothing. A HighWest from before this has to be updated before it shows there.
+
 ### MCP
 
 The same switch answers MCP (Streamable HTTP, revisions 2026-07-28, 2025-11-25 and 2025-06-18) at `/mcp`. Give the AI tool that address and the header `Authorization: Bearer <key>`. A tool that connects only through OAuth uses OAuth 2.1 with PKCE at the same address: it discovers HighWest's metadata, registers itself, and sends its person to `/oauth/authorize`. Only an admin can approve, choosing read-only or read-and-change access just as for a key. The token the tool receives is an ordinary HighWest key named `<client name> (connected tool)`, marked "connected tool" in the keys list, with the same ten-live-keys limit and the same revocation. It has no refresh token and lives until revoked.

@@ -8,6 +8,7 @@ mod booking_ui;
 pub mod calendar;
 mod calendar_ui;
 mod canvas;
+mod clients;
 mod conversations;
 pub mod cx;
 mod cx_ui;
@@ -342,6 +343,15 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route(
             "/settings/apps/{id}/delete",
             get(webhooks_ui::delete_page).post(webhooks_ui::delete),
+        )
+        .route(
+            "/settings/clients",
+            get(clients::clients_page).post(clients::add),
+        )
+        .route("/settings/clients/new", get(clients::new_page))
+        .route(
+            "/settings/clients/{id}/remove",
+            get(clients::remove_page).post(clients::remove),
         )
         .route("/settings/agents", get(agents_ui::page))
         .route("/settings/agents/undo", post(agents_ui::undo))
