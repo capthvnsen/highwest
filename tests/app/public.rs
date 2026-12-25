@@ -1786,7 +1786,9 @@ async fn says_what_came(t: &T, ada: i64) {
         "{page}"
     );
     let (key, _) = t.key("Reader", false, false).await;
-    let (status, seen) = t.v1(&key, "view_contact", json!({ "contactId": ada })).await;
+    let (status, seen) = t
+        .v1(&key, "view_contact", json!({ "contactId": ada }))
+        .await;
     assert_eq!(status, StatusCode::OK, "{seen}");
     let told = |v: &Value| {
         let text = v["untrusted"]["text"].as_str();
