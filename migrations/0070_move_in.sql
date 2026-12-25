@@ -21,7 +21,7 @@ CREATE TABLE moved (
   kind TEXT NOT NULL,
   old_id TEXT NOT NULL,
   new_id INTEGER,
-  -- 1 when the move made it, 0 when it was here already.
+  -- 1 when the move made it, 0 when it was here already, or for a booking rescheduled here since.
   made INTEGER NOT NULL DEFAULT 1,
   UNIQUE (kind, old_id)
 ) STRICT;

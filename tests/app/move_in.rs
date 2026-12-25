@@ -25,8 +25,10 @@ struct Old {
     /// Each with its `definition`, which `export_off` keeps back as the real one does.
     workflows: Vec<Value>,
     export_off: bool,
-    /// Every page of contacts and deals is the first, whatever is asked.
-    same_page: bool,
+    /// Contacts and deals start over after this many, and the marks with them.
+    goes_round: Option<usize>,
+    /// The marks go on all the same, so no two are alike.
+    new_marks: bool,
     /// Answers given instead of the next ones asked for whose path holds the word.
     instead: Vec<(&'static str, u16, Headers, Value)>,
 }
@@ -87,17 +89,15 @@ impl Fake {
             }
             return res;
         }
-        let after = if old.same_page {
-            0
-        } else {
-            body["searchAfter"][0].as_u64().unwrap_or(0) as usize
-        };
+        let asked = body["searchAfter"][0].as_u64().unwrap_or(0) as usize;
+        let after = old.goes_round.map_or(asked, |n| asked % n);
+        let marked = if old.new_marks { asked } else { after };
         // Two a page, so every list is read in pages.
         let page = |all: &[Value], mark: &str| -> Vec<Value> {
             let part = all.iter().enumerate().skip(after).take(2);
             part.map(|(i, v)| {
                 let mut v = v.clone();
-                v[mark] = json!([i + 1]);
+                v[mark] = json!([marked + i - after + 1]);
                 v
             })
             .collect()
@@ -789,14 +789,125 @@ async fn a_moved_appointment_starts_nothing_when_it_ends() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_list_that_never_moves_on_ends() {
-    let (t, fake) = setup_move(an_account()).await;
+async fn a_moved_appointment_rescheduled_here_is_an_ordinary_booking() {
+    let (t, _fake) = setup_move(an_account()).await;
+    let def = json!({ "v": 2, "triggers": [{ "type": "booking_ended" }],
+        "start": "a", "nodes": { "a": { "type": "add_tag", "tag": "review", "next": null } } });
+    t.db.call(move |c| {
+        let (id, _) = highwest::engine::create(c, "Review", &def, ADMIN, 1)?;
+        highwest::engine::publish(c, id, ADMIN, 1)?;
+        highwest::engine::switch(c, id, true, ADMIN, 1)
+    })
+    .await
+    .unwrap();
+    moved_in(&t).await;
+    let told =
+        "Leave reminders and follow-ups for the appointments that moved in on in the old account";
+    assert!(page(&t).await.contains(told));
+    // Its booking type needs someone who takes bookings first, as any does.
+    t.sql(
+        "INSERT OR REPLACE INTO calendar_people (email, takes_bookings) VALUES ('admin@example.com', 1);
+         INSERT OR IGNORE INTO booking_type_people (type_id, email) SELECT id, 'admin@example.com' FROM booking_types",
+    )
+    .await;
+    t.db.call(|c| {
+        let (id, revision, start) =
+            c.query_row("SELECT id, revision, start_at FROM bookings", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?))
+            })?;
+        let now = highwest::now_ms();
+        let done = highwest::calendar::reschedule(
+            c,
+            id,
+            revision,
+            None,
+            start + DAY,
+            ADMIN,
+            now,
+            &Default::default(),
+        )?;
+        assert!(done.is_ok(), "{:?}", done.err().map(|e| e.message));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(!page(&t).await.contains(told), "none is left to look after");
+    let end = t.sql_i64("SELECT end_at FROM bookings").await;
+    t.drain(end + 60_000).await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM runs").await, 1);
+    // And looking again brings no second one.
+    once_more(&t).await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM bookings").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daily_workflow_already_on_counts_replies_sent_to_the_old_account() {
+    let mut old = an_account();
+    let now = highwest::now_ms();
+    old.texts = vec![
+        text("m1", "c1", now - DAY, "inbound", "Yes please"),
+        text("m2", "c3", now - 10 * DAY, "inbound", "Long ago"),
+        text("m3", "c4", now - DAY, "outbound", "Are you there?"),
+    ];
+    let (t, _fake) = setup_move(old).await;
     connect(&t).await;
-    fake.set(|o| o.same_page = true);
+    let warns = "On and running every day";
+    assert!(!page(&t).await.contains(warns));
+    let def = json!({ "v": 2, "triggers": [{ "type": "daily", "at": "00:00",
+            "when": { "all": [{ "field": "reply", "op": "none", "value": 5 }] } }],
+        "start": "a", "nodes": { "a": { "type": "add_tag", "tag": "quiet", "next": null } } });
+    t.db.call(move |c| {
+        let (id, problems) = highwest::engine::create(c, "Chase <them>", &def, ADMIN, 1)?;
+        assert!(problems.is_empty(), "{problems:?}");
+        highwest::engine::publish(c, id, ADMIN, 1)?;
+        highwest::engine::switch(c, id, true, ADMIN, 1)
+    })
+    .await
+    .unwrap();
+    let seen = page(&t).await;
+    assert!(
+        seen.contains(&format!("{warns}: Chase &lt;them&gt;")),
+        "{seen}"
+    );
     go(&t).await;
     run(&t, 1000).await;
     assert_eq!(state(&t).await, "done");
-    assert!(page(&t).await.contains("Run it again to look for the rest"));
+    t.drain(highwest::now_ms() + 60_000).await;
+    assert_eq!(
+        t.sql_text(
+            "SELECT group_concat(first_name, ' ') FROM (SELECT first_name FROM contacts k
+             JOIN contact_tags g ON g.contact_id = k.id AND g.tag = 'quiet' ORDER BY first_name)"
+        )
+        .await,
+        "Both Field Mail Odd Off Tag",
+        "everyone but Ada, who wrote yesterday"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_never_comes_to_an_end_is_left_and_said() {
+    // The same page again, two pages in turn, and page after page with a new mark.
+    for (round, new_marks) in [(2, false), (4, false), (4, true)] {
+        let (t, fake) = setup_move(an_account()).await;
+        connect(&t).await;
+        fake.set(|o| {
+            o.goes_round = Some(round);
+            o.new_marks = new_marks;
+        });
+        t.sends("/settings/move/consent", "admin", &[("tag", "vip")])
+            .await;
+        run(&t, 1000).await;
+        assert_eq!(state(&t).await, "ready", "{round} {new_marks}");
+        assert!(page(&t).await.contains("there may be more"));
+        go(&t).await;
+        run(&t, 1000).await;
+        assert_eq!(state(&t).await, "done", "{round} {new_marks}");
+        let report = page(&t).await;
+        for what in ["contacts", "deals"] {
+            let said = format!("list of {what} didn't come to an end");
+            assert!(report.contains(&said), "{round} {new_marks}: {report}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1386,7 +1497,10 @@ async fn consent_to_texts_comes_only_when_picked_and_vouched_for() {
             assert_eq!(everything(&t).await, before, "counting records nothing");
             assert_eq!(t.sql_text(AGREED).await, "");
         }
-        let tick: &[(&str, &str)] = if ticked { &[("consent", "yes")] } else { &[] };
+        let tick: &[(&str, &str)] = match (picked, ticked) {
+            (true, true) => &[("consent", "yes"), ("consent_yes", "texts ok")],
+            _ => &[],
+        };
         t.sends("/settings/move/start", "admin", tick).await;
         run(&t, 1000).await;
         assert_eq!(state(&t).await, "done");
@@ -1438,11 +1552,105 @@ async fn consent_can_be_a_custom_fields_value_and_is_never_guessed() {
     assert!(page(&t).await.contains("2 text consents to record"));
     // One of them says otherwise there before the button is pressed.
     fake.set(|o| o.contacts[0]["customFields"] = json!([]));
-    t.sends("/settings/move/start", "admin", &[("consent", "yes")])
-        .await;
+    let tick = [
+        ("consent", "yes"),
+        ("consent_field", "f1"),
+        ("consent_yes", "Slate"),
+    ];
+    t.sends("/settings/move/start", "admin", &tick).await;
     run(&t, 1000).await;
     assert_eq!(state(&t).await, "done");
     assert_eq!(t.sql_text(AGREED).await, "+13035550116");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tick_counts_only_for_the_record_it_was_shown_with() {
+    let (t, _fake) = setup_move(who_agreed()).await;
+    connect(&t).await;
+    let pick = |form: &'static [(&str, &str)]| {
+        let t = &t;
+        async move {
+            t.sends("/settings/move/consent", "admin", form).await;
+            run(t, 1000).await;
+            page(t).await
+        }
+    };
+    let seen = pick(&[("tag", "texts ok")]).await;
+    assert!(
+        seen.contains("name=\"consent_field\" value=\"\"")
+            && seen.contains("name=\"consent_yes\" value=\"texts ok\""),
+        "{seen}"
+    );
+    // Someone else picks another record while that page is open.
+    let seen = pick(&[("field", "f1"), ("yes", "Slate")]).await;
+    assert!(
+        seen.contains("name=\"consent_field\" value=\"f1\""),
+        "{seen}"
+    );
+    for old in [
+        &[("consent", "yes"), ("consent_yes", "texts ok")][..],
+        &[("consent", "yes"), ("consent_yes", "Slate")],
+        &[("consent", "yes")],
+    ] {
+        let (status, _) = t.sends("/settings/move/start", "admin", old).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{old:?}");
+        assert_eq!(state(&t).await, "ready", "and nothing started");
+    }
+    let shown = [
+        ("consent", "yes"),
+        ("consent_field", "f1"),
+        ("consent_yes", "Slate"),
+    ];
+    let (status, _) = t.sends("/settings/move/start", "admin", &shown).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    run(&t, 1000).await;
+    assert_eq!(t.sql_text(AGREED).await, "+13035550116");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_message_leaves_out_who_opted_out_there_and_texts_only_who_agreed() {
+    let (t, _fake) = setup_move(who_agreed()).await;
+    t.sql(DECISIONS).await;
+    connect(&t).await;
+    t.sends("/settings/move/consent", "admin", &[("tag", "texts ok")])
+        .await;
+    run(&t, 1000).await;
+    let tick = [("consent", "yes"), ("consent_yes", "texts ok")];
+    t.sends("/settings/move/start", "admin", &tick).await;
+    run(&t, 1000).await;
+    assert_eq!(state(&t).await, "done");
+    for (channel, address, want) in [
+        ("text", "phone", "+13035550111 +13035550116"),
+        (
+            "email",
+            "email",
+            "abroad@example.com decided@example.com field@example.com fine@example.com out@example.com quiet@example.com",
+        ),
+    ] {
+        t.sql(&format!(
+            "INSERT INTO group_messages (channel, q, tag, owner, subject, preview, body, designed, created_by, created_at)
+             VALUES ('{channel}', '', '', '', 'Hello', '', 'Hello', 0, 'x', 1)"
+        ))
+        .await;
+        let ids =
+            t.db.call(|c| {
+                let id = c.query_row("SELECT max(id) FROM group_messages", [], |r| r.get(0))?;
+                let g = highwest::groups::get(c, id)?.unwrap();
+                Ok(highwest::groups::who(c, &g)?.ids)
+            })
+            .await
+            .unwrap();
+        let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+        assert_eq!(
+            t.sql_text(&format!(
+                "SELECT coalesce(group_concat(a, ' '), '') FROM (SELECT {address} AS a FROM contacts WHERE id IN ({}) ORDER BY a)",
+                ids.join(",")
+            ))
+            .await,
+            want,
+            "{channel}"
+        );
+    }
 }
 
 // ---- A contact's own details ----------------------------------------------------------------

@@ -9,7 +9,7 @@ use crate::fields::{self, Field};
 use crate::import_export::{self as ie, Brought, Channels, OldContact};
 use crate::move_client::{Answer, BASE, Client, Pace, Search, Trouble, plain_id};
 use crate::web::{self, ContactForm, clean, clean_note};
-use crate::{AppState, calendar, inbox, move_workflows_ui, now_ms, stages, time, webhooks};
+use crate::{AppState, calendar, engine, inbox, move_workflows_ui, now_ms, stages, time, webhooks};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -110,8 +110,10 @@ pub struct Consent {
     /// The custom field's id there. None for a tag.
     pub field: Option<String>,
     pub yes: String,
-    /// The old account's own mark of the last contact read for the count.
-    pub after: Option<Value>,
+    /// How far the count is.
+    pub after: Paging,
+    /// The old account's list of contacts didn't come to an end.
+    pub cut: bool,
     /// How many can be recorded, once every contact is read.
     pub found: Option<i64>,
 }
@@ -149,18 +151,58 @@ impl Consent {
     }
 }
 
+/// How far a list of the old account is read, which gives each record the mark to go on from.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Paging {
+    /// The mark of the last record read.
+    after: Option<Value>,
+    pages: i64,
+    /// An earlier mark, kept anew at pages 1, 2, 4, 8 and so on: one that comes back is a list
+    /// going round, however long the round is.
+    kept: Option<Value>,
+}
+
+/// What comes after a page.
+enum Next {
+    Page(Paging),
+    End,
+    /// It goes round, or on far past what the old account said it holds.
+    Cut,
+}
+
+impl Paging {
+    fn next(mut self, page: &[Value], mark: &str, said: i64) -> Next {
+        let Some(next) = page.last().map(|v| &v[mark]).filter(|n| !n.is_null()) else {
+            return Next::End;
+        };
+        self.pages += 1;
+        // Room for pages a tenth of the size asked for, and for a list that grows meanwhile.
+        let most = said.max(0) / 10 + 100;
+        if self.after.as_ref() == Some(next)
+            || self.kept.as_ref() == Some(next)
+            || self.pages >= most
+        {
+            return Next::Cut;
+        }
+        if self.pages.count_ones() == 1 {
+            self.kept = Some(next.clone());
+        }
+        self.after = Some(next.clone());
+        Next::Page(self)
+    }
+}
+
 /// How far a move is.
 #[derive(Clone, Serialize, Deserialize)]
 pub enum At {
     Fields,
-    /// The old account's own mark of the last contact read.
-    Contacts(Option<Value>),
+    Contacts(Paging),
     /// Who agreed to texts, after this number.
     Consents(String),
     /// Notes and tasks, after this row of `moved`.
     Notes(i64),
     Stages,
-    Deals(Option<Value>),
+    Deals(Paging),
     Messages {
         email: bool,
         /// Read back to this moment.
@@ -216,6 +258,15 @@ impl Data {
         let who = short(who, 80);
         if m.names.len() < NAMES && !who.is_empty() && !m.names.contains(&who) {
             m.names.push(who);
+        }
+    }
+
+    /// A list that gave less than the old account says it holds, or never came to an end.
+    fn miss_rest(&mut self, what: &str, said: i64, read: i64, cut: bool) {
+        if cut {
+            self.miss(&format!("The old account's list of {what} didn't come to an end, so reading it stopped. Run it again to look for the rest"), "");
+        } else if read < said {
+            self.miss(&format!("The old account counts {said} {what} and gave {read}. Run it again to look for the rest"), "");
         }
     }
 
@@ -359,7 +410,8 @@ pub fn count_consent(
     m.data.consent = Some(Consent {
         field,
         yes,
-        after: None,
+        after: Paging::default(),
+        cut: false,
         found: None,
     });
     if !turn(c, &m, &["ready"], "checking", now)? {
@@ -375,11 +427,12 @@ fn forget_consents(c: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Starts writing what the preview showed. `Err` when a pipeline has to be picked first. Consent
-/// to texts is recorded only when `vouched`: the person said it is the business's record of it.
+/// to texts is recorded only when `vouched`: the field, if any, and the value or tag the person was
+/// shown and said is the business's record of it.
 pub fn start(
     c: &Connection,
     pipeline: Option<&str>,
-    vouched: bool,
+    vouched: Option<(Option<String>, String)>,
     by: &str,
     now: i64,
 ) -> rusqlite::Result<Result<(), &'static str>> {
@@ -398,9 +451,19 @@ pub fn start(
             None => return Ok(Err("Pick which pipeline to bring.")),
         },
     };
-    if !vouched {
-        m.data.consent = None;
-        forget_consents(c)?;
+    match vouched {
+        None => {
+            m.data.consent = None;
+            forget_consents(c)?;
+        }
+        Some(seen) => {
+            let held = m.data.consent.as_ref().map(|w| (&w.field, &w.yes));
+            if held != Some((&seen.0, &seen.1)) {
+                return Ok(Err(
+                    "The record of who agreed to texts was changed since you opened this page. Look at it again, then tick the box if it is right.",
+                ));
+            }
+        }
     }
     m.data.at = Some(At::Fields);
     m.data.began = now;
@@ -460,6 +523,29 @@ pub fn finish(c: &Connection, now: i64) -> rusqlite::Result<()> {
         [now],
     )?;
     Ok(())
+}
+
+/// Whether an appointment that came is still to end, and wasn't rescheduled here.
+pub fn appointments_left(c: &Connection, now: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM moved m JOIN bookings b ON b.id = m.new_id
+         WHERE m.kind = 'booking' AND m.made = 1 AND b.cancelled_at IS NULL AND b.end_at > ?1)",
+        [now],
+        |r| r.get(0),
+    )
+}
+
+/// The names of the live workflows that look at every contact each day.
+pub fn dailies(c: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut ids: Vec<i64> = engine::live_dailies(c)?.into_iter().map(|d| d.0).collect();
+    ids.dedup();
+    ids.into_iter()
+        .map(|id| {
+            c.query_row("SELECT name FROM workflows WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+        })
+        .collect()
 }
 
 /// When the move next has something to do.
@@ -644,19 +730,19 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
     let by = m.started_by.clone();
     let counting = m.data.consent.clone().filter(|w| w.found.is_none());
     if let (None, Some(mut consent)) = (&m.data.at, counting) {
-        let after = consent.after.take();
-        let asked = after.clone();
+        let paging = consent.after.clone();
+        let after = paging.after.clone();
         let page = ask(&client, move |c| contacts_page(c, after)).await?;
         write(s, m, move |c, data| {
             let page = list(&page, "contacts");
             for k in page {
                 note_consent(c, data, &consent, k)?;
             }
-            consent.after = page
-                .last()
-                .map(|k| k["searchAfter"].clone())
-                .filter(|n| !n.is_null() && Some(n) != asked.as_ref());
-            if consent.after.is_none() {
+            let next = paging.next(page, "searchAfter", data.contacts);
+            consent.cut = matches!(next, Next::Cut);
+            if let Next::Page(next) = next {
+                consent.after = next;
+            } else {
                 consent.found = Some(c.query_row(
                     "SELECT count(*) FROM move_consents WHERE agreed = 1",
                     [],
@@ -691,13 +777,13 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
                 for (id, name) in &data.workflows {
                     move_workflows_ui::expect(c, id, name, now)?;
                 }
-                data.at = Some(At::Contacts(None));
+                data.at = Some(At::Contacts(Paging::default()));
                 Ok(())
             })
             .await?;
         }
-        At::Contacts(after) => {
-            let asked = after.clone();
+        At::Contacts(paging) => {
+            let after = paging.after.clone();
             let page = ask(&client, move |c| contacts_page(c, after)).await?;
             write(s, m, move |c, data| {
                 let mut fields = brought_fields(c, data)?;
@@ -705,18 +791,11 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
                 for k in page {
                     write_contact(c, data, &mut fields, k, &by, now)?;
                 }
-                // A list that gives the same place again would never end.
-                let next = page
-                    .last()
-                    .map(|k| k["searchAfter"].clone())
-                    .filter(|n| !n.is_null() && Some(n) != asked.as_ref());
-                data.at = Some(match next {
-                    Some(next) => At::Contacts(Some(next)),
-                    None => {
+                data.at = Some(match paging.next(page, "searchAfter", data.contacts) {
+                    Next::Page(next) => At::Contacts(next),
+                    end => {
                         let (read, said) = (data.count("read"), data.contacts);
-                        if read < said {
-                            data.miss(&format!("The old account counts {said} contacts and gave {read}. Run it again to look for the rest"), "");
-                        }
+                        data.miss_rest("contacts", said, read, matches!(end, Next::Cut));
                         // Every opt-out is in before the first consent is.
                         match data.consent {
                             Some(_) => At::Consents(String::new()),
@@ -784,16 +863,16 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
             write(s, m, move |c, data| {
                 write_stages(c, data, &actor(&by), now)?;
                 data.at = Some(match data.pipeline {
-                    Some(_) => At::Deals(None),
+                    Some(_) => At::Deals(Paging::default()),
                     None => messages(false),
                 });
                 Ok(())
             })
             .await?;
         }
-        At::Deals(after) => {
+        At::Deals(paging) => {
             let pipeline = m.data.pipeline.clone().unwrap_or_default();
-            let asked = after.clone();
+            let after = paging.after.clone();
             let page = ask(&client, move |c| {
                 let mut body = deals_in(c, &pipeline, DEALS_PAGE);
                 if let Some(after) = after {
@@ -807,13 +886,16 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
                 for d in page {
                     write_deal(c, data, d, &by, now)?;
                 }
-                let next = page
-                    .last()
-                    .map(|d| d["sort"].clone())
-                    .filter(|n| !n.is_null() && Some(n) != asked.as_ref());
-                data.at = Some(match next {
-                    Some(next) => At::Deals(Some(next)),
-                    None => messages(false),
+                data.add("deals read", page.len() as i64);
+                let chosen = |p: &&Pipeline| Some(&p.id) == data.pipeline.as_ref();
+                let said = data.pipelines.iter().find(chosen).map_or(0, |p| p.deals);
+                data.at = Some(match paging.next(page, "sort", said) {
+                    Next::Page(next) => At::Deals(next),
+                    end => {
+                        let read = data.count("deals read");
+                        data.miss_rest("deals", said, read, matches!(end, Next::Cut));
+                        messages(false)
+                    }
                 });
                 Ok(())
             })

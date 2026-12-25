@@ -1279,6 +1279,11 @@ pub fn reschedule(
     let by = Origin::of(actor);
     // A new person at the same time moves nothing the customer or a workflow waits for.
     if start != old.start {
+        // One that came with an old account is an ordinary booking once it is moved here.
+        tx.execute(
+            "UPDATE moved SET made = 0 WHERE kind = 'booking' AND new_id = ?1",
+            [id],
+        )?;
         crate::engine::booking_changed(&tx, id, "booking moved", now)?;
         happened(
             &tx,
@@ -1636,7 +1641,7 @@ pub const NEEDS_PAGE: i64 = 25;
 pub fn needs_person(c: &Connection, now: i64) -> rusqlite::Result<(Vec<Entry>, i64)> {
     const WHERE: &str = "b.cancelled_at IS NULL AND b.end_at > ?1 AND b.kind = 'booking'
        AND NOT EXISTS (SELECT 1 FROM calendar_people p WHERE p.email = b.person_email AND p.takes_bookings = 1)
-       AND NOT EXISTS (SELECT 1 FROM moved m WHERE m.kind = 'booking' AND m.new_id = b.id)";
+       AND NOT EXISTS (SELECT 1 FROM moved m WHERE m.kind = 'booking' AND m.new_id = b.id AND m.made = 1)";
     let count = c.query_row(
         &format!("SELECT count(*) FROM bookings b WHERE {WHERE}"),
         [now],

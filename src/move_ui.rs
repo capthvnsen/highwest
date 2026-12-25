@@ -198,7 +198,7 @@ fn strangers(data: &Data, team: &HashSet<String>) -> Vec<String> {
     out
 }
 
-fn preview(m: &Move, team: &HashSet<String>, problem: Option<&str>) -> Markup {
+fn preview(m: &Move, team: &HashSet<String>, dailies: &[String], problem: Option<&str>) -> Markup {
     let d = &m.data;
     let coming: i64 = d.calendars.iter().map(|c| c.coming).sum();
     let kept = d.fields.iter().filter(|f| f.kind.is_some()).count() as i64;
@@ -235,7 +235,16 @@ fn preview(m: &Move, team: &HashSet<String>, problem: Option<&str>) -> Markup {
                     (row(&count(n, "text consent to record, if you tick the box", "text consents to record, if you tick the box")))
                 }
             }
-            p { "Moving in sends nothing, starts no workflows and tells nobody." }
+            p { "The move itself sends nothing, starts no workflows and tells nobody." }
+            @if !dailies.is_empty() {
+                div.notice role="status" {
+                    (icon(ALERT))
+                    div.notice-body { span {
+                        "On and running every day: " (dailies.join(", "))
+                        ". From the next run on, it looks at the contacts that moved in too, as after importing a file, and can write to them. That can be before their messages are here. If you don't want that, turn it off before you move in."
+                    } }
+                }
+            }
             p { "Any do-not-contact mark, on the contact, in a tag or in a custom field, becomes an opt-out here. One that isn't clear counts as opted out of email and texts." }
             p { "Addresses, websites, birthdays and other emails or phone numbers go into custom fields, each added only if a contact has one." }
             @if d.workflows_off {
@@ -271,6 +280,8 @@ fn preview(m: &Move, team: &HashSet<String>, problem: Option<&str>) -> Markup {
                 }
                 @if let Some(consent) = d.consent.as_ref().filter(|_| agreed.unwrap_or(0) > 0) {
                     div.stack-sm {
+                        input type="hidden" name="consent_field" value=(consent.field.as_deref().unwrap_or(""));
+                        input type="hidden" name="consent_yes" value=(consent.yes);
                         label.choice {
                             input.check type="checkbox" name="consent" value="yes";
                             span { "These people agreed to get texts from this business. In the old account, " (consent.source(d)) " is our record of it." }
@@ -304,6 +315,9 @@ fn consent_card(d: &Data) -> Markup {
             p { "If the old account records who agreed to get texts, name the tag, or the custom field and the value in it that means yes." }
             @if let Some(n) = picked.and_then(|w| w.found) {
                 p role="status" { (count(n, "person", "people")) " can be recorded. People who opted out, who have a decision here already, or whose number can't get texts aren't counted." }
+                @if picked.is_some_and(|w| w.cut) {
+                    p { "The old account's list of contacts didn't come to an end, so reading it stopped and there may be more. Count them again to look for the rest." }
+                }
             }
             form.stack method="post" action="/settings/move/consent" data-native {
                 div.field {
@@ -464,11 +478,19 @@ fn not_moved(list: &Tally) -> Markup {
     }
 }
 
-fn done(m: &Move, list: &Tally) -> Markup {
+/// HighWest does nothing around an appointment that came, so the old account has to.
+fn appointments_there() -> Markup {
+    html! {
+        p { "Leave reminders and follow-ups for the appointments that moved in on in the old account until those appointments have passed. No workflow here starts when one ends, unless it is rescheduled here." }
+    }
+}
+
+fn done(m: &Move, list: &Tally, appointments: bool) -> Markup {
     html! {
         section.card.section {
             div.section-head { h2.t-section { "Your account has moved in" } }
             (came(&m.data))
+            @if appointments { (appointments_there()) }
             p { "Bring in changes to add what is new in the old account since. Finish when you're done there: it deletes the key." }
             @if !list.waiting.is_empty() {
                 div.notice role="status" {
@@ -587,18 +609,27 @@ async fn show(
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let on = [connected(c, "text")?, connected(c, "email")?];
-        Ok((mv::load(c)?, zone, team, tally(c)?, on))
+        let left = mv::appointments_left(c, now_ms())?;
+        Ok((
+            mv::load(c)?,
+            zone,
+            team,
+            tally(c)?,
+            on,
+            left,
+            mv::dailies(c)?,
+        ))
     };
-    let Ok((held, zone, team, list, on)) = s.db.call(read).await else {
+    let Ok((held, zone, team, list, on, appointments, dailies)) = s.db.call(read).await else {
         return oops();
     };
     let state = held.as_ref().map_or("finished", |m| m.state.as_str());
     let body = match &held {
         Some(m) if state == "checking" => checking(m, &zone),
-        Some(m) if state == "ready" => preview(m, &team, problem),
+        Some(m) if state == "ready" => preview(m, &team, &dailies, problem),
         Some(m) if state == "moving" => moving(m, &zone, &list),
         Some(m) if state == "stopped" => stopped(m, problem),
-        Some(m) if state == "done" => done(m, &list),
+        Some(m) if state == "done" => done(m, &list, appointments),
         held => html! {
             (first_page(problem, typed))
             @if let Some(m) = held.as_ref().filter(|m| m.data.at.is_some()) {
@@ -606,6 +637,7 @@ async fn show(
                     div.section-head { h2.t-section { "The last move" } }
                     p { "The key is deleted. Running it again adds nothing twice." }
                     (came(&m.data))
+                    @if appointments { (appointments_there()) }
                 }
                 (didnt(&m.data))
             }
@@ -687,6 +719,11 @@ fn gone(s: &AppState, fine: bool) -> Response {
 pub struct StartForm {
     pipeline: Option<String>,
     consent: Option<String>,
+    /// The field, if any, and the tag or value the page asked about.
+    #[serde(default)]
+    consent_field: String,
+    #[serde(default)]
+    consent_yes: String,
 }
 
 pub async fn start(
@@ -699,7 +736,10 @@ pub async fn start(
         return refused();
     }
     let by = me.email.clone();
-    let vouched = f.consent.as_deref() == Some("yes");
+    let vouched = (f.consent.as_deref() == Some("yes")).then(|| {
+        let field = Some(f.consent_field).filter(|id| !id.is_empty());
+        (field, f.consent_yes)
+    });
     let started =
         s.db.call(move |c| mv::start(c, f.pipeline.as_deref(), vouched, &by, now_ms()))
             .await;

@@ -1827,12 +1827,14 @@ fn holds(
                 fields::holds(c, contact.id, &cond)?
             }
         },
-        // An automatic reply is not one: the same test that keeps it from ending a run.
+        // An automatic reply is not one: the same test that keeps it from ending a run. What they
+        // wrote in an old account that moved in counts, at the time they wrote it there.
         "reply" => {
             let since = now - cond["value"].as_i64().unwrap_or(0) * DAY;
             let wrote: bool = c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM messages WHERE contact_id = ?1 AND direction = 'in'
-                 AND state = 'received' AND sender_checked = 1 AND auto_reply IS NULL AND created_at > ?2)",
+                 AND (state = 'received' OR moved = 1) AND sender_checked = 1 AND auto_reply IS NULL
+                 AND created_at > ?2)",
                 params![contact.id, since],
                 |r| r.get(0),
             )?;
@@ -2712,7 +2714,7 @@ pub fn stops_on_reply(settings: &str, definition: &str) -> bool {
 }
 
 /// The daily triggers of live workflows: (workflow, when its version went live, index, trigger).
-fn live_dailies(c: &Connection) -> rusqlite::Result<Vec<(i64, i64, usize, Value)>> {
+pub(crate) fn live_dailies(c: &Connection) -> rusqlite::Result<Vec<(i64, i64, usize, Value)>> {
     let mut st = c.prepare_cached(
         "SELECT w.id, max(v.published_at, coalesce(w.resumed_at, 0)), v.definition FROM workflows w
          JOIN workflow_versions v ON v.id = w.live_version_id
@@ -2935,7 +2937,7 @@ fn fire_booking_ends(c: &Connection, now: i64) -> rusqlite::Result<()> {
             "SELECT id, contact_id, type_id, end_at FROM bookings b
              WHERE kind = 'booking' AND cancelled_at IS NULL AND end_at <= ?1 AND end_at > ?2
                AND NOT EXISTS (SELECT 1 FROM booking_ends e WHERE e.booking_id = b.id AND e.end_at = b.end_at)
-               AND NOT EXISTS (SELECT 1 FROM moved m WHERE m.kind = 'booking' AND m.new_id = b.id)
+               AND NOT EXISTS (SELECT 1 FROM moved m WHERE m.kind = 'booking' AND m.new_id = b.id AND m.made = 1)
              ORDER BY end_at LIMIT ?3",
         )?;
         st.query_map(params![now, since.max(now - DAY), BATCH as i64], |r| {
