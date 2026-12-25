@@ -300,6 +300,15 @@ async fn nothing_rings_for_what_is_seen_old_or_asks_to_stop() {
         assert_eq!(t.tell(0).await, 0, "{done}");
         t.sql("DELETE FROM messages").await;
     }
+    // A workflow's message from before a restore comes in parked, and a restore parks the queued.
+    let old = "INSERT INTO messages (contact_id, channel, direction, to_addr, body, state, waiting_reason, created_at)
+               VALUES (1, 'text', 'out', '+14155550123', 'hello'";
+    let now = highwest::now_ms();
+    t.sql(&format!("{old}, 'waiting', 'restore', {now})")).await;
+    t.sql(&format!("{old}, 'queued', NULL, {now})")).await;
+    t.sql("UPDATE messages SET state = 'waiting', waiting_reason = 'restore'")
+        .await;
+    assert_eq!(t.tell(0).await, 0, "parked by a restore");
     let id = t.message(Some(ada), "received", "hello").await;
     t.sql(&format!(
         "INSERT INTO conversation_reads (contact_id, user_email, last_read_message_id, read_at) VALUES ({ada}, 'max@example.com', {id}, 1)"

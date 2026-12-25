@@ -202,7 +202,8 @@ fn fetched(
             }
             None => give_up(c, id, "not_photo"),
         },
-        Err(NOT_THEIRS) => give_up(c, id, "unavailable"),
+        // Gone (404), or not the provider's: asking again changes nothing.
+        Err(ProviderError::Permanent(_)) => give_up(c, id, "unavailable"),
         Err(_) => {
             let attempt: u8 =
                 c.query_row("SELECT attempt FROM photos WHERE id = ?1", [id], |r| {

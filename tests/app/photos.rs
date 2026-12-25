@@ -308,6 +308,12 @@ async fn what_is_no_photo_or_too_much_is_not_kept_and_says_why() {
         send(6, fake.file_url(&path(6))).await,
         "failed unavailable 0"
     );
+    // One that is gone is not asked for again.
+    fake.file(&path(9), 404, "", b"");
+    assert_eq!(
+        send(9, fake.file_url(&path(9))).await,
+        "failed unavailable 0"
+    );
     // An error is tried again, for days, and then given up.
     fake.file(&path(7), 500, "", b"");
     assert_eq!(send(7, fake.file_url(&path(7))).await, "waiting - 0");
@@ -495,7 +501,11 @@ async fn a_photo_chosen_again_is_never_the_one_taken_out() {
     let first = held(&page);
     let (_, h, _) = t.photo(ada, first.parse().unwrap(), Some("member")).await;
     let tag = h[header::ETAG].clone();
-    let out = [("channel", "text"), ("photo", first.as_str()), ("drop", "1")];
+    let out = [
+        ("channel", "text"),
+        ("photo", first.as_str()),
+        ("drop", "1"),
+    ];
     t.choose("member", ada, &out, None).await;
     let (_, page) = t
         .choose("member", ada, &[("channel", "text")], Some(PNG))
