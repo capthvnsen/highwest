@@ -196,6 +196,12 @@ pub enum Incoming {
         address: String,
         at: i64,
     },
+    /// This email was reported as spam. It comes with an `OptOut`.
+    Complained {
+        provider_id: Option<String>,
+        our_id: Option<String>,
+        at: i64,
+    },
     MissedCall {
         from: String,
         to: String,
@@ -1024,7 +1030,16 @@ impl EmailProvider for Mailgun {
                             items.extend(opt_out());
                             items
                         }
-                        "complained" | "unsubscribed" => opt_out().into_iter().collect(),
+                        "unsubscribed" => opt_out().into_iter().collect(),
+                        "complained" => {
+                            let mut items = vec![Incoming::Complained {
+                                provider_id: provider_id.clone(),
+                                our_id: our_id.clone(),
+                                at,
+                            }];
+                            items.extend(opt_out());
+                            items
+                        }
                         _ => vec![],
                     }
                 })
@@ -1076,10 +1091,21 @@ impl EmailProvider for Mailgun {
                         at,
                     },
                 ],
-                "complained" | "unsubscribed" => vec![Incoming::OptOut {
+                "unsubscribed" => vec![Incoming::OptOut {
                     address: recipient,
                     at,
                 }],
+                "complained" => vec![
+                    Incoming::Complained {
+                        provider_id,
+                        our_id,
+                        at,
+                    },
+                    Incoming::OptOut {
+                        address: recipient,
+                        at,
+                    },
+                ],
                 _ => vec![],
             };
             return Ok(Hook {
@@ -1419,10 +1445,17 @@ impl EmailProvider for Postmark {
                     at: time("BouncedAt"),
                 }]
             }
-            Some("SpamComplaint") => vec![Incoming::OptOut {
-                address: email,
-                at: time("BouncedAt"),
-            }],
+            Some("SpamComplaint") => vec![
+                Incoming::Complained {
+                    provider_id,
+                    our_id,
+                    at: time("BouncedAt"),
+                },
+                Incoming::OptOut {
+                    address: email,
+                    at: time("BouncedAt"),
+                },
+            ],
             Some(_) => vec![],
             // Inbound mail has no RecordType.
             None if v["FromFull"].is_object() => {

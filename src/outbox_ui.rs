@@ -83,6 +83,8 @@ pub struct TodayMail {
     pub cx_stopped: Option<String>,
     /// Messages that carried a booking and didn't certainly go.
     pub booked: HashSet<i64>,
+    /// Group messages that paused or stopped by themselves: the id and why.
+    pub groups: Vec<(i64, String)>,
 }
 
 impl TodayMail {
@@ -106,6 +108,7 @@ impl TodayMail {
             && !self.cx_attention
             && self.cx_model.is_none()
             && self.cx_stopped.is_none()
+            && self.groups.is_empty()
     }
 }
 
@@ -205,6 +208,8 @@ pub fn today(c: &Connection, from: Option<i64>, now: i64) -> rusqlite::Result<To
         "SELECT m.contact_id, {NAME}, coalesce(m.to_addr, ''), coalesce(m.error_code, ''), m.channel, m.id
          FROM messages m JOIN contacts k ON k.id = m.contact_id
          WHERE m.state = 'failed' AND m.handled_at IS NULL
+           -- A group message's own page says who it didn't reach.
+           AND (m.group_id IS NULL OR m.approved_by IS NOT NULL)
            AND max(m.created_at, coalesce(m.status_at, 0)) > ?1
            AND coalesce(m.error_code, '') != 'daily_limit'
            AND NOT EXISTS (SELECT 1 FROM messages l WHERE l.contact_id = m.contact_id AND l.id > m.id
@@ -284,6 +289,7 @@ pub fn today(c: &Connection, from: Option<i64>, now: i64) -> rusqlite::Result<To
         cx_model: agent.model,
         cx_stopped: agent.stopped,
         booked: cx::booked_unsent(c)?,
+        groups: crate::groups::trouble(c, now)?,
         agent_limits,
         waiting,
         waiting_count,
@@ -511,6 +517,13 @@ pub fn sections(
             }
         }
         @if let Some(line) = &m.cx_stopped { (notice(line)) }
+        @for (id, why) in &m.groups {
+            div.notice.notice-danger role="status" {
+                (icon(ALERT))
+                div.notice-body { span.notice-title { (crate::groups::why_words(why)) } }
+                @if admin { a.btn href=(format!("/groups/{id}")) { "Open group message" } }
+            }
+        }
         @if m.flood { (notice("Some form follow-ups were skipped because of a burst of submissions.")) }
         @if let Some(run) = m.alert_missed {
             div.notice.notice-accent role="status" {

@@ -3077,7 +3077,15 @@ fn first_in_line(c: &Connection, run: i64, now: i64) -> rusqlite::Result<Option<
 /// restore or with no timed run. Runs waiting for a person need no alarm.
 pub fn next_wake(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
     if paused(c)? {
-        return Ok(None);
+        // A group message is resumed by itself.
+        let mut groups = None;
+        for channel in crate::send::CHANNELS {
+            groups = groups
+                .into_iter()
+                .chain(crate::groups::next_due(c, channel, now)?)
+                .min();
+        }
+        return Ok(groups);
     }
     let at: Option<i64> = c.query_row(
         "SELECT min(due_at) FROM runs WHERE due_at IS NOT NULL
@@ -3098,6 +3106,7 @@ pub fn next_wake(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
         due = due
             .into_iter()
             .chain(crate::alerts::next_due(c, channel)?)
+            .chain(crate::groups::next_due(c, channel, now)?)
             .min();
         if channel == "email" {
             due = due
@@ -3194,6 +3203,7 @@ pub fn pause_if_restored(c: &Connection, marker: &Path, now: i64) -> rusqlite::R
         tx.execute("DELETE FROM webhook_deliveries WHERE id > ?1", [told])?;
         crate::booking_mail::restored(&tx)?;
         crate::alerts::restored(&tx)?;
+        crate::groups::restored(&tx)?;
         crate::api::revoke_for_restore(&tx, now)?;
         crate::sign_in::forget_after_restore(&tx)?;
         db::activity(

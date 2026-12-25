@@ -10725,7 +10725,7 @@ async fn mailgun_events_follow_only_their_own_pages_and_list_what_opts_out() {
         }
     })
     .await;
-    assert_eq!(items.len(), 4, "{items:?}");
+    assert_eq!(items.len(), 5, "{items:?}");
     assert_eq!(
         items
             .iter()
@@ -13413,3 +13413,6 @@ mod controls;
 
 #[path = "app/moving_over.rs"]
 mod moving_over;
+
+#[path = "app/groups.rs"]
+mod groups;

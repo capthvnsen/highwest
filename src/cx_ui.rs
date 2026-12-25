@@ -363,7 +363,7 @@ fn try_card((message, tried): Trial) -> Markup {
     }
 }
 
-fn thousands(n: usize) -> String {
+pub(crate) fn thousands(n: usize) -> String {
     match n {
         0..1_000 => n.to_string(),
         _ => format!("{},{:03}", n / 1_000, n % 1_000),

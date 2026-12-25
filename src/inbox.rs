@@ -543,6 +543,18 @@ pub fn apply_incoming(
                     opt_out(c, channel, &a, "provider", *at, now)?;
                 }
             }
+            crate::email::Incoming::Complained {
+                provider_id,
+                our_id,
+                at,
+            } => {
+                c.execute(
+                    "UPDATE messages SET complained_at = ?1
+                     WHERE direction = 'out' AND channel = ?5 AND complained_at IS NULL
+                       AND ((?2 IS NOT NULL AND our_id = ?2) OR (?3 IS NOT NULL AND connection_id = ?4 AND provider_id = ?3))",
+                    params![at, our_id, provider_id, conn.id, channel],
+                )?;
+            }
             crate::email::Incoming::CallEnded {
                 from,
                 to,

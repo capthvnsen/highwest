@@ -102,7 +102,7 @@ impl Phone {
             .collect()
     }
 
-    fn titles(&self) -> Vec<String> {
+    pub(super) fn titles(&self) -> Vec<String> {
         let read = self.read();
         read.iter()
             .map(|n| n["title"].as_str().unwrap().into())
@@ -126,14 +126,19 @@ impl T {
     }
 
     /// A turned on phone, past its first "Notifications are on".
-    async fn has_on(&self, email: &str, phone: &Phone, words: bool) {
+    pub(super) async fn has_on(&self, email: &str, phone: &Phone, words: bool) {
         let (status, page) = self.phone_on(email, phone, words).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
         assert_eq!(phone.titles(), ["Notifications are on"]);
     }
 
     /// A message in or, when `state` is waiting, one to approve. Returns its id.
-    async fn message(&self, contact: Option<i64>, state: &'static str, body: &'static str) -> i64 {
+    pub(super) async fn message(
+        &self,
+        contact: Option<i64>,
+        state: &'static str,
+        body: &'static str,
+    ) -> i64 {
         let way = if state == "waiting" { "out" } else { "in" };
         self.db
             .call(move |c| {
@@ -148,7 +153,7 @@ impl T {
             .unwrap()
     }
 
-    async fn tell(&self, after: i64) -> usize {
+    pub(super) async fn tell(&self, after: i64) -> usize {
         push::pass(&self.state, highwest::now_ms() + after)
             .await
             .unwrap()

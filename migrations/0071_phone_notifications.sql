@@ -37,7 +37,7 @@ CREATE INDEX phone_notices_message ON phone_notices (message_id);
 CREATE INDEX phone_notices_created ON phone_notices (created_at);
 
 -- However a message comes in or comes to wait, and only while a phone would hear of it. What a
--- restore parks is no news.
+-- restore parks is no news, nor is what a group message sends.
 CREATE TRIGGER phones_hear_in AFTER INSERT ON messages
 WHEN (NEW.direction = 'in' AND NEW.state = 'received' OR NEW.state = 'waiting')
   AND EXISTS (SELECT 1 FROM phones)
@@ -45,7 +45,7 @@ BEGIN
   INSERT OR IGNORE INTO phone_news (message_id, at) VALUES (NEW.id, unixepoch() * 1000);
 END;
 CREATE TRIGGER phones_hear_waiting AFTER UPDATE OF state ON messages
-WHEN NEW.state = 'waiting' AND OLD.state != 'waiting' AND NEW.waiting_reason IS NOT 'restore'
+WHEN NEW.state = 'waiting' AND OLD.state != 'waiting' AND NEW.waiting_reason IS NOT 'restore' AND NEW.group_id IS NULL
   AND EXISTS (SELECT 1 FROM phones)
 BEGIN
   INSERT OR IGNORE INTO phone_news (message_id, at) VALUES (NEW.id, unixepoch() * 1000);
