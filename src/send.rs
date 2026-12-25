@@ -318,6 +318,7 @@ pub fn reason(channel: &str, code: &str) -> &'static str {
         "sender_not_ready" if text => "Your provider hasn't approved your number for texts",
         "sender_not_ready" => "Your provider hasn't approved the from address",
         "too_long" => "The text is too long",
+        "bad_photo" => "Your provider couldn't use the photo",
         "bad_key" => "The provider key stopped working",
         _ => "Your provider couldn't send it",
     }
@@ -1473,6 +1474,8 @@ pub struct Job {
     pub unsubscribe_url: String,
     /// Where a text's provider reports its outcome: HighWest's hook address.
     pub hook_url: String,
+    /// Where the provider fetches a text's photo, for an hour.
+    pub media_url: Option<String>,
     /// The email this one answers, when it is a reply to one.
     pub thread: Option<email::Thread>,
     pub provider: Prov,
@@ -1664,6 +1667,7 @@ pub fn take(
             html: None,
             unsubscribe_url: String::new(),
             hook_url: format!("{origin}/h/{}", opened.key),
+            media_url: None,
             thread: None,
             provider: opened.provider,
             settings: opened.settings,
@@ -1884,9 +1888,15 @@ pub fn take(
         } else {
             (our_id, answered(&tx, id)?)
         };
+        let media_url = if channel == "text" {
+            crate::photos::link(&tx, id, origin, now)?
+        } else {
+            None
+        };
         tx.commit()?;
         return Ok(Take::Send(Job {
             id,
+            media_url,
             queue,
             our_id,
             text,
@@ -1956,6 +1966,7 @@ fn out_text<'a>(job: &'a Job) -> OutText<'a> {
         from: job.settings["number"].as_str().unwrap_or(""),
         to: &job.to,
         body: &job.text,
+        media_url: job.media_url.as_deref(),
         status_url: &job.hook_url,
     }
 }
@@ -2219,6 +2230,7 @@ pub async fn reconcile(s: &AppState, now: i64) -> Result<usize, DbError> {
                             from: o.settings["number"].as_str().unwrap_or(""),
                             to: &to,
                             body: &body,
+                            media_url: None,
                             status_url: "",
                         },
                         sent_at,

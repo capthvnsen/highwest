@@ -74,12 +74,14 @@ budget() {
   log "asset $name: gzip $size bytes, under $limit"
 }
 budget "hw.js (every page)" 6144 assets/hw.js
+budget "phone.js (conversations, phone notifications)" 2048 assets/phone.js
+budget "sw.js (phones with notifications on)" 1024 assets/sw.js
 budget "canvas.js (workflow pages)" 3072 assets/canvas.js
 budget "bw.css + hw.css (every page)" 12288 assets/bw.css assets/hw.css
 budget "canvas.css (workflow pages)" 2560 assets/canvas.css
 budget "visit.js (customers' own websites)" 1024 assets/visit.js
 # A new script or style file needs its own line above.
-named="assets/bw.css assets/canvas.css assets/canvas.js assets/hw.css assets/hw.js assets/visit.js"
+named="assets/bw.css assets/canvas.css assets/canvas.js assets/hw.css assets/hw.js assets/phone.js assets/sw.js assets/visit.js"
 found=$(find assets -maxdepth 1 \( -name '*.css' -o -name '*.js' \) | LC_ALL=C sort | tr '\n' ' ')
 [ "$found" = "$named " ] || fail "assets without a budget: $found"
 

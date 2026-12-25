@@ -23,6 +23,11 @@ const FILES: &[(&str, &str, &[u8])] = &[
         include_bytes!("../assets/hw.js"),
     ),
     (
+        "phone.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../assets/phone.js"),
+    ),
+    (
         "canvas.css",
         "text/css; charset=utf-8",
         include_bytes!("../assets/canvas.css"),
