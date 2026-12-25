@@ -25,6 +25,8 @@ struct Old {
     /// Each with its `definition`, which `export_off` keeps back as the real one does.
     workflows: Vec<Value>,
     export_off: bool,
+    /// Every page of contacts and deals is the first, whatever is asked.
+    same_page: bool,
     /// Answers given instead of the next ones asked for whose path holds the word.
     instead: Vec<(&'static str, u16, Headers, Value)>,
 }
@@ -85,7 +87,11 @@ impl Fake {
             }
             return res;
         }
-        let after = body["searchAfter"][0].as_u64().unwrap_or(0) as usize;
+        let after = if old.same_page {
+            0
+        } else {
+            body["searchAfter"][0].as_u64().unwrap_or(0) as usize
+        };
         // Two a page, so every list is read in pages.
         let page = |all: &[Value], mark: &str| -> Vec<Value> {
             let part = all.iter().enumerate().skip(after).take(2);
@@ -740,6 +746,57 @@ async fn moving_in_tells_nobody_and_counts_as_nothing_new() {
     assert!(!list.contains("/conversations/1#latest\""), "{list}");
     let (_, _, list) = t.get("/conversations", Some(&t.person("member"))).await;
     assert!(list.contains("/conversations/1#latest\""), "{list}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_appointment_starts_nothing_when_it_ends() {
+    let (t, _fake) = setup_move(an_account()).await;
+    let def = json!({ "v": 2, "triggers": [{ "type": "booking_ended" }],
+        "start": "a", "nodes": { "a": { "type": "add_tag", "tag": "review", "next": null } } });
+    // Live since before the move, not since the helper's moment, which is years ahead.
+    let ended =
+        t.db.call(move |c| {
+            let (id, _) = highwest::engine::create(c, "Review", &def, ADMIN, 1)?;
+            highwest::engine::publish(c, id, ADMIN, 1)?;
+            highwest::engine::switch(c, id, true, ADMIN, 1)?;
+            Ok(id)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        t.sql_text(&format!("SELECT state FROM workflows WHERE id = {ended}"))
+            .await,
+        "on"
+    );
+    connect(&t).await;
+    go(&t).await;
+    run(&t, 1000).await;
+    assert_eq!(state(&t).await, "done");
+    let end = t.sql_i64("SELECT end_at FROM bookings").await;
+    t.drain(end + 60_000).await;
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM runs WHERE workflow_id = {ended}"
+        ))
+        .await,
+        0
+    );
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM events WHERE type = 'booking_ended'")
+            .await,
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_never_moves_on_ends() {
+    let (t, fake) = setup_move(an_account()).await;
+    connect(&t).await;
+    fake.set(|o| o.same_page = true);
+    go(&t).await;
+    run(&t, 1000).await;
+    assert_eq!(state(&t).await, "done");
+    assert!(page(&t).await.contains("Run it again to look for the rest"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

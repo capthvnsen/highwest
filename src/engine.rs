@@ -2935,6 +2935,7 @@ fn fire_booking_ends(c: &Connection, now: i64) -> rusqlite::Result<()> {
             "SELECT id, contact_id, type_id, end_at FROM bookings b
              WHERE kind = 'booking' AND cancelled_at IS NULL AND end_at <= ?1 AND end_at > ?2
                AND NOT EXISTS (SELECT 1 FROM booking_ends e WHERE e.booking_id = b.id AND e.end_at = b.end_at)
+               AND NOT EXISTS (SELECT 1 FROM moved m WHERE m.kind = 'booking' AND m.new_id = b.id)
              ORDER BY end_at LIMIT ?3",
         )?;
         st.query_map(params![now, since.max(now - DAY), BATCH as i64], |r| {
