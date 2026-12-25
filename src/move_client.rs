@@ -7,7 +7,7 @@ use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// What the pages call the old system: the only place that names it to a person.
+/// What the pages for moving an account in call the old system.
 pub(crate) const OLD_NAME: &str = "GoHighLevel";
 pub const BASE: &str = "https://services.leadconnectorhq.com";
 /// The most of one answer that is read.
