@@ -7,6 +7,8 @@ use crate::email::{
     Found, HeldRequest, Hook, Incoming, Page, ProviderError, Secret, agent, answer, header,
     json_of, json_send, same,
 };
+use crate::photos;
+use crate::webhooks::Net;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
@@ -31,8 +33,20 @@ pub struct OutText<'a> {
     pub from: &'a str,
     pub to: &'a str,
     pub body: &'a str,
+    /// Where the provider fetches the photo that goes with it.
+    pub media_url: Option<&'a str>,
     /// Where the provider reports what became of this text: HighWest's hook address.
     pub status_url: &'a str,
+}
+
+impl OutText<'_> {
+    /// The words to send: none for a photo alone, whatever the conversation calls it.
+    fn words(&self) -> &str {
+        match self.media_url {
+            Some(_) if self.body == WORDLESS[0] => "",
+            _ => self.body,
+        }
+    }
 }
 
 pub struct TextSetUp {
@@ -299,6 +313,8 @@ pub trait TextProvider: Send + Sync {
     fn send(&self, m: &OutText) -> Result<String, ProviderError>;
     /// Looks for a text sent at or after `sent_at`. Only `Found` is ever acted on.
     fn find(&self, m: &OutText, sent_at: i64) -> Found;
+    /// Gets one photo a text in came with, from the address `read_hook` or `since` gave.
+    fn photo(&self, net: &Net, url: &str) -> Result<Vec<u8>, ProviderError>;
     /// Checks the signature against the original URL, raw body and receipt time, then parses.
     fn read_hook(&self, held: &HeldRequest) -> Result<Hook, ProviderError>;
     /// The same for a call-status report or incoming-call webhook.
@@ -667,6 +683,8 @@ fn twilio_code(code: i64) -> &'static str {
         21211 | 21614 | 21612 | 21408 | 30006 => "bad_number",
         // 30032 and 30034: a toll-free or ten-digit number not yet registered for texts.
         21606 | 21659 | 21660 | 30032 | 30034 => "sender_not_ready",
+        // It could not fetch the photo, or would not take it.
+        11200 | 12300 | 21620 | 30019 => "bad_photo",
         _ => "refused",
     }
 }
@@ -770,12 +788,20 @@ impl TextProvider for Twilio {
 
     fn send(&self, m: &OutText) -> Result<String, ProviderError> {
         let res = answer(
-            self.post("/Messages.json").send_form(&[
-                ("To", m.to),
-                ("From", m.from),
-                ("Body", m.body),
-                ("StatusCallback", m.status_url),
-            ]),
+            self.post("/Messages.json").send_form(
+                &[
+                    ("To", m.to),
+                    ("From", m.from),
+                    ("Body", m.words()),
+                    ("StatusCallback", m.status_url),
+                    ("MediaUrl", m.media_url.unwrap_or("")),
+                ]
+                .into_iter()
+                .filter(|(name, value)| {
+                    !value.is_empty() || (*name == "Body" && m.media_url.is_none())
+                })
+                .collect::<Vec<_>>(),
+            ),
             true,
         );
         match res {
@@ -803,7 +829,8 @@ impl TextProvider for Twilio {
             Ok(list) => list
                 .iter()
                 .find(|x| {
-                    x["body"] == m.body
+                    // A photo sent alone has no words there.
+                    (x["body"] == m.body || (x["body"] == "" && m.body == WORDLESS[0]))
                         && x["date_created"]
                             .as_str()
                             .and_then(twilio_time)
@@ -812,6 +839,44 @@ impl TextProvider for Twilio {
                 .and_then(|x| x["sid"].as_str())
                 .map_or(Found::NotSent, |id| Found::Found(id.to_owned())),
             Err(_) => Found::CannotTell,
+        }
+    }
+
+    /// The key goes to Twilio's own address for this account and nowhere else: where Twilio
+    /// sends HighWest on to is one of its file stores, asked without it.
+    fn photo(&self, net: &Net, url: &str) -> Result<Vec<u8>, ProviderError> {
+        let Some(rest) = url.strip_prefix(&self.path("/Messages/")) else {
+            return Err(photos::NOT_THEIRS);
+        };
+        let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric());
+        // Its list of texts says how many files each has; which ones, only the text's own list.
+        let media = match rest.split_once("/Media.json#") {
+            Some((sid, i)) if plain(sid) => {
+                let list = self.get(&format!("/Messages/{sid}/Media.json")).call();
+                let list = json_of(answer(list, false).map_err(|(e, _)| e)?);
+                let i: usize = i.parse().map_err(|_| photos::NOT_THEIRS)?;
+                let media = list["media_list"][i]["sid"].as_str();
+                format!("{sid}/Media/{}", media.ok_or(photos::NOT_THEIRS)?)
+            }
+            _ => rest.to_owned(),
+        };
+        match media.split_once("/Media/") {
+            Some((sid, file)) if plain(sid) && plain(file) => {}
+            _ => return Err(photos::NOT_THEIRS),
+        }
+        let first = self.get(&format!("/Messages/{media}")).call();
+        let on = match &first {
+            Ok(res) if (300..400).contains(&res.status()) => res.header("location"),
+            _ => None,
+        };
+        match on {
+            // shortcut: Twilio doesn't document these hosts; add one here if it starts using it.
+            Some(to) => photos::get_public(net, to, |host, path| {
+                host.ends_with(".twiliocdn.com")
+                    || (host == "s3-external-1.amazonaws.com"
+                        && path.starts_with("/media.twiliocdn.com/"))
+            }),
+            None => photos::read_photo(answer(first, false).map_err(|(e, _)| e)?),
         }
     }
 
@@ -851,6 +916,12 @@ impl TextProvider for Twilio {
                     no_auto: false,
                     provider_id: (!sid.is_empty()).then(|| sid.to_owned()),
                     at: held.received_at,
+                    media: (0..get("NumMedia").parse().unwrap_or(0).min(10))
+                        .map(|i: u32| {
+                            let url = get(&format!("MediaUrl{i}")).to_owned();
+                            (url, get(&format!("MediaContentType{i}")).to_owned())
+                        })
+                        .collect(),
                     checked: true,
                 }],
             });
@@ -1038,6 +1109,18 @@ impl TextProvider for Twilio {
                         no_auto: false,
                         provider_id: x["sid"].as_str().map(str::to_owned),
                         at,
+                        media: x["sid"].as_str().map_or(Vec::new(), |sid| {
+                            let files: u32 = x["num_media"]
+                                .as_str()
+                                .and_then(|n| n.parse().ok())
+                                .unwrap_or(0);
+                            (0..files.min(10))
+                                .map(|i| {
+                                    let list = format!("/Messages/{sid}/Media.json#{i}");
+                                    (self.path(&list), String::new())
+                                })
+                                .collect()
+                        }),
                         checked: true,
                     })
                 })
@@ -1162,6 +1245,7 @@ fn telnyx_code(code: &str) -> &'static str {
         "40001" | "40012" | "40310" => "bad_number",
         "40010" | "40013" | "40100" | "40305" | "40320" => "sender_not_ready",
         "40302" => "too_long",
+        "40316" | "40317" => "bad_photo",
         _ => "refused",
     }
 }
@@ -1258,16 +1342,19 @@ impl TextProvider for Telnyx {
 
     fn send(&self, m: &OutText) -> Result<String, ProviderError> {
         let res = answer(
-            json_send(
-                self.req("POST", "/v2/messages"),
-                json!({
+            json_send(self.req("POST", "/v2/messages"), {
+                let mut text = json!({
                     "from": m.from,
                     "to": m.to,
-                    "text": m.body,
+                    "text": m.words(),
                     "webhook_url": m.status_url,
                     "use_profile_webhooks": false,
-                }),
-            ),
+                });
+                if let Some(url) = m.media_url {
+                    text["media_urls"] = json!([url]);
+                }
+                text
+            }),
             true,
         );
         match res {
@@ -1286,6 +1373,13 @@ impl TextProvider for Telnyx {
     /// person.
     fn find(&self, _m: &OutText, _sent_at: i64) -> Found {
         Found::CannotTell
+    }
+
+    /// Telnyx's file links need no key, so none is sent.
+    fn photo(&self, net: &Net, url: &str) -> Result<Vec<u8>, ProviderError> {
+        photos::get_public(net, url, |host, _| {
+            host.ends_with(".telnyx.com") || host.ends_with(".telnyxcloudstorage.com")
+        })
     }
 
     fn read_hook(&self, held: &HeldRequest) -> Result<Hook, ProviderError> {
@@ -1328,6 +1422,12 @@ impl TextProvider for Telnyx {
                     no_auto: false,
                     provider_id,
                     at,
+                    media: p["media"].as_array().map_or(Vec::new(), |all| {
+                        let text = |v: &Value| v.as_str().unwrap_or("").to_owned();
+                        all.iter()
+                            .map(|m| (text(&m["url"]), text(&m["content_type"])))
+                            .collect()
+                    }),
                     checked: true,
                 }];
                 // Telnyx has blocked this number, for words of its own or the account's that

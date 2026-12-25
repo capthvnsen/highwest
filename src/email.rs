@@ -186,6 +186,8 @@ pub enum Incoming {
         no_auto: bool,
         provider_id: Option<String>,
         at: i64,
+        /// The files with a text: the provider's address and the kind it names, empty when unknown.
+        media: Vec<(String, String)>,
         /// The sender was confirmed: an email whose sender checks passed for its From domain,
         /// or a signed text. Only a confirmed reply acts on workflows.
         checked: bool,
@@ -316,6 +318,15 @@ impl SealKey {
             .expand(b"highwest provider keys v1", &mut key)
             .ok()?;
         Some(SealKey(key))
+    }
+
+    /// Another key, for a use of its own.
+    pub(crate) fn derive(&self, use_: &str) -> [u8; 32] {
+        let mut key = [0u8; 32];
+        hkdf::Hkdf::<Sha256>::new(None, &self.0)
+            .expand(use_.as_bytes(), &mut key)
+            .expect("32 bytes are few enough");
+        key
     }
 
     fn aad(row: i64) -> String {
@@ -1164,6 +1175,7 @@ impl EmailProvider for Mailgun {
                 provider_id: Some(get("Message-Id").trim_matches(['<', '>']).to_owned())
                     .filter(|s| !s.is_empty()),
                 at: held.received_at,
+                media: Vec::new(),
                 checked: spf || dkim,
             }],
         })
@@ -1493,6 +1505,7 @@ impl EmailProvider for Postmark {
                     no_auto: no_auto(v["Subject"].as_str().unwrap_or(""), head),
                     provider_id,
                     at: held.received_at,
+                    media: Vec::new(),
                     checked: dkim || spf,
                 }]
             }
