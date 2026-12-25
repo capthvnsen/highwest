@@ -1051,6 +1051,8 @@ async fn every_route_asks_who_is_calling() {
             // A file, which this isn't.
             "viewer POST /settings/import-export/preview 400",
             "member POST /settings/import-export/preview 400",
+            "viewer POST /settings/import-export/setup/preview 400",
+            "member POST /settings/import-export/setup/preview 400",
             // Their own calendar connection, and their own browser's colours.
             "viewer POST /calendar/google/disconnect 303",
             "viewer POST /theme 303",

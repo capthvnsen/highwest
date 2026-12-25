@@ -224,6 +224,7 @@ async fn a_setup_adds_only_what_is_missing_and_twice_adds_nothing() {
     t.form_at("Another").await;
     let (form, key) = t.form_at("order a CAKE").await;
 
+    let starters = t.sql_i64("SELECT max(id) FROM workflows").await;
     let mut before = t.records().await;
     let (status, page) = t.preview_setup("admin", &file).await;
     assert_eq!(status, StatusCode::OK, "{page}");
@@ -255,7 +256,8 @@ async fn a_setup_adds_only_what_is_missing_and_twice_adds_nothing() {
     }
     // Everything off, and nothing published, started or sent.
     let count = |sql: &'static str| t.sql_i64(sql);
-    assert_eq!(count("SELECT count(*) FROM workflows").await, 3);
+    let new = format!("SELECT count(*) FROM workflows WHERE id > {starters}");
+    assert_eq!(t.sql_i64(&new).await, 3);
     let live = "SELECT count(*) FROM workflows WHERE state = 'on' OR live_version_id IS NOT NULL";
     assert_eq!(count(live).await, 0);
     let open = "SELECT count(*) FROM booking_types WHERE enabled";
@@ -340,6 +342,7 @@ async fn a_hostile_setup_file_is_held_to_the_same_rules() {
         ],
     })
     .to_string();
+    let starters = t.sql_i64("SELECT max(id) FROM workflows").await;
     let page = t.bring_setup(&file).await.replace("&#39;", "'");
     for said in [
         "Name the stage.",
@@ -357,8 +360,8 @@ async fn a_hostile_setup_file_is_held_to_the_same_rules() {
         assert!(page.contains(said), "{said} is not in {page}");
     }
     assert!(!page.contains("<script>alert"));
-    let names = "SELECT group_concat(name, ' ') FROM workflows";
-    assert_eq!(t.sql_text(names).await, "Sneaky");
+    let names = format!("SELECT group_concat(name, ' ') FROM workflows WHERE id > {starters}");
+    assert_eq!(t.sql_text(&names).await, "Sneaky");
     let def = t.draft_of("Sneaky").await;
     assert_eq!(def["nodes"]["a"]["url"], "");
     assert!(def["nodes"]["a"]["headers"].is_null());

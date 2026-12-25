@@ -1001,6 +1001,9 @@ fn report_markup(report: &Report, pending: Option<&str>) -> Markup {
                         }
                     }
                 }
+                @if !done && report.lines.iter().any(|l| matches!(l.did, Did::Here)) {
+                    p.t-meta { "To bring in something whose name is already here, such as a starter workflow the other business changed, rename one of the two first." }
+                }
                 @if !report.tags.is_empty() {
                     p { "Tags these workflows use: " (report.tags.iter().take(50).map(String::as_str).collect::<Vec<_>>().join(", ")) @if report.tags.len() > 50 { " and " (report.tags.len() - 50) " more" } }
                 }
