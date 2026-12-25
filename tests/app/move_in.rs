@@ -790,7 +790,9 @@ async fn a_moved_appointment_starts_nothing_when_it_ends() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_moved_appointment_rescheduled_here_is_an_ordinary_booking() {
-    let (t, _fake) = setup_move(an_account()).await;
+    let mut old = an_account();
+    old.events.truncate(1);
+    let (t, _fake) = setup_move(old).await;
     let def = json!({ "v": 2, "triggers": [{ "type": "booking_ended" }],
         "start": "a", "nodes": { "a": { "type": "add_tag", "tag": "review", "next": null } } });
     t.db.call(move |c| {
