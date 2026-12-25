@@ -1104,7 +1104,7 @@ pub fn default_fields() -> Map<String, Value> {
 }
 
 pub fn create_form(c: &Connection, name: &str, actor: &str, now: i64) -> rusqlite::Result<i64> {
-    let tx = c.unchecked_transaction()?;
+    let tx = db::unit(c)?;
     tx.execute(
         "INSERT INTO forms (key, name, fields, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
         params![
@@ -1139,7 +1139,7 @@ pub fn save_form(
     actor: &str,
     now: i64,
 ) -> rusqlite::Result<bool> {
-    let tx = c.unchecked_transaction()?;
+    let tx = db::unit(c)?;
     let Some(old) = form(&tx, id)? else {
         return Ok(false);
     };

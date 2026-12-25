@@ -3753,6 +3753,8 @@ struct Business {
     until: String,
     limit: String,
     texts: String,
+    /// Whether there are clients to show the way to.
+    clients: bool,
 }
 
 fn business_of(c: &rusqlite::Connection) -> rusqlite::Result<Business> {
@@ -3775,6 +3777,7 @@ fn business_of(c: &rusqlite::Connection) -> rusqlite::Result<Business> {
         until: hm(end),
         limit: crate::send::daily_limit(c)?.to_string(),
         texts: crate::send::limit_of(c, "text")?.to_string(),
+        clients: crate::clients::any(c)?,
     })
 }
 
@@ -3797,6 +3800,7 @@ fn settings_markup(
                     a.btn href="/settings/fields" { "Custom fields" }
                     a.btn href=(crate::stages::HOME) { "Pipeline stages" }
                     a.btn href="/setup" { "Setup check" }
+                    @if b.clients { a.btn href=(crate::clients::HOME) { "Clients" } }
                 }
             }
             (crate::forms_ui::settings_tabs("business"))
@@ -3988,6 +3992,7 @@ pub async fn update_settings(
             .text_limit
             .as_deref()
             .map_or(saved.texts.clone(), |v| v.trim().to_owned()),
+        clients: saved.clients,
     };
     // An untouched empty box leaves the unchosen zone as it is stored.
     let zone = if f.time_zone.is_empty() && saved.time_zone.is_empty() {

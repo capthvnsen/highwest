@@ -150,6 +150,12 @@ An admin imports a CSV file in Settings, Import: up to 5 MB, 50,000 rows and 200
 
 Export contacts writes the same columns, so an export can be imported again. An opt-out whose email or phone no contact has, such as a deleted contact's, gets a row of its own at the end, with "opt-out only" as its source: importing it records the opt-out and adds no contact.
 
+## Copying a setup
+
+An admin downloads one file in Settings, Import, "Copy a setup", and an admin of another HighWest brings it in there. It holds pipeline stages, custom fields, forms, booking types, saved values, sending hours and workflows. It never holds contacts, messages, people, keys, connections, webhook addresses or what a web request step sends to and signs in with. The business's name, logo, sending addresses and numbers and the postal address in its email footer, and its people's emails, phone numbers and full names, are taken out of the words too, with a mark such as `[phone number]` left in their place. Everything else somebody typed goes along as it is, links and saved values included, so read the file before you send it to anyone.
+
+The other HighWest shows what the file would do first. It adds only what is missing by name and changes nothing that is there. Forms, booking types and workflows come in turned off, workflows as drafts, each with a list of what to check. Sending hours are shown and never changed. The same file twice adds nothing twice.
+
 ## Custom fields
 
 An admin adds fields to contacts in Settings, Custom fields: short text, long text, number, date, choice or yes/no, up to 100. Each gets a fixed key from its first name, and archiving one keeps every value. Fields show on the contact's page and can be shown on forms, filled from a file, read and written over the API, and used in workflows: in conditions, in the Update field step, and in messages, team alerts, tasks, notes and deal titles as `{field.<key>}`.
@@ -198,6 +204,10 @@ You are done when Calendar, Hours shows "Connect Google Calendar", and after con
 With the same switch, the hosting platform can make and rotate a key for one of its agents through `POST /_bw/keys` and `POST /_bw/keys/revoke`, using one-off signed platform statements; such a key appears in the same Settings list, made by the person who clicked, and can be revoked there like any other. The exact claims and answers are in `contract/platform-calls.md`.
 
 A write may carry an `Idempotency-Key` header (1 to 255 plain characters). For 24 hours the same key and value get the first answer's result and ids again, marked `"repeated": true`, and nothing is done twice; what the first answer had under `untrusted` is not kept. The same value with a different tool or body is refused with `idempotency_mismatch`.
+
+### Several HighWests
+
+If you look after several businesses, each with a HighWest of its own, one of them can list the others in Settings, Apps, "See your clients". Add each by its https address and a key made there with "Read only" picked. The list says how many conversations, messages and workflow runs need a person in each, whether its email or texts need attention and when it was last seen, those who need somebody first. It asks for counts only (`view_attention`), when an admin opens the page, and can change nothing. A HighWest from before this has to be updated before it shows there.
 
 ### MCP
 

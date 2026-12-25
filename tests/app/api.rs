@@ -297,6 +297,7 @@ pub(super) const READS: &[&str] = &[
     "list_tags",
     "list_fields",
     "view_connections",
+    "view_attention",
     "list_tasks",
     "list_conversations",
     "list_booking_types",
@@ -318,8 +319,8 @@ pub(super) fn input_for(tool: &str, w: &World, run: i64) -> Value {
         // The diary's second booking is a past one.
         "mark_no_show" => json!({ "bookingId": 2, "noShow": true }),
         "list_contacts" | "list_deals" | "list_workflows" | "list_forms" | "list_stages"
-        | "list_staff" | "list_tags" | "list_fields" | "view_connections" | "list_tasks"
-        | "list_conversations" => {
+        | "list_staff" | "list_tags" | "list_fields" | "view_connections" | "view_attention"
+        | "list_tasks" | "list_conversations" => {
             json!({})
         }
         "update_deal" => json!({ "dealId": w.deal, "patch": { "title": "Three tier cake" } }),
@@ -463,6 +464,7 @@ role_table! {
     a_key_list_tags_follows_the_role_table => "list_tags",
     a_key_list_fields_follows_the_role_table => "list_fields",
     a_key_view_connections_follows_the_role_table => "view_connections",
+    a_key_view_attention_follows_the_role_table => "view_attention",
     a_key_list_tasks_follows_the_role_table => "list_tasks",
     a_key_list_conversations_follows_the_role_table => "list_conversations",
     a_key_update_deal_follows_the_role_table => "update_deal",
