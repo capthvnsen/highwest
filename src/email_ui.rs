@@ -203,12 +203,24 @@ fn replies_card(conn: &Conn, origin: &str, checked: bool) -> Markup {
             div.t-meta { "To have them arrive in Conversations, remove email and connect it again with Reply-to address left empty." }
         }
     };
+    // What the providers' own guides say of a post the host refuses, and where they show it.
+    let too_large = html! {
+        div.t-meta {
+            "An email with more than about 7 MB of files may be turned away before it gets here. It then doesn't show in Conversations. "
+            @if mailgun {
+                "Mailgun keeps trying for 8 hours. To look for it, open Logs in Mailgun."
+            } @else {
+                "Postmark keeps trying for about 10 hours, then marks it Inbound Error. To see it, open your server's inbound stream in Postmark, then Activity."
+            }
+        }
+    };
     html! {
         section.card.section id="replies" {
             div.section-head { h2.t-section { "Replies" } }
             @if let Some(address) = &ours {
                 @if email::replies_ready(s) {
                     div { "Replies to " span.mono { (address) } " arrive in Conversations." }
+                    (too_large)
                 } @else {
                     div.notice.notice-danger role="status" {
                         (icon(ALERT))
@@ -242,8 +254,10 @@ fn replies_card(conn: &Conn, origin: &str, checked: bool) -> Markup {
                 }
             } @else if theirs && s["hookManual"] == true {
                 div { "HighWest couldn't set this up. Replies arrive in Conversations once the address below is your Postmark server's inbound webhook address." }
+                (too_large)
             } @else if theirs {
                 div { "Replies to " span.mono { (own) } " arrive in Conversations." }
+                (too_large)
             } @else {
                 (elsewhere)
             }
