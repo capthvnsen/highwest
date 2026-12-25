@@ -1,8 +1,9 @@
 -- Photos in texts, kept here and not beside the database, so a backup of it holds them too.
 -- One waits with the provider's address until it is fetched. One a person has added to a reply
 -- not sent yet names the contact; from then on it is its message's.
+-- An id is never used twice: a browser that kept a photo by its id would show the old one.
 CREATE TABLE photos (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
   contact_id INTEGER REFERENCES contacts(id) ON DELETE CASCADE,
   state TEXT NOT NULL CHECK (state IN ('waiting', 'kept', 'failed')),

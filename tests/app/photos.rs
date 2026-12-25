@@ -483,6 +483,33 @@ async fn a_person_sends_a_photo(provider: &str) {
     assert!(list.contains("Sent a picture"), "{list}");
 }
 
+/// A photo taken out of the reply box and another chosen: the browser that kept the first is
+/// never told it already has the second, so it never shows one photo while another goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_photo_chosen_again_is_never_the_one_taken_out() {
+    let (t, _) = text_setup("twilio").await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    let (_, page) = t
+        .choose("member", ada, &[("channel", "text")], Some(JPEG))
+        .await;
+    let first = held(&page);
+    let (_, h, _) = t.photo(ada, first.parse().unwrap(), Some("member")).await;
+    let tag = h[header::ETAG].clone();
+    let out = [("channel", "text"), ("photo", first.as_str()), ("drop", "1")];
+    t.choose("member", ada, &out, None).await;
+    let (_, page) = t
+        .choose("member", ada, &[("channel", "text")], Some(PNG))
+        .await;
+    let second = held(&page);
+    let req = Request::get(format!("/conversations/{ada}/photos/{second}"))
+        .header("x-tent-identity", t.person("member"))
+        .header(header::IF_NONE_MATCH, tag)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, bytes) = t.bytes_of(req).await;
+    assert_eq!((status, bytes.as_slice()), (StatusCode::OK, PNG));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_person_sends_a_photo_through_twilio() {
     a_person_sends_a_photo("twilio").await;
