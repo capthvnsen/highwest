@@ -25,6 +25,7 @@ pub const MOST_EMAILS: i64 = 2_000;
 /// How far ahead appointments come.
 const AHEAD_DAYS: i64 = 365;
 const CONTACTS_PAGE: i64 = 100;
+const STUCK_MS: i64 = 25 * 3_600_000;
 const DEALS_PAGE: i64 = 100;
 const TEXTS_PAGE: i64 = 200;
 const EMAILS_PAGE: i64 = 20;
@@ -548,6 +549,17 @@ pub fn dailies(c: &Connection) -> rusqlite::Result<Vec<String>> {
         .collect()
 }
 
+/// Until when daily workflows start nobody, if a move is running. One that has brought nothing for
+/// this long is stuck and holds them no more: the old account's longest wait is a day.
+pub fn holds_dailies(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
+    c.query_row(
+        "SELECT updated_at + ?1 FROM moves WHERE state = 'moving' AND updated_at + ?1 > ?2",
+        params![STUCK_MS, now],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 /// When the move next has something to do.
 pub fn next_wake(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
     let under_way = load(c)?.filter(|m| matches!(m.state.as_str(), "checking" | "moving"));
@@ -561,7 +573,11 @@ pub fn spawn(s: Arc<AppState>) {
         loop {
             let wait = match step(&s, now_ms()).await {
                 Ok(Some(ms)) => ms.clamp(0, DAY_MS),
-                Ok(None) => DAY_MS,
+                Ok(None) => {
+                    // The daily starts that waited for the move go now.
+                    s.wake.notify_one();
+                    DAY_MS
+                }
                 Err(DbError::Gone) => return,
                 Err(DbError::Sql(e)) => {
                     // The message names tables, never what a contact holds.

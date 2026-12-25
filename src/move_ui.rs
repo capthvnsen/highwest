@@ -241,7 +241,7 @@ fn preview(m: &Move, team: &HashSet<String>, dailies: &[String], problem: Option
                     (icon(ALERT))
                     div.notice-body { span {
                         "On and running every day: " (dailies.join(", "))
-                        ". From the next run on, it looks at the contacts that moved in too, as after importing a file, and can write to them. That can be before their messages are here. If you don't want that, turn it off before you move in."
+                        ". Nobody is started while the move is running: a start that falls due then waits until the move has ended. After that, the contacts that moved in are looked at too, as after importing a file, and can be written to. If the move stops partway or you cancel it, some of their messages may not be here. If you don't want that, turn the workflow off before you move in."
                     } }
                 }
             }

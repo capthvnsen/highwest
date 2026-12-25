@@ -2801,7 +2801,13 @@ pub fn daily_waits(c: &Connection, workflow: i64, now: i64) -> rusqlite::Result<
 /// same day; a workflow published or turned on after today's time waits for tomorrow. The next
 /// start takes the place of a list still going, and begins with the people that one had not
 /// reached. One a pause stopped goes on at Resume. Whether it looked at anyone.
+///
+/// While an old account moves in, nobody starts: a contact is here before their messages are, so
+/// they would look like someone who never wrote.
 fn fire_daily(c: &Connection, now: i64) -> rusqlite::Result<bool> {
+    if crate::move_data::holds_dailies(c, now)?.is_some() {
+        return Ok(false);
+    }
     for (workflow, index, day) in dailies_due(c, now)? {
         let fresh = c
             .prepare_cached(
@@ -3138,12 +3144,16 @@ pub fn next_wake(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
         .min();
     // A daily start with more people to reach goes on as soon as the limits let it.
     let mut going: Option<i64> = None;
-    for (workflow, ..) in dailies_going(c)? {
-        let at = match daily_room(c, workflow, now)? {
-            (0, at) => at,
-            _ => Some(now),
-        };
-        going = going.into_iter().chain(at).min();
+    if let Some(until) = crate::move_data::holds_dailies(c, now)? {
+        going = daily.map(|_| until);
+    } else {
+        for (workflow, ..) in dailies_going(c)? {
+            let at = match daily_room(c, workflow, now)? {
+                (0, at) => at,
+                _ => Some(now),
+            };
+            going = going.into_iter().chain(at).min();
+        }
     }
     let ending: Option<i64> = match booking_ended_since(c)? {
         Some(_) => c.query_row(

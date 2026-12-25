@@ -842,6 +842,68 @@ async fn a_moved_appointment_rescheduled_here_is_an_ordinary_booking() {
     assert_eq!(t.sql_i64("SELECT count(*) FROM bookings").await, 1);
 }
 
+/// A daily workflow, on and due since midnight, for whoever hasn't written in five days.
+async fn chase(t: &T) {
+    let def = json!({ "v": 2, "triggers": [{ "type": "daily", "at": "00:00",
+            "when": { "all": [{ "field": "reply", "op": "none", "value": 5 }] } }],
+        "start": "a", "nodes": { "a": { "type": "add_tag", "tag": "quiet", "next": null } } });
+    t.db.call(move |c| {
+        let (id, problems) = highwest::engine::create(c, "Chase <them>", &def, ADMIN, 1)?;
+        assert!(problems.is_empty(), "{problems:?}");
+        highwest::engine::publish(c, id, ADMIN, 1)?;
+        highwest::engine::switch(c, id, true, ADMIN, 1)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daily_start_waits_until_the_move_has_ended_or_is_stuck() {
+    let runs = "SELECT count(*) FROM runs";
+    for ends in ["done", "stopped", "cancelled", "stuck"] {
+        let (t, fake) = setup_move(an_account()).await;
+        t.contact_at("here@example.com", ADMIN, 1).await;
+        connect(&t).await;
+        chase(&t).await;
+        go(&t).await;
+        // Every contact is here, and no message yet.
+        run(&t, 6).await;
+        assert_eq!(state(&t).await, "moving");
+        assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, 8);
+        assert_eq!(t.sql_i64("SELECT count(*) FROM messages").await, 0);
+        let now = highwest::now_ms() + 1000;
+        t.drain(now).await;
+        assert_eq!(t.sql_i64(runs).await, 0, "{ends}: nobody, moved in or not");
+        let wake =
+            t.db.call(move |c| highwest::engine::next_wake(c, now))
+                .await
+                .unwrap();
+        assert!(wake.is_some_and(|at| at > now), "and it doesn't spin");
+        match ends {
+            "stopped" => fake.set(|o| {
+                let refused = json!({ "message": "not authorized for this scope" });
+                o.instead.push(("/notes", 401, vec![], refused));
+            }),
+            "cancelled" => {
+                t.sends("/settings/move/finish", "admin", &[]).await;
+            }
+            "stuck" => {
+                t.sql("UPDATE moves SET updated_at = updated_at - 26 * 3600000")
+                    .await;
+            }
+            _ => {}
+        }
+        if ends != "stuck" {
+            run(&t, 1000).await;
+            assert_ne!(state(&t).await, "moving");
+        }
+        t.drain(now).await;
+        assert_eq!(t.sql_i64(runs).await, 8, "{ends}: late, the same day");
+        t.drain(now + 60_000).await;
+        assert_eq!(t.sql_i64(runs).await, 8, "{ends}: and once");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_daily_workflow_already_on_counts_replies_sent_to_the_old_account() {
     let mut old = an_account();
@@ -855,17 +917,7 @@ async fn a_daily_workflow_already_on_counts_replies_sent_to_the_old_account() {
     connect(&t).await;
     let warns = "On and running every day";
     assert!(!page(&t).await.contains(warns));
-    let def = json!({ "v": 2, "triggers": [{ "type": "daily", "at": "00:00",
-            "when": { "all": [{ "field": "reply", "op": "none", "value": 5 }] } }],
-        "start": "a", "nodes": { "a": { "type": "add_tag", "tag": "quiet", "next": null } } });
-    t.db.call(move |c| {
-        let (id, problems) = highwest::engine::create(c, "Chase <them>", &def, ADMIN, 1)?;
-        assert!(problems.is_empty(), "{problems:?}");
-        highwest::engine::publish(c, id, ADMIN, 1)?;
-        highwest::engine::switch(c, id, true, ADMIN, 1)
-    })
-    .await
-    .unwrap();
+    chase(&t).await;
     let seen = page(&t).await;
     assert!(
         seen.contains(&format!("{warns}: Chase &lt;them&gt;")),
