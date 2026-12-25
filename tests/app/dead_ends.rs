@@ -138,6 +138,7 @@ async fn mailgun_gets_a_reply_route_and_uses_the_address_only_once_its_dns_is_th
         page.contains("</span> arrive in Conversations.") && page.contains("Checked just now."),
         "{page}"
     );
+    assert!(page.contains("7 MB of files") && page.contains("open Logs in Mailgun."));
     assert!(!page.contains("mxa.mailgun.org"));
     assert_eq!(reply_to_of_a_send(&t, &fake, ada).await, json!(REPLIES));
 
@@ -339,6 +340,7 @@ async fn postmark_says_where_replies_go_the_same_way() {
         page.contains("f00d@inbound.postmarkapp.com</span> arrive in Conversations."),
         "{page}"
     );
+    assert!(page.contains("7 MB of files") && page.contains("marks it Inbound Error."));
     t.remove_email().await;
     fake.set(|s| s.setup_status = 403);
     let (status, _, _) = t

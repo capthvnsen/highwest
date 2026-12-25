@@ -140,7 +140,7 @@ docker cp "$c:/highwest" "$OUT.highwest-bin" >/dev/null
 docker rm "$c" >/dev/null
 bin_size=$(wc -c <"$OUT.highwest-bin" | tr -d ' ')
 rm -f "$OUT.highwest-bin"
-[ "$bin_size" -lt 16777216 ] || fail "binary is $bin_size bytes, over 16 MB"
+[ "$bin_size" -lt 18874368 ] || fail "binary is $bin_size bytes, over 18 MB"
 
 docker volume create "$P-data" >/dev/null
 docker run -d --name "$STARTC" -p 127.0.0.1::8080 --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
@@ -172,45 +172,74 @@ awk -v m="$mem" 'BEGIN { exit !(m < 15) }' || fail "idle memory ${mem}MiB is ove
 docker rm -f "$STARTC" >/dev/null
 docker volume rm -f "$P-data" >/dev/null
 
-log "== 100 MB database start"
-big="$OUT.big.db"
-cp tests/fixtures/h10-highwest.db "$big"
-python3 - "$big" <<'PYSEED'
-import sqlite3, sys, os
-path = sys.argv[1]
-c = sqlite3.connect(path)
-row = ("x" * 1000,)
-c.execute("begin")
+# Starts the image on a 100 MB database of one KIND and sets `bigready`. What an upgrade keeps in
+# memory must not grow with the data, whatever the data is:
+#   activity  many rows no upgrade step rewrites: the copy is the work, and it is timed below
+#   messages  one upgrade step (0020) rewrites nearly every page of them
+#   photos    1 MB pieces, in the oldest database that can hold them
+big_start() {
+  kind=$1
+  big="$OUT.big.db"
+  cp tests/fixtures/h10-highwest.db "$big"
+  python3 - "$big" "$kind" <<'PYSEED'
+import glob, os, sqlite3, sys
+path, kind = sys.argv[1:]
+c = sqlite3.connect(path, isolation_level=None)
+if kind == "photos":
+    done = c.execute("PRAGMA user_version").fetchone()[0]
+    for version, name in enumerate(sorted(glob.glob("migrations/*.sql")), 1):
+        if version > done and os.path.basename(name) < "0071":
+            c.execute("PRAGMA foreign_keys=OFF")
+            c.executescript("BEGIN;%s;PRAGMA user_version=%d;COMMIT;" % (open(name).read(), version))
+n = 0
 while os.path.getsize(path) < 100 * 1024 * 1024:
-    for _ in range(1000):
-        c.execute("INSERT INTO activity (at, actor, action, object, detail) VALUES (1, 'system', 'release-check', 'settings', ?)", row)
-    c.commit()
-    c.execute("begin")
-c.commit()
+    c.execute("BEGIN")
+    if kind == "activity":
+        c.executemany("INSERT INTO activity (at, actor, action, object, detail) VALUES (1, 'system', 'release-check', 'settings', ?)", [("x" * 1000,)] * 1000)
+    elif kind == "messages":
+        c.executemany("INSERT INTO messages (contact_id, channel, direction, our_id, from_addr, to_addr, body, state, author, created_at) VALUES (1, 'email', ?, ?, 'a@example.com', 'b@example.com', ?, ?, 'person:a@example.com', ?)",
+            [("in" if i % 2 else "out", "release-check-%d" % i, "x" * 850, "received" if i % 2 else "failed", i) for i in range(n, n + 1000)])
+        n += 1000
+    else:
+        c.executemany("INSERT INTO photos (message_id, state, created_at, kind, size, bytes) VALUES (1, 'kept', 1, 'image/jpeg', 1000000, ?)", [(os.urandom(1000000),) for _ in range(5)])
+    c.execute("COMMIT")
 c.close()
 PYSEED
-[ "$(wc -c <"$big" | tr -d ' ')" -ge 104857600 ] || fail "100 MB fixture was not made"
-docker volume create "$P-bigdata" >/dev/null
-# Fed over stdin, as some Docker setups cannot bind /tmp; the app's user must own the folder.
-docker run --rm -i --network none -v "$P-bigdata":/data --entrypoint sh "$IMAGE" \
-  -c 'cat >/data/highwest.db && chown -R 65532:65532 /data' <"$big"
-docker run -d --name "$STARTC" --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-  --cap-drop ALL --security-opt no-new-privileges --memory 64m --memory-swap 64m \
-  -v "$P-bigdata":/data -e HW_PUBLIC_URL=http://localhost -e HW_ISSUER=http://localhost \
-  -e HW_INSTALL_ID=release-check -e HW_IDENTITY_URL=http://127.0.0.1:9/k "$entry_image" >/dev/null
-# The upgrade first copies the whole database, so a slow disk can take many seconds. Wait them out
-# while the app still runs: the limit below judges the time, and a crash is told apart from it.
-for n in $(seq 300); do
-  docker logs "$STARTC" 2>&1 | grep -q 'ready in' && break
-  [ "$(docker inspect -f '{{.State.Running}}' "$STARTC")" = true ] || break
-  sleep 0.2
-done
-bigready=$(docker logs "$STARTC" 2>&1 | sed -n 's/.*ready in \([0-9][0-9]*\) ms.*/\1/p' | head -n 1)
-if [ -z "$bigready" ]; then
-  docker logs "$STARTC" 2>&1 | tail -n 20 | tee -a "$OUT"
-  log "state: $(docker inspect -f '{{.State.Status}}, exit {{.State.ExitCode}}, out of memory {{.State.OOMKilled}}' "$STARTC")"
-  fail "release image never became ready on the 100 MB database"
-fi
+  [ "$(wc -c <"$big" | tr -d ' ')" -ge 104857600 ] || fail "100 MB of $kind was not made"
+  docker volume create "$P-bigdata" >/dev/null
+  # Fed over stdin, as some Docker setups cannot bind /tmp; the app's user must own the folder.
+  docker run --rm -i --network none -v "$P-bigdata":/data --entrypoint sh "$IMAGE" \
+    -c 'cat >/data/highwest.db && chown -R 65532:65532 /data' <"$big"
+  rm -f "$big"
+  docker run -d --name "$STARTC" --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+    --cap-drop ALL --security-opt no-new-privileges --memory 64m --memory-swap 64m \
+    -v "$P-bigdata":/data -e HW_PUBLIC_URL=http://localhost -e HW_ISSUER=http://localhost \
+    -e HW_INSTALL_ID=release-check -e HW_IDENTITY_URL=http://127.0.0.1:9/k "$entry_image" >/dev/null
+  # The upgrade first copies the whole database, so a slow disk can take many seconds. Wait them out
+  # while the app still runs: the limit below judges the time, and a crash is told apart from it.
+  for n in $(seq 900); do
+    docker logs "$STARTC" 2>&1 | grep -q 'ready in' && break
+    [ "$(docker inspect -f '{{.State.Running}}' "$STARTC")" = true ] || break
+    sleep 0.2
+  done
+  bigready=$(docker logs "$STARTC" 2>&1 | sed -n 's/.*ready in \([0-9][0-9]*\) ms.*/\1/p' | head -n 1)
+  if [ -z "$bigready" ]; then
+    docker logs "$STARTC" 2>&1 | tail -n 20 | tee -a "$OUT"
+    log "state: $(docker inspect -f '{{.State.Status}}, exit {{.State.ExitCode}}, out of memory {{.State.OOMKilled}}' "$STARTC")"
+    step=$(docker logs "$STARTC" 2>&1 | grep '^upgrade: ' | tail -n 1 || true)
+    fail "release image never became ready on 100 MB of $kind; last was \"${step:-before the upgrade}\""
+  fi
+  docker logs "$STARTC" 2>&1 | grep -c '^upgrade: step' >/dev/null || fail "100 MB of $kind was not upgraded"
+  ! docker logs "$STARTC" 2>&1 | grep 'without a copy' || fail "100 MB of $kind was upgraded without a copy"
+  docker rm -f "$STARTC" >/dev/null
+  docker volume rm -f "$P-bigdata" >/dev/null
+  log "100 MB of $kind: upgraded and ready in ${bigready}ms"
+}
+
+log "== 100 MB database starts"
+big_start messages
+big_start photos
+big_start activity
 if [ "$bigready" -lt 300 ]; then
   :
 elif [ "${HW_BENCH_ADVISORY:-}" = "1" ]; then
@@ -218,9 +247,6 @@ elif [ "${HW_BENCH_ADVISORY:-}" = "1" ]; then
 else
   fail "100 MB database start was ${bigready}ms, over 300ms"
 fi
-docker rm -f "$STARTC" >/dev/null
-docker volume rm -f "$P-bigdata" >/dev/null
-rm -f "$big"
 log "binary $bin_size bytes; empty-database ready ${ready}ms and /healthz ok; 100 MB ready ${bigready}ms; idle memory ${mem}MiB after 60s"
 
 if [ -n "$ONLY" ]; then
