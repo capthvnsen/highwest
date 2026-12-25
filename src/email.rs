@@ -549,9 +549,9 @@ fn part_name(disposition: &str) -> Option<&str> {
 
 /// What is left of each file or field of an email's post: more than is kept of its words, and
 /// enough of a file to tell it from a small picture.
-const PART_MOST: usize = 128 * 1024;
+const PART_MOST: usize = 100 * 1024;
 /// A picture shown inside an email is its signature's below this, and may be a photo above.
-const SIGNATURE_MOST: usize = 100 * 1024;
+const SIGNATURE_MOST: usize = 64 * 1024;
 
 /// An email provider's post as it arrives. Its files are let go on the way, so a large one is
 /// never held whole: each string of a JSON body and each part of a form is cut at `PART_MOST`,

@@ -59,12 +59,11 @@ const IN_FLIGHT: usize = 50;
 /// How long a body may take to arrive.
 const BODY_WITHIN: Duration = Duration::from_secs(10);
 /// An email with its files, as its provider posts it: the most read, which is 35 MB of files in
-/// base64 with room to spare, the most held once the files are let go, how long it may take, and
-/// how many larger than an ordinary webhook are read at once.
+/// base64 with room to spare, the most held once the files are let go, and how long it may take.
+/// One larger than an ordinary webhook is read at a time: HighWest runs in 64 MB of memory.
 const MAIL_MOST: usize = 60 * 1024 * 1024;
-const MAIL_HELD: usize = 6 * 1024 * 1024;
+const MAIL_HELD: usize = 4 * 1024 * 1024;
 const MAIL_WITHIN: Duration = Duration::from_secs(25);
-const LARGE_IN_FLIGHT: usize = 4;
 /// How long a post to a workflow's address waits for one of its places.
 const PLACE_WITHIN: Duration = Duration::from_secs(5);
 /// The most visitors counted in one minute, so counting them cannot grow memory without end.
@@ -353,7 +352,7 @@ pub struct Gate {
     bookings: Semaphore,
     forms: Semaphore,
     hooks: Semaphore,
-    /// Emails with large files, among the webhooks.
+    /// The one email with large files being read, among the webhooks.
     large: Semaphore,
     /// OAuth registration, token and discovery requests, apart from the paths strangers use.
     oauth: Counts,
@@ -385,7 +384,7 @@ impl Gate {
             bookings: Semaphore::new(IN_FLIGHT),
             forms: Semaphore::new(IN_FLIGHT),
             hooks: Semaphore::new(IN_FLIGHT),
-            large: Semaphore::new(LARGE_IN_FLIGHT),
+            large: Semaphore::new(1),
             flows: Counts::default(),
             flow_places: Semaphore::new(flowhook::IN_FLIGHT),
             lost: Mutex::default(),
@@ -1232,10 +1231,8 @@ impl Gate {
                 };
                 came += data.len();
                 if came > class.cap() && large.is_none() {
-                    let place = self.large.try_acquire();
-                    large = Some(
-                        place.map_err(|_| refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN))?,
-                    );
+                    // The next waits its turn, within its own time.
+                    large = self.large.acquire().await.ok();
                 }
                 slim.take(&data);
                 if came > MAIL_MOST || slim.left.len() > MAIL_HELD {
