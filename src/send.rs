@@ -12,7 +12,7 @@ use crate::db::{self, DbError};
 use crate::email::{self, EmailProvider, Found, ProviderError, SealKey};
 use crate::texts::{self, OutText, TextProvider};
 use crate::web::{clean, clean_note};
-use crate::{AppState, alerts, booking_mail, calendar, design, inbox, now_ms};
+use crate::{AppState, alerts, booking_mail, calendar, design, groups, inbox, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::sync::Arc;
@@ -122,6 +122,8 @@ pub const FLOOD_SKIP: &str = "Skipped: too many form follow-ups at once";
 const RETRY_MIN: [i64; 4] = [1, 5, 30, 120];
 /// Messages one sender pass takes before it yields.
 const PASS_MAX: usize = 20;
+/// Due messages `take` looks at in one go.
+const PAGE: usize = 50;
 
 // ---- Merge fields ---------------------------------------------------------------------------
 
@@ -416,8 +418,8 @@ pub fn refusal(
 const TYPED: &str = "approved_by IS NULL AND coalesce(substr(author, 1, 7), '') = 'person:'";
 
 /// Whether the contact has written on this channel since the last message to them there. A
-/// message to them is one that went or may have, or a typed one still to go; `own` is the
-/// message being asked about. A sender the provider didn't vouch for opens nothing, nor does a
+/// message to them is one that went or may have, or a typed one still to go, never a group's,
+/// which answers nobody; `own` is the message being asked about. A sender the provider didn't vouch for opens nothing, nor does a
 /// machine's answer such as an out-of-office.
 fn wrote_since(
     c: &Connection,
@@ -432,7 +434,7 @@ fn wrote_since(
             "WITH ours AS (
                SELECT coalesce(max(id), 0) AS id, coalesce(max(coalesce(sent_at, created_at)), -1) AS at
                FROM messages WHERE contact_id = ?1 AND channel = ?2 AND direction = 'out' AND id IS NOT ?3
-                 AND (sent_at IS NOT NULL OR state = 'queued' AND {TYPED}))
+                 AND group_id IS NULL AND (sent_at IS NOT NULL OR state = 'queued' AND {TYPED}))
              SELECT EXISTS (SELECT 1 FROM messages m, ours WHERE m.contact_id = ?1 AND m.channel = ?2
                AND m.direction = 'in' AND m.state = 'received' AND m.sender_checked = 1
                AND m.auto_reply IS NULL AND m.id > ours.id AND m.created_at > ours.at)"
@@ -548,7 +550,7 @@ pub fn unsubscribe_token(
 
 // ---- Queuing --------------------------------------------------------------------------------
 
-fn insert(c: &Connection, m: &NewMessage, now: i64) -> rusqlite::Result<i64> {
+pub(crate) fn insert(c: &Connection, m: &NewMessage, now: i64) -> rusqlite::Result<i64> {
     c.execute(
         "INSERT INTO messages (contact_id, channel, direction, connection_id, our_id, to_addr, subject, body, state,
            waiting_reason, author, run_id, node_id, created_at, due_at)
@@ -572,18 +574,18 @@ fn insert(c: &Connection, m: &NewMessage, now: i64) -> rusqlite::Result<i64> {
     Ok(c.last_insert_rowid())
 }
 
-struct NewMessage<'a> {
-    channel: &'a str,
-    contact_id: i64,
-    connection_id: i64,
-    to: &'a str,
-    subject: Option<&'a str>,
-    body: &'a str,
-    state: &'a str,
-    reason: Option<&'a str>,
-    author: &'a str,
-    run_id: Option<i64>,
-    node_id: Option<&'a str>,
+pub(crate) struct NewMessage<'a> {
+    pub channel: &'a str,
+    pub contact_id: i64,
+    pub connection_id: i64,
+    pub to: &'a str,
+    pub subject: Option<&'a str>,
+    pub body: &'a str,
+    pub state: &'a str,
+    pub reason: Option<&'a str>,
+    pub author: &'a str,
+    pub run_id: Option<i64>,
+    pub node_id: Option<&'a str>,
 }
 
 pub(crate) fn connection_id(c: &Connection, channel: &str) -> rusqlite::Result<Option<i64>> {
@@ -710,7 +712,7 @@ pub fn said_once(email: &str, text: &str) -> Option<String> {
 /// The first whole minute at which neither daily limit stops this contact on this channel:
 /// each counts what was sent in the 24 hours before. The contact's own is passed over for an
 /// `owed` answer.
-fn lifts_at(
+pub(crate) fn lifts_at(
     c: &Connection,
     channel: &str,
     contact_id: i64,
@@ -842,6 +844,101 @@ pub enum StepOutcome {
     Skipped(&'static str),
     Queued,
     Waiting,
+}
+
+/// A message's words with the contact's values filled in.
+pub(crate) struct Written {
+    /// Empty for a text.
+    pub subject: String,
+    pub body: String,
+    pub design: Option<design::Email>,
+}
+
+/// Writes a message for one contact from a step's templates, or says why it can't be written.
+/// `values` are the contact's and the booking's; the custom fields and saved values join here.
+pub(crate) fn write_out(
+    c: &Connection,
+    text: bool,
+    n: &Value,
+    contact: &db::Contact,
+    values: Vec<(&str, String)>,
+) -> rusqlite::Result<Result<Written, &'static str>> {
+    let designed = !text && design::is(n);
+    let templates: &[&str] = if designed {
+        &["subject", "body", "preview"]
+    } else {
+        &["subject", "body"]
+    };
+    let uses_link = templates
+        .iter()
+        .any(|k| n[*k].as_str().is_some_and(|t| t.contains("{review_link}")));
+    if uses_link
+        && values
+            .iter()
+            .any(|v| v.0 == "review_link" && v.1.is_empty())
+    {
+        return Ok(Err("No review link in Settings"));
+    }
+    let fields = crate::fields::merged(c, contact.id)?;
+    let mut values: Vec<(&str, String)> = values;
+    values.extend(fields.iter().map(|(k, v)| (k.as_str(), v.clone())));
+    // Taken out of Settings since: its braces are not for a customer to read.
+    let gone = templates.iter().any(|k| {
+        let names = fields.iter().map(|(name, _)| name.as_str());
+        crate::webstep::filled(n[*k].as_str().unwrap_or(""), names).contains("{business.")
+    });
+    if gone {
+        return Ok(Err("A business value isn't in Settings"));
+    }
+    let subject = one_line(&render(n["subject"].as_str().unwrap_or(""), &values), 200);
+    let laid_out = if designed {
+        // Its saved values come apart from its words (`webstep::with_values`), and last: one that a
+        // webhook saves as `review_link` must not say where a link goes.
+        let saved = n["saved"].as_object().into_iter().flatten();
+        let values: Vec<(&str, String)> = values
+            .iter()
+            .cloned()
+            .chain(saved.map(|(k, v)| (k.as_str(), v.as_str().unwrap_or("").to_owned())))
+            .collect();
+        let of = |k: &str| n[k].as_str().unwrap_or("");
+        match design::write(of("body"), of("preview"), &values, design::look(c)?) {
+            Ok(email) => Some(email),
+            Err(why) => return Ok(Err(why)),
+        }
+    } else {
+        None
+    };
+    let body = match &laid_out {
+        Some(email) => email.text(None),
+        None => clean_note(&render(n["body"].as_str().unwrap_or(""), &values)),
+    };
+    // Long fields, or one named over and over, can outgrow what a message holds.
+    if !text && body.chars().count() > BODY_MAX {
+        return Ok(Err("Email is too long"));
+    }
+    if let Some(email) = &laid_out
+        && email.too_big(&db::setting(c, booking_mail::ORIGIN)?.unwrap_or_default())
+    {
+        return Ok(Err("Email is too big for an inbox to show"));
+    }
+    if text && texts::segments(&body).1 > texts::MAX_SEGMENTS {
+        return Ok(Err("Text is too long"));
+    }
+    Ok(Ok(Written {
+        subject,
+        body,
+        design: laid_out,
+    }))
+}
+
+/// Keeps a designed email's look with its message, for the sender to make the HTML from.
+pub(crate) fn keep_design(c: &Connection, id: i64, email: &design::Email) -> rusqlite::Result<()> {
+    let kept = serde_json::to_string(email).expect("a designed email is plain values");
+    c.execute(
+        "UPDATE messages SET design = ?1 WHERE id = ?2",
+        params![kept, id],
+    )?;
+    Ok(())
 }
 
 /// The workflow's "Send email" and "Send text" steps. An admin published the workflow and has it
@@ -997,68 +1094,14 @@ pub fn step_message(
             .into_iter()
             .zip([name, phone, email, date, place, link]),
     );
-    let designed = !text && design::is(n);
-    let templates: &[&str] = if designed {
-        &["subject", "body", "preview"]
-    } else {
-        &["subject", "body"]
+    let Written {
+        subject,
+        body,
+        design: laid_out,
+    } = match write_out(c, text, n, contact, values)? {
+        Ok(written) => written,
+        Err(why) => return Ok(StepOutcome::Skipped(why)),
     };
-    let uses_link = templates
-        .iter()
-        .any(|k| n[*k].as_str().is_some_and(|t| t.contains("{review_link}")));
-    if uses_link
-        && values
-            .iter()
-            .any(|v| v.0 == "review_link" && v.1.is_empty())
-    {
-        return Ok(StepOutcome::Skipped("No review link in Settings"));
-    }
-    let fields = crate::fields::merged(c, contact.id)?;
-    values.extend(fields.iter().map(|(k, v)| (k.as_str(), v.clone())));
-    // Taken out of Settings since: its braces are not for a customer to read.
-    let gone = templates.iter().any(|k| {
-        let names = fields.iter().map(|(name, _)| name.as_str());
-        crate::webstep::filled(n[*k].as_str().unwrap_or(""), names).contains("{business.")
-    });
-    if gone {
-        return Ok(StepOutcome::Skipped("A business value isn't in Settings"));
-    }
-    let subject = one_line(&render(n["subject"].as_str().unwrap_or(""), &values), 200);
-    let laid_out = if designed {
-        // Its saved values come apart from its words (`webstep::with_values`), and last: one that a
-        // webhook saves as `review_link` must not say where a link goes.
-        let saved = n["saved"].as_object().into_iter().flatten();
-        let values: Vec<(&str, String)> = values
-            .iter()
-            .cloned()
-            .chain(saved.map(|(k, v)| (k.as_str(), v.as_str().unwrap_or("").to_owned())))
-            .collect();
-        let of = |k: &str| n[k].as_str().unwrap_or("");
-        match design::write(of("body"), of("preview"), &values, design::look(c)?) {
-            Ok(email) => Some(email),
-            Err(why) => return Ok(StepOutcome::Skipped(why)),
-        }
-    } else {
-        None
-    };
-    let body = match &laid_out {
-        Some(email) => email.text(None),
-        None => clean_note(&render(n["body"].as_str().unwrap_or(""), &values)),
-    };
-    // Long fields, or one named over and over, can outgrow what a message holds.
-    if !text && body.chars().count() > BODY_MAX {
-        return Ok(StepOutcome::Skipped("Email is too long"));
-    }
-    if let Some(email) = &laid_out
-        && email.too_big(&db::setting(c, booking_mail::ORIGIN)?.unwrap_or_default())
-    {
-        return Ok(StepOutcome::Skipped(
-            "Email is too big for an inbox to show",
-        ));
-    }
-    if text && texts::segments(&body).1 > texts::MAX_SEGMENTS {
-        return Ok(StepOutcome::Skipped("Text is too long"));
-    }
     let author = format!("workflow:{workflow_id}");
     let id = insert(
         c,
@@ -1078,11 +1121,7 @@ pub fn step_message(
         now,
     )?;
     if let Some(email) = &laid_out {
-        let kept = serde_json::to_string(email).expect("a designed email is plain values");
-        c.execute(
-            "UPDATE messages SET design = ?1 WHERE id = ?2",
-            params![kept, id],
-        )?;
+        keep_design(c, id, email)?;
     }
     if stranger && !waits {
         c.execute("UPDATE messages SET by_stranger = 1 WHERE id = ?1", [id])?;
@@ -1101,7 +1140,7 @@ pub enum Settled {
     Changed,
 }
 
-fn digest(parts: &[&str]) -> String {
+pub(crate) fn digest(parts: &[&str]) -> String {
     use sha2::Digest as _;
     let mut h = sha2::Sha256::new();
     for part in parts {
@@ -1648,28 +1687,33 @@ pub fn take(
         bool,
         bool,
         bool,
+        i64,
     )> = {
         let mut st = tx.prepare_cached(&format!(
             "SELECT m.id, m.contact_id, m.run_id, m.to_addr, coalesce(m.subject, ''), m.body, m.due_at, m.our_id,
                     k.archived_at IS NOT NULL OR coalesce(w.state = 'off', 0)
-                      OR coalesce(r.state = 'stopped', 0) AND m.approved_by IS NULL, {TYPED},
+                      OR (coalesce(r.state = 'stopped', 0) OR coalesce(g.state = 'stopped', 0))
+                        AND m.approved_by IS NULL, {TYPED},
                     m.run_id IS NOT NULL AND m.booking_at <= ?1,
                     coalesce(b.token, (SELECT own.token FROM bookings own
                       WHERE own.id = r.booking_id AND own.contact_id = m.contact_id)),
                     coalesce(m.author, ''), m.approved_by IS NOT NULL, 0, m.booking_mail IS NOT NULL,
                     -- What a pause holds comes last, so it never fills the page ahead of the rest.
-                    ?3 AND (m.run_id IS NOT NULL OR coalesce(m.author, '') = '{}')
+                    ?3 AND (m.run_id IS NOT NULL OR coalesce(m.author, '') = '{}'),
+                    -- Then a group's, after everything written for one person.
+                    coalesce(m.group_id, 0)
              FROM messages m JOIN contacts k ON k.id = m.contact_id
              LEFT JOIN runs r ON r.id = m.run_id LEFT JOIN workflows w ON w.id = r.workflow_id
              LEFT JOIN bookings b ON b.id = m.booking_id
+             LEFT JOIN group_messages g ON g.id = m.group_id
              WHERE m.state = 'queued' AND m.channel = ?2 AND m.due_at <= ?1 AND w.paused_at IS NULL
              UNION ALL
              SELECT n.id, NULL, NULL, n.to_addr, n.subject, n.body, n.due_at, '',
                     -- A later change to the booking has its own notice.
-                    n.revision != b.revision, 0, 0, NULL, '', 0, 1, 0, 0
+                    n.revision != b.revision, 0, 0, NULL, '', 0, 1, 0, 0, 0
              FROM booking_notices n JOIN bookings b ON b.id = n.booking_id
              WHERE n.state = 'queued' AND ?2 = 'email' AND n.due_at <= ?1
-             ORDER BY 17, 7, 15, 1 LIMIT 50",
+             ORDER BY 17, 18, 7, 15, 1 LIMIT {PAGE}",
             crate::cx::ACTOR
         ))?;
         st.query_map(params![now, channel, paused], |r| {
@@ -1690,10 +1734,13 @@ pub fn take(
                 r.get(13)?,
                 r.get(14)?,
                 r.get(15)?,
+                r.get(17)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?
     };
+    // A full page may have more behind it, and all of it goes before a group's next message.
+    let more = rows.len() == PAGE && !paused;
     for (
         id,
         contact_id,
@@ -1711,6 +1758,7 @@ pub fn take(
         approved,
         notice,
         booking,
+        group,
     ) in rows
     {
         let queue = if notice {
@@ -1736,6 +1784,8 @@ pub fn take(
             continue;
         }
         let from_workflow = run_id.is_some() || agents;
+        // One a person sent again on Today is theirs: a failure shows there.
+        let in_group = group > 0 && !approved;
         if from_workflow && paused {
             continue;
         }
@@ -1746,7 +1796,9 @@ pub fn take(
             )?;
             continue;
         }
-        if from_workflow && let Some(opens) = outside_hours(&tx, now)? {
+        if (from_workflow || group > 0)
+            && let Some(opens) = outside_hours(&tx, now)?
+        {
             tx.execute(
                 "UPDATE messages SET due_at = ?1 WHERE id = ?2",
                 params![opens, id],
@@ -1764,7 +1816,11 @@ pub fn take(
             continue;
         }
         if channel == "email" && !notice && !booking && address_gone(&tx, id)? {
-            fail(&tx, queue, id, "address_changed", now)?;
+            if in_group {
+                groups::leave_out(&tx, id, "address_changed")?;
+            } else {
+                fail(&tx, queue, id, "address_changed", now)?;
+            }
             continue;
         }
         let visitor = booking && author == "calendar:visitor";
@@ -1776,8 +1832,8 @@ pub fn take(
         if stops.is_none() && visitor && booking_mail::visitor_over(&tx, id, &to, now)? {
             stops = Some(Refusal::ContactLimit);
         }
-        if let (Some(Refusal::DailyLimit | Refusal::ContactLimit), Some(_), Some(contact)) =
-            (stops, run_id, contact_id)
+        if let (Some(Refusal::DailyLimit | Refusal::ContactLimit), true, Some(contact)) =
+            (stops, run_id.is_some() || group > 0, contact_id)
         {
             // Always later than now, so the queue moves on to the next message.
             let lifts = lifts_at(&tx, channel, contact, false, now)?.max(now + MINUTE);
@@ -1793,7 +1849,11 @@ pub fn take(
             continue;
         }
         if let Some(r) = stops {
-            fail(&tx, queue, id, r.code(), now)?;
+            if in_group {
+                groups::leave_out(&tx, id, r.code())?;
+            } else {
+                fail(&tx, queue, id, r.code(), now)?;
+            }
             continue;
         }
         tx.execute(
@@ -1840,6 +1900,18 @@ pub fn take(
             settings: opened.settings,
         }));
     }
+    // Only once nothing else may go now does a group's next person get their message.
+    let group = if more {
+        None
+    } else {
+        match groups::feed(&tx, channel, now)? {
+            groups::Fed::Queued => {
+                tx.commit()?;
+                return take(c, channel, seal, endpoints, origin, now);
+            }
+            groups::Fed::Next(at) => at,
+        }
+    };
     let mut next: Option<i64> = tx.query_row(
         &format!(
             "SELECT min(due_at) FROM messages WHERE state = 'queued' AND channel = ?1 AND NOT {}",
@@ -1862,6 +1934,7 @@ pub fn take(
         // What the pause holds stays due: asking again at once would spin until somebody resumes.
         next = next.map(|at| at.max(now + MINUTE));
     }
+    next = next.into_iter().chain(group).min();
     tx.commit()?;
     Ok(Take::Wait(next))
 }

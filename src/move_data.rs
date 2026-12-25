@@ -2360,7 +2360,7 @@ fn write_message(
         from = theirs.clone().unwrap_or_default();
     }
     // Discarded with the mark `moved` is history: shown in the conversation, and nothing more
-    // (migration 0069). Checked, because "Sender not confirmed" is about mail that reached here.
+    // (migration 0070). Checked, because "Sender not confirmed" is about mail that reached here.
     c.prepare_cached(
         "INSERT INTO messages (contact_id, channel, direction, from_addr, to_addr, subject, body, state,
            author, created_at, handled_at, sender_checked, moved)

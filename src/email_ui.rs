@@ -893,7 +893,7 @@ pub async fn send_test(
     }
     let (who, to) = (me.clone(), f.get("to").map_or(String::new(), |v| clean(v)));
     let tried =
-        s.db.call(move |c| queue_test(c, &who, "email", &to, now_ms()))
+        s.db.call(move |c| queue_test(c, &who, "email", &to, None, now_ms()))
             .await;
     let Ok(tried) = tried else {
         return oops();

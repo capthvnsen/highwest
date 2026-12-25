@@ -40,6 +40,8 @@ const CREATES: &[&str] = &[
     "/settings/cx/try",
     "/settings/keys",
     "/settings/import-export/import",
+    "/groups",
+    "/groups/{id}/test",
     "/today/senders/{id}",
     "/workflows",
     "/workflows/{id}/add",
