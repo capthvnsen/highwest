@@ -749,6 +749,35 @@ async fn moving_in_tells_nobody_and_counts_as_nothing_new() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moved_history_rings_no_phone_and_brings_no_photos() {
+    let mut old = an_account();
+    old.texts[0]["attachments"] = json!(["https://files.example.com/roof.jpg"]);
+    let (t, _fake) = setup_move(old).await;
+    t.sql(
+        "INSERT INTO phones (email, name, endpoint, p256dh, auth, created_at)
+         VALUES ('admin@example.com', 'Phone', 'https://push.example.com/1', x'00', x'00', 1)",
+    )
+    .await;
+    moved_in(&t).await;
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM messages WHERE direction = 'in' AND moved = 1")
+            .await,
+        3
+    );
+    for none in ["phone_news", "phone_notices", "photos"] {
+        let rows = t.sql_i64(&format!("SELECT count(*) FROM {none}")).await;
+        assert_eq!(rows, 0, "{none}");
+    }
+    // One that arrives here is news to the same phone.
+    t.sql(
+        "INSERT INTO messages (contact_id, channel, direction, from_addr, to_addr, body, state, created_at)
+         VALUES (1, 'text', 'in', '+13035550101', '+14155550100', 'Hello', 'received', 1)",
+    )
+    .await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM phone_news").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_moved_appointment_starts_nothing_when_it_ends() {
     let (t, _fake) = setup_move(an_account()).await;
     let def = json!({ "v": 2, "triggers": [{ "type": "booking_ended" }],

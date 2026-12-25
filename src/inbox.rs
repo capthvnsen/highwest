@@ -619,6 +619,7 @@ pub fn apply_incoming(
                 no_auto,
                 provider_id,
                 at,
+                media,
                 checked,
             } => {
                 let repeat: bool = c.query_row(
@@ -658,6 +659,8 @@ pub fn apply_incoming(
                         checked: *checked,
                     };
                     receive_reply(c, &reply, now)?;
+                    let kept_as = provider_id.as_deref().map(|p| cut(p, 300));
+                    crate::photos::arrived(c, conn.id, kept_as.as_deref(), media, now)?;
                     // What they call themselves, kept for showing; it decides nothing.
                     let name = cut(&clean(name), 100);
                     if !name.is_empty() {

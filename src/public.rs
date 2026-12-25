@@ -648,6 +648,9 @@ impl Gate {
             if !within {
                 return busy();
             }
+            if crate::photos::is_link(&token) {
+                return self.photo(token, &who).await;
+            }
             return page(
                 StatusCode::OK,
                 html! {
@@ -680,6 +683,30 @@ impl Gate {
                 StatusCode::NOT_FOUND,
                 "This link doesn't work. Reply to the email and ask to be removed.",
             ),
+            Err(res) => res,
+        }
+    }
+
+    /// A text provider fetching the photo of a text it is sending. A wrong or old link is one
+    /// more guess, and is told no more than that there is nothing here.
+    async fn photo(&self, token: String, who: &str) -> Response {
+        let class = Class::Unsubscribe;
+        if !self.misses.take(who.to_owned(), MISSES) {
+            return refuse(class, StatusCode::TOO_MANY_REQUESTS, AGAIN);
+        }
+        let now = crate::now_ms();
+        let found = self
+            .job(class, false, move |c| crate::photos::linked(c, &token, now))
+            .await;
+        match found {
+            Ok(Some(photo)) => {
+                self.misses.give_back(who);
+                let mut res = crate::photos::answer(&self.app, photo);
+                res.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                res
+            }
+            Ok(None) => refuse(class, StatusCode::NOT_FOUND, "There's nothing here."),
             Err(res) => res,
         }
     }

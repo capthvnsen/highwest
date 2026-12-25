@@ -1294,6 +1294,11 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
     );
     let mut after = every_table_dump(&c);
     for table in [
+        "photos",
+        "photo_links",
+        "phones",
+        "phone_news",
+        "phone_notices",
         "booking_notices",
         "booking_type_people",
         "booking_types",
@@ -1351,7 +1356,7 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         assert_eq!(row.pop().as_deref(), Some("Null"));
     }
     // 0016 appends four columns to messages, 0018 three, 0023 one, 0037 four, 0041 one, 0047 one,
-    // 0048 one, 0059 one, 0064 one, 0069 two and 0070 one, empty on every old row.
+    // 0048 one, 0059 one, 0064 one, 0069 two and 0072 one, empty on every old row.
     for row in after.get_mut("messages").unwrap() {
         let added = row.split_off(row.len() - 20);
         assert!(added.iter().all(|v| v == "Null"), "{added:?}");

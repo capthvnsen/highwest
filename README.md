@@ -31,7 +31,7 @@ With a sign-in service, HighWest does not start without these four. It stops wit
 
 Optional:
 
-- `HW_SECRET`: at least 16 characters, needed to connect email, texts or Google Calendar. Make one once, for example with `openssl rand -hex 32`, keep a copy somewhere safe, and `export HW_SECRET=...` before the command above. A different value later cannot open what was saved, and each connection has to be made again.
+- `HW_SECRET`: at least 16 characters, needed to connect email, texts or Google Calendar, and for phone notifications. Make one once, for example with `openssl rand -hex 32`, keep a copy somewhere safe, and `export HW_SECRET=...` before the command above. A different value later cannot open what was saved, and each connection has to be made again.
 - `HW_LISTEN` (default `0.0.0.0:8080`) and `HW_DATA_DIR` (default `/data`): the address and port HighWest listens on, and the folder it keeps everything in.
 - `HW_TRUSTED_PROXY` ([Behind a proxy](#behind-a-proxy)), `HW_PUBLIC_API` ([Keys and the API](#keys-and-the-api)), `HW_GOOGLE_CLIENT_ID` and `HW_GOOGLE_CLIENT_SECRET` ([Google Calendar](#google-calendar)).
 - `HW_HOME_URL`: where the "Back to" link goes, if not `HW_ISSUER`.
@@ -48,7 +48,7 @@ docker cp highwest:/data "highwest-backup-$(date +%Y%m%d-%H%M%S)"
 docker start highwest
 ```
 
-If the copy holds a `highwest.db-wal` or `highwest.db-journal` file, HighWest did not stop cleanly: start it, then back up again. The copy holds all your customers' data, so keep it private. `HW_SECRET` is not in it; keep that too. The CSV export is not a backup.
+If the copy holds a `highwest.db-wal` or `highwest.db-journal` file, HighWest did not stop cleanly: start it, then back up again. The copy holds all your customers' data, the photos in their texts included, so keep it private. `HW_SECRET` is not in it; keep that too. The CSV export is not a backup.
 
 To restore, follow [After restoring a backup](#after-restoring-a-backup): old backups can bring revoked keys back. With the volume above, this does its steps 1 to 4 (put your backup folder's name on the first line):
 
@@ -155,6 +155,22 @@ Export contacts writes the same columns, so an export can be imported again. An 
 An admin adds fields to contacts in Settings, Custom fields: short text, long text, number, date, choice or yes/no, up to 100. Each gets a fixed key from its first name, and archiving one keeps every value. Fields show on the contact's page and can be shown on forms, filled from a file, read and written over the API, and used in workflows: in conditions, in the Update field step, and in messages, team alerts, tasks, notes and deal titles as `{field.<key>}`.
 
 A form or an import never overwrites a value a contact already has. A message keeps the links and line breaks in a value only when a person, or a key an admin made by hand, wrote it. What came from a form, a webhook, an import or an agent goes in as one line of up to 60 characters, and not at all if it holds a link.
+
+## Photos in texts
+
+Photos people text you show in Conversations, and you can add one photo to a text you send. HighWest keeps them in `highwest.db`, so a backup of it holds them too. It takes JPEG, PNG, GIF and WebP up to 5 MB each, at most 50 a day from one contact; one you send is a JPEG, PNG or GIF up to 1 MB, and on most phones it is made smaller for you.
+
+All photos together may take 500 MB. When that is full nothing is deleted: a new photo is not kept and the conversation says so, and no photo can be sent. Deleting a contact deletes their photos.
+
+Your text provider fetches a photo you send from `HW_PUBLIC_URL`, at a random address that works for an hour, so it must be able to reach HighWest, as it already does to deliver texts.
+
+## Phone notifications
+
+HighWest can tell a person's phone when a customer writes, or when a message waits for their approval. Each person turns it on for their own phone, under their letter at the top, then Phone notifications: that page has the steps. An iPhone needs HighWest on its Home Screen first (iOS 16.4 or later); Android and computers do not. The contact's owner hears; when a contact has no owner, or the owner has it off, the people your live workflows alert hear, and if none of them has it on, everyone who has.
+
+The phone shows the contact's name, and the message only for a person who chose that. It needs `HW_SECRET` and an https `HW_PUBLIC_URL`; with a new `HW_SECRET` each person turns it on again. Notifications travel through the phone maker's own push service (Apple, Google, Mozilla or Microsoft), encrypted so only that phone can read them, and HighWest must be able to reach it.
+
+A phone stops hearing when its person turns it off or signs out, when they are removed under built-in sign-in, and when they have not opened HighWest for 14 days.
 
 ## Google Calendar
 

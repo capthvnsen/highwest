@@ -366,6 +366,38 @@ async fn a_group_text_goes_only_where_consent_holds_and_says_how_to_stop() {
     assert!(!page.contains("Text STOP to end.\nReply STOP"), "{page}");
 }
 
+// The phones and their services are in debug builds only, as the stand-in network is.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_text_rings_no_phone_and_takes_no_photo_but_a_reply_to_it_rings() {
+    let (t, fake): (T, TextFake) = text_setup("twilio").await;
+    t.sql(OPEN_HOURS).await;
+    let ada = t.texter("ada@example.com", "Ada", ADA_PHONE, true).await;
+    t.tag_at(ada, "past", ADMIN, 1).await;
+    let max = super::push::Phone::start("push-j.example", "93.184.216.70").await;
+    t.has_on("max@example.com", &max, false).await;
+    // Somebody has a photo in the reply box for the same person.
+    t.sql(&format!(
+        "INSERT INTO photos (contact_id, state, created_at, kind, size, bytes) VALUES ({ada}, 'kept', 1, 'image/png', 1, x'00')"
+    ))
+    .await;
+    let id = t.group("text", "We are open.").await;
+    t.confirm_group(id).await;
+    t.sender_turns(soon(), 2).await;
+    let sends = fake.sends();
+    assert_eq!(sends.len(), 1);
+    assert!(sends[0]["msg"].get("MediaUrl").is_none(), "{sends:?}");
+    // One that came to wait on Today is the group's still.
+    t.sql(
+        "UPDATE messages SET state = 'waiting', waiting_reason = 'late' WHERE group_id IS NOT NULL",
+    )
+    .await;
+    assert_eq!(t.tell(0).await, 0);
+    t.message(Some(ada), "received", "see you there").await;
+    assert_eq!(t.tell(0).await, 1);
+    assert_eq!(max.titles(), ["Ada"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_days_limit_and_the_sending_hours_hold() {
     let (t, fake) = ready().await;

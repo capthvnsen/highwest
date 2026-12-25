@@ -226,6 +226,10 @@ pub struct Hooks {
     busy: Mutex<HashSet<i64>>,
     /// The "Web request" step's worker shares the network and the shutdown.
     pub web: crate::webstep::Flights,
+    /// Tells the fetcher a text may have come with a photo; it shares the network too.
+    pub photos: Arc<Notify>,
+    /// Tells the notifier a phone may have something to hear.
+    pub phones: Arc<Notify>,
     pub(crate) stopping: AtomicBool,
 }
 

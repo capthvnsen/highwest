@@ -302,6 +302,8 @@ fieldset.field legend { padding: 0; }
 .conv-reply:has([value="text"]:checked) .conv-for-email, .conv-reply:has([value="email"]:checked) .conv-for-text, .conv-reply:has([type="radio"]):not(:has(:checked)) :is(.conv-for-email, .conv-for-text) { display: none; }
 .conv-send { justify-content: flex-end; align-items: center; }
 .conv-send output { margin-right: auto; }
+.photos { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.photo { width: 180px; height: 180px; object-fit: cover; border-radius: 6px; background: var(--raised); display: grid; padding: 0; }
 .form-actions output:empty { margin-right: calc(-1 * var(--s2)); }
 @media (max-width: 899px) {
   /* All seven tabs on one line at 360 wide, and beside the sidebar. */
@@ -412,3 +414,4 @@ a.row:active, .menu-item:active { background: var(--hover); }
 /* A list clips what spills out of it, so its rows draw the ring inside. */
 .rows :is(a.row, .row > a):focus-visible { outline-offset: -2px; }
 .today-empty, .board-empty, .conv-empty { color: var(--text-2); }
+.numbered { list-style: decimal; padding-left: var(--s5); }

@@ -3,6 +3,7 @@
 
 use super::*;
 use hmac::Mac as _;
+use std::collections::HashMap;
 
 const TW_SID: &str = "AC0123456789abcdef0123456789abcdef";
 const TW_TOKEN: &str = "tw-token-SEALED-9a1c";
@@ -79,6 +80,9 @@ struct TextState {
     odd_blocks: Option<Value>,
     /// What Telnyx answers about the number's texting campaign: the status and the body.
     campaign: (u16, Value),
+    /// What Twilio answers for the files of texts in, by path: the status, where a redirect
+    /// goes, and the bytes.
+    files: HashMap<String, (u16, String, Vec<u8>)>,
 }
 
 /// A local stand-in for Twilio and Telnyx, speaking just enough of each API.
@@ -117,6 +121,7 @@ impl TextFake {
                 odd_next: None,
                 odd_blocks: None,
                 campaign: (404, json!({ "errors": [{ "code": "10005" }] })),
+                files: HashMap::new(),
             })),
             url: format!("http://{}", l.local_addr().unwrap()),
         };
@@ -127,6 +132,34 @@ impl TextFake {
         });
         tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
         fake
+    }
+
+    /// Twilio holds this file of a text in; `to` sends the asker on to another address.
+    pub(super) fn file(&self, path: &str, status: u16, to: &str, bytes: &[u8]) {
+        let file = (status, to.to_owned(), bytes.to_vec());
+        self.set(|s| s.files.insert(path.to_owned(), file).map_or((), drop));
+    }
+
+    /// The address Twilio names for a file of a text in.
+    pub(super) fn file_url(&self, path: &str) -> String {
+        format!("{}/tw/2010-04-01/Accounts/{TW_SID}{path}", self.url)
+    }
+
+    /// A photo from `from` that only Twilio's own list knows of.
+    pub(super) fn list_photo(&self, from: &str, at: i64) {
+        self.list_stop("twilio", from, at);
+        self.set(|s| {
+            s.listed[0]["body"] = "".into();
+            s.listed[0]["num_media"] = "1".into();
+        });
+    }
+
+    pub(super) fn refuse_sends(&self, why: Value) {
+        self.set(|s| (s.send_status, s.send_body) = (400, why));
+    }
+
+    pub(super) fn take_sends(&self) {
+        self.set(|s| s.send_status = 200);
     }
 
     pub(super) fn campaign(&self, status: u16, body: Value) {
@@ -357,6 +390,13 @@ impl TextFake {
                         })
                     });
                     json(200, json!({ "messages": list, "next_page_uri": next }))
+                }
+                ("GET", p) if st.files.contains_key(p) => {
+                    let (status, to, bytes) = st.files[p].clone();
+                    let status = StatusCode::from_u16(status).unwrap();
+                    // As a stranger's file may say: the type is never to be believed.
+                    let kind = (header::CONTENT_TYPE, "text/html".to_owned());
+                    (status, [kind, (header::LOCATION, to)], bytes).into_response()
                 }
                 _ => json(404, json!({})),
             };
