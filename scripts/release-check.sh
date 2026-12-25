@@ -27,6 +27,7 @@ trap cleanup EXIT
 
 ONLY=${HW_RELEASE_ARCH:-}
 [ -z "$ONLY" ] || [ "$ONLY" = "$(docker version -f '{{.Server.Arch}}')" ] || fail "HW_RELEASE_ARCH=$ONLY is not this machine's own architecture"
+export ONLY; exec bash scripts/probe.sh
 
 seconds() { date +%s; }
 run_timed() {

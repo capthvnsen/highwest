@@ -1,6 +1,9 @@
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{Read, copy};
+use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -175,6 +178,11 @@ fn open_inner(path: &Path, try_wal: bool) -> rusqlite::Result<Connection> {
         c.query_row("PRAGMA journal_mode=DELETE", [], |_| Ok(()))?;
     }
     c.execute_batch("PRAGMA foreign_keys=ON;")?;
+    // SQLite's sort files and undo journals grow with the data, and in the image /tmp is memory.
+    // Where the folder cannot be used, SQLite looks for another one itself.
+    if let Some(dir) = path.parent() {
+        let _ = c.pragma_update(None, "temp_store_directory", dir.to_string_lossy());
+    }
     Ok(c)
 }
 
@@ -232,6 +240,42 @@ fn copy_path(db: &Path, version: usize) -> PathBuf {
     p.into()
 }
 
+/// The version a copy was made at: bytes 60 to 63 of its header. None when there is no copy.
+fn copy_version(copy: &Path) -> Option<usize> {
+    let mut head = [0; 64];
+    File::open(copy).ok()?.read_exact(&mut head).ok()?;
+    Some(u32::from_be_bytes([head[60], head[61], head[62], head[63]]) as usize)
+}
+
+/// Copies the database beside itself, a piece at a time and each on the disk before the next, so
+/// that a slow disk never leaves the whole of it waiting in memory (`VACUUM INTO` syncs once, at
+/// the end). It gets its name only when whole.
+fn keep_copy(c: &Connection, db: &Path, to: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        return Err("the database is in use".into());
+    }
+    let part = to.with_extension("part");
+    let _ = std::fs::remove_file(&part);
+    // Never closed: closing any handle on the file drops this process's locks on it, SQLite's too.
+    let from = ManuallyDrop::new(File::open(db)?);
+    let whole = (|| {
+        let mut out = File::create(&part)?;
+        while copy(&mut (&*from).take(4 << 20), &mut out)? > 0 {
+            out.sync_data()?;
+        }
+        out.sync_all()?;
+        std::fs::rename(&part, to)
+    })();
+    if whole.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    if let Some(dir) = to.parent().and_then(|d| File::open(d).ok()) {
+        let _ = dir.sync_all();
+    }
+    Ok(whole?)
+}
+
 fn migration_one(c: &mut Connection, sql: &str, version: i64) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
     tx.execute_batch(sql)?;
@@ -268,19 +312,28 @@ pub fn migrate(c: &mut Connection, db: &Path, migrations: &[&str]) -> rusqlite::
         for v in 1..=migrations.len() {
             let _ = std::fs::remove_file(copy_path(db, v));
         }
+        let _ = std::fs::remove_file(copy_path(db, 0).with_extension("part"));
         return Ok(());
     }
     if have > 0 {
         let copy = copy_path(db, migrations.len());
-        let _ = std::fs::remove_file(&copy);
-        // shortcut: no free-space check against the plan's disk limit; a failed copy (disk full) is removed and the upgrade goes on.
-        if c.execute("VACUUM INTO ?1", [copy.to_string_lossy()])
-            .is_err()
-        {
+        // An upgrade that was cut short goes on from where it was, and its copy, from before its
+        // first step, is the one that can undo it. Version 0 is half a copy from an older release.
+        // shortcut: one left by an upgrade to this same version, cut short and then given up, is
+        // taken for it too; name copies by both versions if that ever happens.
+        if !copy_version(&copy).is_some_and(|v| (1..have).contains(&v)) {
+            eprintln!("upgrade: copying the database");
             let _ = std::fs::remove_file(&copy);
+            // shortcut: no free-space check against the plan's disk limit; a failed copy (disk full) is removed and the upgrade goes on.
+            if let Err(e) = keep_copy(c, db, &copy) {
+                eprintln!("upgrade: going on without a copy: {e}");
+            }
         }
     }
     for (i, sql) in migrations.iter().enumerate().skip(have) {
+        if have > 0 {
+            eprintln!("upgrade: step {} of {}", i + 1, migrations.len());
+        }
         // A table rebuild cannot toggle foreign keys inside its own transaction. The pragma in
         // its text is the marker; it is applied outside, and always put back before the result.
         let keys_off = sql.contains("PRAGMA foreign_keys=OFF");

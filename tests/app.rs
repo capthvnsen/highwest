@@ -1443,6 +1443,69 @@ fn migrations_run_once_each_in_one_transaction() {
     assert_eq!(v(&c), 2);
 }
 
+#[test]
+fn an_upgrade_cut_short_goes_on_and_keeps_its_first_copy() {
+    let dir = tmpdir();
+    let path = dir.join("highwest.db");
+    let copy = dir.join("highwest.db.pre-4");
+    let part = dir.join("highwest.db.part");
+    let m1 = "CREATE TABLE a (x INTEGER) STRICT;";
+    let m2 = "CREATE TABLE b (x INTEGER) STRICT;";
+    let m3 = "CREATE TABLE c (x INTEGER) STRICT;";
+    let m4 = "CREATE TABLE d (x INTEGER) STRICT;";
+    let broken = "INSERT INTO nowhere VALUES (1);";
+    let version = |p: &std::path::Path| {
+        rusqlite::Connection::open(p)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let rows = |p: &std::path::Path| {
+        rusqlite::Connection::open(p)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) || (SELECT integrity_check FROM pragma_integrity_check) FROM a",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    let mut c = db::open(&path).unwrap();
+    db::migrate(&mut c, &path, &[m1]).unwrap();
+    // Killed while copying: the half copy never has the copy's name, and is written over. What is
+    // still only in the write-ahead log is in the new one.
+    std::fs::write(&part, "half").unwrap();
+    // Half a copy under that name is what an older release could leave.
+    std::fs::write(&copy, [0; 4096]).unwrap();
+    c.execute_batch("INSERT INTO a VALUES (1), (2);").unwrap();
+    // Stopped after step 2 of 4.
+    assert!(db::migrate(&mut c, &path, &[m1, m2, broken, m4]).is_err());
+    assert_eq!(version(&copy), 1);
+    assert_eq!(rows(&copy), "2ok");
+    assert!(!part.exists());
+
+    // The next start goes on, and keeps the copy from before the first step.
+    c.execute_batch("INSERT INTO a VALUES (3);").unwrap();
+    db::migrate(&mut c, &path, &[m1, m2, m3, m4]).unwrap();
+    assert_eq!(version(&copy), 1);
+    assert_eq!(rows(&copy), "2ok");
+    // Copying gave up none of the locks: nobody else can use the database meanwhile.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode = format!(":{} ", std::fs::metadata(&path).unwrap().ino());
+        let locks = std::fs::read_to_string("/proc/locks").unwrap();
+        assert!(locks.contains(&inode), "{locks}");
+    }
+
+    // The next good start removes both.
+    std::fs::write(&part, "half").unwrap();
+    db::migrate(&mut c, &path, &[m1, m2, m3, m4]).unwrap();
+    assert!(!copy.exists() && !part.exists());
+    drop(c);
+    assert_eq!(rows(&path), "3ok");
+}
+
 async fn insert_activity_rows(t: &T, start: i64, count: i64) {
     t.db.call(move |c| {
         let tx = c.transaction()?;
