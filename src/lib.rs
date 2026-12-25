@@ -8,6 +8,7 @@ mod booking_ui;
 pub mod calendar;
 mod calendar_ui;
 mod canvas;
+mod clients;
 mod conversations;
 pub mod cx;
 mod cx_ui;
@@ -48,6 +49,7 @@ pub mod receptionist;
 pub mod report;
 pub mod send;
 pub mod setup;
+mod setup_copy;
 pub mod sign_in;
 mod stages;
 pub mod texts;
@@ -353,6 +355,15 @@ pub fn app(state: Arc<AppState>) -> Router {
             "/settings/apps/{id}/delete",
             get(webhooks_ui::delete_page).post(webhooks_ui::delete),
         )
+        .route(
+            "/settings/clients",
+            get(clients::clients_page).post(clients::add),
+        )
+        .route("/settings/clients/new", get(clients::new_page))
+        .route(
+            "/settings/clients/{id}/remove",
+            get(clients::remove_page).post(clients::remove),
+        )
         .route("/settings/agents", get(agents_ui::page))
         .route("/settings/agents/undo", post(agents_ui::undo))
         .route("/settings/keys", post(keys_ui::add))
@@ -435,6 +446,16 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/settings/move/again", post(move_ui::again))
         .route("/settings/move/carry-on", post(move_ui::carry_on))
         .route("/settings/move/finish", post(move_ui::finish))
+        .route("/settings/import-export/setup", post(setup_copy::download))
+        .route(
+            "/settings/import-export/setup/preview",
+            post(setup_copy::preview)
+                .route_layer(DefaultBodyLimit::max(setup_copy::MAX_FILE + 100_000)),
+        )
+        .route(
+            "/settings/import-export/setup/bring",
+            post(setup_copy::commit),
+        )
         .route("/today/answers/{id}", post(forms_ui::settle_answer))
         .route("/today/hooks/{id}", post(forms_ui::settle_hook))
         .route("/today/senders/{id}", post(forms_ui::settle_sender))

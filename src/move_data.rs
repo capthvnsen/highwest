@@ -1,4 +1,4 @@
-//! Moves an old GoHighLevel account in: contacts, notes, tasks, opt-outs, deals, messages and
+//! Moves an old account in: contacts, notes, tasks, opt-outs, deals, messages and
 //! coming appointments. One round at a time, in the background, a page of the old account a step.
 //! Each step's writes and how far it got are one transaction, so a stop at any point goes on
 //! where it was. Nothing here sends, starts a workflow, tells a webhook or asks for anyone.
@@ -2458,7 +2458,7 @@ fn write_message(
         from = theirs.clone().unwrap_or_default();
     }
     // Discarded with the mark `moved` is history: shown in the conversation, and nothing more
-    // (migration 0072). Checked, because "Sender not confirmed" is about mail that reached here.
+    // (migration 0075). Checked, because "Sender not confirmed" is about mail that reached here.
     c.prepare_cached(
         "INSERT INTO messages (contact_id, channel, direction, from_addr, to_addr, subject, body, state,
            author, created_at, handled_at, sender_checked, moved)

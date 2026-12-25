@@ -443,7 +443,7 @@ async fn show_list(s: &AppState, me: &Person, h: &HeaderMap, problem: Option<&st
             section.card.section {
                 div.section-head { h2.t-section { "From a definition file" } }
                 form.stack method="post" action=(HOME) enctype="multipart/form-data" {
-                    p.t-meta { "If you have a workflow as a JSON file from GoHighLevel's workflow API, bring it in here." }
+                    p.t-meta { "If you have a workflow as a JSON file from the old system's workflow API, bring it in here." }
                     div.field {
                         label for="file" { "JSON file" }
                         input.input id="file" name="file" type="file" accept=".json,application/json";
@@ -486,7 +486,7 @@ fn how_it_stands(held: Option<&move_data::Move>, waiting: usize) -> Markup {
 }
 
 /// Why the old account's workflows don't come by themselves, and what to do.
-pub(crate) const WHY_OFF: &str = "GoHighLevel doesn't let HighWest read this account's workflows. It has that switched on for some accounts only, and nothing is wrong with your key. Your own agent can move them instead.";
+pub(crate) const WHY_OFF: &str = "The old system doesn't let HighWest read this account's workflows. It has that switched on for some accounts only, and nothing is wrong with your key. Your own agent can move them instead.";
 
 #[derive(Deserialize)]
 pub struct Names {

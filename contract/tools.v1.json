@@ -195,6 +195,12 @@
       "answer": ["url", "connected {email, text}"]
     },
     {
+      "name": "view_attention",
+      "input": {},
+      "effect": "read; counts only, no names and nothing anyone wrote",
+      "answer": ["url", "unanswered", "waiting", "failedMessages", "failedRuns", "emailNeedsAttention", "textsNeedAttention", "canChange"]
+    },
+    {
       "name": "list_tasks",
       "input": { "contactId": "integer, optional", "dealId": "integer, optional", "owner": "staff email, optional", "done": "boolean, default false", "limit": "1 to 100, default 50", "cursor": "next from the last page, optional" },
       "effect": "read; newest first",

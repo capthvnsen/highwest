@@ -1,4 +1,4 @@
-//! Reads an old GoHighLevel account for a move to HighWest. It can only read: there is one way to
+//! Reads an old account for a move to HighWest. It can only read: there is one way to
 //! send a GET, and one to POST to the search addresses `Search` lists. Nothing else goes out.
 
 use crate::email::Secret;
@@ -7,6 +7,8 @@ use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// What the pages call the old system: the only place that names it to a person.
+pub(crate) const OLD_NAME: &str = "GoHighLevel";
 pub const BASE: &str = "https://services.leadconnectorhq.com";
 /// The most of one answer that is read.
 const MAX_BODY: u64 = 16 << 20;

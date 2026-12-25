@@ -350,7 +350,7 @@ form.stack { gap: var(--s4); }
 @media (max-width: 639px) {
   .state-actions .link-quiet, .deal-title, .deal-contact, .row-title a, .row-sub a.link-quiet, .sheet-meta .link-quiet, .answers a.link, .conv-tools .link-quiet, .t-meta > a[href^="/settings"], .flag a, form a[target="_blank"] { display: inline-flex; align-items: center; min-height: 44px; }
   /* The target reaches past the name without pushing the row apart. */
-  .row-title a { position: relative; margin-block: -12px; }
+  .row-title a { position: relative; margin-block: -12px; padding-block: 12px; }
   .tabs.settings-tabs { padding-inline: var(--s4); }
   /* Address and number each get a line; Edit fills the row up to the "…" menu. */
   .object-sub { flex-direction: column; align-items: flex-start; gap: 2px; }

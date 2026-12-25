@@ -1338,6 +1338,7 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         "visit_tokens",
         "group_messages",
         "group_people",
+        "clients",
         "moves",
         "moved",
         "move_consents",
@@ -1356,7 +1357,7 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         assert_eq!(row.pop().as_deref(), Some("Null"));
     }
     // 0016 appends four columns to messages, 0018 three, 0023 one, 0037 four, 0041 one, 0047 one,
-    // 0048 one, 0059 one, 0064 one, 0069 two and 0072 one, empty on every old row.
+    // 0048 one, 0059 one, 0064 one, 0069 two and 0075 one, empty on every old row.
     for row in after.get_mut("messages").unwrap() {
         let added = row.split_off(row.len() - 20);
         assert!(added.iter().all(|v| v == "Null"), "{added:?}");

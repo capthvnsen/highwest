@@ -15,7 +15,7 @@ use crate::fields::{self, Field};
 use crate::google::{self, Seen};
 use crate::web::{self, ContactForm, DealForm, TaskForm, clean, clean_note};
 use crate::workflow_ui::{self, Walking};
-use crate::{AppState, calendar, conversations, engine, inbox, send};
+use crate::{AppState, calendar, conversations, engine, inbox, outbox_ui, send};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, State};
@@ -408,6 +408,7 @@ const TOOLS: &[Entry] = &[
         &[],
         view_connections,
     ),
+    ("view_attention", false, "/today", &[], view_attention),
     (
         "list_tasks",
         false,
@@ -2020,6 +2021,21 @@ fn view_connections(c: &Connection, ctx: &Ctx, _: &Input) -> Out {
     })))
 }
 
+/// How much waits for a person, in counts alone, for somebody who looks after several HighWests.
+fn view_attention(c: &Connection, ctx: &Ctx, _: &Input) -> Out {
+    let [unanswered, waiting, messages, runs] = outbox_ui::counts(c, ctx.now)?;
+    Ok(answer(json!({
+        "url": ctx.url("/today"),
+        "unanswered": unanswered,
+        "waiting": waiting,
+        "failedMessages": messages,
+        "failedRuns": runs,
+        "emailNeedsAttention": outbox_ui::needs_attention(c, "email")?,
+        "textsNeedAttention": outbox_ui::needs_attention(c, "text")?,
+        "canChange": ctx.role.can_write(),
+    })))
+}
+
 /// Writes a draft, never publishes: the workflow shows "Changed by <agent> for <person>" and an
 /// admin publishes after reading the difference.
 fn save_workflow_draft(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
@@ -2038,14 +2054,11 @@ fn save_workflow_draft(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         return Err(bad(ctx, "Send the workflow as definition.", home));
     };
     // The editor could not open it, and each new try would leave another such workflow behind.
-    if !matches!(def["v"].as_i64(), Some(1 | 2))
-        || !def["triggers"].is_array()
-        || !def["nodes"].is_object()
-    {
+    if !engine::opens(def) {
         let message = "Send definition with v (1 or 2), triggers, start and nodes, as this tool's schema shows.";
         return Err(bad(ctx, message, home));
     }
-    if def.to_string().len() > 60_000 {
+    if def.to_string().len() > engine::DRAFT_BYTES {
         return Err(bad(ctx, "That workflow is too long.", home));
     }
     // Only a key gets this far with any of them (`key_takes`).

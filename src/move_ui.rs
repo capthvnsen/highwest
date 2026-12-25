@@ -2,7 +2,7 @@
 
 use crate::auth::{Person, Role};
 use crate::email::Secret;
-use crate::move_client::plain_id;
+use crate::move_client::{OLD_NAME, plain_id};
 use crate::move_data::{self as mv, At, Data, Move};
 use crate::move_workflows_ui::{Tally, WHY_OFF, tally};
 use crate::web::{bare, clean, icon, oops, shell, theme_of};
@@ -106,10 +106,10 @@ fn first_page(problem: Option<&str>, location: &str) -> Markup {
     html! {
         (notice(problem))
         section.card.section {
-            div.section-head { h2.t-section { "Connect your GoHighLevel account" } }
+            div.section-head { h2.t-section { "Connect your " (OLD_NAME) " account" } }
             p { "HighWest only reads the old account. It changes nothing there, and nothing is written here until you have seen what will come." }
             ol.stack-sm {
-                li { "1. In GoHighLevel, open the account you're moving, not the agency. Go to Settings, then Business Profile, and copy the Location ID." }
+                li { "1. In the old system, open the account you're moving, not the agency. Go to Settings, then Business Profile, and copy the Location ID." }
                 li { "2. Go to Settings, then Private Integrations, and create a new one. Any name will do." }
                 li.stack-sm {
                     "3. Tick these permissions and no others:"

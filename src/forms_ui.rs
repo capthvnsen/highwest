@@ -151,7 +151,7 @@ fn form_tabs(id: i64, active: &str) -> Markup {
 }
 
 /// What the settings form shows: the saved form, or what the person typed when it was refused.
-struct Shown {
+pub(crate) struct Shown {
     name: String,
     fields: Map<String, Value>,
     custom: Map<String, Value>,
@@ -307,10 +307,10 @@ pub async fn form_page(
 }
 
 /// Every key a form post may carry; anything else is ignored.
-type FormPost = HashMap<String, String>;
+pub(crate) type FormPost = HashMap<String, String>;
 
 #[allow(clippy::result_large_err)]
-fn read_post(
+pub(crate) fn read_post(
     p: &FormPost,
     custom: &[Field],
 ) -> Result<FormEdit, (Shown, &'static str, &'static str)> {

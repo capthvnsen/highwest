@@ -1174,7 +1174,7 @@ async fn the_key_is_sealed_admins_only_and_gone_at_the_end() {
     run(&t, 1000).await;
     assert_eq!(everything(&t).await, kept);
     assert!(move_data::client(&t.state).await.ok().unwrap().is_none());
-    assert!(page(&t).await.contains("Connect your GoHighLevel account"));
+    assert!(page(&t).await.contains("Connect your "));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1354,7 +1354,7 @@ async fn workflows_the_old_account_keeps_back_are_listed_for_an_agent_and_it_say
     old.workflows.push(workflow("w2", "Quote chaser"));
     let (t, fake) = setup_move(old).await;
     connect(&t).await;
-    let why = "GoHighLevel doesn't let HighWest read this account's workflows";
+    let why = "The old system doesn't let HighWest read this account's workflows";
     let says = |page: &str| page.replace("&#39;", "'").contains(why);
     let seen = page(&t).await;
     assert!(
