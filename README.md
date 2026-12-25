@@ -164,7 +164,7 @@ All photos together may take 500 MB. When that is full nothing is deleted: a new
 
 Your text provider fetches a photo you send from `HW_PUBLIC_URL`, at a random address that works for an hour, so it must be able to reach HighWest, as it already does to deliver texts.
 
-Files that come with an email are not kept. The conversation says how many there were and their names, so you can ask for a photo by text or a link.
+Files that come with an email are not kept. The conversation says how many there were and their names, so you can ask for a photo by text or a link. Where HighWest is hosted, an email with more than about 7 MB of files may be turned away before it gets here. It then doesn't show in Conversations: look for it in Mailgun under Logs, or in Postmark under your inbound stream's Activity.
 
 ## Phone notifications
 
