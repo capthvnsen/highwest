@@ -132,7 +132,9 @@ async fn a_client_is_added_with_a_key_that_can_only_read() {
     }
     assert_eq!(t.sql_i64("SELECT count(*) FROM clients").await, 0);
 
-    let added = t.add_client("Lane Dental", "https://Lane.example/", &read).await;
+    let added = t
+        .add_client("Lane Dental", "https://Lane.example/", &read)
+        .await;
     assert_eq!(added, (StatusCode::SEE_OTHER, HOME.to_owned()));
     let page = t.clients().await;
     let said = "Email needs attention, 1 unanswered conversation, 1 message waiting for approval, 1 failed message, 1 failed workflow run";
@@ -166,7 +168,10 @@ async fn a_client_is_added_with_a_key_that_can_only_read() {
     assert!(!page.contains("unanswered"), "{page}");
 
     let (status, to) = t.page_post(&format!("{HOME}/1/remove"), "admin", "").await;
-    assert_eq!((status, to), (StatusCode::SEE_OTHER, format!("{HOME}?removed=1")));
+    assert_eq!(
+        (status, to),
+        (StatusCode::SEE_OTHER, format!("{HOME}?removed=1"))
+    );
     assert!(t.clients().await.contains("No clients yet"));
 }
 
@@ -203,7 +208,11 @@ async fn a_client_is_asked_only_at_a_public_address_and_its_answer_is_not_truste
         (200, wrong.as_str(), strange),
         (200, huge.as_str(), strange),
         (500, "", strange),
-        (404, "{\"error\":\"not_found\"}", "Keys are turned off there."),
+        (
+            404,
+            "{\"error\":\"not_found\"}",
+            "Keys are turned off there.",
+        ),
         (404, "nothing", strange),
         (429, "", "It was asked too often."),
     ] {
@@ -227,7 +236,8 @@ async fn a_client_is_asked_only_at_a_public_address_and_its_answer_is_not_truste
         s.status = 200;
         s.body = says(i64::MAX, -5);
     });
-    t.add_client("<i>Lane</i>", "https://lane.example", KEY).await;
+    t.add_client("<i>Lane</i>", "https://lane.example", KEY)
+        .await;
     let page = t.clients().await;
     assert!(page.contains("1000000 unanswered conversations"), "{page}");
     assert!(page.contains("&lt;i&gt;Lane&lt;/i&gt;") && !page.contains("SAID-THIS"));

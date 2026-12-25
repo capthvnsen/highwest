@@ -256,8 +256,7 @@ async fn a_setup_adds_only_what_is_missing_and_twice_adds_nothing() {
     // Everything off, and nothing published, started or sent.
     let count = |sql: &'static str| t.sql_i64(sql);
     assert_eq!(count("SELECT count(*) FROM workflows").await, 3);
-    let live =
-        "SELECT count(*) FROM workflows WHERE state = 'on' OR live_version_id IS NOT NULL";
+    let live = "SELECT count(*) FROM workflows WHERE state = 'on' OR live_version_id IS NOT NULL";
     assert_eq!(count(live).await, 0);
     let open = "SELECT count(*) FROM booking_types WHERE enabled";
     assert_eq!(count(open).await, 0);
@@ -265,12 +264,11 @@ async fn a_setup_adds_only_what_is_missing_and_twice_adds_nothing() {
     assert_eq!(count("SELECT count(*) FROM messages").await, 0);
     let hours = "SELECT value FROM settings WHERE key = 'sending_hours'";
     assert_eq!(t.sql_text(hours).await, "09:00-17:00");
-    let same = t
-        .db
-        .call(move |c| inbox::form(c, form))
-        .await
-        .unwrap()
-        .unwrap();
+    let same =
+        t.db.call(move |c| inbox::form(c, form))
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!((same.key, same.name.as_str()), (key, "order a CAKE"));
 
     // Each reference leads to the same thing here.
@@ -377,12 +375,24 @@ async fn only_a_setup_file_is_read_and_only_for_an_admin() {
         .map(|n| json!({ "id": n, "name": format!("S{n}"), "kind": "open" }))
         .collect();
     let crowd = json!({ "highwestSetup": 1, "stages": crowd }).to_string();
-    let big = format!("{{\"highwestSetup\":1,\"x\":\"{}\"}}", "x".repeat(1_000_000));
+    let big = format!(
+        "{{\"highwestSetup\":1,\"x\":\"{}\"}}",
+        "x".repeat(1_000_000)
+    );
     for (file, said) in [
-        ("Name,Email\nAda,ada@example.com\n", "a setup file. Download one"),
+        (
+            "Name,Email\nAda,ada@example.com\n",
+            "a setup file. Download one",
+        ),
         ("{\"highwestSetup\":0}", "a setup file. Download one"),
-        ("{\"highwestSetup\":1,\"stages\":7}", "a setup file. Download one"),
-        ("{\"highwestSetup\":2,\"stages\":7}", "This file is from a newer HighWest."),
+        (
+            "{\"highwestSetup\":1,\"stages\":7}",
+            "a setup file. Download one",
+        ),
+        (
+            "{\"highwestSetup\":2,\"stages\":7}",
+            "This file is from a newer HighWest.",
+        ),
         (crowd.as_str(), "more than 200 of one kind"),
         (big.as_str(), "Choose a setup file of up to 1 MB."),
     ] {

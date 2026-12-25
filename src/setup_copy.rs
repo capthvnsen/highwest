@@ -240,9 +240,8 @@ impl Private {
         let mut out = String::with_capacity(text.len());
         let mut i = 0;
         while i < t.len() {
-            let until = |stop: fn(char) -> bool| {
-                (i..t.len()).find(|j| stop(t[*j])).unwrap_or(t.len())
-            };
+            let until =
+                |stop: fn(char) -> bool| (i..t.len()).find(|j| stop(t[*j])).unwrap_or(t.len());
             let link_end = until(|c| c.is_whitespace() || "()<>\"'".contains(c));
             let mut end = i + 1;
             let mut put = None;
