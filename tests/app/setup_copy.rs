@@ -248,7 +248,7 @@ async fn a_setup_adds_only_what_is_missing_and_twice_adds_nothing() {
         "Webhook received: it has a new address here.",
         "Links to menu.example: they may lead to the other business.",
         "Alert the team: pick who gets it.",
-        "Pick who owns them.",
+        "Assign owner: Pick who owns them.",
         "Finish the condition.",
         "[phone number]",
     ] {
@@ -265,7 +265,8 @@ async fn a_setup_adds_only_what_is_missing_and_twice_adds_nothing() {
     assert_eq!(count("SELECT count(*) FROM runs").await, 0);
     assert_eq!(count("SELECT count(*) FROM messages").await, 0);
     let hours = "SELECT value FROM settings WHERE key = 'sending_hours'";
-    assert_eq!(t.sql_text(hours).await, "09:00-17:00");
+    assert_eq!(t.sql_text(hours).await, "08:00-20:00");
+    assert!(page.contains("Your hours are not changed: 08:00-20:00."));
     let same =
         t.db.call(move |c| inbox::form(c, form))
             .await

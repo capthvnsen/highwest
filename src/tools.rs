@@ -15,7 +15,7 @@ use crate::fields::{self, Field};
 use crate::google::{self, Seen};
 use crate::web::{self, ContactForm, DealForm, TaskForm, clean, clean_note};
 use crate::workflow_ui::{self, Walking};
-use crate::{AppState, calendar, conversations, engine, inbox, send};
+use crate::{AppState, calendar, conversations, engine, inbox, outbox_ui, send};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, State};
@@ -2023,22 +2023,15 @@ fn view_connections(c: &Connection, ctx: &Ctx, _: &Input) -> Out {
 
 /// How much waits for a person, in counts alone, for somebody who looks after several HighWests.
 fn view_attention(c: &Connection, ctx: &Ctx, _: &Input) -> Out {
-    let trouble = |channel: &str| -> rusqlite::Result<bool> {
-        c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM connections WHERE channel = ?1 AND state = 'needs_attention')",
-            [channel],
-            |r| r.get(0),
-        )
-    };
-    let [unanswered, waiting, messages, runs] = crate::outbox_ui::counts(c, ctx.now)?;
+    let [unanswered, waiting, messages, runs] = outbox_ui::counts(c, ctx.now)?;
     Ok(answer(json!({
         "url": ctx.url("/today"),
         "unanswered": unanswered,
         "waiting": waiting,
         "failedMessages": messages,
         "failedRuns": runs,
-        "emailNeedsAttention": trouble("email")?,
-        "textsNeedAttention": trouble("text")?,
+        "emailNeedsAttention": outbox_ui::needs_attention(c, "email")?,
+        "textsNeedAttention": outbox_ui::needs_attention(c, "text")?,
         "canChange": ctx.role.can_write(),
     })))
 }

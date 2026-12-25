@@ -9,6 +9,7 @@ use crate::email_ui::admin_only;
 use crate::import_export::PendingImport;
 use crate::import_ui::{notice, page, plural, prune_and_insert, take_pending, upload};
 use crate::web::{actor_of, clean, oops};
+use crate::workflow_ui::step_label;
 use crate::{AppState, alerts, db, engine, fields, forms_ui, inbox, now_ms, send, stages};
 use axum::extract::{Extension, Form, Multipart, State};
 use axum::http::{HeaderMap, header};
@@ -27,8 +28,6 @@ pub const MAX_FILE: usize = 1_000_000;
 const VERSION: i64 = 1;
 /// Of each kind of thing in one file.
 const MOST: usize = 200;
-/// The sending hours of a HighWest nobody has set them on (migration 0010).
-const HOURS_AS_NEW: &str = "08:00-20:00";
 const SETTINGS: [&str; 3] = ["reentry", "stopOnReply", "stopOnBooking"];
 
 const NAME: &str = "[business name]";
@@ -847,12 +846,13 @@ fn bring(c: &Connection, file: Setup, me: &str, now: i64) -> rusqlite::Result<Re
         let clock = |m: i32| format!("{:02}:{:02}", m / 60, m % 60);
         let hours = format!("{}-{}", clock(from), clock(to));
         let had = db::setting(c, "sending_hours")?.unwrap_or_default();
-        if had == HOURS_AS_NEW && hours != had {
-            db::set_setting(c, "sending_hours", &hours)?;
-            report.line(WHAT, &hours, Did::Added("Nobody had set them here."));
+        // Hours chosen here can equal the ones every HighWest starts with, so none are replaced.
+        let did = if had == hours {
+            Did::Here
         } else {
-            report.line(WHAT, &hours, Did::Here);
-        }
+            Did::No(format!("Your hours are not changed: {had}."))
+        };
+        report.line(WHAT, &hours, did);
     }
 
     bring_workflows(c, file.workflows, here, &actor, now, &mut report)?;
@@ -919,9 +919,13 @@ fn bring_workflows(
         } else if let engine::Saved::Yes(problems) =
             engine::save_draft(c, id, None, &w.definition, actor, now)?
         {
-            for (_, problem) in problems {
-                if !checks.iter().any(|c| c == problem) {
-                    checks.push(problem.to_owned());
+            for (at, problem) in problems {
+                let check = match w.definition["nodes"][&at]["type"].as_str() {
+                    Some(kind) => format!("{}: {problem}", step_label(kind)),
+                    None => problem.to_owned(),
+                };
+                if !checks.contains(&check) {
+                    checks.push(check);
                 }
             }
         }
@@ -948,7 +952,9 @@ pub fn section() -> Markup {
     html! {
         section.card.section #setup {
             div.section-head { h2.t-section { "Copy a setup" } }
-            p.t-meta { "One file with this HighWest's pipeline stages, custom fields, forms, booking types, saved values, sending hours and workflows, to use in another HighWest. Contacts, messages, people, keys, connections and this business's name, address, logo and phone stay out of it. Other words you typed, and links, go along as they are." }
+            p.t-meta { "One file with this HighWest's pipeline stages, custom fields, forms, booking types, saved values, sending hours and workflows, to use in another HighWest." }
+            p.t-meta { "Left out: customers, messages, keys, connections, staff emails, phone numbers and full names, and this business's name, logo, sending addresses and numbers, and the postal address in your email footer." }
+            p.t-meta { "Anything else typed into messages, saved values, booking details, links and field names goes along as it is, so read the file before you send it to anyone." }
             form method="post" action="/settings/import-export/setup" data-native {
                 button.btn type="submit" { "Download setup" }
             }
@@ -1028,7 +1034,7 @@ fn report_markup(report: &Report, pending: Option<&str>) -> Markup {
                 div.form-actions {
                     @if let Some(id) = pending {
                         @if added > 0 {
-                            form method="post" action="/settings/import-export/setup/bring" {
+                            form method="post" action="/settings/import-export/setup/bring" data-native {
                                 input type="hidden" name="import" value=(id);
                                 button.btn.btn-primary type="submit" { "Bring it in" }
                             }

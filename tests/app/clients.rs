@@ -65,6 +65,7 @@ impl T {
                       (1, 'email', 'in', 'zelda@example.com', 'Hello?', 'received', {now});
              INSERT INTO messages (contact_id, channel, direction, to_addr, body, state, error_code, created_at)
                VALUES (1, 'email', 'out', 'zelda@example.com', 'Hi', 'waiting', NULL, {now}),
+                      (1, 'email', 'out', 'zelda@example.com', 'Hi', 'queued', NULL, {now}),
                       (1, 'email', 'out', 'zelda@example.com', 'Hi', 'failed', 'bounced', {now}),
                       (1, 'email', 'out', 'zelda@example.com', 'Hi', 'failed', 'daily_limit', {now}),
                       (1, 'email', 'out', 'zelda@example.com', 'Hi', 'failed', 'bounced', 1);
@@ -98,6 +99,16 @@ async fn what_needs_a_person_is_told_in_counts_alone() {
     assert_eq!(out, told);
     let (_, out) = t.v1(&change, "view_attention", json!({})).await;
     assert_eq!(out["canChange"], true);
+
+    // Email is said to need attention exactly when Today says it: only while something waits to go.
+    let warned = "Email needs attention.";
+    let admin = t.person("admin");
+    assert!(t.get("/today", Some(&admin)).await.2.contains(warned));
+    t.sql("UPDATE messages SET state = 'sent' WHERE state = 'queued'")
+        .await;
+    assert!(!t.get("/today", Some(&admin)).await.2.contains(warned));
+    let (_, out) = t.v1(&read, "view_attention", json!({})).await;
+    assert_eq!(out["emailNeedsAttention"], false);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -152,9 +152,9 @@ Export contacts writes the same columns, so an export can be imported again. An 
 
 ## Copying a setup
 
-An admin downloads one file in Settings, Import, "Copy a setup", and an admin of another HighWest brings it in there. It holds pipeline stages, custom fields, forms, booking types, saved values, sending hours and workflows. It never holds contacts, messages, people, keys, connections, webhook addresses or what a web request step sends to and signs in with. The business's name, address, logo and phone, and its people's emails, are taken out of the words too, with a mark such as `[phone number]` left in their place. Everything else somebody typed goes along, links included.
+An admin downloads one file in Settings, Import, "Copy a setup", and an admin of another HighWest brings it in there. It holds pipeline stages, custom fields, forms, booking types, saved values, sending hours and workflows. It never holds contacts, messages, people, keys, connections, webhook addresses or what a web request step sends to and signs in with. The business's name, logo, sending addresses and numbers and the postal address in its email footer, and its people's emails, phone numbers and full names, are taken out of the words too, with a mark such as `[phone number]` left in their place. Everything else somebody typed goes along as it is, links and saved values included, so read the file before you send it to anyone.
 
-The other HighWest shows what the file would do first. It adds only what is missing by name and changes nothing that is there. Forms, booking types and workflows come in turned off, workflows as drafts, each with a list of what to check. Sending hours are set only where nobody has changed them. The same file twice adds nothing twice.
+The other HighWest shows what the file would do first. It adds only what is missing by name and changes nothing that is there. Forms, booking types and workflows come in turned off, workflows as drafts, each with a list of what to check. Sending hours are shown and never changed. The same file twice adds nothing twice.
 
 ## Custom fields
 
