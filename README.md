@@ -170,6 +170,8 @@ All photos together may take 500 MB. When that is full nothing is deleted: a new
 
 Your text provider fetches a photo you send from `HW_PUBLIC_URL`, at a random address that works for an hour, so it must be able to reach HighWest, as it already does to deliver texts.
 
+Files that come with an email are not kept. The conversation says how many there were and their names, so you can ask for a photo by text or a link.
+
 ## Phone notifications
 
 HighWest can tell a person's phone when a customer writes, or when a message waits for their approval. Each person turns it on for their own phone, under their letter at the top, then Phone notifications: that page has the steps. An iPhone needs HighWest on its Home Screen first (iOS 16.4 or later); Android and computers do not. The contact's owner hears; when a contact has no owner, or the owner has it off, the people your live workflows alert hear, and if none of them has it on, everyone who has.
