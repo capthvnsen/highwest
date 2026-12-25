@@ -188,6 +188,8 @@ pub enum Incoming {
         at: i64,
         /// The files with a text: the provider's address and the kind it names, empty when unknown.
         media: Vec<(String, String)>,
+        /// The names of the files with an email, "" where it has none. They are not kept.
+        files: Vec<String>,
         /// The sender was confirmed: an email whose sender checks passed for its From domain,
         /// or a signed text. Only a confirmed reply acts on workflows.
         checked: bool,
@@ -492,38 +494,194 @@ pub fn form_fields(content_type: &str, body: &[u8]) -> BTreeMap<String, String> 
         for (k, v) in form_urlencoded::parse(body) {
             out.entry(k.into_owned()).or_insert_with(|| v.into_owned());
         }
-    } else if ct.starts_with("multipart/form-data") {
-        let Some(boundary) = content_type
-            .split(';')
-            .find_map(|p| p.trim().strip_prefix("boundary="))
-            .map(|b| format!("--{}", b.trim_matches('"')))
-        else {
-            return out;
-        };
+    } else {
         let text = String::from_utf8_lossy(body);
-        for part in text.split(boundary.as_str()).skip(1) {
-            let Some((head, value)) = part.split_once("\r\n\r\n") else {
-                continue;
-            };
-            let disposition = head
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("content-disposition:"))
-                .unwrap_or("");
-            if disposition.contains("filename=") {
+        for (head, value) in parts(content_type, &text) {
+            let disposition = header_line(head, "content-disposition:");
+            if disposition.contains("filename") {
                 continue;
             }
-            let Some(name) = disposition
-                .split(';')
-                .find_map(|p| p.trim().strip_prefix("name="))
-                .map(|n| n.trim_matches('"').to_owned())
-            else {
-                continue;
-            };
-            let value = value.strip_suffix("\r\n").unwrap_or(value);
-            out.entry(name).or_insert_with(|| value.to_owned());
+            if let Some(name) = part_name(disposition) {
+                out.entry(name.to_owned())
+                    .or_insert_with(|| value.to_owned());
+            }
         }
     }
     out
+}
+
+/// What stands between the parts of a multipart form post.
+fn boundary(content_type: &str) -> Option<String> {
+    content_type
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data")
+        .then_some(content_type)?
+        .split(';')
+        .find_map(|p| p.trim().strip_prefix("boundary="))
+        .map(|b| format!("--{}", b.trim_matches('"')))
+}
+
+/// The headers and the content of each part of a multipart form post; none of any other.
+fn parts<'a>(content_type: &str, text: &'a str) -> Vec<(&'a str, &'a str)> {
+    let Some(boundary) = boundary(content_type) else {
+        return Vec::new();
+    };
+    text.split(boundary.as_str())
+        .skip(1)
+        .filter_map(|part| part.split_once("\r\n\r\n"))
+        .map(|(head, value)| (head, value.strip_suffix("\r\n").unwrap_or(value)))
+        .collect()
+}
+
+/// A part's header line that starts with `name`, which is in lower case; "" without one.
+fn header_line<'a>(head: &'a str, name: &str) -> &'a str {
+    head.lines()
+        .find(|l| l.to_ascii_lowercase().starts_with(name))
+        .unwrap_or("")
+}
+
+fn part_name(disposition: &str) -> Option<&str> {
+    disposition
+        .split(';')
+        .find_map(|p| p.trim().strip_prefix("name="))
+        .map(|n| n.trim_matches('"'))
+}
+
+/// What is left of each file or field of an email's post: more than is kept of its words, and
+/// enough of a file to tell it from a small picture.
+const PART_MOST: usize = 128 * 1024;
+/// A picture shown inside an email is its signature's below this, and may be a photo above.
+const SIGNATURE_MOST: usize = 100 * 1024;
+
+/// An email provider's post as it arrives. Its files are let go on the way, so a large one is
+/// never held whole: each string of a JSON body and each part of a form is cut at `PART_MOST`,
+/// and what is left reads as before. No email provider signs the body itself.
+pub(crate) struct Slim {
+    shape: Shape,
+    pub left: Vec<u8>,
+    /// Where the string or part being read starts in `left`.
+    from: usize,
+}
+
+enum Shape {
+    Json {
+        inside: bool,
+        /// What is still to come of an escape: 5 right after the backslash.
+        escape: u8,
+        cut: bool,
+    },
+    Parts(Vec<u8>),
+    Plain,
+}
+
+impl Slim {
+    pub fn new(content_type: &str) -> Slim {
+        let json = content_type
+            .to_ascii_lowercase()
+            .starts_with("application/json");
+        Slim {
+            shape: match boundary(content_type) {
+                Some(boundary) => Shape::Parts(format!("\r\n{boundary}").into_bytes()),
+                None if json => Shape::Json {
+                    inside: false,
+                    escape: 0,
+                    cut: false,
+                },
+                None => Shape::Plain,
+            },
+            left: Vec::new(),
+            from: 0,
+        }
+    }
+
+    pub fn take(&mut self, chunk: &[u8]) {
+        let left = &mut self.left;
+        match &mut self.shape {
+            Shape::Plain => left.extend_from_slice(chunk),
+            Shape::Parts(between) => {
+                for b in chunk {
+                    left.push(*b);
+                    if left.ends_with(between) {
+                        self.from = left.len();
+                    } else if left.len() - self.from > PART_MOST + 16 * 1024 {
+                        // The end stays: it may be the start of what stands between two parts.
+                        left.drain(self.from + PART_MOST..left.len() - between.len());
+                    }
+                }
+            }
+            Shape::Json {
+                inside,
+                escape,
+                cut,
+            } => {
+                for &b in chunk {
+                    if !*inside || (*escape == 0 && b == b'"') {
+                        *inside = !*inside && b == b'"';
+                        *cut = false;
+                        left.push(b);
+                        self.from = left.len();
+                        continue;
+                    }
+                    *escape = match (*escape, b) {
+                        (0, b'\\') => 5,
+                        (0, _) => {
+                            // Never inside a character or an escape, nor between two that are one.
+                            *cut |= b.is_ascii() && left.len() - self.from >= PART_MOST;
+                            0
+                        }
+                        (5, b'u') => 4,
+                        (5, _) => 0,
+                        (n, _) => n - 1,
+                    };
+                    if !*cut {
+                        left.push(b);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether a file is a small picture the email shows inside itself, as a signature's logo is. An
+/// id alone does not say so: some mail apps give one to every file.
+fn in_signature(kind: &str, id: &str, html: &str, size: usize) -> bool {
+    let id = id.trim_matches(['<', '>']);
+    size < SIGNATURE_MOST
+        && kind.trim().to_ascii_lowercase().starts_with("image/")
+        && !id.is_empty()
+        && html.contains(&format!("cid:{id}"))
+}
+
+/// The names of the files in a reply Mailgun forwards.
+fn mailgun_files(
+    content_type: &str,
+    body: &[u8],
+    fields: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let get = |k: &str| fields.get(k).map_or("", String::as_str);
+    // Each Content-ID and the field its file is in.
+    let ids: BTreeMap<String, String> =
+        serde_json::from_str(get("content-id-map")).unwrap_or_default();
+    let text = String::from_utf8_lossy(body);
+    parts(content_type, &text)
+        .into_iter()
+        .filter_map(|(head, value)| {
+            let disposition = header_line(head, "content-disposition:");
+            let (_, name) = disposition.split_once("filename")?;
+            let name = name.strip_prefix("=\"").and_then(|n| n.split('"').next());
+            let field = part_name(disposition);
+            let id = ids.iter().find(|(_, f)| Some(f.as_str()) == field);
+            let kind = header_line(head, "content-type:");
+            let kind = kind.split_once(':').map_or("", |k| k.1);
+            let logo = in_signature(
+                kind,
+                id.map_or("", |i| i.0.as_str()),
+                get("body-html"),
+                value.chars().count(),
+            );
+            (!logo).then(|| name.unwrap_or("").to_owned())
+        })
+        .collect()
 }
 
 /// The address in a From line such as `Ada Lane <ada@example.com>`.
@@ -1176,6 +1334,7 @@ impl EmailProvider for Mailgun {
                     .filter(|s| !s.is_empty()),
                 at: held.received_at,
                 media: Vec::new(),
+                files: mailgun_files(ct, held.body, &f),
                 checked: spf || dkim,
             }],
         })
@@ -1487,6 +1646,16 @@ impl EmailProvider for Postmark {
                     .filter(|s| !s.trim().is_empty())
                     .or(v["TextBody"].as_str())
                     .unwrap_or("");
+                let html = v["HtmlBody"].as_str().unwrap_or("");
+                let files = v["Attachments"].as_array().into_iter().flatten();
+                let files = files
+                    .filter(|a| {
+                        let of = |k: &str| a[k].as_str().unwrap_or("");
+                        let size = a["ContentLength"].as_u64().unwrap_or(0) as usize;
+                        !in_signature(of("ContentType"), of("ContentID"), html, size)
+                    })
+                    .map(|a| a["Name"].as_str().unwrap_or("").to_owned())
+                    .collect();
                 vec![Incoming::Reply {
                     from: from.to_owned(),
                     name: v["FromFull"]["Name"].as_str().unwrap_or("").to_owned(),
@@ -1506,6 +1675,7 @@ impl EmailProvider for Postmark {
                     provider_id,
                     at: held.received_at,
                     media: Vec::new(),
+                    files,
                     checked: dkim || spf,
                 }]
             }
@@ -1887,5 +2057,41 @@ mod tests {
         assert_eq!(f["sender"], "ada@example.com");
         assert_eq!(f["body-plain"], "Hi\r\nthere");
         assert!(!f.contains_key("attachment-1"));
+    }
+
+    #[test]
+    fn a_large_post_is_cut_as_it_arrives_and_still_reads() {
+        let most = PART_MOST + 17 * 1024;
+        for step in [1, 7, 70_000] {
+            // Quotes, backslashes and characters written in two halves, at every place of the cut.
+            for shift in 0..6 {
+                let words = format!("{}{}", "x".repeat(shift), "\\\"\u{e9}a".repeat(60_000));
+                let halves = r"\ud83d\ude00z".repeat(20_000);
+                let body = format!(
+                    r#"{{"A":{},"B":"{}{halves}","C":[1,"end\""]}}"#,
+                    json!(words),
+                    "x".repeat(shift)
+                );
+                let mut slim = Slim::new("application/json; charset=utf-8");
+                body.as_bytes().chunks(step).for_each(|c| slim.take(c));
+                let v: Value = serde_json::from_slice(&slim.left).unwrap();
+                assert!(words.starts_with(v["A"].as_str().unwrap()));
+                assert_eq!(v["C"], json!([1, "end\""]));
+                assert!(slim.left.len() < 2 * most, "{}", slim.left.len());
+            }
+            let file = [0xffu8, b'\r', b'\n', b'-'].repeat(200_000);
+            let head = b"--XX\r\nContent-Disposition: form-data; name=\"attachment-1\"; filename=\"a.pdf\"\r\n\r\n";
+            let tail = b"\r\n--XX\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\nT\r\n--XX--\r\n";
+            let body = [&head[..], &file, tail].concat();
+            let mut slim = Slim::new("multipart/form-data; boundary=XX");
+            body.chunks(step).for_each(|c| slim.take(c));
+            assert!(slim.left.len() < most + 1024, "{}", slim.left.len());
+            let f = form_fields("multipart/form-data; boundary=XX", &slim.left);
+            assert_eq!(f["token"], "T");
+            assert_eq!(
+                mailgun_files("multipart/form-data; boundary=XX", &slim.left, &f),
+                ["a.pdf"]
+            );
+        }
     }
 }

@@ -10,8 +10,9 @@ use crate::google::Seen;
 use crate::inbox::{self, Class, Hooks, Item};
 use crate::{AppState, now_ms};
 use axum::Json;
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, HttpBody, to_bytes};
 use axum::extract::{ConnectInfo, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -22,9 +23,10 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// Requests a minute from one visitor, and to one form or provider connection. Signed webhooks
 /// have neither: a provider sends everyone's from the same few addresses, and not every provider
@@ -56,6 +58,13 @@ const OPEN_MOST: usize = 768;
 const IN_FLIGHT: usize = 50;
 /// How long a body may take to arrive.
 const BODY_WITHIN: Duration = Duration::from_secs(10);
+/// An email with its files, as its provider posts it: the most read, which is 35 MB of files in
+/// base64 with room to spare, the most held once the files are let go, how long it may take, and
+/// how many larger than an ordinary webhook are read at once.
+const MAIL_MOST: usize = 60 * 1024 * 1024;
+const MAIL_HELD: usize = 6 * 1024 * 1024;
+const MAIL_WITHIN: Duration = Duration::from_secs(25);
+const LARGE_IN_FLIGHT: usize = 4;
 /// How long a post to a workflow's address waits for one of its places.
 const PLACE_WITHIN: Duration = Duration::from_secs(5);
 /// The most visitors counted in one minute, so counting them cannot grow memory without end.
@@ -344,6 +353,8 @@ pub struct Gate {
     bookings: Semaphore,
     forms: Semaphore,
     hooks: Semaphore,
+    /// Emails with large files, among the webhooks.
+    large: Semaphore,
     /// OAuth registration, token and discovery requests, apart from the paths strangers use.
     oauth: Counts,
     oauth_places: Semaphore,
@@ -374,6 +385,7 @@ impl Gate {
             bookings: Semaphore::new(IN_FLIGHT),
             forms: Semaphore::new(IN_FLIGHT),
             hooks: Semaphore::new(IN_FLIGHT),
+            large: Semaphore::new(LARGE_IN_FLIGHT),
             flows: Counts::default(),
             flow_places: Semaphore::new(flowhook::IN_FLIGHT),
             lost: Mutex::default(),
@@ -751,8 +763,13 @@ impl Gate {
         let Ok(_place) = self.hooks.try_acquire() else {
             return refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN);
         };
-        let item = match self.read(class, key, req).await {
-            Ok(item) => item,
+        let read = if conn.channel == "text" {
+            self.read(class, key, req).await.map(|item| (item, None))
+        } else {
+            self.read_mail(key, req).await
+        };
+        let (item, _large) = match read {
+            Ok(read) => read,
             Err(res) => return res,
         };
         // A signed post is held to no limit, unless it was already taken this minute: a provider
@@ -1183,26 +1200,55 @@ impl Gate {
             }
             Err(_) => return Err(refuse(class, StatusCode::REQUEST_TIMEOUT, AGAIN)),
         };
-        let headers: BTreeMap<String, String> = HEADERS
-            .iter()
-            .filter_map(|name| {
-                let value = parts.headers.get(*name)?.to_str().ok()?;
-                Some(((*name).to_owned(), value.to_owned()))
-            })
-            .collect();
-        Ok(Item {
-            class,
-            key,
-            received_at: now_ms(),
-            method: parts.method.as_str().to_owned(),
-            query: if class == Class::Call {
-                parts.uri.query().unwrap_or("").to_owned()
-            } else {
-                String::new()
-            },
-            headers,
-            body,
-        })
+        Ok(item(class, key, &parts, body))
+    }
+
+    /// Reads an email provider's post, letting its files go as they arrive. A large one comes
+    /// with the place it holds.
+    async fn read_mail(
+        &self,
+        key: String,
+        req: Request,
+    ) -> Result<(Item, Option<SemaphorePermit<'_>>), Response> {
+        let class = Class::Hook;
+        let too_much = || {
+            refuse(
+                class,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "That's too much to send at once.",
+            )
+        };
+        let (parts, mut body) = req.into_parts();
+        let kind = parts.headers.get(header::CONTENT_TYPE);
+        let mut slim = crate::email::Slim::new(kind.and_then(|k| k.to_str().ok()).unwrap_or(""));
+        let (mut came, mut large) = (0, None);
+        let read = async {
+            while let Some(frame) =
+                std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+            {
+                let frame = frame.map_err(|_| refuse(class, StatusCode::BAD_REQUEST, AGAIN))?;
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                came += data.len();
+                if came > class.cap() && large.is_none() {
+                    let place = self.large.try_acquire();
+                    large = Some(
+                        place.map_err(|_| refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN))?,
+                    );
+                }
+                slim.take(&data);
+                if came > MAIL_MOST || slim.left.len() > MAIL_HELD {
+                    return Err(too_much());
+                }
+            }
+            Ok::<(), Response>(())
+        };
+        match tokio::time::timeout(MAIL_WITHIN, read).await {
+            Ok(read) => read?,
+            Err(_) => return Err(refuse(class, StatusCode::REQUEST_TIMEOUT, AGAIN)),
+        }
+        Ok((item(class, key, &parts, slim.left), large))
     }
 
     /// Applies what was read, in one database job.
@@ -1335,6 +1381,30 @@ impl Gate {
             }
             peer
         }
+    }
+}
+
+/// What is kept of a request that was read.
+fn item(class: Class, key: String, parts: &Parts, body: Vec<u8>) -> Item {
+    let headers: BTreeMap<String, String> = HEADERS
+        .iter()
+        .filter_map(|name| {
+            let value = parts.headers.get(*name)?.to_str().ok()?;
+            Some(((*name).to_owned(), value.to_owned()))
+        })
+        .collect();
+    Item {
+        class,
+        key,
+        received_at: now_ms(),
+        method: parts.method.as_str().to_owned(),
+        query: if class == Class::Call {
+            parts.uri.query().unwrap_or("").to_owned()
+        } else {
+            String::new()
+        },
+        headers,
+        body,
     }
 }
 

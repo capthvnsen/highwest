@@ -922,6 +922,7 @@ impl TextProvider for Twilio {
                             (url, get(&format!("MediaContentType{i}")).to_owned())
                         })
                         .collect(),
+                    files: Vec::new(),
                     checked: true,
                 }],
             });
@@ -1121,6 +1122,7 @@ impl TextProvider for Twilio {
                                 })
                                 .collect()
                         }),
+                        files: Vec::new(),
                         checked: true,
                     })
                 })
@@ -1428,6 +1430,7 @@ impl TextProvider for Telnyx {
                             .map(|m| (text(&m["url"]), text(&m["content_type"])))
                             .collect()
                     }),
+                    files: Vec::new(),
                     checked: true,
                 }];
                 // Telnyx has blocked this number, for words of its own or the account's that
