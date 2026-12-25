@@ -909,6 +909,10 @@ async fn a_list_that_never_comes_to_an_end_is_left_and_said() {
             let said = format!("list of {what} didn't come to an end");
             assert!(report.contains(&said), "{round} {new_marks}: {report}");
         }
+        let calls = fake.old.lock().unwrap().calls.clone();
+        let read = calls.iter().filter(|c| c.ends_with("/search")).count();
+        // Marks that come back are seen long before the most pages there can be.
+        assert_eq!(read < 40, !new_marks, "{round} {new_marks}: {read}");
     }
 }
 
