@@ -1330,6 +1330,8 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         "sign_in_links",
         "sessions",
         "visit_tokens",
+        "group_messages",
+        "group_people",
     ] {
         assert_eq!(after.remove(table), Some(Vec::new()), "{table}");
     }
@@ -1345,9 +1347,9 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
         assert_eq!(row.pop().as_deref(), Some("Null"));
     }
     // 0016 appends four columns to messages, 0018 three, 0023 one, 0037 four, 0041 one, 0047 one,
-    // 0048 one, 0059 one and 0064 one, empty on every old row.
+    // 0048 one, 0059 one, 0064 one and 0069 two, empty on every old row.
     for row in after.get_mut("messages").unwrap() {
-        let added = row.split_off(row.len() - 17);
+        let added = row.split_off(row.len() - 19);
         assert!(added.iter().all(|v| v == "Null"), "{added:?}");
     }
     // 0061 numbers the staff and appends three columns for a mobile number nobody has saved.

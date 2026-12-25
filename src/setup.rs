@@ -634,12 +634,14 @@ pub(crate) enum Tried {
 }
 
 /// Queues one test through the same path a person's own message takes, so opt-outs, consent,
-/// the day's limits, the outbox and the records all apply.
+/// the day's limits, the outbox and the records all apply. `own` is a group message's words, to
+/// go instead of the made-up ones.
 pub(crate) fn queue_test(
     c: &Connection,
     who: &Person,
     channel: &str,
     typed: &str,
+    own: Option<&send::Written>,
     now: i64,
 ) -> rusqlite::Result<Tried> {
     let text = channel == "text";
@@ -700,6 +702,10 @@ pub(crate) fn queue_test(
         .unwrap_or_else(|| "HighWest".into());
     let body = if text { TEST_TEXT } else { TEST_EMAIL }.replace("{business}", &business);
     let subject = (!text).then(|| format!("Test email from {business}"));
+    let (subject, body) = match own {
+        Some(w) => ((!text).then(|| w.subject.clone()), w.body.clone()),
+        None => (subject, body),
+    };
     match send::queue_person(
         c,
         channel,
@@ -711,6 +717,9 @@ pub(crate) fn queue_test(
         now,
     )? {
         Ok(id) => {
+            if let Some(email) = own.and_then(|w| w.design.as_ref()) {
+                send::keep_design(c, id, email)?;
+            }
             let object = format!("message:{id}");
             db::activity(c, &actor, sent_test(channel), &object, &to, now)?;
             Ok(Tried::Queued)
@@ -753,7 +762,7 @@ pub async fn send_text(
     let phone = clean(&f.phone);
     let (who, typed) = (me.clone(), phone.clone());
     let tried =
-        s.db.call(move |c| queue_test(c, &who, "text", &typed, now_ms()))
+        s.db.call(move |c| queue_test(c, &who, "text", &typed, None, now_ms()))
             .await;
     let Ok(tried) = tried else {
         return oops();

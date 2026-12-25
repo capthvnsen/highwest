@@ -66,6 +66,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0066_workflow_controls.sql"),
     include_str!("../migrations/0067_daily_batches.sql"),
     include_str!("../migrations/0068_unread_posts.sql"),
+    include_str!("../migrations/0069_group_messages.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;
@@ -596,6 +597,18 @@ pub fn contacts_page(c: &Connection, f: &ContactFilter) -> rusqlite::Result<Vec<
          WHERE (c.updated_at, c.id) {after} (?1, ?2)"
     );
     let mut args = vec![Value::Integer(at), Value::Integer(id)];
+    contact_where(f, &mut sql, &mut args);
+    sql.push_str(&format!(
+        " ORDER BY c.updated_at {order}, c.id {order} LIMIT ?"
+    ));
+    let limit = if f.limit == 0 { PAGE } else { f.limit };
+    args.push(Value::Integer(limit as i64 + 1));
+    let mut st = c.prepare(&sql)?;
+    st.query_map(params_from_iter(args), contact_row)?.collect()
+}
+
+/// Adds the list's search and filters to a query over `contacts c` that has a WHERE already.
+pub(crate) fn contact_where(f: &ContactFilter, sql: &mut String, args: &mut Vec<Value>) {
     match f.state.as_str() {
         "archived" => sql.push_str(" AND c.archived_at IS NOT NULL"),
         "all" => {}
@@ -635,13 +648,6 @@ pub fn contacts_page(c: &Connection, f: &ContactFilter) -> rusqlite::Result<Vec<
             args.push(Value::Text(f.owner.clone()));
         }
     }
-    sql.push_str(&format!(
-        " ORDER BY c.updated_at {order}, c.id {order} LIMIT ?"
-    ));
-    let limit = if f.limit == 0 { PAGE } else { f.limit };
-    args.push(Value::Integer(limit as i64 + 1));
-    let mut st = c.prepare(&sql)?;
-    st.query_map(params_from_iter(args), contact_row)?.collect()
 }
 
 pub struct Contact {

@@ -2284,15 +2284,22 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
 /// What the box of a designed email understands, and where to see the result.
 fn design_help(id: &str, node: &str, can_write: bool) -> Markup {
     html! {
+        (design_words(", {booking_link}"))
+        @if can_write { a.btn.panel-add href=(format!("/workflows/{id}/email/{node}")) { "See how it looks" } }
+    }
+}
+
+/// How to write a designed email. `booking` names the value only a booking's workflow has.
+pub(crate) fn design_words(booking: &str) -> Markup {
+    html! {
         details.web-answer {
             summary { "How to add headings, links and pictures" }
             p.msg-body {
                 "# A heading\n**bold** and *italic*\n[a link](https://example.com)\n- a list\n"
                 "![A loaf of bread](https://example.com/loaf.jpg)\n[Button: Book a table](https://example.com/book)"
             }
-            p.t-meta { "Put a picture or a button on a line of its own. A link or button can also go to {review_link}, {booking_link} or one saved in Settings, like {business.meeting_link}." }
+            p.t-meta { "Put a picture or a button on a line of its own. A link or button can also go to {review_link}" (booking) " or one saved in Settings, like {business.meeting_link}." }
         }
-        @if can_write { a.btn.panel-add href=(format!("/workflows/{id}/email/{node}")) { "See how it looks" } }
     }
 }
 
@@ -2439,7 +2446,7 @@ fn alert_fields(n: &Value, parts: &Parts, named: &[String], can_write: bool) -> 
 
 /// What a message is filled with: the contact's own, a booking's time where a booking starts
 /// it, and the values saved on the way here.
-fn fillable(draft: &Value, named: &[String]) -> String {
+pub(crate) fn fillable(draft: &Value, named: &[String]) -> String {
     let booked = alerts::booked(draft);
     crate::send::MERGE_FIELDS
         .iter()
@@ -4661,7 +4668,7 @@ pub async fn email_preview_page(
 
 /// The email itself, exactly as it is sent, shut in: no script, no form, nothing but https
 /// images, and only HighWest's own pages may show it.
-const EMAIL_CSP: &str = "default-src 'none'; img-src https:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'; sandbox";
+pub(crate) const EMAIL_CSP: &str = "default-src 'none'; img-src https:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'; sandbox";
 
 pub async fn email_preview_frame(
     State(s): S,
