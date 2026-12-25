@@ -566,6 +566,10 @@
     "description": "Whether email and texts are connected, which sending steps and reply triggers need.",
     "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
   },
+  "view_attention": {
+    "description": "How much needs a person here now, in counts only: contacts nobody has answered, messages waiting for approval, messages and workflow runs that failed in the last day, and whether email or texts need attention. canChange says whether the caller may change things.",
+    "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+  },
   "list_tasks": {
     "description": "Lists tasks, newest first: the open ones, or with done the finished ones.",
     "inputSchema": {

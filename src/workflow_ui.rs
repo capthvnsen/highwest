@@ -112,7 +112,7 @@ fn ordered_nodes(def: &Value) -> Vec<(String, usize, &'static str)> {
     out
 }
 
-fn step_label(kind: &str) -> &'static str {
+pub(crate) fn step_label(kind: &str) -> &'static str {
     match kind {
         "wait" => "Wait",
         "send_email" => "Send email",

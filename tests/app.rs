@@ -13479,3 +13479,10 @@ mod moving_over;
 
 #[path = "app/groups.rs"]
 mod groups;
+
+#[path = "app/setup_copy.rs"]
+mod setup_copy;
+
+#[cfg(debug_assertions)]
+#[path = "app/clients.rs"]
+mod clients;

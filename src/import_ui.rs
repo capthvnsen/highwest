@@ -29,7 +29,7 @@ fn refused() -> Response {
     )
 }
 
-fn page(me: &Person, h: &HeaderMap, title: &str, body: Markup) -> Response {
+pub(crate) fn page(me: &Person, h: &HeaderMap, title: &str, body: Markup) -> Response {
     shell(
         me,
         theme_of(h),
@@ -44,7 +44,7 @@ fn page(me: &Person, h: &HeaderMap, title: &str, body: Markup) -> Response {
     .into_response()
 }
 
-fn notice(problem: Option<&str>) -> Markup {
+pub(crate) fn notice(problem: Option<&str>) -> Markup {
     html! {
         @if let Some(problem) = problem {
             div.notice.notice-danger role="alert" {
@@ -86,6 +86,7 @@ fn import_markup(problem: Option<&str>, last: Option<&str>) -> Markup {
                     button.btn type="submit" { (icon(DOWNLOAD)) "Export contacts" }
                 }
             }
+            (crate::setup_copy::section())
         }
     }
 }
@@ -111,7 +112,7 @@ pub async fn import_export_page(
     page(&me, &h, "Import", body)
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String {
+pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
         format!("{n} {one}")
     } else {
@@ -458,7 +459,7 @@ fn result_markup(
     }
 }
 
-async fn upload(mut multipart: Multipart) -> Result<(String, Bytes), &'static str> {
+pub(crate) async fn upload(mut multipart: Multipart) -> Result<(String, Bytes), &'static str> {
     // Past the size the server reads, either step can be the one that stops.
     let unread = |e: MultipartError| {
         if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -478,7 +479,7 @@ async fn upload(mut multipart: Multipart) -> Result<(String, Bytes), &'static st
     Err("Choose a CSV file.")
 }
 
-fn prune_and_insert(s: &AppState, id: String, pending: PendingImport) -> bool {
+pub(crate) fn prune_and_insert(s: &AppState, id: String, pending: PendingImport) -> bool {
     match s.pending_imports.held.lock() {
         Ok(mut map) => {
             let now = now_ms();
@@ -626,7 +627,7 @@ pub struct ImportForm {
     consent: Option<String>,
 }
 
-fn take_pending(s: &AppState, id: &str) -> Option<PendingImport> {
+pub(crate) fn take_pending(s: &AppState, id: &str) -> Option<PendingImport> {
     let mut map = s.pending_imports.held.lock().ok()?;
     let now = now_ms();
     map.retain(|_, p| now - p.at <= ie::PENDING_KEEP_MS);

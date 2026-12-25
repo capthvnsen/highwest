@@ -116,6 +116,15 @@ impl TodayMail {
 const UNANSWERED: &str = "direction = 'in' AND state = 'received' AND handled_at IS NULL
     AND NOT (coalesce(flag, '') = 'asked_stop' AND flag_done_at IS NULL)";
 
+/// A message somebody is to look at: it failed since `?1`, and nothing after it got through.
+const UNSENT: &str = "m.state = 'failed' AND m.handled_at IS NULL
+           -- A group message's own page says who it didn't reach.
+           AND (m.group_id IS NULL OR m.approved_by IS NOT NULL)
+           AND max(m.created_at, coalesce(m.status_at, 0)) > ?1
+           AND coalesce(m.error_code, '') != 'daily_limit'
+           AND NOT EXISTS (SELECT 1 FROM messages l WHERE l.contact_id = m.contact_id AND l.id > m.id
+             AND l.channel = m.channel AND l.direction = 'out' AND l.state IN ('sent', 'delivered'))";
+
 const NAME: &str =
     "coalesce(nullif(trim(k.first_name || ' ' || k.last_name), ''), k.email, k.phone, '')";
 
@@ -126,6 +135,42 @@ fn first_line(s: &str) -> String {
         .chars()
         .take(120)
         .collect()
+}
+
+fn queued(c: &Connection, channel: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE state = 'queued' AND channel = ?1)
+           OR EXISTS (SELECT 1 FROM team_alerts WHERE state = 'queued' AND channel = ?1)",
+        [channel],
+        |r| r.get(0),
+    )
+}
+
+/// Whether Today asks to reconnect a channel: its connection fails and something waits for it.
+pub(crate) fn needs_attention(c: &Connection, channel: &str) -> rusqlite::Result<bool> {
+    let failing: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM connections WHERE channel = ?1 AND state = 'needs_attention')",
+        [channel],
+        |r| r.get(0),
+    )?;
+    Ok(failing && queued(c, channel)?)
+}
+
+/// How much of what Today shows needs a person: contacts nobody has answered, messages that wait,
+/// messages that failed and workflow runs that failed.
+pub(crate) fn counts(c: &Connection, now: i64) -> rusqlite::Result<[i64; 4]> {
+    c.query_row(
+        &format!(
+            "SELECT
+               (SELECT count(DISTINCT contact_id) FROM messages WHERE contact_id IS NOT NULL AND {UNANSWERED}),
+               (SELECT count(*) FROM messages WHERE state IN ('waiting', 'unconfirmed')),
+               (SELECT count(*) FROM messages m JOIN contacts k ON k.id = m.contact_id WHERE {UNSENT}),
+               (SELECT count(*) FROM workflows w JOIN runs r ON r.workflow_id = w.id AND r.state = 'failed'
+                 JOIN contacts k ON k.id = r.contact_id WHERE r.ended_at > ?1)"
+        ),
+        [now - send::DAY],
+        |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+    )
 }
 
 pub fn today(c: &Connection, from: Option<i64>, now: i64) -> rusqlite::Result<TodayMail> {
@@ -207,13 +252,7 @@ pub fn today(c: &Connection, from: Option<i64>, now: i64) -> rusqlite::Result<To
     let mut st = c.prepare_cached(&format!(
         "SELECT m.contact_id, {NAME}, coalesce(m.to_addr, ''), coalesce(m.error_code, ''), m.channel, m.id
          FROM messages m JOIN contacts k ON k.id = m.contact_id
-         WHERE m.state = 'failed' AND m.handled_at IS NULL
-           -- A group message's own page says who it didn't reach.
-           AND (m.group_id IS NULL OR m.approved_by IS NOT NULL)
-           AND max(m.created_at, coalesce(m.status_at, 0)) > ?1
-           AND coalesce(m.error_code, '') != 'daily_limit'
-           AND NOT EXISTS (SELECT 1 FROM messages l WHERE l.contact_id = m.contact_id AND l.id > m.id
-             AND l.channel = m.channel AND l.direction = 'out' AND l.state IN ('sent', 'delivered'))
+         WHERE {UNSENT}
          ORDER BY m.id DESC LIMIT 10"
     ))?;
     let trouble = st
@@ -240,28 +279,13 @@ pub fn today(c: &Connection, from: Option<i64>, now: i64) -> rusqlite::Result<To
         params![send::FLOOD_SKIP, now - send::DAY],
         |r| r.get(0),
     )?;
-    let queued = |channel: &str| -> rusqlite::Result<bool> {
-        c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM messages WHERE state = 'queued' AND channel = ?1)
-               OR EXISTS (SELECT 1 FROM team_alerts WHERE state = 'queued' AND channel = ?1)",
-            [channel],
-            |r| r.get(0),
-        )
-    };
-    let (email_queued, text_queued) = (queued("email")?, queued("text")?);
+    let (email_queued, text_queued) = (queued(c, "email")?, queued(c, "text")?);
     let started: i64 = c.query_row("SELECT started_at FROM inbox_state", [], |r| r.get(0))?;
     let catching_up = now - started > CATCH_UP_MS
         && ((email_queued && !send::caught_up(c, "email")?)
             || (text_queued && !send::caught_up(c, "text")?));
-    let attention_on = |channel: &str| -> rusqlite::Result<bool> {
-        c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM connections WHERE channel = ?1 AND state = 'needs_attention')",
-            [channel],
-            |r| r.get(0),
-        )
-    };
-    let attention = email_queued && attention_on("email")?;
-    let texts_attention = text_queued && attention_on("text")?;
+    let attention = needs_attention(c, "email")?;
+    let texts_attention = needs_attention(c, "text")?;
     let mut st = c.prepare_cached(
         "SELECT 'agent:' || agent || ':' || person,
                 CASE WHEN tool = 'draft_message' THEN 'drafts'
