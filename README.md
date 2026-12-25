@@ -150,6 +150,12 @@ An admin imports a CSV file in Settings, Import: up to 5 MB, 50,000 rows and 200
 
 Export contacts writes the same columns, so an export can be imported again. An opt-out whose email or phone no contact has, such as a deleted contact's, gets a row of its own at the end, with "opt-out only" as its source: importing it records the opt-out and adds no contact.
 
+## Copying a setup
+
+An admin downloads one file in Settings, Import, "Copy a setup", and an admin of another HighWest brings it in there. It holds pipeline stages, custom fields, forms, booking types, saved values, sending hours and workflows. It never holds contacts, messages, people, keys, connections, webhook addresses or what a web request step sends to and signs in with. The business's name, address, logo and phone, and its people's emails, are taken out of the words too, with a mark such as `[phone number]` left in their place. Everything else somebody typed goes along, links included.
+
+The other HighWest shows what the file would do first. It adds only what is missing by name and changes nothing that is there. Forms, booking types and workflows come in turned off, workflows as drafts, each with a list of what to check. Sending hours are set only where nobody has changed them. The same file twice adds nothing twice.
+
 ## Custom fields
 
 An admin adds fields to contacts in Settings, Custom fields: short text, long text, number, date, choice or yes/no, up to 100. Each gets a fixed key from its first name, and archiving one keeps every value. Fields show on the contact's page and can be shown on forms, filled from a file, read and written over the API, and used in workflows: in conditions, in the Update field step, and in messages, team alerts, tasks, notes and deal titles as `{field.<key>}`.

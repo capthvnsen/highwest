@@ -41,6 +41,7 @@ pub mod receptionist;
 pub mod report;
 pub mod send;
 pub mod setup;
+mod setup_copy;
 pub mod sign_in;
 mod stages;
 pub mod texts;
@@ -394,6 +395,16 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route(
             "/settings/import-export/export",
             post(import_ui::export_contacts),
+        )
+        .route("/settings/import-export/setup", post(setup_copy::download))
+        .route(
+            "/settings/import-export/setup/preview",
+            post(setup_copy::preview)
+                .route_layer(DefaultBodyLimit::max(setup_copy::MAX_FILE + 100_000)),
+        )
+        .route(
+            "/settings/import-export/setup/bring",
+            post(setup_copy::commit),
         )
         .route("/today/answers/{id}", post(forms_ui::settle_answer))
         .route("/today/hooks/{id}", post(forms_ui::settle_hook))

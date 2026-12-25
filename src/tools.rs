@@ -2038,14 +2038,11 @@ fn save_workflow_draft(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         return Err(bad(ctx, "Send the workflow as definition.", home));
     };
     // The editor could not open it, and each new try would leave another such workflow behind.
-    if !matches!(def["v"].as_i64(), Some(1 | 2))
-        || !def["triggers"].is_array()
-        || !def["nodes"].is_object()
-    {
+    if !engine::opens(def) {
         let message = "Send definition with v (1 or 2), triggers, start and nodes, as this tool's schema shows.";
         return Err(bad(ctx, message, home));
     }
-    if def.to_string().len() > 60_000 {
+    if def.to_string().len() > engine::DRAFT_BYTES {
         return Err(bad(ctx, "That workflow is too long.", home));
     }
     // Only a key gets this far with any of them (`key_takes`).

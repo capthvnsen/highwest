@@ -3321,6 +3321,14 @@ pub fn spawn(db: db::Db, wake: Arc<Notify>, after: Vec<Arc<Notify>>, sender: Arc
 
 // ---- Definitions, versions and history --------------------------------------------------
 
+/// The most bytes of a definition a draft made outside the editor may have.
+pub(crate) const DRAFT_BYTES: usize = 60_000;
+
+/// Whether the editor could open a definition at all, whatever its steps say.
+pub(crate) fn opens(def: &Value) -> bool {
+    joins_allowed(def).is_some() && def["triggers"].is_array() && def["nodes"].is_object()
+}
+
 pub enum Saved {
     Yes(Problems),
     Missing,

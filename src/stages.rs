@@ -57,7 +57,7 @@ fn open_ids(all: &[Stage]) -> Vec<i64> {
     open.map(|s| s.id).collect()
 }
 
-fn create(
+pub(crate) fn create(
     c: &Connection,
     name: &str,
     actor: &str,

@@ -362,7 +362,7 @@ pub fn save_type(
     actor: &str,
     now: i64,
 ) -> Checked<i64> {
-    let tx = c.unchecked_transaction()?;
+    let tx = db::unit(c)?;
     if f.name.is_empty() || f.name.chars().count() > 100 {
         return refuse("name", "Give it a name of up to 100 characters.");
     }
