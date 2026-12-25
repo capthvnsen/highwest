@@ -645,6 +645,7 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
     let counting = m.data.consent.clone().filter(|w| w.found.is_none());
     if let (None, Some(mut consent)) = (&m.data.at, counting) {
         let after = consent.after.take();
+        let asked = after.clone();
         let page = ask(&client, move |c| contacts_page(c, after)).await?;
         write(s, m, move |c, data| {
             let page = list(&page, "contacts");
@@ -654,7 +655,7 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
             consent.after = page
                 .last()
                 .map(|k| k["searchAfter"].clone())
-                .filter(|n| !n.is_null());
+                .filter(|n| !n.is_null() && Some(n) != asked.as_ref());
             if consent.after.is_none() {
                 consent.found = Some(c.query_row(
                     "SELECT count(*) FROM move_consents WHERE agreed = 1",
@@ -696,6 +697,7 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
             .await?;
         }
         At::Contacts(after) => {
+            let asked = after.clone();
             let page = ask(&client, move |c| contacts_page(c, after)).await?;
             write(s, m, move |c, data| {
                 let mut fields = brought_fields(c, data)?;
@@ -703,8 +705,12 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
                 for k in page {
                     write_contact(c, data, &mut fields, k, &by, now)?;
                 }
-                let next = page.last().map(|k| k["searchAfter"].clone());
-                data.at = Some(match next.filter(|n| !n.is_null()) {
+                // A list that gives the same place again would never end.
+                let next = page
+                    .last()
+                    .map(|k| k["searchAfter"].clone())
+                    .filter(|n| !n.is_null() && Some(n) != asked.as_ref());
+                data.at = Some(match next {
                     Some(next) => At::Contacts(Some(next)),
                     None => {
                         let (read, said) = (data.count("read"), data.contacts);
@@ -787,6 +793,7 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
         }
         At::Deals(after) => {
             let pipeline = m.data.pipeline.clone().unwrap_or_default();
+            let asked = after.clone();
             let page = ask(&client, move |c| {
                 let mut body = deals_in(c, &pipeline, DEALS_PAGE);
                 if let Some(after) = after {
@@ -800,8 +807,11 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
                 for d in page {
                     write_deal(c, data, d, &by, now)?;
                 }
-                let next = page.last().map(|d| d["sort"].clone());
-                data.at = Some(match next.filter(|n| !n.is_null()) {
+                let next = page
+                    .last()
+                    .map(|d| d["sort"].clone())
+                    .filter(|n| !n.is_null() && Some(n) != asked.as_ref());
+                data.at = Some(match next {
                     Some(next) => At::Deals(Some(next)),
                     None => messages(false),
                 });
