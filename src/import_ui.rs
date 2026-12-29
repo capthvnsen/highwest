@@ -80,6 +80,11 @@ fn import_markup(problem: Option<&str>, last: Option<&str>) -> Markup {
                 }
             }
             section.card.section {
+                div.section-head { h2.t-section { "Move from another account" } }
+                p.t-meta { "Bring contacts, notes, tasks, deals, messages, appointments and workflows over from your " (crate::move_client::OLD_NAME) " account." }
+                div.form-actions { a.btn href="/settings/move" { "Move to HighWest" } }
+            }
+            section.card.section {
                 div.section-head { h2.t-section { "Export contacts" } }
                 p.t-meta { "Opt-outs of people no longer in Contacts are in the file too, marked opt-out only, so they stay opted out where you import it." }
                 form method="post" action="/settings/import-export/export" data-native {

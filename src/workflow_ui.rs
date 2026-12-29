@@ -133,6 +133,7 @@ pub(crate) fn step_label(kind: &str) -> &'static str {
         "stop" => "Stop",
         "web_request" => "Web request",
         "ai_reply" => "AI reply",
+        "not_moved" => "Not carried over",
         _ => "Unknown step",
     }
 }
@@ -413,6 +414,7 @@ fn step_sentence(n: &Value, parts: &Parts) -> String {
             None => "Web request".into(),
         },
         "ai_reply" => format!("AI reply{}", suffix_text(txt(n, "goal"))),
+        "not_moved" => format!("Not carried over{}", suffix_text(txt(n, "title"))),
         "opt_out" => format!("Opt out of {}", channel_words(&n["channel"])),
         "stop_workflow" => match edit::shown_id(&n["workflowId"]) {
             id if id.is_empty() => "Stop a workflow".into(),
@@ -866,6 +868,9 @@ struct Parts {
     bookings: Vec<(String, String)>,
     /// (id, name) of every workflow.
     workflows: Vec<(String, String)>,
+    /// Its row on the page of workflows moved from the old system, and how much of it is still
+    /// to check.
+    moved: Option<(i64, usize)>,
     /// Every custom field, archived ones too.
     fields: Vec<crate::fields::Field>,
     /// The names of the saved business values.
@@ -987,6 +992,7 @@ fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Part
             .map(|f| (f.id.to_string(), f.name))
             .collect(),
         trigger_problems,
+        moved: crate::move_workflows_ui::to_check(c, id)?,
         fields: crate::fields::all(c)?,
         workflows: workflow_names(c, false)?,
         business: send::business_values(c)?.into_iter().map(|v| v.0).collect(),
@@ -2141,6 +2147,9 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
                 }
             }
             p.t-meta { "Stops it for this contact, with any message it still had to send." }
+        }
+        @if kind == "not_moved" {
+            p { (txt(n, "title")) }
         }
         @if kind == "add_note" {
             (area_field("body", "Note", n["body"].as_str().unwrap_or(""), can_write))
@@ -3418,6 +3427,7 @@ fn editor(
             }
             @if is_admin && has_live && !on { (sends_itself(&view["live"]["definition"])) }
             @if paused { (paused_notice(parts)) }
+            (moved_notice(parts, is_admin))
             @if parts.form_gone {
                 div.notice.notice-danger role="status" {
                     (icon(ALERT))
@@ -3517,6 +3527,52 @@ fn paused_notice(parts: &Parts) -> Markup {
 }
 
 /// On, and what is published waits for a person to start it.
+/// What the move from the old system left to check, so a draft can't look finished before it is.
+fn moved_notice(parts: &Parts, admin: bool) -> Markup {
+    html! {
+        @if let Some((row, left)) = parts.moved.filter(|m| m.1 > 0) {
+            p.notice {
+                span {
+                    "Moved from your old system, with "
+                    @if admin { a href=(format!("/settings/move/workflows/{row}")) { (plural(left as i64, "thing")) " to check" } }
+                    @else { (plural(left as i64, "thing")) " to check" }
+                    "."
+                }
+            }
+        }
+    }
+}
+
+/// A draft step by step, in words: its id, its number and sentence, and what is wrong with it.
+pub(crate) struct Outline {
+    pub starts: String,
+    pub steps: Vec<(String, String, String)>,
+    pub problems: HashMap<String, Vec<String>>,
+}
+
+pub(crate) fn outline(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Outline>> {
+    let Some(parts) = read_parts(c, id)? else {
+        return Ok(None);
+    };
+    let draft = &parts.view["draft"];
+    let steps = diff_lines(draft, None, &parts)
+        .into_iter()
+        .filter(|l| !l.key.is_empty())
+        .map(|l| {
+            (
+                l.key,
+                l.label,
+                format!("{}\n{}", sentence_case(&l.text), l.detail),
+            )
+        })
+        .collect();
+    Ok(Some(Outline {
+        starts: trigger_words(draft, &parts),
+        steps,
+        problems: problems(&parts.view),
+    }))
+}
+
 fn starts_by_hand(view: &Value) -> bool {
     view["state"] == "on"
         && view["paused"] != true
@@ -4104,6 +4160,13 @@ fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
         short: short.to_owned(),
         long,
     };
+    if n["type"] == "not_moved" {
+        return say(
+            "would",
+            "Not carried over",
+            "Does nothing until you rebuild it.".into(),
+        );
+    }
     if n["type"] == "ai_reply" {
         let (short, shown) = if step.result.starts_with(engine::HANDED) {
             ("Handed to you", "it hands to you")
@@ -6030,6 +6093,7 @@ fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
             }
         }
         (tabs(id, "publish"))
+        (moved_notice(parts, true))
         @if !problem_map.is_empty() {
             div.notice.notice-bad {
                 div {

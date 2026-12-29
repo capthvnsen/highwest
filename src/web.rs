@@ -240,7 +240,12 @@ pub async fn not_found() -> Response {
 /// The platform asks before it puts HighWest to sleep (contract/platform-calls.md).
 pub async fn wake_at(State(s): S) -> Response {
     let now = now_ms();
-    match s.db.call(move |c| engine::next_wake(c, now)).await {
+    let due = move |c: &mut rusqlite::Connection| {
+        let next = engine::next_wake(c, now)?;
+        let moving = crate::move_data::next_wake(c, now)?;
+        Ok(next.into_iter().chain(moving).min())
+    };
+    match s.db.call(due).await {
         Ok(at) => {
             // A webhook or model request in flight is a step executing now.
             let at = if s.hooks.sending() || s.cx.asking() {

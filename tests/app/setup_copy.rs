@@ -312,6 +312,44 @@ async fn a_setup_adds_only_what_is_missing_and_twice_adds_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_that_was_not_carried_over_goes_along_and_still_stops_the_publish() {
+    let (from, _) = in_use().await;
+    from.db
+        .call(|c| {
+            let def = json!({ "v": 2, "start": "a", "triggers": [], "nodes": { "a": {
+                "type": "not_moved", "next": null,
+                "title": "Voicemail for Bright Bakery, tell admin@example.com or (415) 555-0142",
+            } } });
+            engine::create(c, "Half moved", &def, ADMIN, T0)
+        })
+        .await
+        .unwrap();
+    let file = from.setup_file().await;
+    for private in ["Bright Bakery", "admin@example.com", "555-0142"] {
+        assert!(!file.contains(private), "{private} is in {file}");
+    }
+    let t = setup().await;
+    t.get("/settings", Some(&t.person("admin"))).await;
+    let page = t.bring_setup(&file).await.replace("&#39;", "'");
+    let said = "Not carried over: This couldn't be carried over.";
+    assert!(page.contains(said), "{page}");
+    let step = &t.draft_of("Half moved").await["nodes"]["a"];
+    assert_eq!(step["type"], "not_moved");
+    assert_eq!(
+        step["title"],
+        "Voicemail for [business name], tell [email address] or [phone number]"
+    );
+    let id = t
+        .sql_i64("SELECT id FROM workflows WHERE name = 'Half moved'")
+        .await;
+    let published =
+        t.db.call(move |c| engine::publish(c, id, ADMIN, T0))
+            .await
+            .unwrap();
+    assert!(!matches!(published, engine::Published::Yes(_)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hostile_setup_file_is_held_to_the_same_rules() {
     let t = setup().await;
     t.get("/settings", Some(&t.person("admin"))).await;

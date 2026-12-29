@@ -32,7 +32,12 @@ mod import_ui;
 pub mod inbox;
 mod keys_ui;
 mod mcp;
+pub mod move_client;
+pub mod move_data;
 mod move_number;
+mod move_ui;
+pub mod move_workflows;
+mod move_workflows_ui;
 mod oauth;
 mod once;
 pub mod openrouter;
@@ -99,6 +104,8 @@ pub struct AppState {
     pub outbox: Arc<tokio::sync::Notify>,
     /// Uploads staged between their preview and the second click; never written to the database.
     pub pending_imports: import_export::PendingImports,
+    /// The move from an old account: where that account is, and what wakes the move.
+    pub moving: move_data::Moving,
     /// Provider keys sealed between listing a text account's numbers and the pick; memory only.
     pub pending_texts: texts::PendingTextConnections,
     /// Outgoing webhooks: how they reach the network and what is in flight.
@@ -386,6 +393,28 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/settings/stages/{id}/move", post(stages::shift_page))
         .route("/settings/stages/{id}/remove", post(stages::remove_page))
         .route(
+            "/settings/move/workflows",
+            get(move_workflows_ui::list_page)
+                .post(move_workflows_ui::bring_in)
+                .route_layer(DefaultBodyLimit::max(move_workflows_ui::MAX_FILE + 100_000)),
+        )
+        .route(
+            "/settings/move/workflows/names",
+            post(move_workflows_ui::add_names),
+        )
+        .route(
+            "/settings/move/workflows/{id}",
+            get(move_workflows_ui::one_page),
+        )
+        .route(
+            "/settings/move/workflows/{id}/note",
+            post(move_workflows_ui::check_note),
+        )
+        .route(
+            "/settings/move/workflows/{id}/remove",
+            post(move_workflows_ui::remove),
+        )
+        .route(
             "/settings/import-export/fields",
             post(import_ui::map_columns),
         )
@@ -410,6 +439,13 @@ pub fn app(state: Arc<AppState>) -> Router {
             "/settings/import-export/export",
             post(import_ui::export_contacts),
         )
+        .route("/settings/move", get(move_ui::page))
+        .route("/settings/move/check", post(move_ui::check))
+        .route("/settings/move/start", post(move_ui::start))
+        .route("/settings/move/consent", post(move_ui::consent))
+        .route("/settings/move/again", post(move_ui::again))
+        .route("/settings/move/carry-on", post(move_ui::carry_on))
+        .route("/settings/move/finish", post(move_ui::finish))
         .route("/settings/import-export/setup", post(setup_copy::download))
         .route(
             "/settings/import-export/setup/preview",

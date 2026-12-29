@@ -750,6 +750,8 @@ async fn a_long_field_is_cut_and_never_costs_an_alert_its_link() {
 
     let (t, fake) = mail_setup().await;
     staffed(&t).await;
+    // The first half can take longer than the ten seconds on a busy machine.
+    let now = highwest::now_ms() + 10_000;
     some_fields(&t).await;
     t.live_workflow(alert(
         "email",

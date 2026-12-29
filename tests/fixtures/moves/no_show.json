@@ -1,0 +1,93 @@
+{
+ "workflowId": "wf-noshow",
+ "status": "published",
+ "warnings": [],
+ "definition": {
+  "name": "Missed survey",
+  "source": {
+   "system": "builder"
+  },
+  "version": 7,
+  "triggers": [
+   {
+    "type": "customer_appointment",
+    "name": "Didn't show",
+    "conditions": [
+     {
+      "field": "appointment.status",
+      "operator": "eq",
+      "value": "noshow"
+     },
+     {
+      "field": "calendar.id",
+      "operator": "eq",
+      "value": "cal-survey"
+     }
+    ]
+   }
+  ],
+  "triggerRelation": "or",
+  "actions": [
+   {
+    "id": "w",
+    "type": "wait",
+    "name": "Half an hour",
+    "attributes": {
+     "type": "time",
+     "startAfter": {
+      "when": "after",
+      "type": "minutes",
+      "value": 30
+     }
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "s",
+    "type": "sms",
+    "name": "Rebook",
+    "attributes": {
+     "body": "Sorry we missed you, {{contact.first_name}}. Reply and we'll find another time."
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "t",
+    "type": "add_task",
+    "name": "Call them",
+    "attributes": {
+     "title": "Rebook {{contact.name}}",
+     "dueInDays": 1,
+     "assignedTo": "user-ana"
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   }
+  ],
+  "edges": [
+   {
+    "from": "w",
+    "to": "s"
+   },
+   {
+    "from": "s",
+    "to": "t"
+   }
+  ],
+  "settings": {
+   "allowReEntry": true,
+   "stopOnResponse": true,
+   "allowMultipleOpportunities": false,
+   "isConversationsMarkAsRead": false,
+   "timezone": "account"
+  }
+ }
+}

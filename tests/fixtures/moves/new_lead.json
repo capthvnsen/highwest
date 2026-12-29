@@ -1,0 +1,107 @@
+{
+ "workflowId": "wf-lead",
+ "status": "published",
+ "warnings": [],
+ "definition": {
+  "name": "New website lead",
+  "source": {
+   "system": "builder"
+  },
+  "version": 7,
+  "triggers": [
+   {
+    "id": "t1",
+    "type": "form_submission",
+    "name": "Quote form sent",
+    "conditions": [
+     {
+      "field": "form.id",
+      "operator": "eq",
+      "value": "form-quote"
+     }
+    ]
+   }
+  ],
+  "triggerRelation": "or",
+  "actions": [
+   {
+    "id": "hi",
+    "type": "sms",
+    "name": "Say hello",
+    "attributes": {
+     "body": "Hi {{contact.first_name}}, thanks for asking {{location.name}} for a quote. When suits you for a call?"
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "w1",
+    "type": "wait",
+    "name": "Wait a day",
+    "attributes": {
+     "type": "time",
+     "startAfter": {
+      "when": "after",
+      "type": "days",
+      "value": 1
+     }
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "mail",
+    "type": "send_email",
+    "name": "Send the guide",
+    "attributes": {
+     "subject": "Your quote, {{ contact.first_name }}",
+     "html": "<style>p{color:#333}</style><h2>What happens next</h2><p>Hi {{contact.first_name}},<br>we&rsquo;ll look at <strong>your roof</strong> first.</p><ul><li>We visit</li><li>You get a price</li></ul><p><a href=\"https://fernhill-roofing.example/guide\" style=\"background:#0a0;color:#fff\">Read the guide</a></p><p style=\"font-size:11px\"><a href=\"{{unsubscribe_link}}\">Unsubscribe</a></p>"
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "tag",
+    "type": "add_contact_tag",
+    "name": "Tag it",
+    "attributes": {
+     "tags": [
+      "quote asked",
+      "website"
+     ]
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   }
+  ],
+  "edges": [
+   {
+    "from": "hi",
+    "to": "w1"
+   },
+   {
+    "from": "w1",
+    "to": "mail"
+   },
+   {
+    "from": "mail",
+    "to": "tag"
+   }
+  ],
+  "settings": {
+   "allowReEntry": true,
+   "stopOnResponse": true,
+   "allowMultipleOpportunities": false,
+   "isConversationsMarkAsRead": false,
+   "timezone": "account"
+  }
+ }
+}

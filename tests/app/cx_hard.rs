@@ -1066,13 +1066,15 @@ fn nothing_but_the_send_module_can_queue_a_message_of_the_agents() {
     let of = |list: &[(&str, usize)]| -> Vec<(String, usize)> {
         list.iter().map(|(f, n)| ((*f).to_owned(), *n)).collect()
     };
-    // booking_mail: confirmations and notices. inbox: messages in. tools: a key's draft, always
+    // booking_mail: confirmations and notices. inbox: messages in. move_data: an old account's
+    // history, always discarded. tools: a key's draft, always
     // waiting. trial: a workflow test. send: the only ones that can be the agent's.
     assert_eq!(
         inserts,
         of(&[
             ("booking_mail.rs", 2),
             ("inbox.rs", 1),
+            ("move_data.rs", 1),
             ("send.rs", 2),
             ("tools.rs", 1),
             ("trial.rs", 2)

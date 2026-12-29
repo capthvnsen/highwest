@@ -1,0 +1,107 @@
+{
+ "workflowId": "wf-cold",
+ "status": "published",
+ "warnings": [],
+ "definition": {
+  "name": "Cold email reply",
+  "source": {
+   "system": "builder"
+  },
+  "version": 7,
+  "triggers": [
+   {
+    "type": "inbound_webhook",
+    "name": "Reply came in"
+   }
+  ],
+  "triggerRelation": "or",
+  "actions": [
+   {
+    "id": "f",
+    "type": "find_contact",
+    "name": "Find the contact",
+    "attributes": {
+     "fields": [
+      {
+       "field": "email",
+       "value": "{{inboundWebhookRequest.lead.email}}"
+      }
+     ]
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "u",
+    "type": "update_contact_field",
+    "name": "Keep the campaign",
+    "attributes": {
+     "fields": [
+      {
+       "field": "contact.campaign",
+       "value": "{{inboundWebhookRequest.campaign.name}}"
+      },
+      {
+       "field": "contact.last_reply",
+       "value": "{{inboundWebhookRequest.reply_text}}"
+      }
+     ]
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "t",
+    "type": "add_contact_tag",
+    "name": "Tag it",
+    "attributes": {
+     "tags": [
+      "cold reply"
+     ]
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   },
+   {
+    "id": "d",
+    "type": "update_opportunity",
+    "name": "Move the deal",
+    "attributes": {
+     "pipelineId": "pipe-1",
+     "pipelineStageId": "stage-talking"
+    },
+    "position": {
+     "x": 0,
+     "y": 0
+    }
+   }
+  ],
+  "edges": [
+   {
+    "from": "f",
+    "to": "u"
+   },
+   {
+    "from": "u",
+    "to": "t"
+   },
+   {
+    "from": "t",
+    "to": "d"
+   }
+  ],
+  "settings": {
+   "allowReEntry": true,
+   "stopOnResponse": true,
+   "allowMultipleOpportunities": false,
+   "isConversationsMarkAsRead": false,
+   "timezone": "account"
+  }
+ }
+}

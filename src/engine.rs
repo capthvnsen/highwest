@@ -108,6 +108,9 @@ fn merge_problem(
         ))
 }
 
+/// A step of another system that has no match here, kept in its place so it can't be forgotten.
+const NOT_MOVED: &str =
+    "This couldn't be carried over. Build it another way, then remove this step.";
 pub const NO_BUSINESS_VALUE: &str =
     "A {business.} value in this message isn't saved in Settings yet.";
 const NO_FIELD: &str = "This names a custom field or a business value that isn't in use.";
@@ -810,6 +813,7 @@ pub fn validate_for(
                 }
             }
             "stop" => None,
+            "not_moved" => Some(NOT_MOVED),
             "add_tag" => match tag_of(&n["tag"]) {
                 None => Some("Name the tag."),
                 // One contacts already have, from before the limit, can still be published.
@@ -1823,12 +1827,14 @@ fn holds(
                 fields::holds(c, contact.id, &cond)?
             }
         },
-        // An automatic reply is not one: the same test that keeps it from ending a run.
+        // An automatic reply is not one: the same test that keeps it from ending a run. What they
+        // wrote in an old account that moved in counts, at the time they wrote it there.
         "reply" => {
             let since = now - cond["value"].as_i64().unwrap_or(0) * DAY;
             let wrote: bool = c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM messages WHERE contact_id = ?1 AND direction = 'in'
-                 AND state = 'received' AND sender_checked = 1 AND auto_reply IS NULL AND created_at > ?2)",
+                 AND (state = 'received' OR moved = 1) AND sender_checked = 1 AND auto_reply IS NULL
+                 AND created_at > ?2)",
                 params![contact.id, since],
                 |r| r.get(0),
             )?;
@@ -2708,7 +2714,7 @@ pub fn stops_on_reply(settings: &str, definition: &str) -> bool {
 }
 
 /// The daily triggers of live workflows: (workflow, when its version went live, index, trigger).
-fn live_dailies(c: &Connection) -> rusqlite::Result<Vec<(i64, i64, usize, Value)>> {
+pub(crate) fn live_dailies(c: &Connection) -> rusqlite::Result<Vec<(i64, i64, usize, Value)>> {
     let mut st = c.prepare_cached(
         "SELECT w.id, max(v.published_at, coalesce(w.resumed_at, 0)), v.definition FROM workflows w
          JOIN workflow_versions v ON v.id = w.live_version_id
@@ -2795,7 +2801,13 @@ pub fn daily_waits(c: &Connection, workflow: i64, now: i64) -> rusqlite::Result<
 /// same day; a workflow published or turned on after today's time waits for tomorrow. The next
 /// start takes the place of a list still going, and begins with the people that one had not
 /// reached. One a pause stopped goes on at Resume. Whether it looked at anyone.
+///
+/// While an old account moves in, nobody starts: a contact is here before their messages are, so
+/// they would look like someone who never wrote.
 fn fire_daily(c: &Connection, now: i64) -> rusqlite::Result<bool> {
+    if crate::move_data::holds_dailies(c, now)?.is_some() {
+        return Ok(false);
+    }
     for (workflow, index, day) in dailies_due(c, now)? {
         let fresh = c
             .prepare_cached(
@@ -2931,6 +2943,7 @@ fn fire_booking_ends(c: &Connection, now: i64) -> rusqlite::Result<()> {
             "SELECT id, contact_id, type_id, end_at FROM bookings b
              WHERE kind = 'booking' AND cancelled_at IS NULL AND end_at <= ?1 AND end_at > ?2
                AND NOT EXISTS (SELECT 1 FROM booking_ends e WHERE e.booking_id = b.id AND e.end_at = b.end_at)
+               AND NOT EXISTS (SELECT 1 FROM moved m WHERE m.kind = 'booking' AND m.new_id = b.id AND m.made = 1)
              ORDER BY end_at LIMIT ?3",
         )?;
         st.query_map(params![now, since.max(now - DAY), BATCH as i64], |r| {
@@ -3131,12 +3144,16 @@ pub fn next_wake(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
         .min();
     // A daily start with more people to reach goes on as soon as the limits let it.
     let mut going: Option<i64> = None;
-    for (workflow, ..) in dailies_going(c)? {
-        let at = match daily_room(c, workflow, now)? {
-            (0, at) => at,
-            _ => Some(now),
-        };
-        going = going.into_iter().chain(at).min();
+    if let Some(until) = crate::move_data::holds_dailies(c, now)? {
+        going = daily.map(|_| until);
+    } else {
+        for (workflow, ..) in dailies_going(c)? {
+            let at = match daily_room(c, workflow, now)? {
+                (0, at) => at,
+                _ => Some(now),
+            };
+            going = going.into_iter().chain(at).min();
+        }
     }
     let ending: Option<i64> = match booking_ended_since(c)? {
         Some(_) => c.query_row(

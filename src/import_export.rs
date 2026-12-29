@@ -87,7 +87,7 @@ pub struct Channels {
 }
 
 impl Channels {
-    fn add(&mut self, other: Channels) {
+    pub(crate) fn add(&mut self, other: Channels) {
         self.email |= other.email;
         self.text |= other.text;
     }
@@ -818,7 +818,11 @@ fn stops(
 
 /// Whether consent for this number may be recorded: never over a decision already recorded, for
 /// a number that said stop, or for one that can't get texts. `held` is the contact, if there is one.
-fn may_consent(c: &Connection, held: Option<&db::Contact>, phone: &str) -> rusqlite::Result<bool> {
+pub(crate) fn may_consent(
+    c: &Connection,
+    held: Option<&db::Contact>,
+    phone: &str,
+) -> rusqlite::Result<bool> {
     Ok(crate::texts::textable(phone)
         && held.is_none_or(|k| k.text_consent != "yes" && k.text_consent_note.is_none())
         && !inbox::opted_out(c, "text", phone)?)
@@ -1172,7 +1176,8 @@ impl Import {
         Ok(true)
     }
 
-    fn row(&mut self, c: &Connection, row: &ValidRow, now: i64) -> rusqlite::Result<()> {
+    /// The contact the row is in now, or none for a skipped one.
+    fn row(&mut self, c: &Connection, row: &ValidRow, now: i64) -> rusqlite::Result<Option<i64>> {
         let n = &row.contact;
         let found = matches(c, n)?;
         let repeated = self.seen.repeated(n);
@@ -1222,7 +1227,8 @@ impl Import {
         {
             self.agreed.push((id, phone.clone()));
         }
-        self.stop(c, row, &found, now)
+        self.stop(c, row, &found, now)?;
+        Ok(written)
     }
 
     fn fill(
@@ -1331,6 +1337,109 @@ impl Import {
         }
         c.execute("DELETE FROM settings WHERE key = ?1", [PROGRESS])?;
         db::activity(c, &self.actor, IMPORTED, "settings", &detail, now)
+    }
+}
+
+/// One contact of an old account being moved in (`move_data`).
+pub(crate) struct OldContact {
+    pub contact: NewContact,
+    pub tags: Vec<String>,
+    /// Values `Field::read` has read.
+    pub fields: Vec<(Field, String)>,
+    /// Someone on the team, or nobody.
+    pub owner: Option<String>,
+    pub out: Channels,
+}
+
+pub(crate) enum Brought {
+    Added(i64),
+    /// It was here: what was empty is filled.
+    Matched(i64),
+    Skipped(&'static str),
+}
+
+/// Brings one contact in as a file's row would be with "fill empty fields": the same matching, and
+/// nothing overwritten, no opt-out lifted, no consent recorded. `known` is the contact an earlier
+/// move made of it, which is filled whatever its addresses are now. An opt-out is recorded even
+/// when the contact is skipped. How many were new comes back too.
+pub(crate) fn bring_in(
+    c: &Connection,
+    old: OldContact,
+    known: Option<&db::Contact>,
+    by: &str,
+    now: i64,
+) -> rusqlite::Result<(Brought, usize)> {
+    let custom: Vec<_> = old.fields.iter().map(|(f, _)| (0, f.clone())).collect();
+    let values = old.fields.into_iter().map(|(_, v)| v);
+    let row = ValidRow {
+        row: 0,
+        contact: old.contact,
+        tags: old.tags.join(","),
+        fields: values.enumerate().collect(),
+        owner: Some(old.owner.unwrap_or_default()),
+        archived: false,
+        out: old.out,
+        consent: false,
+    };
+    let none = ParsedImport {
+        rows: Vec::new(),
+        skipped: Vec::new(),
+        stopped: Vec::new(),
+        only_outs: 0,
+        bad_tags: Vec::new(),
+        custom,
+        bad_values: Vec::new(),
+        unclear: BTreeMap::new(),
+        unclear_consent: 0,
+        outs: Channels::default(),
+        consent: false,
+        not_imported: Vec::new(),
+    };
+    let mut import = Import::new(none, MatchChoice::UpdateEmpty, false, by);
+    let brought = if let Some(k) = known {
+        if k.archived_at.is_none() {
+            import.fill(c, k.id, &row, now)?;
+            import.fill_custom(c, k.id, &row, now)?;
+            import.tag(c, k.id, &row, now)?;
+        }
+        let held = Match {
+            id: k.id,
+            archived: k.archived_at.is_some(),
+            email: k.email.clone(),
+            phone: k.phone.clone(),
+        };
+        import.stop(c, &row, &[held], now)?;
+        Brought::Matched(k.id)
+    } else {
+        match import.row(c, &row, now)? {
+            Some(id) if import.done.added > 0 => Brought::Added(id),
+            Some(id) => Brought::Matched(id),
+            None if import
+                .done
+                .skipped
+                .first()
+                .is_some_and(|s| s.reason == ARCHIVED) =>
+            {
+                Brought::Skipped("The contact here with this email or phone is archived.")
+            }
+            None => Brought::Skipped("The email is one contact's here and the phone another's."),
+        }
+    };
+    Ok((brought, import.done.email_outs + import.done.text_outs))
+}
+
+/// What a tag, or a custom field and its value, says stop to in an old account. One that only
+/// sounds like it, or says neither yes nor no, counts.
+pub(crate) fn says_stop(name: &str, value: Option<&str>) -> Channels {
+    let both = Channels {
+        email: true,
+        text: true,
+    };
+    let said = out_column(name).or_else(|| sounds_like_out(name).then_some(both));
+    match (said, value) {
+        (Some(out), None) => out,
+        (Some(out), Some(value)) if out_answer(value) != Some(false) => out,
+        _ => Channels::default(),
     }
 }
 
