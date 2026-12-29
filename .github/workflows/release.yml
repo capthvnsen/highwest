@@ -1,5 +1,6 @@
 # The release build, started only by hand or by a version tag. Each architecture is built and
-# checked on its own hardware by scripts/release-check.sh. Only the publish job can write.
+# checked on its own hardware by scripts/release-check.sh, whose parts run side by side, each on its
+# own machine. Nothing is published unless every part passed. Only the publish job can write.
 name: release
 
 on:
@@ -22,20 +23,24 @@ concurrency:
 
 jobs:
   build:
-    name: check and build ${{ matrix.arch }}
+    name: ${{ matrix.arch }} ${{ matrix.part }}
     strategy:
-      # Let both finish, so one paid run reports every failure.
+      # Let all finish, so one run reports every failure.
       fail-fast: false
       matrix:
+        arch: [amd64, arm64]
+        # scripts/release-check.sh fails if this line leaves out one of its parts.
+        part: [code, tests, storage, benches, image]
         include:
           - arch: amd64
             runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 60
     env:
       ARCH: ${{ matrix.arch }}
+      PART: ${{ matrix.part }}
       # The index is made from two single images, not from two indexes carrying attestations.
       BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
       # Hosted runners are slower than the machine the budgets were set on: the local release check is the speed verdict.
@@ -46,16 +51,16 @@ jobs:
           # The checks mount the checkout into build containers: leave no token in it.
           persist-credentials: false
       - name: Check, build and measure
-        run: HW_RELEASE_ARCH="$ARCH" scripts/release-check.sh
+        run: HW_RELEASE_ARCH="$ARCH" HW_RELEASE_PART="$PART" scripts/release-check.sh
       - name: Record the numbers
         shell: bash
         run: grep -h -e '^numbers:' -e '^asset ' -e '^BENCH ' /tmp/highwest-release-check-*.log | sed 's/^/    /' >>"$GITHUB_STEP_SUMMARY"
       - name: Pack the checked image
-        if: github.event_name == 'push' || inputs.publish
+        if: matrix.part == 'image' && (github.event_name == 'push' || inputs.publish)
         shell: bash
         run: docker save "highwest-release:$ARCH" | gzip >"highwest-$ARCH.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'push' || inputs.publish
+        if: matrix.part == 'image' && (github.event_name == 'push' || inputs.publish)
         with:
           name: highwest-${{ matrix.arch }}
           path: highwest-${{ matrix.arch }}.tar.gz

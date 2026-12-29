@@ -5,6 +5,8 @@
 # removed before the script exits.
 # HW_RELEASE_ARCH=amd64 or arm64, for a machine that builds only its own architecture: checks
 # that one natively, tags it highwest-release:<arch> and leaves the index to whoever has both.
+# HW_RELEASE_PART=one of PARTS below, for a machine that runs only that part while others run the
+# rest: a release needs every part. Without it, every part runs here, one after another.
 # HW_BENCH_ADVISORY=1 lets bench and start-time limits pass as advisory; the benches must still run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -13,6 +15,10 @@ P=highwest-relcheck-$id
 REG=$P-registry
 STARTC=$P-start
 TAG=$P-image
+IMAGE=highwest-build:1.95.0
+PARTS='code tests storage benches image'
+PART=${HW_RELEASE_PART:-all}
+bench_numbers=
 INDEX_REPO=highwest-release-check
 OUT=/tmp/highwest-release-check-$id.log
 : >"$OUT"
@@ -28,6 +34,11 @@ trap cleanup EXIT
 ONLY=${HW_RELEASE_ARCH:-}
 [ -z "$ONLY" ] || [ "$ONLY" = "$(docker version -f '{{.Server.Arch}}')" ] || fail "HW_RELEASE_ARCH=$ONLY is not this machine's own architecture"
 
+case " all $PARTS " in *" $PART "*) ;; *) fail "unknown part $PART" ;; esac
+wants() { [ "$PART" = all ] || [ "$PART" = "$1" ]; }
+# A part no machine runs would be a check nobody misses.
+grep -qF "part: [${PARTS// /, }]" .github/workflows/release.yml || fail "release.yml does not run every part: $PARTS"
+
 seconds() { date +%s; }
 run_timed() {
   name=$1; shift
@@ -37,53 +48,66 @@ run_timed() {
   echo $((end - start))
 }
 
-log "== all checks"
-scripts/check.sh 2>&1 | tee -a "$OUT" || fail "scripts/check.sh failed"
+log "== checks: $PART"
+case "$PART" in benches|image) checks=fetch ;; *) checks=$PART ;; esac
+scripts/check.sh "$checks" 2>&1 | tee -a "$OUT" || fail "scripts/check.sh $checks failed"
 
-log "== release benches"
-if scripts/bench.sh 2>&1 | tee -a "$OUT"; then
-  :
-elif [ "${HW_BENCH_ADVISORY:-}" = "1" ]; then
-  log "numbers: release benches over budget on this machine (advisory)"
-else
-  fail "release benches failed"
+if wants benches; then
+  log "== release benches"
+  if scripts/bench.sh 2>&1 | tee -a "$OUT"; then
+    :
+  elif [ "${HW_BENCH_ADVISORY:-}" = "1" ]; then
+    log "numbers: release benches over budget on this machine (advisory)"
+  else
+    fail "release benches failed"
+  fi
+  grep '^BENCH ' "$OUT" | tail -n 30 | tee -a "$OUT"
+  grep -q 'BENCH import 10,000 contacts' "$OUT" || fail "import bench did not run"
+  grep -q 'BENCH export 10,000 contacts' "$OUT" || fail "export bench did not run"
+  bench_numbers="$(grep 'BENCH import 10,000 contacts' "$OUT" | tail -n1); $(grep 'BENCH export 10,000 contacts' "$OUT" | tail -n1); "
 fi
-grep '^BENCH ' "$OUT" | tail -n 30 | tee -a "$OUT"
-grep -q 'BENCH import 10,000 contacts' "$OUT" || fail "import bench did not run"
-grep -q 'BENCH export 10,000 contacts' "$OUT" || fail "export bench did not run"
 
-log "== upgrade and restore proofs"
-# They also run in scripts/check.sh; naming them here makes a release failure point at the proof.
-id=$(printf %s "$PWD" | shasum | cut -c1-8)
-IMAGE=highwest-build:1.95.0
-TARGET=highwest-target-$id
-docker run --rm --network none -v "$PWD":/work:ro -v "$TARGET":/target -w /work \
-  -e CARGO_TARGET_DIR=/target -e CARGO_HOME=/cargo -e CARGO_TERM_COLOR=never "$IMAGE" \
-  sh -c 'scripts/verify-crates.sh .cargo-home /cargo >/dev/null && cargo test --offline --locked the_h10_database_fixture_opens_with_every_table_intact && cargo test --offline --locked restore_before_any_text && cargo test --offline --locked refusal_after_restore' \
-  2>&1 | tee -a "$OUT" || fail "upgrade or restore proof failed"
+if wants storage; then
+  log "== upgrade and restore proofs"
+  # They also run in scripts/check.sh; naming them here makes a release failure point at the proof.
+  id=$(printf %s "$PWD" | shasum | cut -c1-8)
+  TARGET=highwest-target-$id
+  docker run --rm --network none -v "$PWD":/work:ro -v "$TARGET":/target -w /work \
+    -e CARGO_TARGET_DIR=/target -e CARGO_HOME=/cargo -e CARGO_TERM_COLOR=never "$IMAGE" \
+    sh -c 'scripts/verify-crates.sh .cargo-home /cargo >/dev/null && cargo test --offline --locked the_h10_database_fixture_opens_with_every_table_intact && cargo test --offline --locked restore_before_any_text && cargo test --offline --locked refusal_after_restore' \
+    2>&1 | tee -a "$OUT" || fail "upgrade or restore proof failed"
+fi
 
-log "== static asset budgets"
-gz() { cat "$@" | gzip -c | wc -c | tr -d ' '; }
-# budget NAME LIMIT FILE...: each limit is checked by name, and a missing file fails.
-budget() {
-  name=$1 limit=$2
-  shift 2
-  for f in "$@"; do [ -s "$f" ] || fail "missing asset $f"; done
-  size=$(gz "$@")
-  [ "$size" -lt "$limit" ] || fail "$name gzip $size bytes is not under $limit"
-  log "asset $name: gzip $size bytes, under $limit"
-}
-budget "hw.js (every page)" 6144 assets/hw.js
-budget "phone.js (conversations, phone notifications)" 2048 assets/phone.js
-budget "sw.js (phones with notifications on)" 1024 assets/sw.js
-budget "canvas.js (workflow pages)" 3072 assets/canvas.js
-budget "bw.css + hw.css (every page)" 12288 assets/bw.css assets/hw.css
-budget "canvas.css (workflow pages)" 2560 assets/canvas.css
-budget "visit.js (customers' own websites)" 1024 assets/visit.js
-# A new script or style file needs its own line above.
-named="assets/bw.css assets/canvas.css assets/canvas.js assets/hw.css assets/hw.js assets/phone.js assets/sw.js assets/visit.js"
-found=$(find assets -maxdepth 1 \( -name '*.css' -o -name '*.js' \) | LC_ALL=C sort | tr '\n' ' ')
-[ "$found" = "$named " ] || fail "assets without a budget: $found"
+if wants code; then
+  log "== static asset budgets"
+  gz() { cat "$@" | gzip -c | wc -c | tr -d ' '; }
+  # budget NAME LIMIT FILE...: each limit is checked by name, and a missing file fails.
+  budget() {
+    name=$1 limit=$2
+    shift 2
+    for f in "$@"; do [ -s "$f" ] || fail "missing asset $f"; done
+    size=$(gz "$@")
+    [ "$size" -lt "$limit" ] || fail "$name gzip $size bytes is not under $limit"
+    log "asset $name: gzip $size bytes, under $limit"
+  }
+  budget "hw.js (every page)" 6144 assets/hw.js
+  budget "phone.js (conversations, phone notifications)" 2048 assets/phone.js
+  budget "sw.js (phones with notifications on)" 1024 assets/sw.js
+  budget "canvas.js (workflow pages)" 3072 assets/canvas.js
+  budget "bw.css + hw.css (every page)" 12288 assets/bw.css assets/hw.css
+  budget "canvas.css (workflow pages)" 2560 assets/canvas.css
+  budget "visit.js (customers' own websites)" 1024 assets/visit.js
+  # A new script or style file needs its own line above.
+  named="assets/bw.css assets/canvas.css assets/canvas.js assets/hw.css assets/hw.js assets/phone.js assets/sw.js assets/visit.js"
+  found=$(find assets -maxdepth 1 \( -name '*.css' -o -name '*.js' \) | LC_ALL=C sort | tr '\n' ' ')
+  [ "$found" = "$named " ] || fail "assets without a budget: $found"
+fi
+
+if ! wants image; then
+  log "ok: release check passed for ${ONLY:-this machine}, part: $PART"
+  log "numbers: $PART took ${SECONDS}s"
+  exit 0
+fi
 
 build_arch() {
   arch=$1
@@ -251,8 +275,8 @@ log "binary $bin_size bytes; empty-database ready ${ready}ms and /healthz ok; 10
 
 if [ -n "$ONLY" ]; then
   docker tag "$entry_image" "highwest-release:$ONLY"
-  log "ok: release check passed for $ONLY"
-  log "numbers: $(grep 'BENCH import 10,000 contacts' "$OUT" | tail -n1); $(grep 'BENCH export 10,000 contacts' "$OUT" | tail -n1); binary $bin_size bytes; $ONLY image $(cat "$OUT.$ONLY.size") bytes in $(cat "$OUT.$ONLY.time")s; start ${ready}ms empty, ${bigready}ms at 100 MB; idle memory ${mem}MiB"
+  log "ok: release check passed for $ONLY, part: $PART"
+  log "numbers: ${bench_numbers}binary $bin_size bytes; $ONLY image $(cat "$OUT.$ONLY.size") bytes in $(cat "$OUT.$ONLY.time")s; start ${ready}ms empty, ${bigready}ms at 100 MB; idle memory ${mem}MiB"
   exit 0
 fi
 
@@ -283,5 +307,5 @@ docker rm -f -v "$REG" >/dev/null
 log "multi-arch index digest $digest"
 
 log "ok: release check passed"
-log "numbers: $(grep 'BENCH import 10,000 contacts' "$OUT" | tail -n1); $(grep 'BENCH export 10,000 contacts' "$OUT" | tail -n1); binary $bin_size bytes; arm64 image $(cat "$OUT.arm64.size") bytes in $(cat "$OUT.arm64.time")s; amd64 image $(cat "$OUT.amd64.size") bytes in $(cat "$OUT.amd64.time")s; start ${ready}ms empty, ${bigready}ms at 100 MB; idle memory ${mem}MiB"
+log "numbers: ${bench_numbers}binary $bin_size bytes; arm64 image $(cat "$OUT.arm64.size") bytes in $(cat "$OUT.arm64.time")s; amd64 image $(cat "$OUT.amd64.size") bytes in $(cat "$OUT.amd64.time")s; start ${ready}ms empty, ${bigready}ms at 100 MB; idle memory ${mem}MiB"
 echo "INDEX $digest"
