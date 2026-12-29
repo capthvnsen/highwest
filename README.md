@@ -8,7 +8,7 @@
 
 Contacts, texts, email, bookings and follow-up for a small business,<br>in one small program you host yourself.
 
-[Quick start](#quick-start) · [What's inside](#whats-inside) · [Moving from GoHighLevel](#moving-from-gohighlevel) · [Docs](#docs) · [Feedback](https://github.com/capthvnsen/highwest/issues/new)
+[Quick start](#quick-start) · [What's inside](#whats-inside) · [Why not GoHighLevel?](#why-not-gohighlevel) · [Docs](#docs) · [Feedback](https://github.com/capthvnsen/highwest/issues/new)
 
 [![Release](https://img.shields.io/github/v/release/capthvnsen/highwest?color=E39B2D)](https://github.com/capthvnsen/highwest/releases)
 [![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-E39B2D)](LICENSE)
@@ -30,7 +30,8 @@ A lead fills in your form. Do they hear back in a minute, or tomorrow? HighWest 
 - **Everything about a customer in one place.** Their texts, emails, calls, bookings, deals, notes and tasks are on one page.
 - **Follow-up that runs by itself.** Draw a workflow once. It texts, emails, waits, branches and hands over to a person.
 - **Your data and your accounts.** One database file on your server. Texts and email go through your own provider accounts, at their prices, and HighWest adds no charge per contact, person or message.
-- **Made for AI, with a person in charge.** Connect your own AI over MCP or the API. What it writes to a customer waits for your approval.
+- **Your AI can work the whole lead.** Over MCP or the API it can look up a contact, draft the reply, book the visit, move the deal, and draft and test the workflow for next time. What it writes to a customer waits for a person, and only an admin can publish a workflow.
+- **Simple on purpose.** Seven items in the menu, all about answering leads and following up.
 - **Small enough to forget about.** The image is about 16 MB, and with a small demo business it used under 10 MB of memory. No separate database, queue or cache to run.
 
 ## Quick start
@@ -111,6 +112,20 @@ Today lists what needs a person: replies, messages waiting for approval, booking
 | **Several businesses** \* | One HighWest each, and one page that shows which needs you. |
 
 \* On `main`, and not in v0.2.3. It comes with the next release.
+
+## Why not GoHighLevel?
+
+GoHighLevel does far more. If you use its funnels, courses, payments or ads, stay with it. If you mostly use it to answer leads and follow up, this is what changes:
+
+| | HighWest | GoHighLevel |
+|---|---|---|
+| **What you pay** | No licence fee. Your server, and what your text, email and AI providers charge you | [A monthly plan, plus usage](https://help.gohighlevel.com/support/solutions/articles/155000001156-highlevel-pricing-guide) for texts, email and some AI |
+| **What you get** | Leads, conversations, bookings, deals and follow-up | A whole marketing suite |
+| **AI over MCP** | About 40 tools for that one job. HighWest itself holds every message an AI writes to a customer until a person sends it | [Hundreds of actions](https://marketplace.gohighlevel.com/docs/other/mcp/index.html) across the suite. Being asked first depends on the AI app you use |
+| **Where your data lives** | One file, on a server you choose | Their cloud |
+| **The code** | Open: read it, change it, have your AI check it | Closed |
+
+Compared in December 2026. HighWest is not connected with GoHighLevel. If we got something wrong, [tell us](https://github.com/capthvnsen/highwest/issues/new).
 
 ## Moving from GoHighLevel
 
