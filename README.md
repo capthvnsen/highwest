@@ -2,6 +2,33 @@
 
 A small, fast CRM. Sister app to BlueWest.
 
+## What it does, and what it doesn't
+
+HighWest is for one small business that captures leads and follows them up. It is one program with one database file.
+
+It has:
+
+- Contacts with tags, custom fields, notes, tasks and a timeline, and one pipeline of deals.
+- Conversations: email through your own Mailgun or Postmark account, and texts through your own Twilio or Telnyx account. With Twilio, calls can be forwarded, answered by an AI receptionist, or followed by a text when missed.
+- Workflows on a canvas, started by forms, tags, bookings, replies, calls, webhooks or a time of day.
+- Forms for your own website, and public booking pages.
+- One email or text to everyone in a chosen group (email needs Mailgun).
+- An AI agent that drafts replies from what you wrote, through your own OpenRouter key.
+- An API, webhooks and MCP, so your own AI or another app can work in it. Messages an AI writes that way wait for a person.
+- [Moving in](#moving-an-account-in) from an account elsewhere.
+
+It doesn't have:
+
+- A website or funnel builder, courses, communities, payments, invoices, or social media messages.
+- More than one pipeline, or money in anything but US dollars.
+- Texting from numbers outside the US and Canada, or from toll-free ones.
+- Several businesses in one install. Each has its own, and [one can list the others](#several-highwests).
+- Bookings written into Google Calendar. It only reads when people are busy.
+
+It is young. Its tests use stand-ins for the email, text and phone providers; [the check with live accounts](https://github.com/capthvnsen/highwest/issues/44) is still open. This page describes the code on `main`, which can be ahead of the latest release.
+
+Tried it, or decided against it? Say what was missing in [an issue](https://github.com/capthvnsen/highwest/issues/new). Issues are public: leave out customers' details and keys.
+
 ## Run it
 
 Each release publishes the image `ghcr.io/capthvnsen/highwest:<version>`, such as `:v0.2.3`, for amd64 and arm64.
@@ -149,6 +176,18 @@ An admin imports a CSV file in Settings, Import: up to 5 MB, 50,000 rows and 200
 - Custom fields, by name. The preview can also send any other column to one, or add a new field for it. A row that matches a contact fills only the fields that are empty there. In a file parted by semicolons or tabs, a number such as 1.200 can be a thousand or a fraction: the preview lists it, and the contact is added without it.
 
 Export contacts writes the same columns, so an export can be imported again. An opt-out whose email or phone no contact has, such as a deleted contact's, gets a row of its own at the end, with "opt-out only" as its source: importing it records the opt-out and adds no contact.
+
+## Moving an account in
+
+An admin can bring a GoHighLevel account over in Settings, Import, "Move to HighWest". The page lists the read-only key it needs and how to make it. HighWest only reads the old account, shows what will come before anything is written, and the move itself sends nothing.
+
+- What comes: contacts with their notes, open tasks, tags, custom fields and opt-outs, one pipeline's deals, the last 12 months of texts and emails (the newest 10,000 and 2,000), and appointments in the next 12 months.
+- Workflows come as drafts that are off, each with a list of what to check. A step with no match is marked and stops the draft from being published. The old account may not let its workflows be read; the page then has instructions for doing it with an AI agent instead.
+- Text consent comes only from a tag or custom field that an admin says is the business's record of it.
+- The phone number and the sending address have their own steps, in Settings, Texts and Settings, Email.
+- Forms, email templates, opening hours and connections to other apps are set up again by hand. The page lists them.
+
+Running it again adds only what is new. The key is kept sealed and deleted when the move is finished or cancelled.
 
 ## Copying a setup
 

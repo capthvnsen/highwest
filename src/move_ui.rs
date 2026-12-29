@@ -157,6 +157,15 @@ fn stays_behind() -> Markup {
                 li { "Finished tasks." }
                 li { "Who agreed to texts, unless you pick the tag or custom field that says so, before you move in." }
                 li { "A country with no other part of an address." }
+                li { "All pipelines but the one you pick." }
+            }
+            div.section-head { h2.t-section { "What to set up again by hand" } }
+            ul.stack-sm {
+                li { "Forms: make each one in Settings, Forms, and put the new one on your website." }
+                li { "Emails kept as templates: copy their words into the workflow step that sends them." }
+                li { "Opening hours: set them in Calendar, Hours, before you turn a booking type on." }
+                li { "Other apps that send to or read from the old account: give each its new webhook address or key." }
+                li { "Website pages, funnels and payments: HighWest has none, so keep them where they are or move them elsewhere." }
             }
         }
     }
