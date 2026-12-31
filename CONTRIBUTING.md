@@ -14,4 +14,4 @@ Every cargo step runs inside the pinned Rust build image, never on the host.
 
 ## Cutting a release
 
-Push a tag such as `v0.2.3`. `.github/workflows/release.yml` then runs `scripts/release-check.sh` on an amd64 and an arm64 machine, publishes both images and one multi-arch index to this repository's container registry, and drafts a release holding the index digest; publish the draft by hand. Starting the workflow by hand checks and builds only, unless "publish" is ticked.
+Push a tag such as `v0.2.3`. `.github/workflows/release.yml` then runs `scripts/release-check.sh` on amd64 and arm64 machines, its five parts side by side; when all pass it publishes both images and one multi-arch index to this repository's container registry, and drafts a release holding the index digest; publish the draft by hand. Starting the workflow by hand checks and builds only, unless "publish" is ticked.
