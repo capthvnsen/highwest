@@ -1720,9 +1720,8 @@ impl TextProvider for Telnyx {
             // Telnyx also reports a call ringing and being answered, which asks for nothing. It
             // names no direction, but a call in is one to this number. A post with a query is
             // the next step of a call, whatever it says it is.
-            let news = get("CallbackSource") == "call-progress-events"
-                && !over
-                && !held.url.contains('?');
+            let news =
+                get("CallbackSource") == "call-progress-events" && !over && !held.url.contains('?');
             let answers = Answers {
                 forwarding: self.forwarding.as_ref(),
                 receptionist: self.receptionist,
