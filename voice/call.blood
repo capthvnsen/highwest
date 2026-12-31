@@ -1,0 +1,209 @@
+/// One phone call, as rules with no sockets or clock of their own: what the phone service
+/// reports and what HighWest answers go in, what to do next comes out. Times are milliseconds.
+namespace voice
+
+/// How long the caller may stay silent before being asked if they are there.
+priv const QUIET_MS: u64 = 8_000
+/// How long to wait on a caller who has begun to speak, or on the opening greeting.
+priv const LISTEN_MS: u64 = 25_000
+/// An answer slower than this is covered by a short spoken filler.
+priv const FILLER_MS: u64 = 2_500
+/// An answer slower than this has failed.
+priv const ANSWER_MS: u64 = 20_000
+/// Answers dropped in a row because the caller kept talking. The next is spoken anyway.
+priv const MOST_SKIPPED: u64 = 2
+/// The most of the caller's words sent with one question.
+priv const MOST_WORDS: u64 = 1_000
+
+/// Something the connection must do for the call.
+@derive(std.Eq, std.Show)
+pub enum Act {
+    /// Words to speak. The caller can cut in only when `open`.
+    Speak { text: str, open: bool },
+    /// Ask HighWest what to say to `speech`.
+    Ask { call: str, speech: str, key: str, heard: Option<str> },
+    /// Give the call back to HighWest, saying why.
+    End { reason: str },
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Then {
+    Listen,
+    End,
+    Transfer,
+}
+
+priv struct Closing {
+    reason: str,
+    said_at: u64,
+    end_at: u64,
+}
+
+pub struct Call {
+    /// The phone service's id for the call, empty until it says hello.
+    pub id: str = "",
+    asked_at: Option<u64> = .None,
+    filled: bool = false,
+    /// What the caller said while HighWest was still answering.
+    waiting: str = "",
+    waiting_key: str = "",
+    skipped: u64 = 0,
+    /// How much of the last answer the caller heard, when it was not all of it.
+    heard: Option<str> = .None,
+    /// Whether the words now being spoken are HighWest's answer, not a filler of this program's.
+    answering: bool = false,
+    quiet_at: u64 = 0,
+    nudged: bool = false,
+    closing: Option<Closing> = .None,
+    pub ended: bool = false,
+}
+
+/// About how long `text` takes to say.
+priv fn spoken_ms(text: str) -> u64 { 1_000 + text.len() * 75 }
+
+priv fn Call.speak(mut c: Call, text: str, now: u64, mut out: Vec<Act>) {
+    c.quiet_at = now + spoken_ms(text) + QUIET_MS
+    out.push(Act.Speak { text: text.clone(), open: true })
+}
+
+/// Says `text`, then ends once it has been heard.
+priv fn Call.close(mut c: Call, text: str, reason: str, now: u64, mut out: Vec<Act>) {
+    if text.len() > 0 { out.push(Act.Speak { text: text.clone(), open: false }) }
+    let takes: u64 = if text.len() > 0 { spoken_ms(text) + 1_500 } else { 0 }
+    c.closing = .Some(Closing { reason: reason.clone(), said_at: now, end_at: now + takes })
+}
+
+priv fn Call.ask(mut c: Call, now: u64, mut out: Vec<Act>) {
+    let speech = std.mem.replace(mut c.waiting, "")
+    let key = std.mem.replace(mut c.waiting_key, "")
+    let heard: Option<str> = std.mem.replace<Option<str>>(mut c.heard, .None)
+    c.asked_at = .Some(now)
+    c.filled = false
+    c.answering = false
+    c.nudged = false
+    out.push(Act.Ask { call: c.id.clone(), speech: move speech, key: move key, heard: move heard })
+}
+
+/// Takes one message from the phone service. One it cannot read, or does not know, is nothing.
+pub fn Call.receive(mut c: Call, message: [u8], now: u64, mut out: Vec<Act>) {
+    if c.ended { return }
+    try { c.read(message, now, mut out)? } catch { std.json.Bad { .. } => () }
+}
+
+priv fn Call.read(mut c: Call, message: [u8], now: u64, mut out: Vec<Act>) fails { std.json.Bad } {
+    let m = std.json.Cursor.new(message)
+    let kind = m.str_or("type", "")?
+    if kind == "setup" {
+        if c.id.len() > 0 { return }
+        c.id = m.str_or("callSid", "")?
+        // After a dropped line the phone service first replays what the caller said meanwhile.
+        c.quiet_at = now + (if m.str_or("connectionType", "")? == "reconnect" { 2_000 } else { LISTEN_MS })
+        return
+    }
+    if c.id.len() == 0 { return }
+    if kind == "info" {
+        c.speaker(m.str_or("name", "")?, m.str_or("value", "")?, now)
+        return
+    }
+    // Goodbyes are said to the end.
+    if c.closing.is_some() { return }
+    if kind == "interrupt" {
+        if c.answering && c.asked_at.is_none() {
+            c.heard = .Some(m.str_or("utteranceUntilInterrupt", "")?)
+            c.answering = false
+        }
+        c.quiet_at = now + QUIET_MS
+        return
+    }
+    if kind == "prompt" && m.bool_or("last", true)? {
+        let said = m.str_or("voicePrompt", "")?
+        if said.trim().len() == 0 { return }
+        if c.waiting.len() > 0 { c.waiting.push(" ") }
+        c.waiting.push(said.trim())
+        if c.waiting.len() > MOST_WORDS {
+            c.waiting = c.waiting[0..c.waiting.floor_char_boundary(MOST_WORDS)].clone()
+        }
+    } else if kind == "dtmf" {
+        c.waiting_key = m.str_or("digit", "")?
+    } else {
+        return
+    }
+    if c.asked_at.is_none() { c.ask(now, mut out) }
+}
+
+/// Who is speaking, which only the phone service can hear.
+priv fn Call.speaker(mut c: Call, name: str, value: str, now: u64) {
+    if name == "agentSpeaking" && value == "off" {
+        c.quiet_at = now + QUIET_MS
+        // An earlier line may be what just finished, so the goodbye must have had half its time.
+        if c.closing is .Some(closing) {
+            let half = closing.said_at + (closing.end_at - closing.said_at) / 2
+            if now >= half {
+                c.closing = .Some(Closing { reason: closing.reason.clone(), said_at: closing.said_at, end_at: now })
+            }
+        }
+    } else if name == "clientSpeaking" {
+        c.quiet_at = now + (if value == "on" { LISTEN_MS } else { QUIET_MS })
+    }
+}
+
+/// Takes HighWest's answer to the question last asked.
+pub fn Call.answer(mut c: Call, say: str, then: Then, now: u64, mut out: Vec<Act>) {
+    if c.asked_at.is_none() || c.ended { return }
+    c.asked_at = .None
+    match then {
+        Then.End => { c.close(say, "done", now, mut out) },
+        Then.Transfer => { c.close(say, "transfer", now, mut out) },
+        Then.Listen => {
+            let more = c.waiting.len() > 0 || c.waiting_key.len() > 0
+            if more && c.skipped < MOST_SKIPPED {
+                // The caller has said more, so the answer is already out of date.
+                c.skipped += 1
+                c.heard = .Some("")
+                c.ask(now, mut out)
+                return
+            }
+            c.skipped = 0
+            c.answering = true
+            c.speak(say, now, mut out)
+            if more { c.ask(now, mut out) }
+        },
+    }
+}
+
+/// HighWest could not answer: it gets the call back and decides what the caller hears.
+pub fn Call.fail_over(mut c: Call, now: u64, mut out: Vec<Act>) {
+    if c.asked_at.is_none() { return }
+    c.asked_at = .None
+    c.close("", "failed", now, mut out)
+}
+
+/// Does whatever is due by `now`.
+pub fn Call.tick(mut c: Call, now: u64, mut out: Vec<Act>) {
+    if c.ended { return }
+    if c.closing is .Some(closing) {
+        if now >= closing.end_at {
+            c.ended = true
+            out.push(Act.End { reason: closing.reason.clone() })
+        }
+        return
+    }
+    if c.id.len() == 0 { return }
+    if c.asked_at is .Some(asked) {
+        if now >= asked + ANSWER_MS {
+            c.fail_over(now, mut out)
+        } else if !c.filled && now >= asked + FILLER_MS {
+            c.filled = true
+            c.speak("One moment, please.", now, mut out)
+        }
+        return
+    }
+    if now < c.quiet_at { return }
+    c.answering = false
+    if c.nudged {
+        c.close("I can't hear you, so I'll let you go. Please call again. Goodbye.", "silent", now, mut out)
+    } else {
+        c.nudged = true
+        c.speak("Sorry, I didn't hear anything. Are you still there?", now, mut out)
+    }
+}
