@@ -106,7 +106,20 @@ pub struct VoicePost {
     pub speech: Option<String>,
     /// Twilio's final call-status callback, which never carries speech.
     pub status_callback: bool,
+    /// Whether the `voice` program can hold this call, filled in by the gate.
+    pub live: bool,
+    /// Set when Twilio reports the end of what the call was last handed to.
+    pub session: Option<Session>,
     pub at: i64,
+}
+
+/// What a call Twilio hands back was doing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Session {
+    /// The live conversation, with the reason the `voice` program gave, empty when it broke.
+    Relay(String),
+    /// Ringing a person, and whether they picked up.
+    Through(bool),
 }
 
 /// The voice routing a Twilio number had before HighWest took it over. `None` is what
@@ -221,7 +234,40 @@ pub fn forwarding(settings: &Value) -> Option<Forwarding> {
 pub struct Receptionist {
     /// None answers messages only; a booking type the admin picked may offer times.
     pub booking_type: Option<i64>,
+    /// The words a call opens with, empty for HighWest's own.
+    pub greeting: String,
+    /// How the business wants its calls handled, in its own words.
+    pub instructions: String,
+    /// None is Twilio's own choice.
+    pub voice: Option<&'static CallVoice>,
+    /// The person a caller may be passed to. None takes a message instead.
+    pub transfer: Option<Forwarding>,
 }
+
+/// A voice Twilio can speak a live call in.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CallVoice {
+    pub id: &'static str,
+    pub provider: &'static str,
+    pub name: &'static str,
+}
+
+const fn call_voice(id: &'static str, provider: &'static str, name: &'static str) -> CallVoice {
+    CallVoice { id, provider, name }
+}
+
+/// The most characters of a greeting and of the instructions.
+pub const GREETING_MAX: usize = 300;
+pub const INSTRUCTIONS_MAX: usize = 2_000;
+
+pub const CALL_VOICES: [CallVoice; 6] = [
+    call_voice("en-US-Chirp3-HD-Aoede", "Google", "Aoede, a woman's voice"),
+    call_voice("en-US-Chirp3-HD-Kore", "Google", "Kore, a woman's voice"),
+    call_voice("en-US-Chirp3-HD-Charon", "Google", "Charon, a man's voice"),
+    call_voice("en-US-Chirp3-HD-Puck", "Google", "Puck, a man's voice"),
+    call_voice("Joanna-Neural", "Amazon", "Joanna, a woman's voice"),
+    call_voice("Matthew-Neural", "Amazon", "Matthew, a man's voice"),
+];
 
 pub fn receptionist(settings: &Value) -> Option<Receptionist> {
     let calls = &settings["calls"];
@@ -233,7 +279,21 @@ pub fn receptionist(settings: &Value) -> Option<Receptionist> {
         Some(v) => Some(v.as_i64()?),
     };
     saved_voice(settings)?;
-    Some(Receptionist { booking_type })
+    let text = |k: &str| calls[k].as_str().unwrap_or("").trim().to_owned();
+    let transfer = calls["transferTo"]
+        .as_str()
+        .filter(|to| textable(to))
+        .map(|to| Forwarding {
+            to: to.to_owned(),
+            ring_seconds: 20,
+        });
+    Some(Receptionist {
+        booking_type,
+        greeting: text("greeting"),
+        instructions: text("instructions"),
+        voice: CALL_VOICES.iter().find(|v| calls["voice"] == v.id),
+        transfer,
+    })
 }
 
 /// Whether the AI receptionist answers, which is the only voicemail HighWest hears of.
@@ -267,6 +327,14 @@ pub(crate) fn xml(s: &str) -> String {
 fn forward_twiml(held: &HeldRequest, forwarding: &Forwarding, caller: &str) -> String {
     let base = held.url.split_once('?').map_or(held.url, |(base, _)| base);
     let action = format!("{base}?dial=1");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Response>{}</Response>"#,
+        dial_verb(forwarding, &action, caller)
+    )
+}
+
+/// `<Dial>` for the business's own phone, posting its result to `action`.
+pub(crate) fn dial_verb(forwarding: &Forwarding, action: &str, caller: &str) -> String {
     // A withheld or odd caller id would make Twilio refuse the dial; its default is used instead.
     let caller_id = if phone_shaped(caller) {
         format!(r#" callerId="{}""#, xml(caller))
@@ -274,9 +342,9 @@ fn forward_twiml(held: &HeldRequest, forwarding: &Forwarding, caller: &str) -> S
         String::new()
     };
     format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><Response><Dial timeout="{}" action="{}" method="POST"{caller_id}>{}</Dial></Response>"#,
+        r#"<Dial timeout="{}" action="{}" method="POST"{caller_id}>{}</Dial>"#,
         forwarding.ring_seconds,
-        xml(&action),
+        xml(action),
         xml(&forwarding.to)
     )
 }
@@ -319,6 +387,10 @@ pub trait TextProvider: Send + Sync {
     fn read_hook(&self, held: &HeldRequest) -> Result<Hook, ProviderError>;
     /// The same for a call-status report or incoming-call webhook.
     fn read_call(&self, held: &HeldRequest) -> Result<CallHook, ProviderError>;
+    /// Whether Twilio signed this request to open a live call's connection.
+    fn opens_live(&self, _held: &HeldRequest) -> bool {
+        false
+    }
     /// The provider's own word for where the number stands on a US texting campaign, "" when it
     /// is on none. None when one question can't tell: Twilio would have to be asked about every
     /// Messaging Service in the account.
@@ -960,6 +1032,10 @@ impl TextProvider for Twilio {
         Ok(Hook { once, items })
     }
 
+    fn opens_live(&self, held: &HeldRequest) -> bool {
+        held.method == "GET" && self.signed(held)
+    }
+
     fn read_call(&self, held: &HeldRequest) -> Result<CallHook, ProviderError> {
         if held.method != "POST" || !self.signed(held) {
             return Err(ProviderError::Permanent("bad_signature"));
@@ -972,12 +1048,23 @@ impl TextProvider for Twilio {
         // Twilio signs the whole URL it called, query included. `dial=1` is the post back of
         // the `<Dial>` above, not the number's end-of-call status callback. `turn=N` is the
         // receptionist's `<Gather>` speech post.
+        // `relay=1` ends the receptionist's live conversation, and `through=1` its call to a person.
         let mut dial_result = false;
+        let mut session = None;
         let mut turn = None;
         if let Some((_, q)) = held.url.split_once('?') {
             for (k, v) in form_urlencoded::parse(q.as_bytes()) {
                 if k.as_ref() == "dial" && v.as_ref() == "1" {
                     dial_result = true;
+                } else if k.as_ref() == "through" {
+                    let status = get("DialCallStatus");
+                    session = Some(Session::Through(matches!(status, "completed" | "answered")));
+                } else if k.as_ref() == "relay" {
+                    let handed: Value =
+                        serde_json::from_str(get("HandoffData")).unwrap_or_default();
+                    let reason = handed["reason"].as_str().unwrap_or("");
+                    let ended = get("SessionStatus") == "ended";
+                    session = Some(Session::Relay(if ended { reason } else { "" }.to_owned()));
                 } else if k.as_ref() == "turn" {
                     let read = v.parse::<u32>().ok().filter(|n| *n <= 100);
                     if turn.is_some() || read.is_none() {
@@ -1048,6 +1135,8 @@ impl TextProvider for Twilio {
             turn,
             speech,
             status_callback,
+            live: false,
+            session,
             at,
         });
         Ok(CallHook {
@@ -1469,6 +1558,10 @@ impl TextProvider for Telnyx {
             _ => vec![],
         };
         Ok(Hook { once, items })
+    }
+
+    fn opens_live(&self, held: &HeldRequest) -> bool {
+        held.method == "GET" && self.signed(held)
     }
 
     fn read_call(&self, held: &HeldRequest) -> Result<CallHook, ProviderError> {

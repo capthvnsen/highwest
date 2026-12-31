@@ -123,6 +123,7 @@ build_arch() {
     *) fail "unknown architecture $arch" ;;
   esac
   log "== $arch image"
+  scripts/build-voice.sh "$arch" 2>&1 | tee -a "$OUT" || fail "$arch voice build failed"
   start=$(seconds)
   docker build --network none --platform "linux/$arch" \
     --build-arg "RUST_IMAGE=$rust_image" --build-arg "DISTROLESS_IMAGE=$distroless_image" \

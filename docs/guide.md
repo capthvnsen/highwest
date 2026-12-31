@@ -16,6 +16,20 @@ An “Alert the team” step emails or texts your own people, never a customer. 
 
 Importing contacts starts no workflows and sends nothing.
 
+## The AI receptionist
+
+On a Twilio number, an admin can have an assistant answer every call, in Settings, Texts, Calls. It answers questions, takes messages, books times and puts callers through to a person. It needs an OpenRouter key, saved in Settings, Cx Agent. You choose:
+
+- **How it answers:** the greeting. It has to say it's an automated assistant.
+- **How to handle calls:** what to ask, what to say, and when to put a caller through. It also knows what the Cx Agent settings say about your business, and it won't make up prices, times or promises.
+- **What it may book:** one booking type, or none.
+- **Phone to put callers through to:** rings for 20 seconds when a caller asks for a person or presses 0. If nobody picks up, it takes a message.
+- **Voice.**
+
+Each call leaves a note with what was said on the contact, and a task on Today. No sound is recorded. One number takes 20 calls an hour, and one call lasts up to 10 minutes.
+
+Calls are live: the caller can interrupt, and the voice is natural. That needs HighWest on a public `https` address and Twilio's Conversation Relay, which Twilio bills by the minute and asks you to accept terms for. Without either, or if the live line breaks, the same assistant carries on in Twilio's plain voice, one turn at a time.
+
 ## Moving an account in
 
 An admin can bring a GoHighLevel account over in Settings, Import, "Move to HighWest". The page lists the read-only key it needs and how to make it. HighWest only reads the old account, shows what will come before anything is written, and the move itself sends nothing.

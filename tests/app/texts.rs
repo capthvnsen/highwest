@@ -5251,6 +5251,7 @@ fn install_voice(t: &mut T, model: Arc<VoiceModel>) {
         cx: cx::Agent::new(model),
         tests: Default::default(),
         stopped_at: Default::default(),
+        voice: Default::default(),
         home_url: None,
         public_api: true,
         key_hashes: t.state.key_hashes.clone(),
@@ -5816,7 +5817,7 @@ async fn a_model_failure_hangs_up_politely_and_the_hourly_limit_turns_calls_away
     let conn = t
         .sql_i64("SELECT id FROM connections WHERE channel = 'text'")
         .await;
-    for n in 0..8 {
+    for n in 0..20 {
         t.sql(&format!(
             "INSERT INTO voice_calls (connection_id, provider_sid, caller, called, outcome, state, transcript, started_at)
              VALUES ({conn}, 'CAfill{n}', '+14155550199', '{OURS}', 'hungup', '{{}}', '', {at})"
@@ -5941,7 +5942,7 @@ async fn a_caller_who_hangs_up_mid_turn_still_leaves_their_words() {
     let conn = t
         .sql_i64("SELECT id FROM connections WHERE channel = 'text'")
         .await;
-    let started = at - 10 * 60_000;
+    let started = at - 15 * 60_000;
     t.sql(&format!(
         "INSERT INTO voice_calls (connection_id, provider_sid, caller, called, outcome, state, transcript, started_at)
          VALUES ({conn}, 'CAlost', '{BO_PHONE}', '{OURS}', 'active', '{{}}', 'Caller: Are you open Sunday?' || char(10), {started})"
@@ -6009,6 +6010,357 @@ async fn a_withheld_caller_still_leaves_a_message() {
     );
     assert_eq!(
         t.sql_i64("SELECT count(*) FROM tasks WHERE title = 'Call from Bo Reed: message'")
+            .await,
+        1
+    );
+}
+
+// ---- Live calls ------------------------------------------------------------------------------
+
+/// Saves a receptionist with words, a voice and a person of its own.
+async fn save_receptionist(t: &T, greeting: &str) -> (StatusCode, String) {
+    let (status, _, page) = t
+        .email_post(
+            "/settings/texts/calls",
+            "admin",
+            &[
+                ("call_mode", "receptionist"),
+                ("booking_type", "none"),
+                ("greeting", greeting),
+                ("instructions", "We fix roofs. Ask for the address."),
+                ("voice", "en-US-Chirp3-HD-Kore"),
+                ("person_phone", BO_PHONE),
+            ],
+        )
+        .await;
+    (status, page)
+}
+
+/// Asks for one live turn, as the `voice` program does.
+async fn live_turn(
+    t: &T,
+    token: &str,
+    key: &str,
+    sid: &str,
+    speech: &str,
+    heard: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut body = json!({ "line": key, "call": sid, "speech": speech, "key": "" });
+    if let Some(heard) = heard {
+        body["heard"] = heard.into();
+    }
+    let req = Request::post(highwest::voice::TURN)
+        .header("x-voice-token", token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let (code, _, body) = t.send(req).await;
+    (code, serde_json::from_str(&body).unwrap_or_default())
+}
+
+/// Twilio handing a call back, at `?relay=1` or `?through=1`.
+async fn handed_back(
+    t: &T,
+    w: &mut Strangers,
+    key: &str,
+    sid: &str,
+    query: &str,
+    extra: &[(&'static str, &str)],
+) -> String {
+    let mut params = twilio_call(ADA_PHONE, sid);
+    params.extend(extra.iter().map(|(k, v)| (*k, (*v).to_owned())));
+    let at = highwest::now_ms();
+    let id = hold_twilio_kind_query(w, ("call", "c", query), key, at, &params, None);
+    let (code, _, body) = t.send(held(w, &id)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    body
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_call_follows_the_owners_words_and_tries_a_person_first() {
+    let (t, _fake, model) = voice_setup().await;
+    let last_asked = || model.0.lock().unwrap().asked.last().cloned().unwrap();
+    // A greeting that hides what answers is not taken.
+    let (status, page) = save_receptionist(&t, "Hi, this is Sam at Lane Roofing.").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        page.contains("Say in the greeting that this is an automated assistant."),
+        "{page}"
+    );
+    let greeting = "Hi, this is the automated assistant at Lane Roofing.";
+    let (status, page) = save_receptionist(&t, greeting).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    let page = t.get("/settings/texts", Some(&t.person("admin"))).await.2;
+    assert!(
+        page.contains(greeting) && page.contains("Kore, a woman's voice"),
+        "{page}"
+    );
+
+    let key = t.text_key().await;
+    let voice = &t.state.voice;
+    voice.listens_at(9);
+    let at = highwest::now_ms();
+    let mut w = Strangers::new();
+    let first = hold_twilio_call(&mut w, &key, at, &twilio_call(ADA_PHONE, "CAlive"), None);
+    let (_, _, body) = t.send(held(&w, &first)).await;
+    for part in [
+        &format!(r#"<Connect action="{ISS}/c/{key}?relay=1""#),
+        &format!(r#"/c/{key}/live""#),
+        r#"ttsProvider="Google" voice="en-US-Chirp3-HD-Kore""#,
+        &format!(r#"welcomeGreeting="{greeting}""#),
+    ] {
+        assert!(body.contains(part), "{part} in {body}");
+    }
+
+    // Only the voice program is answered, and only about a call that is going on.
+    let token = voice.token();
+    let (code, _) = live_turn(&t, "guess", &key, "CAlive", "Hello", None).await;
+    assert_ne!(code, StatusCode::OK);
+    let (code, _) = live_turn(&t, token, &key, "CAother", "Hello", None).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    assert_eq!(model.asks(), 0);
+
+    model.will(Ok(voice_reply(
+        "continue",
+        "Yes, we do. What is the address?",
+    )));
+    let (code, said) = live_turn(&t, token, &key, "CAlive", "Do you fix roofs?", None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        said,
+        json!({ "say": "Yes, we do. What is the address?", "then": "listen" })
+    );
+    assert!(
+        last_asked().contains("We fix roofs. Ask for the address.")
+            && last_asked().contains("<person_available>yes</person_available>"),
+        "{}",
+        last_asked()
+    );
+
+    // The model may not say it is passing the call on: only HighWest does that.
+    model.will(Ok(voice_reply("continue", "I'll transfer you now.")));
+    let (_, said) = live_turn(
+        &t,
+        token,
+        &key,
+        "CAlive",
+        "Get me a person",
+        Some("Yes, we"),
+    )
+    .await;
+    assert!(
+        !said["say"].as_str().unwrap().contains("transfer"),
+        "{said}"
+    );
+    assert!(
+        last_asked().contains("Assistant: Yes, we (cut off by the caller)")
+            && !last_asked().contains("What is the address?"),
+        "{}",
+        last_asked()
+    );
+    model.will(Ok(voice_reply("transfer", "One moment.")));
+    let (_, said) = live_turn(&t, token, &key, "CAlive", "A person, please", None).await;
+    assert_eq!(said["then"], "transfer", "{said}");
+    let transfer = [
+        ("SessionStatus", "ended"),
+        ("HandoffData", r#"{"reason":"transfer"}"#),
+    ];
+    let dial = handed_back(&t, &mut w, &key, "CAlive", "relay=1", &transfer).await;
+    assert!(
+        dial.contains(r#"<Dial timeout="20""#)
+            && dial.contains(&format!("/c/{key}?through=1"))
+            && dial.contains(&format!(">{BO_PHONE}</Dial>")),
+        "{dial}"
+    );
+
+    // Nobody picks up: the assistant is back, and does not offer a person again.
+    let missed = [("DialCallStatus", "no-answer")];
+    let back = handed_back(&t, &mut w, &key, "CAlive", "through=1", &missed).await;
+    assert!(
+        back.contains("<ConversationRelay") && back.contains("nobody can come to the phone"),
+        "{back}"
+    );
+    model.will(Ok(voice_message(
+        "Ada Lane",
+        "a leak",
+        "",
+        "Thanks Ada. Goodbye.",
+    )));
+    let (_, said) = live_turn(&t, token, &key, "CAlive", "Ada Lane, a leak", None).await;
+    assert_eq!(said["then"], "end", "{said}");
+    assert!(last_asked().contains("<person_available>no</person_available>"));
+    let (code, _) = live_turn(&t, token, &key, "CAlive", "Hello?", None).await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "the call is over");
+    assert_eq!(
+        t.sql_text("SELECT title FROM tasks WHERE title LIKE 'Call from%'")
+            .await,
+        "Call from Ada Lane: message"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_call_that_breaks_goes_on_the_plain_way() {
+    let (t, _fake, model) = voice_setup().await;
+    receptionist_on(&t, "none").await;
+    let key = t.text_key().await;
+    t.state.voice.listens_at(9);
+    let at = highwest::now_ms();
+    let mut w = Strangers::new();
+    let first = hold_twilio_call(&mut w, &key, at, &twilio_call(ADA_PHONE, "CAbroke"), None);
+    t.send(held(&w, &first)).await;
+    // A turn was still being answered when the line broke.
+    let call = t
+        .sql_i64("SELECT id FROM voice_calls WHERE provider_sid = 'CAbroke'")
+        .await;
+    t.sql(&format!(
+        "INSERT INTO voice_turns (call_id, turn, speech, created_at) VALUES ({call}, 1, 'My gate is broken', {at})"
+    ))
+    .await;
+    let failed = [("SessionStatus", "failed"), ("ErrorCode", "64105")];
+    let plain = handed_back(&t, &mut w, &key, "CAbroke", "relay=1", &failed).await;
+    assert!(
+        plain.contains("Please go on") && plain.contains(&format!("/c/{key}?turn=3")),
+        "{plain}"
+    );
+    model.will(Ok(voice_message("Ada", "gate", "", "Thanks Ada. Goodbye.")));
+    let turn = hold_twilio_turn(
+        &mut w,
+        &key,
+        at,
+        3,
+        &twilio_turn(ADA_PHONE, "CAbroke", "It's Ada"),
+    );
+    let (_, _, answer) = t.send(held(&w, &turn)).await;
+    assert!(
+        answer.contains("Thanks Ada. Goodbye.</Say><Hangup/>"),
+        "{answer}"
+    );
+    let asked = model.0.lock().unwrap().asked.last().cloned().unwrap();
+    assert!(asked.contains("Caller: My gate is broken"), "{asked}");
+}
+
+/// A message to the phone agent's connection, as Twilio frames it.
+fn twilio_frame(message: &Value) -> Vec<u8> {
+    let body = message.to_string();
+    let mut out = vec![0x81, 0x80 | 126];
+    out.extend(u16::try_from(body.len()).unwrap().to_be_bytes());
+    let mask = [7u8, 21, 99, 3];
+    out.extend(mask);
+    out.extend(body.bytes().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
+    out
+}
+
+/// The next message the phone agent sends.
+async fn agent_says(s: &mut tokio::net::TcpStream) -> Value {
+    use tokio::io::AsyncReadExt;
+    let read = async {
+        let mut head = [0u8; 2];
+        s.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[0], 0x81, "a whole text message");
+        let mut len = usize::from(head[1]);
+        if len == 126 {
+            len = usize::from(s.read_u16().await.unwrap());
+        }
+        let mut body = vec![0; len];
+        s.read_exact(&mut body).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(20), read)
+        .await
+        .expect("the agent answers")
+}
+
+/// The whole path but the phone network: a signed connection through HighWest to the real
+/// `voice` program, which asks HighWest for each turn. scripts/check.sh builds the program.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_live_call_runs_through_the_real_voice_program() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let program = std::env::var("HW_VOICE").expect("HW_VOICE: run scripts/build-voice.sh first");
+    let (t, _fake, model) = voice_setup().await;
+    receptionist_on(&t, "none").await;
+    let key = t.text_key().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = listener.local_addr().unwrap().port();
+    let app = t.state.clone();
+    tokio::spawn(highwest::serve(
+        listener,
+        app.clone(),
+        Duration::from_secs(5),
+        std::future::pending(),
+    ));
+    tokio::spawn(async move { highwest::voice::run(&app.voice, &program, here).await });
+    for _ in 0..100 {
+        if t.state.voice.running() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(t.state.voice.running(), "the voice program started");
+
+    let at = highwest::now_ms();
+    let mut w = Strangers::new();
+    let first = hold_twilio_call(&mut w, &key, at, &twilio_call(ADA_PHONE, "CAreal"), None);
+    let (_, _, body) = t.send(held(&w, &first)).await;
+    assert!(body.contains("<ConversationRelay"), "{body}");
+
+    let open = |signature: String| {
+        let key = key.clone();
+        async move {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", here))
+                .await
+                .unwrap();
+            let hello = format!(
+                "GET /c/{key}/live HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Twilio-Signature: {signature}\r\n\r\n"
+            );
+            s.write_all(hello.as_bytes()).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(s.read_u8().await.unwrap());
+            }
+            (s, String::from_utf8(head).unwrap().to_lowercase())
+        }
+    };
+    let (_, refused) = open("bm90IGl0".into()).await;
+    assert!(refused.starts_with("http/1.1 403"), "{refused}");
+    let (mut s, head) = open(sign_twilio(&format!("{ISS}/c/{key}/live"), &[])).await;
+    assert!(
+        head.starts_with("http/1.1 101")
+            && head.contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo="),
+        "{head}"
+    );
+
+    let hello = json!({ "type": "setup", "callSid": "CAreal", "from": ADA_PHONE });
+    s.write_all(&twilio_frame(&hello)).await.unwrap();
+    model.will(Ok(voice_reply(
+        "continue",
+        "I can take a message for them.",
+    )));
+    let prompt = |words: &str| json!({ "type": "prompt", "voicePrompt": words, "last": true });
+    s.write_all(&twilio_frame(&prompt("Is anyone there?")))
+        .await
+        .unwrap();
+    let said = agent_says(&mut s).await;
+    assert_eq!(
+        (&said["type"], &said["token"], &said["last"]),
+        (
+            &json!("text"),
+            &json!("I can take a message for them."),
+            &json!(true)
+        )
+    );
+    model.will(Ok(voice_message("Ada Lane", "a leak", "", "Bye.")));
+    s.write_all(&twilio_frame(&prompt("Ada Lane, I have a leak")))
+        .await
+        .unwrap();
+    assert_eq!(agent_says(&mut s).await["token"], "Bye.");
+    // The goodbye is given time to be heard, then the call is handed back.
+    let end = agent_says(&mut s).await;
+    assert_eq!(
+        (&end["type"], &end["handoffData"]),
+        (&json!("end"), &json!(r#"{"reason":"done"}"#))
+    );
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM tasks WHERE title = 'Call from Ada Lane: message'")
             .await,
         1
     );

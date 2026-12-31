@@ -154,6 +154,11 @@ test "a key press is passed on" {
     let c = started()
     assert hears(mut c, "{\"type\":\"dtmf\",\"digit\":\"0\"}", 50)
         == [Act.Ask { call: "CA1", speech: "", key: "0", heard: .None }]
+    // Keys pressed while HighWest is answering go together.
+    let _ = hears(mut c, "{\"type\":\"dtmf\",\"digit\":\"4\"}", 60)
+    let _ = hears(mut c, "{\"type\":\"dtmf\",\"digit\":\"2\"}", 70)
+    assert answers(mut c, "Yes?", Then.Listen, 80)
+        == [Act.Ask { call: "CA1", speech: "", key: "42", heard: .Some("") }]
 }
 
 test "a call picked up again asks soon for what was missed" {

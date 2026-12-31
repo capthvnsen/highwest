@@ -411,6 +411,12 @@ pub fn matched(path: &str) -> Option<(Class, &str)> {
     inbox::token_ok(key).then_some((class, key))
 }
 
+/// The key in the address Twilio opens a live call's connection at.
+fn live_call(path: &str) -> Option<&str> {
+    let key = path.strip_prefix("/c/")?.strip_suffix("/live")?;
+    inbox::token_ok(key).then_some(key)
+}
+
 /// The script a business puts on its website, and where that script says a browser is back.
 pub(crate) const VISIT_SCRIPT: &str = "/visit.js";
 const VISIT: &str = "/visit";
@@ -419,6 +425,9 @@ const VISIT: &str = "/visit";
 pub fn route(path: &str) -> Option<&'static str> {
     if let Some(fixed) = [VISIT_SCRIPT, VISIT].into_iter().find(|p| *p == path) {
         return Some(fixed);
+    }
+    if live_call(path).is_some() {
+        return Some("/c/{key}/live");
     }
     Some(match matched(path)?.0 {
         Class::Form => "/f/{key}",
@@ -506,7 +515,15 @@ pub async fn serve(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> R
     match req.uri().path() {
         VISIT_SCRIPT => return visit_script(req.method()),
         VISIT => return gate.visit(req).await,
+        // Anyone else asking finds no such page.
+        crate::voice::TURN if gate.app.voice.asks(req.headers()) => {
+            return gate.voice_turn(req).await;
+        }
         _ => {}
+    }
+    if let Some(key) = live_call(req.uri().path()) {
+        let key = key.to_owned();
+        return gate.open_live(key, req).await;
     }
     let Some((class, key)) = matched(req.uri().path()) else {
         return next.run(req).await;
@@ -807,21 +824,8 @@ impl Gate {
         if req.method() != Method::POST {
             return refuse(class, StatusCode::METHOD_NOT_ALLOWED, UNREAD);
         }
-        let who = self.visitor(&req).await;
-        let Some(known) = self.admit(class, &key, &who) else {
-            return refuse(class, StatusCode::TOO_MANY_REQUESTS, AGAIN);
-        };
-        let wanted = key.clone();
-        let found = self
-            .job(class, false, move |c| {
-                Ok(crate::email::by_key(c, &wanted)?.filter(|conn| conn.channel == "text"))
-            })
-            .await;
-        let real = found.as_ref().ok().map(|conn| conn.is_some());
-        self.found(class, &key, &who, known, real);
-        let conn = match found {
-            Ok(Some(conn)) => conn,
-            Ok(None) => return refuse(class, StatusCode::NOT_FOUND, UNREAD),
+        let conn = match self.called(&key, &req).await {
+            Ok(conn) => conn,
             Err(res) => return res,
         };
         let Ok(_place) = self.hooks.try_acquire() else {
@@ -852,7 +856,8 @@ impl Gate {
             Ok(done) => done,
             Err(res) => return res,
         };
-        if let Some(voice) = done.voice {
+        if let Some(mut voice) = done.voice {
+            voice.live = self.app.voice.running();
             return self.answer_voice(voice).await;
         }
         let inbox::CallDone {
@@ -886,6 +891,68 @@ impl Gate {
             "no_connection" => refuse(class, StatusCode::NOT_FOUND, UNREAD),
             "bad_signature" => refuse(class, StatusCode::FORBIDDEN, UNREAD),
             _ => refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN),
+        }
+    }
+
+    /// The text connection a call address belongs to.
+    async fn called(&self, key: &str, req: &Request) -> Result<crate::email::Conn, Response> {
+        let class = Class::Call;
+        let who = self.visitor(req).await;
+        let Some(known) = self.admit(class, key, &who) else {
+            return Err(refuse(class, StatusCode::TOO_MANY_REQUESTS, AGAIN));
+        };
+        let wanted = key.to_owned();
+        let found = self
+            .job(class, false, move |c| {
+                Ok(crate::email::by_key(c, &wanted)?.filter(|conn| conn.channel == "text"))
+            })
+            .await;
+        let real = found.as_ref().ok().map(|conn| conn.is_some());
+        self.found(class, key, &who, known, real);
+        found?.ok_or_else(|| refuse(class, StatusCode::NOT_FOUND, UNREAD))
+    }
+
+    /// Twilio opening the connection of a live call, which goes on to the `voice` program once
+    /// its signature is checked.
+    async fn open_live(&self, key: String, req: Request) -> Response {
+        let class = Class::Call;
+        let conn = match self.called(&key, &req).await {
+            Ok(conn) => conn,
+            Err(res) => return res,
+        };
+        let (mut parts, _) = req.into_parts();
+        let asked = item(class, key.clone(), &parts, Vec::new());
+        if !inbox::opens_live(&conn, &asked, &self.checks()) {
+            if !self.targets.take(format!("c {}", conn.id), HOOK_EACH) {
+                return refuse(class, StatusCode::TOO_MANY_REQUESTS, AGAIN);
+            }
+            return refuse(class, StatusCode::FORBIDDEN, UNREAD);
+        }
+        match self.app.voice.connect(&key, &mut parts).await {
+            Some(res) => res,
+            None => refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN),
+        }
+    }
+
+    /// One turn of a live call, asked by the `voice` program.
+    async fn voice_turn(&self, req: Request) -> Response {
+        let read = to_bytes(req.into_body(), 16 * 1024);
+        let Ok(Ok(body)) = tokio::time::timeout(BODY_WITHIN, read).await else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Ok(turn) = serde_json::from_slice::<crate::receptionist::LiveTurn>(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let at = self.app.call_time();
+        let post = self
+            .job(Class::Call, false, move |c| {
+                crate::receptionist::live_turn(c, &turn, at)
+            })
+            .await;
+        match post {
+            Ok(Some(post)) => self.answer_voice(post).await,
+            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+            Err(res) => res,
         }
     }
 
@@ -1283,9 +1350,22 @@ impl Gate {
     /// than a short answer takes, even when the model is slow.
     async fn answer_voice(&self, post: crate::texts::VoicePost) -> Response {
         use crate::receptionist::Prepare;
-        let xml = |body: String| {
-            ([(header::CONTENT_TYPE, "text/xml; charset=utf-8")], body).into_response()
+        let kind = if post.live && post.turn.is_some() {
+            "application/json"
+        } else {
+            "text/xml; charset=utf-8"
         };
+        let xml = |body: String| ([(header::CONTENT_TYPE, kind)], body).into_response();
+        if let Some(session) = post.session.clone().filter(|_| !post.status_callback) {
+            let origin = self.app.origin.clone();
+            let at = self.app.call_time();
+            let next = self
+                .job(Class::Call, false, move |c| {
+                    crate::receptionist::after_session(c, &post, &session, &origin, at)
+                })
+                .await;
+            return next.map_or_else(|res| res, xml);
+        }
         let mut waits = 0u32;
         let ask = loop {
             let seal = self.app.seal.clone();

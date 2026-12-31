@@ -58,6 +58,7 @@ pub mod time;
 pub mod tools;
 mod trial;
 pub mod visits;
+pub mod voice;
 mod web;
 pub mod webhooks;
 mod webhooks_ui;
@@ -125,6 +126,8 @@ pub struct AppState {
     pub known: public::Known,
     /// Google Calendar free and busy times, when this server is set up for them.
     pub google: google::Google,
+    /// The program that holds live calls.
+    pub voice: voice::Voice,
     /// The time a key's or an agent's call is made at: 0, as the program leaves it, is the
     /// machine's clock. A test stops it, so the times it books mean the same on any day.
     pub stopped_at: AtomicI64,
@@ -246,7 +249,10 @@ pub async fn serve(
             req.extensions_mut().insert(ConnectInfo(peer));
             router.call(req)
         });
-        let conn = open.watch(http.serve_connection(TokioIo::new(stream), service));
+        let conn = open.watch(
+            http.serve_connection(TokioIo::new(stream), service)
+                .with_upgrades(),
+        );
         tokio::spawn(async move {
             let _place = place;
             conn.await

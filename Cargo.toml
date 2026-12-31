@@ -36,7 +36,7 @@ serde_json = "1"
 # Twilio signs its webhooks with HMAC-SHA1.
 sha1 = "0.10"
 sha2 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tower-http = { version = "0.6", features = ["catch-panic", "compression-gzip", "timeout"] }
 # rustls with its bundled root certificates, so provider calls need nothing from the image.
 ureq = { version = "2", default-features = false, features = ["tls"] }
@@ -48,7 +48,6 @@ webpki-roots = "0.26"
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["io-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [profile.release]

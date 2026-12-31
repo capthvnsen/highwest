@@ -256,6 +256,7 @@ pub(super) fn install(t: &mut T, google: Google, log: bool, agent: highwest::cx:
         cx: agent,
         tests: Default::default(),
         stopped_at: Default::default(),
+        voice: Default::default(),
         home_url: None,
         public_api: true,
         key_hashes: s.key_hashes.clone(),

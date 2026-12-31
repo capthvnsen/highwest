@@ -114,6 +114,20 @@ fn calls_card(conn: &Conn, typed: &Typed, types: &[(i64, String)]) -> Markup {
         )
     };
     let forward = mode_value == "forward";
+    // What was typed when the save was refused, else what is saved.
+    let shown = |field: &str, saved: Option<String>| match typed.fields {
+        Some(_) => typed.get(field).to_owned(),
+        None => saved.unwrap_or_default(),
+    };
+    let on = receptionist.as_ref();
+    let greeting = shown("greeting", on.map(|r| r.greeting.clone()));
+    let instructions = shown("instructions", on.map(|r| r.instructions.clone()));
+    let voice_value = shown("voice", on.and_then(|r| r.voice).map(|v| v.id.to_owned()));
+    let person = on.and_then(|r| r.transfer.as_ref());
+    let person_phone = shown(
+        "person_phone",
+        person.map(|p| shown_phone(&p.to).into_owned()),
+    );
     // The saved copy shows for what the connection is doing, not the mode last typed: it is
     // the promise that turning answering off can put the number back as it was.
     let answering = forwarding.is_some() || receptionist.is_some();
@@ -150,6 +164,14 @@ fn calls_card(conn: &Conn, typed: &Typed, types: &[(i64, String)]) -> Markup {
                                 None => "No booking; messages only",
                             }
                         }
+                        dt { "Puts callers through to" }
+                        dd {
+                            @match &r.transfer {
+                                Some(to) => span.mono { (shown_phone(&to.to)) },
+                                None => "Nobody; takes a message",
+                            }
+                        }
+                        dt { "Voice" } dd { (r.voice.map_or("Standard", |v| v.name)) }
                     }
                 }
                 @if answering {
@@ -197,6 +219,31 @@ fn calls_card(conn: &Conn, typed: &Typed, types: &[(i64, String)]) -> Markup {
                             }
                         }
                         div.t-meta { "Only times HighWest itself would offer. Everything else becomes a message." }
+                    }
+                    div.field.for-receptionist {
+                        label for="greeting" { "How it answers" }
+                        textarea.textarea id="greeting" name="greeting" rows="2" maxlength=(texts::GREETING_MAX) placeholder="Hello, this is the automated assistant for your business. How can I help you?" aria-invalid=[typed.bad("greeting")] { (greeting) }
+                        div.t-meta { "Leave empty for the usual greeting. Your own must say it's an automated assistant." }
+                    }
+                    div.field.for-receptionist {
+                        label for="instructions" { "How to handle calls" }
+                        textarea.textarea id="instructions" name="instructions" rows="5" maxlength=(texts::INSTRUCTIONS_MAX) placeholder="Ask what the job is and the address. If water is leaking, put them through." aria-invalid=[typed.bad("instructions")] { (instructions) }
+                        div.t-meta { "What to ask, what to say about common questions, and when to put a caller through. It also knows what Cx Agent settings say about your business." }
+                    }
+                    div.field.for-receptionist {
+                        label for="person_phone" { "Phone to put callers through to" }
+                        input.input.mono id="person_phone" name="person_phone" type="tel" autocomplete="off" maxlength="40" value=(person_phone) aria-invalid=[typed.bad("person_phone")];
+                        div.t-meta { "Rings for 20 seconds when a caller asks for a person. If nobody picks up, it takes a message. Leave empty to always take a message." }
+                    }
+                    div.field.for-receptionist {
+                        label for="voice" { "Voice" }
+                        select.select id="voice" name="voice" aria-invalid=[typed.bad("voice")] {
+                            option value="" selected[voice_value.is_empty()] { "Standard" }
+                            @for v in &texts::CALL_VOICES {
+                                option value=(v.id) selected[voice_value == v.id] { (v.name) }
+                            }
+                        }
+                        div.t-meta { "Used in live calls, which need HighWest on a public https address." }
                     }
                     div.notice.for-forward role="note" {
                         (icon(ALERT))
@@ -658,6 +705,64 @@ fn forward_phone_of(f: &HashMap<String, String>) -> Result<String, (&'static str
     }
 }
 
+/// The receptionist's own words, voice and person, each only when given.
+fn receptionist_extras(
+    f: &HashMap<String, String>,
+    own: Option<&str>,
+) -> Result<Vec<(&'static str, serde_json::Value)>, (&'static str, &'static str)> {
+    let text = |k: &str| crate::web::clean_note(f.get(k).map_or("", String::as_str));
+    let mut out = Vec::new();
+    let greeting = text("greeting").replace('\n', " ");
+    if greeting.chars().count() > texts::GREETING_MAX {
+        return Err(("greeting", "Keep the greeting to 300 characters."));
+    }
+    if !greeting.is_empty() {
+        if !crate::cx::says_it_is_a_machine(&greeting) || crate::cx::claims_human(&greeting) {
+            return Err((
+                "greeting",
+                "Say in the greeting that this is an automated assistant.",
+            ));
+        }
+        out.push(("greeting", greeting.into()));
+    }
+    let instructions = text("instructions");
+    if instructions.chars().count() > texts::INSTRUCTIONS_MAX {
+        return Err((
+            "instructions",
+            "Keep how to handle calls to 2,000 characters.",
+        ));
+    }
+    if !instructions.is_empty() {
+        out.push(("instructions", instructions.into()));
+    }
+    let voice = f.get("voice").map_or("", String::as_str);
+    if !voice.is_empty() {
+        if !texts::CALL_VOICES.iter().any(|v| v.id == voice) {
+            return Err(("voice", "Pick a voice."));
+        }
+        out.push(("voice", voice.into()));
+    }
+    let phone = f.get("person_phone").map_or(String::new(), |v| clean(v));
+    if !phone.is_empty() {
+        match typed_phone(&phone) {
+            Ok(Some(n)) if own == Some(n.as_str()) => {
+                return Err((
+                    "person_phone",
+                    "Use a different phone from the texting number.",
+                ));
+            }
+            Ok(Some(n)) if texts::textable(&n) => out.push(("transferTo", n.into())),
+            _ => {
+                return Err((
+                    "person_phone",
+                    "Use a US or Canadian phone number, like +1 415 555 0123.",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn ring_seconds_of(f: &HashMap<String, String>) -> Result<u32, (&'static str, &'static str)> {
     let raw = f.get("ring_seconds").map_or(String::new(), |v| clean(v));
     let seconds = if raw.is_empty() {
@@ -1002,7 +1107,14 @@ pub async fn save_calls(
                 None if raw_type.is_empty() && types.len() == 1 => Some(types[0].id),
                 None => None,
             };
+            let extras = match receptionist_extras(&f, conn.settings["number"].as_str()) {
+                Ok(extras) => extras,
+                Err(p) => return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await,
+            };
             let mut calls = json!({ "mode": "receptionist" });
+            for (name, value) in extras {
+                calls[name] = value;
+            }
             if let Some(id) = booking_type {
                 calls["bookingType"] = id.into();
             }

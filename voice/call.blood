@@ -124,7 +124,7 @@ priv fn Call.read(mut c: Call, message: [u8], now: u64, mut out: Vec<Act>) fails
             c.waiting = c.waiting[0..c.waiting.floor_char_boundary(MOST_WORDS)].clone()
         }
     } else if kind == "dtmf" {
-        c.waiting_key = m.str_or("digit", "")?
+        if c.waiting_key.len() < 20 { c.waiting_key.push(m.str_or("digit", "")?) }
     } else {
         return
     }

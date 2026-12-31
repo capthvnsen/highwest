@@ -130,6 +130,7 @@ fn install(t: &mut T, model: Arc<Model>, log: bool) {
         cx: cx::Agent::new(model),
         tests: Default::default(),
         stopped_at: Default::default(),
+        voice: Default::default(),
         home_url: None,
         public_api: true,
         key_hashes: t.state.key_hashes.clone(),

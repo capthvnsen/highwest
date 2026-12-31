@@ -26,6 +26,7 @@ pub(super) fn built_in(t: &mut T, origin: &str) {
         cx: offline_cx(),
         tests: Default::default(),
         stopped_at: Default::default(),
+        voice: Default::default(),
         home_url: None,
         public_api: true,
         key_hashes: s.key_hashes.clone(),

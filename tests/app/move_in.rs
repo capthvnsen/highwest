@@ -358,6 +358,7 @@ async fn setup_move(old: Old) -> (T, Fake) {
         cx: offline_cx(),
         tests: Default::default(),
         stopped_at: Default::default(),
+        voice: Default::default(),
         home_url: None,
         public_api: true,
         key_hashes: t.db.call(|c| highwest::api::Hashes::read(c)).await.unwrap(),

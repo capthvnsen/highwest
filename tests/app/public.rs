@@ -1051,6 +1051,7 @@ pub(super) fn behind(t: &mut T, proxies: &str) {
         cx: offline_cx(),
         tests: Default::default(),
         stopped_at: Default::default(),
+        voice: Default::default(),
         home_url: None,
         public_api: false,
         key_hashes: s.key_hashes.clone(),
