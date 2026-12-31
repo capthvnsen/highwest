@@ -1311,20 +1311,17 @@ impl Telnyx {
     }
 
     /// The account's TeXML application that answers at `voice_url`.
-    fn application(&self, voice_url: &str) -> Result<Option<String>, ProviderError> {
+    fn application(&self, voice_url: &str) -> Result<Option<Value>, ProviderError> {
         let path = "/v2/texml_applications?page%5Bsize%5D=250";
         let v = json_of(answer(self.req("GET", path).call(), false).map_err(|(e, _)| e)?);
         let all = v["data"]
             .as_array()
             .ok_or(ProviderError::Temporary("unreadable"))?;
-        Ok(all
-            .iter()
-            .find(|a| a["voice_url"] == voice_url)
-            .and_then(|a| a["id"].as_str())
-            .map(str::to_owned))
+        Ok(all.iter().find(|a| a["voice_url"] == voice_url).cloned())
     }
 
-    fn new_application(&self, voice_url: &str) -> Result<String, ProviderError> {
+    /// Makes the application, or brings the one with this id up to date.
+    fn save_application(&self, voice_url: &str, id: Option<&str>) -> Result<String, ProviderError> {
         // Without an outbound voice profile Telnyx lets no call out, so nobody could be put
         // through to a person.
         let v = json_of(
@@ -1345,11 +1342,15 @@ impl Telnyx {
         if let Some(profile) = profile {
             wanted["outbound"] = json!({ "outbound_voice_profile_id": profile });
         }
-        let made = answer(
-            json_send(self.req("POST", "/v2/texml_applications"), wanted),
-            false,
-        );
-        json_of(made.map_err(|(e, _)| e)?)["data"]["id"]
+        let req = match id {
+            Some(id) => {
+                let id = crate::web::url_encode(id);
+                self.req("PATCH", &format!("/v2/texml_applications/{id}"))
+            }
+            None => self.req("POST", "/v2/texml_applications"),
+        };
+        let saved = answer(json_send(req, wanted), false);
+        json_of(saved.map_err(|(e, _)| e)?)["data"]["id"]
             .as_str()
             .map(str::to_owned)
             .ok_or(ProviderError::Temporary("unreadable"))
@@ -1673,16 +1674,23 @@ impl TextProvider for Telnyx {
     }
 
     fn point_voice(&self, voice_url: &str) -> Result<(), ProviderError> {
-        let application = match self.application(voice_url)? {
-            Some(id) => id,
-            None => self.new_application(voice_url)?,
+        let old = self.application(voice_url)?;
+        let id = old.as_ref().and_then(|a| a["id"].as_str());
+        let calls_out = old
+            .as_ref()
+            .and_then(|a| a["outbound"]["outbound_voice_profile_id"].as_str())
+            .is_some_and(|profile| !profile.is_empty());
+        let application = match id {
+            Some(id) if calls_out => id.to_owned(),
+            _ => self.save_application(voice_url, id)?,
         };
         self.connect_number(Some(&application))
     }
 
     fn voice_points_at(&self, voice_url: &str) -> Result<bool, ProviderError> {
         let now = self.read_voice()?.voice_application_sid;
-        Ok(now.is_some() && now == self.application(voice_url)?)
+        let ours = self.application(voice_url)?;
+        Ok(now.is_some() && now.as_deref() == ours.as_ref().and_then(|a| a["id"].as_str()))
     }
 
     fn restore_voice(&self, saved: &VoiceRouting) -> Result<(), ProviderError> {
@@ -1695,15 +1703,25 @@ impl TextProvider for Telnyx {
         }
         let kind = header(held, "content-type");
         if kind.starts_with("application/x-www-form-urlencoded") {
-            let f = crate::email::form_fields(kind, held.body);
+            let mut f = crate::email::form_fields(kind, held.body);
+            // On the post after ringing a person the status is that ringing's, not the
+            // caller's, who is still there when nobody picked up.
+            if held.url.ends_with("?through=1") {
+                let rang = f.get("DialCallStatus").or(f.get("CallStatus"));
+                if !rang.is_some_and(|s| matches!(s.as_str(), "completed" | "answered")) {
+                    f.remove("CallStatus");
+                }
+            }
             let get = |k: &str| f.get(k).map_or("", String::as_str);
             let over = matches!(
                 get("CallStatus"),
                 "completed" | "busy" | "no-answer" | "failed" | "canceled"
             );
             // Telnyx also reports a call ringing and being answered, which asks for nothing. It
-            // names no direction, but a call in is one to this number.
-            let news = get("CallbackSource") == "call-progress-events" && !over;
+            // names no direction, but a call in is one to this number. A post with a query is
+            // the next step of a call, whatever it says it is.
+            let news =
+                get("CallbackSource") == "call-progress-events" && !over && !held.url.contains('?');
             let answers = Answers {
                 forwarding: self.forwarding.as_ref(),
                 receptionist: self.receptionist,
