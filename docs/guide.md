@@ -18,7 +18,7 @@ Importing contacts starts no workflows and sends nothing.
 
 ## The AI receptionist
 
-On a Twilio number, an admin can have an assistant answer every call, in Settings, Texts, Calls. It answers questions, takes messages, books times and puts callers through to a person. It needs an OpenRouter key, saved in Settings, Cx Agent. You choose:
+On a Twilio or Telnyx number, an admin can have an assistant answer every call, in Settings, Texts, Calls. It answers questions, takes messages, books times and puts callers through to a person. It needs an OpenRouter key, saved in Settings, Cx Agent. You choose:
 
 - **How it answers:** the greeting. It has to say it's an automated assistant.
 - **How to handle calls:** what to ask, what to say, and when to put a caller through. It also knows what the Cx Agent settings say about your business, and it won't make up prices, times or promises.
@@ -28,7 +28,9 @@ On a Twilio number, an admin can have an assistant answer every call, in Setting
 
 Each call leaves a note with what was said on the contact, and a task on Today. No sound is recorded. One number takes 20 calls an hour, and one call lasts up to 10 minutes.
 
-Calls are live: the caller can interrupt, and the voice is natural. That needs HighWest on a public `https` address and Twilio's Conversation Relay, which Twilio bills by the minute and asks you to accept terms for. Without either, or if the live line breaks, the same assistant carries on in Twilio's plain voice, one turn at a time.
+Calls are live: the caller can interrupt, and the voice is natural. That needs HighWest on a public `https` address and your provider's Conversation Relay, billed by the minute; Twilio also asks you to accept terms for it. Without either, or if the live line breaks, the same assistant carries on in a plain voice, one turn at a time.
+
+Turning Calls off connects the number to whatever answered it before. With Telnyx, HighWest adds a TeXML application named HighWest to your account; putting callers through to a person needs an outbound voice profile there.
 
 ## Moving an account in
 

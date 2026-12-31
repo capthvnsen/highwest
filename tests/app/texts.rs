@@ -56,6 +56,9 @@ struct TextState {
     twilio_voice_fallback_url: Option<String>,
     twilio_voice_fallback_method: Option<String>,
     twilio_voice_application_sid: Option<String>,
+    /// What the Telnyx number is connected to, and the account's TeXML applications.
+    telnyx_connection: String,
+    telnyx_applications: Vec<Value>,
     /// Whether the fake keeps a TwiML application when asked to clear it, as a provider
     /// regression would. A good write is never enough on its own; HighWest reads it back.
     twilio_voice_application_sticky: bool,
@@ -107,6 +110,8 @@ impl TextFake {
                 twilio_voice_fallback_url: None,
                 twilio_voice_fallback_method: None,
                 twilio_voice_application_sid: None,
+                telnyx_connection: "cca-1".into(),
+                telnyx_applications: Vec::new(),
                 twilio_voice_application_sticky: false,
                 twilio_trunk_sid: None,
                 send_status: 200,
@@ -418,7 +423,8 @@ impl TextFake {
                     let row = |number: &str, profile: &str, status: &str| {
                         let mut row = json!({ "phone_number": number, "messaging_profile_id": profile, "status": status });
                         if number == OURS {
-                            row["connection_id"] = "cca-1".into();
+                            row["id"] = "pn-1".into();
+                            row["connection_id"] = st.telnyx_connection.as_str().into();
                         }
                         row
                     };
@@ -444,6 +450,23 @@ impl TextFake {
                         200,
                         json!({ "data": data, "meta": { "page_number": 1, "page_size": 250, "total_pages": 1, "total_results": data.len() } }),
                     )
+                }
+                ("PATCH", "/v2/phone_numbers/pn-1") => {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    st.telnyx_connection = v["connection_id"].as_str().unwrap().to_owned();
+                    json(200, json!({ "data": {} }))
+                }
+                ("GET", "/v2/outbound_voice_profiles") => {
+                    json(200, json!({ "data": [{ "id": "ovp-1", "enabled": true }] }))
+                }
+                ("GET", "/v2/texml_applications") => {
+                    json(200, json!({ "data": st.telnyx_applications }))
+                }
+                ("POST", "/v2/texml_applications") => {
+                    let mut v: Value = serde_json::from_slice(&body).unwrap();
+                    v["id"] = "texml-1".into();
+                    st.telnyx_applications.push(v.clone());
+                    json(200, json!({ "data": v }))
                 }
                 ("GET", "/v2/10dlc/phone_number_campaigns/%2B14155550100") => {
                     json(st.campaign.0, st.campaign.1.clone())
@@ -1618,7 +1641,7 @@ async fn a_failed_voice_restore_keeps_the_saved_setup_until_a_retry_works() {
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(
-        page.contains("Twilio would not restore the old call setup")
+        page.contains("Your provider would not restore the old call setup")
             && page.contains("Saved call setup:"),
         "{page}"
     );
@@ -1656,7 +1679,7 @@ async fn removing_texts_restores_voice_first_or_removes_nothing() {
     let (status, _, page) = t.email_post("/settings/texts/remove", "admin", &[]).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(
-        page.contains("Twilio would not restore the old call setup"),
+        page.contains("Your provider would not restore the old call setup"),
         "{page}"
     );
     assert_eq!(
@@ -1686,24 +1709,7 @@ async fn removing_texts_restores_voice_first_or_removes_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn telnyx_calls_setting_is_not_available_and_calls_are_admin_only() {
-    let (t, _fake) = text_setup("telnyx").await;
-    let (_, _, page) = t.get("/settings/texts", Some(&t.person("admin"))).await;
-    assert!(page.contains("Not available for Telnyx numbers."), "{page}");
-    let (status, _, page) = t
-        .email_post(
-            "/settings/texts/calls",
-            "admin",
-            &[
-                ("call_mode", "forward"),
-                ("forward_phone", "+14155550188"),
-                ("ring_seconds", "20"),
-            ],
-        )
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(page.contains("Not available for Telnyx numbers."), "{page}");
-
+async fn calls_settings_are_for_admins_only() {
     let (t, _fake) = text_setup("twilio").await;
     for role in ["viewer", "member"] {
         let (status, _, _) = t
@@ -5265,7 +5271,11 @@ fn install_voice(t: &mut T, model: Arc<VoiceModel>) {
 
 /// Texts connected, the model faked and the OpenRouter key planted.
 async fn voice_setup() -> (T, TextFake, Arc<VoiceModel>) {
-    let (mut t, fake) = text_setup("twilio").await;
+    voice_setup_on("twilio").await
+}
+
+async fn voice_setup_on(provider: &str) -> (T, TextFake, Arc<VoiceModel>) {
+    let (mut t, fake) = text_setup(provider).await;
     let model = Arc::new(VoiceModel::default());
     install_voice(&mut t, model.clone());
     let (status, _, page) = t
@@ -6198,13 +6208,13 @@ async fn a_live_call_follows_the_owners_words_and_tries_a_person_first() {
     );
 
     // Words said over the goodbye reach the contact, and a goodbye cut off by the line is said.
-    let broke = [
-        ("SessionStatus", "ended"),
-        (
-            "HandoffData",
-            r#"{"reason":"failed","said":"and the shed too"}"#,
-        ),
-    ];
+    let last = json!({ "line": key, "call": "CAlive", "speech": "and the shed too", "key": "", "gone": true, "reason": "failed" });
+    let req = Request::post(highwest::voice::TURN)
+        .header("x-voice-token", token)
+        .body(Body::from(last.to_string()))
+        .unwrap();
+    t.send(req).await;
+    let broke = [("SessionStatus", "failed")];
     let bye = handed_back(&t, &mut w, &key, "CAlive", "relay=1", &broke).await;
     assert!(bye.contains("Thanks Ada. Goodbye.</Say><Hangup/>"), "{bye}");
     assert_eq!(
@@ -6300,6 +6310,125 @@ async fn a_live_call_that_breaks_goes_on_the_plain_way() {
     );
     let asked = model.0.lock().unwrap().asked.last().cloned().unwrap();
     assert!(asked.contains("Caller: My gate is broken"), "{asked}");
+}
+
+/// Holds one of Telnyx's TeXML posts, which carry a form.
+fn hold_texml(w: &mut Strangers, key: &str, query: &str, params: &[(&str, &str)]) -> String {
+    let at = highwest::now_ms();
+    let id = hold_telnyx_kind(
+        w,
+        "call",
+        key,
+        at,
+        form_body(params).as_bytes(),
+        at / 1000,
+        true,
+    );
+    for item in &mut w.held {
+        if item["id"] == id.as_str() {
+            item["query"] = query.into();
+            item["headers"]["content-type"] = "application/x-www-form-urlencoded".into();
+        }
+    }
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_telnyx_number_is_answered_live_and_put_back_afterwards() {
+    let (t, fake, model) = voice_setup_on("telnyx").await;
+    let on = [
+        ("call_mode", "receptionist"),
+        ("booking_type", "none"),
+        ("voice", "Telnyx.Ultra.Callie"),
+        ("person_phone", BO_PHONE),
+    ];
+    let (status, _, page) = t.email_post("/settings/texts/calls", "admin", &on).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    let key = t.text_key().await;
+    let here = format!("{ISS}/c/{key}");
+    fake.set(|s| {
+        assert_eq!(s.telnyx_connection, "texml-1");
+        let app = &s.telnyx_applications[0];
+        assert_eq!(app["voice_url"], here.as_str());
+        assert_eq!(app["outbound"]["outbound_voice_profile_id"], "ovp-1");
+    });
+    // Another provider's voice is not offered or taken.
+    let page = t.get("/settings/texts", Some(&t.person("admin"))).await.2;
+    assert!(
+        page.contains("Callie") && !page.contains("Joanna"),
+        "{page}"
+    );
+
+    t.state.voice.listens_at(9);
+    let mut w = Strangers::new();
+    let call = [("CallSid", "v3:ada"), ("From", ADA_PHONE), ("To", OURS)];
+    // News of the call ringing asks for nothing.
+    let mut ringing = call.to_vec();
+    ringing.extend([
+        ("CallStatus", "ringing"),
+        ("CallbackSource", "call-progress-events"),
+    ]);
+    let id = hold_texml(&mut w, &key, "", &ringing);
+    let (_, _, body) = t.send(held(&w, &id)).await;
+    assert!(
+        !body.contains("ConversationRelay") && !body.contains("Reject"),
+        "{body}"
+    );
+    assert_eq!(t.sql_i64("SELECT count(*) FROM voice_calls").await, 0);
+
+    let id = hold_texml(&mut w, &key, "", &call);
+    let (_, _, body) = t.send(held(&w, &id)).await;
+    assert!(
+        body.contains(r#"voice="Telnyx.Ultra.Callie""#) && body.contains("?relay=1"),
+        "{body}"
+    );
+    let pass = body
+        .split("/live?pass=")
+        .nth(1)
+        .and_then(|b| b.split('"').next())
+        .unwrap();
+    let open = |pass: &str| {
+        t.send(
+            Request::get(format!("/c/{key}/live?pass={pass}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    assert_eq!(open("guess").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(open("").await.0, StatusCode::FORBIDDEN);
+    // Let in: only the program, which does not run here, is missing. It opens nothing twice.
+    assert_eq!(open(pass).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(open(pass).await.0, StatusCode::FORBIDDEN);
+
+    // Telnyx does not say why the live line ended; HighWest knows it was to reach a person.
+    let token = t.state.voice.token();
+    model.will(Ok(voice_reply("transfer", "One moment.")));
+    let (_, said) = live_turn(&t, token, &key, "v3:ada", "A person, please", None).await;
+    assert_eq!(said["then"], "transfer", "{said}");
+    let mut ended = call.to_vec();
+    ended.push(("Reason", "ended"));
+    let id = hold_texml(&mut w, &key, "relay=1", &ended);
+    let (_, _, dial) = t.send(held(&w, &id)).await;
+    assert!(dial.contains(&format!(">{BO_PHONE}</Dial>")), "{dial}");
+    let mut over = call.to_vec();
+    over.extend([
+        ("CallStatus", "completed"),
+        ("CallbackSource", "call-progress-events"),
+    ]);
+    let id = hold_texml(&mut w, &key, "", &over);
+    t.send(held(&w, &id)).await;
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM tasks WHERE title LIKE 'Call from%: asked for a person'")
+            .await,
+        1
+    );
+
+    // Off puts the number back on what answered it before.
+    let (status, _, page) = t
+        .email_post("/settings/texts/calls", "admin", &[("call_mode", "off")])
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    fake.set(|s| assert_eq!(s.telnyx_connection, "cca-1"));
 }
 
 /// A message to the phone agent's connection, as Twilio frames it.
@@ -6425,7 +6554,7 @@ async fn a_whole_live_call_runs_through_the_real_voice_program() {
     let end = agent_says(&mut s).await;
     assert_eq!(
         (&end["type"], &end["handoffData"]),
-        (&json!("end"), &json!(r#"{"reason":"done","said":""}"#))
+        (&json!("end"), &json!(r#"{"reason":"done"}"#))
     );
     assert_eq!(
         t.sql_i64("SELECT count(*) FROM tasks WHERE title = 'Call from Ada Lane: message'")
