@@ -273,7 +273,8 @@ priv fn Server.perform(mut s: Server, slot: u64, acts: Vec<Act>) needs { std.sys
             },
             Act.End { reason, said } => {
                 s.peers[slot].until = .Some(now_ms() + LINGER_MS)
-                let data = "{\"reason\":\"$reason\",\"said\":${std.json.encode(said)}}"
+                s.report(slot, reason, said)
+                let data = "{\"reason\":\"$reason\"}"
                 "{\"type\":\"end\",\"handoffData\":${std.json.encode(data)}}"
             },
             Act.Ask { call, speech, key, heard } => {
@@ -332,12 +333,16 @@ priv fn read_answer(reply: [u8]) -> Option<(str, Then)> {
     } catch { std.json.Bad { .. } => Option.None }
 }
 
-/// Tells HighWest what the caller said last, when the line closes before it was asked.
+/// Tells HighWest why a call left this program and what the caller said last. Not every phone
+/// service passes the reason on.
+priv fn Server.report(mut s: Server, slot: u64, reason: str, said: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    s.question(slot, "{\"line\":${std.json.encode(s.peers[slot].line)},\"call\":${std.json.encode(s.peers[slot].call.id)},\"speech\":${std.json.encode(said)},\"key\":\"\",\"gone\":true,\"reason\":\"$reason\"}")
+}
+
+/// The same when the line closes by itself, if anything was left unasked.
 priv fn Server.pass_on(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let said = s.peers[slot].call.unasked()
-    if said.len() > 0 {
-        s.question(slot, "{\"line\":${std.json.encode(s.peers[slot].line)},\"call\":${std.json.encode(s.peers[slot].call.id)},\"speech\":${std.json.encode(said)},\"key\":\"\",\"gone\":true}")
-    }
+    if said.len() > 0 { s.report(slot, "", said) }
 }
 
 /// Gives the call in `slot` its answer, if it is still the same call.

@@ -107,6 +107,12 @@ struct CallState {
     reached: bool,
     #[serde(default)]
     nobody_there: bool,
+    /// Proves that a live connection is Telnyx's answer to HighWest, once.
+    #[serde(default)]
+    pass: String,
+    /// Why the `voice` program last gave the call back.
+    #[serde(default)]
+    left: String,
 }
 
 struct CallRow {
@@ -161,6 +167,8 @@ pub struct LiveTurn {
     /// The line has closed: these are only the caller's last words, and nobody hears an answer.
     #[serde(default)]
     gone: bool,
+    #[serde(default)]
+    reason: String,
 }
 
 /// How a turn's answer reaches the caller: as TwiML, or as words for the `voice` program.
@@ -218,22 +226,59 @@ fn dial(to: &Forwarding, origin: &str, key: &str, caller: &str) -> String {
     texts::dial_verb(to, &action, caller)
 }
 
-/// Hands the call to Twilio's live conversation, which connects to `/c/<key>/live`.
-fn relay_twiml(say: &str, voice: Option<&texts::CallVoice>, origin: &str, key: &str) -> String {
-    let socket = origin.replacen("https://", "wss://", 1);
-    let voice = voice.map_or(String::new(), |v| {
+/// Hands the call to the provider's live conversation, which connects to `/c/<key>/live`.
+fn go_live(
+    c: &Connection,
+    call: &mut CallRow,
+    say: &str,
+    voice: Option<&texts::CallVoice>,
+    origin: &str,
+    post: &VoicePost,
+) -> rusqlite::Result<String> {
+    let provider: String = c.query_row(
+        "SELECT provider FROM connections WHERE id = ?1",
+        [post.connection_id],
+        |r| r.get(0),
+    )?;
+    call.state.left.clear();
+    let mut socket = format!(
+        "{}/c/{}/live",
+        origin.replacen("https://", "wss://", 1),
+        post.key
+    );
+    let how = if provider == "telnyx" {
+        // Telnyx does not document a signature on this connection, so it carries a pass of its own.
+        call.state.pass = crate::inbox::random_key();
+        socket = format!("{socket}?pass={}", call.state.pass);
         format!(
-            r#" ttsProvider="{}" voice="{}""#,
-            xml(v.provider),
-            xml(v.id)
+            r#"language="en" transcriptionProvider="deepgram" voice="{}""#,
+            voice.map_or("Telnyx.NaturalHD.astra", |v| v.id)
         )
-    });
-    document(&format!(
-        r#"<Connect action="{}" method="POST"><ConversationRelay url="{}" language="en-US"{voice} welcomeGreeting="{}" welcomeGreetingInterruptible="any" interruptible="any" ignoreBackchannel="true" dtmfDetection="true" events="speaker-events" applicationReconnect="true"/></Connect>"#,
-        xml(&format!("{origin}/c/{key}?relay=1")),
-        xml(&format!("{socket}/c/{key}/live")),
+    } else {
+        let voice = voice.map_or(String::new(), |v| {
+            format!(r#" ttsProvider="{}" voice="{}""#, v.provider, v.id)
+        });
+        format!(r#"language="en-US"{voice} ignoreBackchannel="true" applicationReconnect="true""#)
+    };
+    Ok(document(&format!(
+        r#"<Connect action="{}" method="POST"><ConversationRelay url="{}" {how} welcomeGreeting="{}" welcomeGreetingInterruptible="any" interruptible="any" dtmfDetection="true" events="speaker-events"/></Connect>"#,
+        xml(&format!("{origin}/c/{}?relay=1", post.key)),
+        xml(&socket),
         xml(say)
-    ))
+    )))
+}
+
+/// Whether `pass` opens a live call of this connection. Each opens one connection.
+pub(crate) fn take_pass(c: &Connection, connection: i64, pass: &str) -> rusqlite::Result<bool> {
+    if pass.is_empty() {
+        return Ok(false);
+    }
+    let taken = c.execute(
+        "UPDATE voice_calls SET state = json_set(state, '$.pass', '')
+         WHERE connection_id = ?1 AND outcome = 'active' AND json_extract(state, '$.pass') = ?2",
+        params![connection, pass],
+    )?;
+    Ok(taken == 1)
 }
 
 fn xml(s: &str) -> String {
@@ -763,7 +808,7 @@ pub fn prepare(
             )
         };
         let answer = if post.live {
-            relay_twiml(&say, mode.voice, origin, &post.key)
+            go_live(&tx, &mut call, &say, mode.voice, origin, post)?
         } else {
             on.listen(&say)
         };
@@ -859,6 +904,8 @@ pub fn live_turn(c: &Connection, t: &LiveTurn, now: i64) -> rusqlite::Result<Opt
         return Ok(None);
     };
     if t.gone {
+        call.state.left = one_line(&t.reason, 20);
+        save_call(&tx, call.id, &call.state, &call.transcript)?;
         keep_words(&tx, &mut call, &speech, now)?;
         tx.commit()?;
         return Ok(None);
@@ -972,9 +1019,17 @@ pub fn after_session(
     let Some(mut call) = load_call(&tx, post.connection_id, &post.sid)? else {
         return Ok(hang_up);
     };
-    if let Some(said) = &post.speech {
-        keep_words(&tx, &mut call, said, now)?;
-    }
+    // Telnyx passes no reason on, so the program's own report stands in, or what was decided.
+    let session = &match session {
+        Session::Relay(why) if why.is_empty() => {
+            let asked = call.state.put_through && !call.state.nobody_there;
+            Session::Relay(match call.state.left.as_str() {
+                "" if asked => "transfer".to_owned(),
+                left => left.to_owned(),
+            })
+        }
+        session => session.clone(),
+    };
     if call.outcome != "active" {
         // When the line broke, the caller may not have heard how it ended, such as a booking.
         let broke =
@@ -1021,7 +1076,8 @@ pub fn after_session(
     call.state.live = live;
     let turn = next_turn(&tx, call.id)?;
     let answer = if live {
-        relay_twiml(say, mode.as_ref().and_then(|m| m.voice), origin, &post.key)
+        let voice = mode.as_ref().and_then(|m| m.voice);
+        go_live(&tx, &mut call, say, voice, origin, post)?
     } else {
         gather_twiml(say, origin, &post.key, turn + 1)
     };

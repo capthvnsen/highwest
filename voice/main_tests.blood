@@ -111,7 +111,7 @@ test "a whole call runs over real connections" {
         "{\"line\":\"line-1\",\"call\":\"CA1\",\"speech\":\"Do you \\\"clean\\\" gutters?\",\"key\":\"\"}",
         "{\"line\":\"line-1\",\"call\":\"CA1\",\"speech\":\"Café?\",\"key\":\"\",\"heard\":\"We do\"}",
         "pong",
-        "{\"type\":\"end\",\"handoffData\":\"{\\\"reason\\\":\\\"failed\\\",\\\"said\\\":\\\"\\\"}\"}",
+        "{\"type\":\"end\",\"handoffData\":\"{\\\"reason\\\":\\\"failed\\\"}\"}",
     ]
 }
 

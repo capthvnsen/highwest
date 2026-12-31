@@ -924,7 +924,20 @@ impl Gate {
         };
         let (mut parts, _) = req.into_parts();
         let asked = item(class, key.clone(), &parts, Vec::new());
-        if !inbox::opens_live(&conn, &asked, &self.checks()) {
+        let opens = if conn.provider == "telnyx" {
+            let pass = asked.query.strip_prefix("pass=").unwrap_or("").to_owned();
+            let id = conn.id;
+            let taken = self.job(class, false, move |c| {
+                crate::receptionist::take_pass(c, id, &pass)
+            });
+            match taken.await {
+                Ok(taken) => taken,
+                Err(res) => return res,
+            }
+        } else {
+            inbox::opens_live(&conn, &asked, &self.checks())
+        };
+        if !opens {
             if !self.targets.take(format!("c {}", conn.id), HOOK_EACH) {
                 return refuse(class, StatusCode::TOO_MANY_REQUESTS, AGAIN);
             }

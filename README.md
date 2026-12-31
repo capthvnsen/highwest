@@ -102,7 +102,7 @@ Today lists what needs a person: replies, messages waiting for approval, booking
 
 | | |
 |---|---|
-| **Texts and calls** | Your own Twilio or Telnyx account. With Twilio, calls can be forwarded, answered by an AI receptionist, or followed by a text when missed. |
+| **Texts and calls** | Your own Twilio or Telnyx account. Calls can be forwarded, answered by an AI receptionist, or followed by a text when missed. |
 | **Email** | Your own Mailgun or Postmark account, with plain or designed emails. |
 | **Forms** | For your own website, with custom fields. |
 | **Group messages** \* | One email or text to everyone in a group you choose. Email needs Mailgun. |
