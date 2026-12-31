@@ -76,7 +76,6 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::{Service, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -229,7 +228,7 @@ pub async fn serve(
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
         .header_read_timeout(headers_within);
-    let open = GracefulShutdown::new();
+    let (ending, ended) = tokio::sync::watch::channel(());
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
@@ -249,17 +248,25 @@ pub async fn serve(
             req.extensions_mut().insert(ConnectInfo(peer));
             router.call(req)
         });
-        let conn = open.watch(
-            http.serve_connection(TokioIo::new(stream), service)
-                .with_upgrades(),
-        );
+        let conn = http
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades();
+        let mut ended = ended.clone();
         tokio::spawn(async move {
             let _place = place;
-            conn.await
+            let mut conn = std::pin::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => return,
+                _ = ended.changed() => conn.as_mut().graceful_shutdown(),
+            }
+            let _ = conn.await;
         });
     }
     drop(listener);
-    open.shutdown().await;
+    drop(ended);
+    let _ = ending.send(());
+    // Every connection holds a receiver until it is done.
+    ending.closed().await;
 }
 
 pub fn app(state: Arc<AppState>) -> Router {

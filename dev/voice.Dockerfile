@@ -2,7 +2,7 @@
 # release image's C library, plus Clang and the pinned Blood compiler.
 FROM rust@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082
 ARG TARGETARCH
-RUN apt-get update && apt-get install -y --no-install-recommends clang-16 lld-16 && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang-16 curl lld-16 && rm -rf /var/lib/apt/lists/* \
  && ln -s /usr/bin/clang-16 /usr/local/bin/clang && ln -s /usr/bin/ld.lld-16 /usr/local/bin/ld.lld
 RUN case "$TARGETARCH" in \
       amd64) name=linux-x86_64 sum=9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083 ;; \

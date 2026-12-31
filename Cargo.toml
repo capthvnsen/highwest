@@ -23,7 +23,7 @@ getrandom = "0.2"
 hkdf = "0.12"
 # Already in the tree through axum: serves with a time limit on request headers.
 hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["http1", "server-graceful", "service", "tokio"] }
+hyper-util = { version = "0.1", features = ["http1", "service", "tokio"] }
 # Mailgun signs its webhooks with HMAC-SHA256.
 hmac = "0.12"
 # Telnyx signs its webhooks with Ed25519.

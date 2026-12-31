@@ -824,7 +824,8 @@ impl Gate {
         if req.method() != Method::POST {
             return refuse(class, StatusCode::METHOD_NOT_ALLOWED, UNREAD);
         }
-        let conn = match self.called(&key, &req).await {
+        let who = self.visitor(&req).await;
+        let conn = match self.called(&key, who).await {
             Ok(conn) => conn,
             Err(res) => return res,
         };
@@ -895,9 +896,8 @@ impl Gate {
     }
 
     /// The text connection a call address belongs to.
-    async fn called(&self, key: &str, req: &Request) -> Result<crate::email::Conn, Response> {
+    async fn called(&self, key: &str, who: String) -> Result<crate::email::Conn, Response> {
         let class = Class::Call;
-        let who = self.visitor(req).await;
         let Some(known) = self.admit(class, key, &who) else {
             return Err(refuse(class, StatusCode::TOO_MANY_REQUESTS, AGAIN));
         };
@@ -916,7 +916,8 @@ impl Gate {
     /// its signature is checked.
     async fn open_live(&self, key: String, req: Request) -> Response {
         let class = Class::Call;
-        let conn = match self.called(&key, &req).await {
+        let who = self.visitor(&req).await;
+        let conn = match self.called(&key, who).await {
             Ok(conn) => conn,
             Err(res) => return res,
         };
