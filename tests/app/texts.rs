@@ -468,6 +468,12 @@ impl TextFake {
                     st.telnyx_applications.push(v.clone());
                     json(200, json!({ "data": v }))
                 }
+                ("PATCH", "/v2/texml_applications/texml-1") => {
+                    let mut v: Value = serde_json::from_slice(&body).unwrap();
+                    v["id"] = "texml-1".into();
+                    st.telnyx_applications[0] = v.clone();
+                    json(200, json!({ "data": v }))
+                }
                 ("GET", "/v2/10dlc/phone_number_campaigns/%2B14155550100") => {
                     json(st.campaign.0, st.campaign.1.clone())
                 }
@@ -6406,10 +6412,23 @@ async fn a_telnyx_number_is_answered_live_and_put_back_afterwards() {
     let (_, said) = live_turn(&t, token, &key, "v3:ada", "A person, please", None).await;
     assert_eq!(said["then"], "transfer", "{said}");
     let mut ended = call.to_vec();
-    ended.push(("Reason", "ended"));
+    ended.extend([
+        ("Reason", "ended"),
+        ("CallStatus", "in-progress"),
+        ("CallbackSource", "call-progress-events"),
+    ]);
     let id = hold_texml(&mut w, &key, "relay=1", &ended);
     let (_, _, dial) = t.send(held(&w, &id)).await;
     assert!(dial.contains(&format!(">{BO_PHONE}</Dial>")), "{dial}");
+    // Nobody picks up. The status is the ringing's: the caller is still there and is told.
+    let mut missed = call.to_vec();
+    missed.extend([
+        ("CallStatus", "no-answer"),
+        ("CallbackSource", "call-progress-events"),
+    ]);
+    let id = hold_texml(&mut w, &key, "through=1", &missed);
+    let (_, _, back) = t.send(held(&w, &id)).await;
+    assert!(back.contains("nobody can come to the phone"), "{back}");
     let mut over = call.to_vec();
     over.extend([
         ("CallStatus", "completed"),
@@ -6428,7 +6447,19 @@ async fn a_telnyx_number_is_answered_live_and_put_back_afterwards() {
         .email_post("/settings/texts/calls", "admin", &[("call_mode", "off")])
         .await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
-    fake.set(|s| assert_eq!(s.telnyx_connection, "cca-1"));
+    // On again keeps the application, and lets it call out if it could not before.
+    fake.set(|s| {
+        assert_eq!(s.telnyx_connection, "cca-1");
+        s.telnyx_applications[0]["outbound"] = json!({});
+    });
+    let (status, _, page) = t.email_post("/settings/texts/calls", "admin", &on).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    fake.set(|s| {
+        assert_eq!(s.telnyx_connection, "texml-1");
+        assert_eq!(s.telnyx_applications.len(), 1);
+        let app = &s.telnyx_applications[0];
+        assert_eq!(app["outbound"]["outbound_voice_profile_id"], "ovp-1");
+    });
 }
 
 /// A message to the phone agent's connection, as Twilio frames it.
