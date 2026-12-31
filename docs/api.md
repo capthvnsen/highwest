@@ -4,9 +4,9 @@ How your own AI, another app or another HighWest works in HighWest.
 
 ## Keys and the API
 
-`HW_PUBLIC_API=1` adds keys to Settings, Connect other apps, and answers `POST /api/v1/<tool>` with `Authorization: Bearer <key>` and a JSON body. The tools and answers are those in [contract/tools.md](../contract/tools.md). `GET /api/v1` lists the tools the key may call, each with the JSON Schema of its input; use it to try a key.
+`HW_PUBLIC_API=1` adds keys to Settings, Connect other apps, and answers `POST /api/v1/<tool>` with `Authorization: Bearer <key>` and a JSON body. The tools and answers are those in [contract/tools.md](https://github.com/capthvnsen/highwest/blob/main/contract/tools.md). `GET /api/v1` lists the tools the key may call, each with the JSON Schema of its input; use it to try a key.
 
-With the same switch, the hosting platform can make and rotate a key for one of its agents through `POST /_bw/keys` and `POST /_bw/keys/revoke`, using one-off signed platform statements; such a key appears in the same Settings list, made by the person who clicked, and can be revoked there like any other. The exact claims and answers are in [contract/platform-calls.md](../contract/platform-calls.md).
+With the same switch, the hosting platform can make and rotate a key for one of its agents through `POST /_bw/keys` and `POST /_bw/keys/revoke`, using one-off signed platform statements; such a key appears in the same Settings list, made by the person who clicked, and can be revoked there like any other. The exact claims and answers are in [contract/platform-calls.md](https://github.com/capthvnsen/highwest/blob/main/contract/platform-calls.md).
 
 A write may carry an `Idempotency-Key` header (1 to 255 plain characters). For 24 hours the same key and value get the first answer's result and ids again, marked `"repeated": true`, and nothing is done twice; what the first answer had under `untrusted` is not kept. The same value with a different tool or body is refused with `idempotency_mismatch`.
 
