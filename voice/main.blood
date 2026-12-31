@@ -34,6 +34,8 @@ priv struct Peer {
     tx: std.bytes.Bytes = std.bytes.Bytes.new(),
     sent: u64 = 0,
     blocked: bool = false,
+    /// Whether its connection is still being made.
+    dialing: bool = false,
     /// When to give up on this connection.
     until: Option<u64> = .None,
     /// Close once `tx` is out.
@@ -114,11 +116,15 @@ priv fn Server.drop_peer(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.
 }
 
 /// Sends what is queued for `slot`. Closes it when it is broken, or was only waiting for that.
-priv fn Server.flush(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Server.flush(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let broken = false
     let full = false
     if s.fds[slot] is .Some(fd) {
-        while s.peers[slot].sent < s.peers[slot].tx.len() {
+        if s.peers[slot].dialing {
+            s.peers[slot].dialing = false
+            broken = (try std.sys.Net.connect_finish(fd)) is .Err(_)
+        }
+        while !broken && s.peers[slot].sent < s.peers[slot].tx.len() {
             match (try std.sys.Net.send_from(fd, s.peers[slot].tx, s.peers[slot].sent)) {
                 .Ok(n) => { s.peers[slot].sent += n },
                 .Err(e) => {
@@ -142,6 +148,11 @@ priv fn Server.flush(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll
     if !full {
         s.peers[slot].tx.clear()
         s.peers[slot].sent = 0
+    }
+    if broken && s.peers[slot].role is Role.Question { .. } {
+        // Its call must hear that no answer is coming.
+        s.finished(slot)
+        return
     }
     if broken || (!full && s.peers[slot].last) { s.drop_peer(slot) }
 }
@@ -234,6 +245,7 @@ priv fn Server.take_frame(mut s: Server, slot: u64, frame: http.WsFrame) needs {
     if op == http.WS_OPCODE_CLOSE {
         http.ws_encode_frame_into(mut s.peers[slot].tx, true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), .None)
         s.peers[slot].last = true
+        s.pass_on(slot)
         s.flush(slot)
         return
     }
@@ -259,9 +271,9 @@ priv fn Server.perform(mut s: Server, slot: u64, acts: Vec<Act>) needs { std.sys
             Act.Speak { text, open } => {
                 "{\"type\":\"text\",\"token\":${std.json.encode(text)},\"last\":true,\"interruptible\":$open}"
             },
-            Act.End { reason } => {
+            Act.End { reason, said } => {
                 s.peers[slot].until = .Some(now_ms() + LINGER_MS)
-                let data = "{\"reason\":\"$reason\"}"
+                let data = "{\"reason\":\"$reason\",\"said\":${std.json.encode(said)}}"
                 "{\"type\":\"end\",\"handoffData\":${std.json.encode(data)}}"
             },
             Act.Ask { call, speech, key, heard } => {
@@ -296,6 +308,7 @@ priv fn Server.question(mut s: Server, slot: u64, body: str) needs { std.sys.Net
     }
     match asked {
         .Some(at) => {
+            s.peers[at].dialing = true
             s.peers[at].tx.push_str("POST /voice/turn HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Voice-Token: ${s.token.expose()}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
             s.peers[at].tx.push_str(body)
         },
@@ -317,6 +330,14 @@ priv fn read_answer(reply: [u8]) -> Option<(str, Then)> {
         }
         Option.Some((m.str_or("say", "")?, then))
     } catch { std.json.Bad { .. } => Option.None }
+}
+
+/// Tells HighWest what the caller said last, when the line closes before it was asked.
+priv fn Server.pass_on(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let said = s.peers[slot].call.unasked()
+    if said.len() > 0 {
+        s.question(slot, "{\"line\":${std.json.encode(s.peers[slot].line)},\"call\":${std.json.encode(s.peers[slot].call.id)},\"speech\":${std.json.encode(said)},\"key\":\"\",\"gone\":true}")
+    }
 }
 
 /// Gives the call in `slot` its answer, if it is still the same call.
@@ -376,7 +397,10 @@ priv fn Server.ready(mut s: Server, slot: u64, writable: bool) needs { std.sys.N
         return
     }
     if role == 0 { s.greet(slot) } else { s.read_frames(slot) }
-    if closed && s.peers[slot].serial == serial { s.drop_peer(slot) }
+    if closed && s.peers[slot].serial == serial {
+        s.pass_on(slot)
+        s.drop_peer(slot)
+    }
 }
 
 /// Moves every call's own clock on, and drops connections past their time.

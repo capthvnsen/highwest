@@ -858,7 +858,8 @@ impl Gate {
             Err(res) => return res,
         };
         if let Some(mut voice) = done.voice {
-            voice.live = self.app.voice.running();
+            // Only a call not yet in a plain conversation can go to the program.
+            voice.live = voice.turn.is_none() && self.app.voice.running();
             return self.answer_voice(voice).await;
         }
         let inbox::CallDone {

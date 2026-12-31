@@ -97,7 +97,7 @@ test "a goodbye is finished before the call ends" {
     assert says(mut c, "wait", 1_200).len() == 0
     assert at(mut c, 1_300).len() == 0
     let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"agentSpeaking\",\"value\":\"off\"}", 4_000)
-    assert at(mut c, 4_001) == [Act.End { reason: "done" }]
+    assert at(mut c, 4_001) == [Act.End { reason: "done", said: "wait" }]
     assert at(mut c, 90_000).len() == 0
 }
 
@@ -106,7 +106,7 @@ test "a goodbye ends on time when nobody reports the speaking" {
     let _ = says(mut c, "Can I speak to someone?", 0)
     let _ = answers(mut c, "I'll put you through.", Then.Transfer, 0)
     assert at(mut c, 1_000).len() == 0
-    assert at(mut c, 10_000) == [Act.End { reason: "transfer" }]
+    assert at(mut c, 10_000) == [Act.End { reason: "transfer", said: "" }]
 }
 
 test "silence is asked about once, then ends the call" {
@@ -117,7 +117,7 @@ test "silence is asked about once, then ends the call" {
     assert at(mut c, 14_000).len() == 0
     let bye = at(mut c, 60_000)
     assert bye.len() == 1
-    assert at(mut c, 90_000) == [Act.End { reason: "silent" }]
+    assert at(mut c, 90_000) == [Act.End { reason: "silent", said: "" }]
 }
 
 test "a caller who is speaking is not called silent" {
@@ -136,7 +136,7 @@ test "a slow answer is covered once, and a lost one hands the call back" {
     // Cutting into the filler says nothing about the answer.
     let _ = hears(mut c, "{\"type\":\"interrupt\",\"utteranceUntilInterrupt\":\"One\"}", 5_100)
     let _ = at(mut c, 20_000)
-    assert at(mut c, 20_100) == [Act.End { reason: "failed" }]
+    assert at(mut c, 20_100) == [Act.End { reason: "failed", said: "" }]
     // Its answer comes too late to matter.
     assert answers(mut c, "Hi", Then.Listen, 20_200).len() == 0
 }
@@ -147,18 +147,55 @@ test "HighWest failing hands the call back at once" {
     let out: Vec<Act> = []
     c.fail_over(10, mut out)
     c.tick(10, mut out)
-    assert out == [Act.End { reason: "failed" }]
+    assert out == [Act.End { reason: "failed", said: "" }]
 }
 
-test "a key press is passed on" {
+test "typed keys go together once the typing stops" {
     let c = started()
-    assert hears(mut c, "{\"type\":\"dtmf\",\"digit\":\"0\"}", 50)
-        == [Act.Ask { call: "CA1", speech: "", key: "0", heard: .None }]
-    // Keys pressed while HighWest is answering go together.
-    let _ = hears(mut c, "{\"type\":\"dtmf\",\"digit\":\"4\"}", 60)
-    let _ = hears(mut c, "{\"type\":\"dtmf\",\"digit\":\"2\"}", 70)
-    assert answers(mut c, "Yes?", Then.Listen, 80)
-        == [Act.Ask { call: "CA1", speech: "", key: "42", heard: .Some("") }]
+    let digits = ["4", "1", "5"]
+    for i in 0..3 {
+        let digit = digits[i]
+        assert hears(mut c, "{\"type\":\"dtmf\",\"digit\":\"$digit\"}", 1_000 * i).len() == 0
+        assert at(mut c, 1_000 * i + 900).len() == 0
+    }
+    assert at(mut c, 3_500) == [Act.Ask { call: "CA1", speech: "", key: "415", heard: .None }]
+    // An answer that comes while the caller types waits for the rest.
+    let _ = hears(mut c, "{\"type\":\"dtmf\",\"digit\":\"2\"}", 4_000)
+    assert answers(mut c, "Yes?", Then.Listen, 4_100).len() == 0
+    assert at(mut c, 5_500) == [Act.Ask { call: "CA1", speech: "", key: "2", heard: .Some("") }]
+}
+
+test "a caller who cuts in and talks for a while is not hurried" {
+    let c = started()
+    let _ = says(mut c, "What do you do?", 0)
+    let _ = answers(mut c, "We clean windows and gutters.", Then.Listen, 500)
+    let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"clientSpeaking\",\"value\":\"on\"}", 3_000)
+    let _ = hears(mut c, "{\"type\":\"interrupt\",\"utteranceUntilInterrupt\":\"We clean\"}", 3_050)
+    let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"agentSpeaking\",\"value\":\"off\"}", 3_100)
+    assert at(mut c, 60_000).len() == 0
+    let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"clientSpeaking\",\"value\":\"off\"}", 60_100)
+    assert says(mut c, "A long story", 60_900) == [asked("A long story", .Some("We clean"))]
+}
+
+test "words no question carried go back with the call" {
+    let c = started()
+    let _ = says(mut c, "Ada, a leak", 0)
+    let _ = says(mut c, "call me on 415", 500)
+    let _ = answers(mut c, "Thanks. Goodbye.", Then.End, 1_000)
+    let _ = says(mut c, "555 0123", 1_200)
+    let _ = hears(mut c, "{\"type\":\"dtmf\",\"digit\":\"9\"}", 1_300)
+    assert at(mut c, 20_000) == [Act.End { reason: "done", said: "call me on 415 555 0123 (pressed 9)" }]
+}
+
+test "a noisy line does not hold a call open for ever" {
+    let c = started()
+    for i in 0..66 {
+        let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"clientSpeaking\",\"value\":\"on\"}", 10_000 * i)
+        let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"clientSpeaking\",\"value\":\"off\"}", 10_000 * i + 5_000)
+        assert at(mut c, 10_000 * i + 9_000).len() == 0
+    }
+    assert at(mut c, 660_000).len() == 1
+    assert at(mut c, 700_000) == [Act.End { reason: "done", said: "" }]
 }
 
 test "a call picked up again asks soon for what was missed" {

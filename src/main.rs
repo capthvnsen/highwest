@@ -145,7 +145,7 @@ async fn main() {
             std::process::exit(1);
         });
     if let Ok(here) = listener.local_addr() {
-        highwest::voice::spawn(state.clone(), here.port());
+        highwest::voice::spawn(state.clone(), here);
     }
     eprintln!("ready in {} ms", started.elapsed().as_millis());
 

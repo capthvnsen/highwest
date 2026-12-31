@@ -1051,6 +1051,7 @@ impl TextProvider for Twilio {
         // `relay=1` ends the receptionist's live conversation, and `through=1` its call to a person.
         let mut dial_result = false;
         let mut session = None;
+        let mut unasked = String::new();
         let mut turn = None;
         if let Some((_, q)) = held.url.split_once('?') {
             for (k, v) in form_urlencoded::parse(q.as_bytes()) {
@@ -1063,6 +1064,7 @@ impl TextProvider for Twilio {
                     let handed: Value =
                         serde_json::from_str(get("HandoffData")).unwrap_or_default();
                     let reason = handed["reason"].as_str().unwrap_or("");
+                    unasked = handed["said"].as_str().unwrap_or("").trim().to_owned();
                     let ended = get("SessionStatus") == "ended";
                     session = Some(Session::Relay(if ended { reason } else { "" }.to_owned()));
                 } else if k.as_ref() == "turn" {
@@ -1126,6 +1128,7 @@ impl TextProvider for Twilio {
             let said: String = get("SpeechResult").chars().take(1_000).collect();
             (!said.trim().is_empty()).then(|| said.trim().to_owned())
         });
+        let speech = speech.or((!unasked.is_empty()).then_some(unasked));
         let voice = (inbound && !sid.is_empty()).then(|| VoicePost {
             connection_id: 0,
             key: String::new(),

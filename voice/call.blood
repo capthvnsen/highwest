@@ -4,8 +4,14 @@ namespace voice
 
 /// How long the caller may stay silent before being asked if they are there.
 priv const QUIET_MS: u64 = 8_000
-/// How long to wait on a caller who has begun to speak, or on the opening greeting.
+/// How long the opening greeting may take before silence counts.
 priv const LISTEN_MS: u64 = 25_000
+/// A caller reported as speaking this long without a pause is taken for a noisy line.
+priv const TALK_MS: u64 = 90_000
+/// How long after a key press the next may come, so a typed number arrives whole.
+priv const KEYS_MS: u64 = 1_500
+/// The longest call, a little past HighWest's own limit, which only counts when somebody speaks.
+priv const CALL_MS: u64 = 660_000
 /// An answer slower than this is covered by a short spoken filler.
 priv const FILLER_MS: u64 = 2_500
 /// An answer slower than this has failed.
@@ -22,8 +28,8 @@ pub enum Act {
     Speak { text: str, open: bool },
     /// Ask HighWest what to say to `speech`.
     Ask { call: str, speech: str, key: str, heard: Option<str> },
-    /// Give the call back to HighWest, saying why.
-    End { reason: str },
+    /// Give the call back to HighWest, saying why and what the caller said that was never asked.
+    End { reason: str, said: str },
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -42,17 +48,21 @@ priv struct Closing {
 pub struct Call {
     /// The phone service's id for the call, empty until it says hello.
     pub id: str = "",
+    began: u64 = 0,
     asked_at: Option<u64> = .None,
     filled: bool = false,
     /// What the caller said while HighWest was still answering.
     waiting: str = "",
     waiting_key: str = "",
+    keys_done_at: u64 = 0,
     skipped: u64 = 0,
     /// How much of the last answer the caller heard, when it was not all of it.
     heard: Option<str> = .None,
     /// Whether the words now being spoken are HighWest's answer, not a filler of this program's.
     answering: bool = false,
     quiet_at: u64 = 0,
+    /// Since when the caller has been speaking.
+    talking: Option<u64> = .None,
     nudged: bool = false,
     closing: Option<Closing> = .None,
     pub ended: bool = false,
@@ -84,6 +94,17 @@ priv fn Call.ask(mut c: Call, now: u64, mut out: Vec<Act>) {
     out.push(Act.Ask { call: c.id.clone(), speech: move speech, key: move key, heard: move heard })
 }
 
+/// What the caller said that no question has carried yet. Taking it empties it.
+pub fn Call.unasked(mut c: Call) -> str {
+    let said = std.mem.replace(mut c.waiting, "")
+    let keys = std.mem.replace(mut c.waiting_key, "")
+    if keys.len() > 0 { said = "$said (pressed $keys)".trim().clone() }
+    said
+}
+
+/// Whether the caller is in the middle of typing a number.
+priv fn Call.typing(c: Call, now: u64) -> bool { c.waiting_key.len() > 0 && now < c.keys_done_at }
+
 /// Takes one message from the phone service. One it cannot read, or does not know, is nothing.
 pub fn Call.receive(mut c: Call, message: [u8], now: u64, mut out: Vec<Act>) {
     if c.ended { return }
@@ -96,6 +117,7 @@ priv fn Call.read(mut c: Call, message: [u8], now: u64, mut out: Vec<Act>) fails
     if kind == "setup" {
         if c.id.len() > 0 { return }
         c.id = m.str_or("callSid", "")?
+        c.began = now
         // After a dropped line the phone service first replays what the caller said meanwhile.
         c.quiet_at = now + (if m.str_or("connectionType", "")? == "reconnect" { 2_000 } else { LISTEN_MS })
         return
@@ -105,19 +127,20 @@ priv fn Call.read(mut c: Call, message: [u8], now: u64, mut out: Vec<Act>) fails
         c.speaker(m.str_or("name", "")?, m.str_or("value", "")?, now)
         return
     }
-    // Goodbyes are said to the end.
-    if c.closing.is_some() { return }
     if kind == "interrupt" {
+        // Goodbyes are said to the end.
+        if c.closing.is_some() { return }
         if c.answering && c.asked_at.is_none() {
             c.heard = .Some(m.str_or("utteranceUntilInterrupt", "")?)
             c.answering = false
         }
-        c.quiet_at = now + QUIET_MS
+        c.talking = .Some(now)
         return
     }
     if kind == "prompt" && m.bool_or("last", true)? {
         let said = m.str_or("voicePrompt", "")?
         if said.trim().len() == 0 { return }
+        c.talking = .None
         if c.waiting.len() > 0 { c.waiting.push(" ") }
         c.waiting.push(said.trim())
         if c.waiting.len() > MOST_WORDS {
@@ -125,10 +148,14 @@ priv fn Call.read(mut c: Call, message: [u8], now: u64, mut out: Vec<Act>) fails
         }
     } else if kind == "dtmf" {
         if c.waiting_key.len() < 20 { c.waiting_key.push(m.str_or("digit", "")?) }
+        c.talking = .None
+        c.keys_done_at = now + KEYS_MS
+        return
     } else {
         return
     }
-    if c.asked_at.is_none() { c.ask(now, mut out) }
+    // Said over a goodbye, it goes back with the call.
+    if c.asked_at.is_none() && c.closing.is_none() { c.ask(now, mut out) }
 }
 
 /// Who is speaking, which only the phone service can hear.
@@ -143,7 +170,9 @@ priv fn Call.speaker(mut c: Call, name: str, value: str, now: u64) {
             }
         }
     } else if name == "clientSpeaking" {
-        c.quiet_at = now + (if value == "on" { LISTEN_MS } else { QUIET_MS })
+        c.quiet_at = now + QUIET_MS
+        c.talking = if value == "on" { .Some(now) } else { .None }
+        c.nudged = false
     }
 }
 
@@ -160,13 +189,13 @@ pub fn Call.answer(mut c: Call, say: str, then: Then, now: u64, mut out: Vec<Act
                 // The caller has said more, so the answer is already out of date.
                 c.skipped += 1
                 c.heard = .Some("")
-                c.ask(now, mut out)
+                if !c.typing(now) { c.ask(now, mut out) }
                 return
             }
             c.skipped = 0
             c.answering = true
             c.speak(say, now, mut out)
-            if more { c.ask(now, mut out) }
+            if more && !c.typing(now) { c.ask(now, mut out) }
         },
     }
 }
@@ -184,7 +213,7 @@ pub fn Call.tick(mut c: Call, now: u64, mut out: Vec<Act>) {
     if c.closing is .Some(closing) {
         if now >= closing.end_at {
             c.ended = true
-            out.push(Act.End { reason: closing.reason.clone() })
+            out.push(Act.End { reason: closing.reason.clone(), said: c.unasked() })
         }
         return
     }
@@ -198,6 +227,15 @@ pub fn Call.tick(mut c: Call, now: u64, mut out: Vec<Act>) {
         }
         return
     }
+    if now >= c.began + CALL_MS {
+        c.close("I have to end this call now. Please call again if there is anything else. Goodbye.", "done", now, mut out)
+        return
+    }
+    if c.waiting_key.len() > 0 {
+        if !c.typing(now) { c.ask(now, mut out) }
+        return
+    }
+    if c.talking is .Some(since) && now < since + TALK_MS { return }
     if now < c.quiet_at { return }
     c.answering = false
     if c.nudged {

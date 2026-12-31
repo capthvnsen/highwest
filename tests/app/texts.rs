@@ -6196,6 +6196,69 @@ async fn a_live_call_follows_the_owners_words_and_tries_a_person_first() {
             .await,
         "Call from Ada Lane: message"
     );
+
+    // Words said over the goodbye reach the contact, and a goodbye cut off by the line is said.
+    let broke = [
+        ("SessionStatus", "ended"),
+        (
+            "HandoffData",
+            r#"{"reason":"failed","said":"and the shed too"}"#,
+        ),
+    ];
+    let bye = handed_back(&t, &mut w, &key, "CAlive", "relay=1", &broke).await;
+    assert!(bye.contains("Thanks Ada. Goodbye.</Say><Hangup/>"), "{bye}");
+    assert_eq!(
+        t.sql_i64("SELECT count(*) FROM notes WHERE body LIKE '%and the shed too'")
+            .await,
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_who_leaves_before_a_person_answers_is_not_called_put_through() {
+    let (t, _fake, model) = voice_setup().await;
+    let greeting = "Hi, this is the automated assistant at Lane Roofing.";
+    save_receptionist(&t, greeting).await;
+    let key = t.text_key().await;
+    t.state.voice.listens_at(9);
+    let mut w = Strangers::new();
+    for (sid, end, title) in [
+        (
+            "CAleft",
+            &[("CallStatus", "completed")][..],
+            "asked for a person",
+        ),
+        (
+            "CAmet",
+            &[("CallStatus", "completed"), ("DialCallStatus", "completed")][..],
+            "put through",
+        ),
+    ] {
+        let at = highwest::now_ms();
+        let first = hold_twilio_call(&mut w, &key, at, &twilio_call(ADA_PHONE, sid), None);
+        t.send(held(&w, &first)).await;
+        model.will(Ok(voice_reply("transfer", "One moment.")));
+        let token = t.state.voice.token();
+        live_turn(&t, token, &key, sid, "A person, please", None).await;
+        let query = if sid == "CAmet" {
+            "through=1"
+        } else {
+            "relay=1"
+        };
+        let mut params: Vec<_> = twilio_call(ADA_PHONE, sid);
+        params.retain(|(k, _)| *k != "CallStatus");
+        params.extend(end.iter().map(|(k, v)| (*k, (*v).to_owned())));
+        let id = hold_twilio_kind_query(&mut w, ("call", "c", query), &key, at, &params, None);
+        t.send(held(&w, &id)).await;
+        assert_eq!(
+            t.sql_i64(&format!(
+                "SELECT count(*) FROM tasks WHERE title LIKE 'Call from%: {title}'"
+            ))
+            .await,
+            1,
+            "{title}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6242,8 +6305,13 @@ async fn a_live_call_that_breaks_goes_on_the_plain_way() {
 /// A message to the phone agent's connection, as Twilio frames it.
 fn twilio_frame(message: &Value) -> Vec<u8> {
     let body = message.to_string();
-    let mut out = vec![0x81, 0x80 | 126];
-    out.extend(u16::try_from(body.len()).unwrap().to_be_bytes());
+    let mut out = vec![0x81];
+    if body.len() < 126 {
+        out.push(0x80 | u8::try_from(body.len()).unwrap());
+    } else {
+        out.push(0x80 | 126);
+        out.extend(u16::try_from(body.len()).unwrap().to_be_bytes());
+    }
     let mask = [7u8, 21, 99, 3];
     out.extend(mask);
     out.extend(body.bytes().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
@@ -6357,11 +6425,31 @@ async fn a_whole_live_call_runs_through_the_real_voice_program() {
     let end = agent_says(&mut s).await;
     assert_eq!(
         (&end["type"], &end["handoffData"]),
-        (&json!("end"), &json!(r#"{"reason":"done"}"#))
+        (&json!("end"), &json!(r#"{"reason":"done","said":""}"#))
     );
     assert_eq!(
         t.sql_i64("SELECT count(*) FROM tasks WHERE title = 'Call from Ada Lane: message'")
             .await,
         1
     );
+
+    // A caller who hangs up right after typing a number still leaves it.
+    let first = hold_twilio_call(&mut w, &key, at, &twilio_call(BO_PHONE, "CAgone"), None);
+    t.send(held(&w, &first)).await;
+    let (mut s, _) = open(sign_twilio(&format!("{ISS}/c/{key}/live"), &[])).await;
+    let hello = json!({ "type": "setup", "callSid": "CAgone", "from": BO_PHONE });
+    s.write_all(&twilio_frame(&hello)).await.unwrap();
+    for digit in ["4", "2"] {
+        let key = json!({ "type": "dtmf", "digit": digit });
+        s.write_all(&twilio_frame(&key)).await.unwrap();
+    }
+    drop(s);
+    let kept = "SELECT count(*) FROM voice_calls WHERE provider_sid = 'CAgone' AND transcript LIKE '%Caller: (pressed 42)%'";
+    for _ in 0..100 {
+        if t.sql_i64(kept).await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(t.sql_i64(kept).await, 1);
 }

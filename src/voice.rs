@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -124,16 +125,21 @@ async fn open(port: u16, hello: &str) -> std::io::Result<Option<(TcpStream, Stri
 
 /// Keeps the program running beside HighWest, which listens on `here`. Without the program, or
 /// without the public https address Twilio needs for a live call, there is nothing to keep.
-pub fn spawn(app: Arc<AppState>, here: u16) {
+pub fn spawn(app: Arc<AppState>, here: SocketAddr) {
     let program = std::env::var("HW_VOICE").unwrap_or_else(|_| "/voice".to_owned());
     if !app.origin.starts_with("https://") || !std::path::Path::new(&program).is_file() {
+        return;
+    }
+    // The program asks on 127.0.0.1.
+    if !here.ip().is_unspecified() && here.ip() != Ipv4Addr::LOCALHOST {
+        eprintln!("live calls are off: HighWest does not listen on 127.0.0.1");
         return;
     }
     tokio::spawn(async move {
         let mut wait = 1;
         loop {
             let began = Instant::now();
-            let ended = run(&app.voice, &program, here).await;
+            let ended = run(&app.voice, &program, here.port()).await;
             app.voice.listens_at(0);
             match ended {
                 Ok(status) => eprintln!("live calls stopped: {status}"),
