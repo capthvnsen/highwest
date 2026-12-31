@@ -14,5 +14,5 @@ RUN case "$TARGETARCH" in \
  && mkdir /opt/blood && tar -xzf /tmp/blood.tar.gz -C /opt/blood && rm /tmp/blood.tar.gz
 ENV PATH=/opt/blood:$PATH
 # The packages the lock names, for a build without network by any user.
-COPY package.blood package.lock /packages/
-RUN cd /packages && HOME=/packages blood pkg fetch && chmod -R a+rX /packages
+COPY package.blood package.lock /tmp/voice/
+RUN cd /tmp/voice && HOME=/packages blood pkg fetch && rm -r /tmp/voice && chmod -R a+rX /packages
