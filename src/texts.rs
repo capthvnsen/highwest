@@ -1483,7 +1483,7 @@ impl TextProvider for Telnyx {
                                 .is_some_and(|p| !p.is_empty())
                     })
                     .filter_map(|n| n["phone_number"].as_str())
-                    .filter(|n| textable(n))
+                    .filter(|n| textable(n) || n.starts_with("+18"))
                     .map(str::to_owned),
             );
             if u64::from(page) >= pages {
@@ -1501,7 +1501,8 @@ impl TextProvider for Telnyx {
         let profile = row
             .as_ref()
             .and_then(|n| n["messaging_profile_id"].as_str().map(str::to_owned));
-        let texts_automatic = profile.is_some_and(|profile| {
+        // Test copy: the number's texting stays with the app that has it.
+        let texts_automatic = profile.filter(|_| false).is_some_and(|profile| {
             answer(
                 json_send(
                     self.req(
