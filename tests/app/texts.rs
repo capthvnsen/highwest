@@ -5693,6 +5693,14 @@ async fn a_receptionist_call_books_only_a_time_highwest_offers() {
     );
     let (_, _, offer) = t.send(held(&w, &turn1)).await;
     assert!(offer.contains("I can offer"), "{offer}");
+    // Said as a person would: no year, zone or needless minutes.
+    assert!(
+        offer.contains("day, ")
+            && !offer.contains(" 202")
+            && offer.contains(" or ")
+            && !offer.contains(":00"),
+        "{offer}"
+    );
     assert!(offer.contains("Which one works best?"), "{offer}");
 
     // Picking the first books it through the booking rules: a booking is made for the caller,
