@@ -83,6 +83,47 @@ impl Default for OpenRouter {
     }
 }
 
+/// Test copy only: how long a phone turn takes, in milliseconds.
+pub fn bench(key: &Secret, model: &str, extra: &Value) -> String {
+    let chat = OpenRouter::default();
+    let t = Instant::now();
+    let _ = chat.ask(key, "/key", None);
+    let link = t.elapsed().as_millis();
+    let (system, user) = crate::receptionist::bench_words();
+    let prompt = Prompt { system, user };
+    let schema = crate::receptionist::schema();
+    let mut body = question(model, &prompt, &schema, 400);
+    body["stream"] = true.into();
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        body[k] = v.clone();
+    }
+    let t = Instant::now();
+    let (mut first, mut sentence) = (0, 0);
+    let got = chat
+        .open(key, "/chat/completions", Some(&body))
+        .and_then(|r| {
+            streamed(r.into_reader(), &mut |s| {
+                if first == 0 {
+                    first = t.elapsed().as_millis();
+                }
+                if sentence == 0
+                    && s.split("\"say\":")
+                        .nth(1)
+                        .is_some_and(|s| s.contains(['.', '?', '!']))
+                {
+                    sentence = t.elapsed().as_millis();
+                }
+            })
+        })
+        .and_then(|a| content(&a));
+    let all = t.elapsed().as_millis();
+    let said = match got {
+        Ok(v) => v.to_string(),
+        Err(e) => format!("{e:?}"),
+    };
+    format!("link {link} first {first} sentence {sentence} all {all} {said}\n")
+}
+
 /// The error an answer other than 200 stands for.
 fn refused(response: ureq::Response) -> ModelError {
     let status = i64::from(response.status());

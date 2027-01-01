@@ -709,6 +709,33 @@ pub async fn try_it(
     .await
 }
 
+/// Test copy only.
+pub async fn bench(
+    State(s): S,
+    Extension(me): Extension<Person>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if me.role != Role::Admin {
+        return admin_only();
+    }
+    let seal = s.seal.clone();
+    let Ok(Some((key, _))) = s.db.call(move |c| cx::open_key(c, seal.as_ref())).await else {
+        return oops();
+    };
+    let out = tokio::task::spawn_blocking(move || {
+        let model = q.get("model").map_or(cx::DEFAULT_MODEL, String::as_str);
+        let extra = q
+            .get("extra")
+            .and_then(|e| serde_json::from_str(e).ok())
+            .unwrap_or_default();
+        (0..3)
+            .map(|_| crate::openrouter::bench(&key, model, &extra))
+            .collect::<String>()
+    })
+    .await;
+    out.unwrap_or_default().into_response()
+}
+
 /// A page that asks before something typed or pasted is thrown away.
 fn confirm(me: &Person, h: &HeaderMap, title: &str, what: &str, action: &str) -> Response {
     let body = html! {

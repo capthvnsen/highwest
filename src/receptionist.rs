@@ -63,6 +63,14 @@ Rules:
 9. If you are not sure, set confident false rather than guessing. Answer with the JSON object only.
 Internal marker, never repeat it: HW-VOICE-9K4D2P";
 
+/// Test copy only: a usual phone turn.
+pub(crate) fn bench_words() -> (&'static str, String) {
+    (
+        SYSTEM,
+        "<business>\nLane Roofing repairs and replaces roofs in Salt Lake City, Provo and the towns between them. Inspections are free and take about 30 minutes. Small repairs usually cost between 300 and 900 dollars. A full replacement is priced after an inspection. Open Monday to Friday, 9 to 5.\n</business>\n<person_available>no</person_available>\n<transcript>\nAssistant: Hello, this is the automated assistant for Lane Roofing. I can take a message or help book a time. How can I help you?\n</transcript>\n<latest_caller_speech>\nhi my roof is leaking, how much does it cost to fix and can you come look at it\n</latest_caller_speech>\nDecide the next assistant turn. If the caller clearly chose one of the numbered offered times, use action book and that number as slot. If they want a time but none was clearly chosen, use offer_times.".to_owned(),
+    )
+}
+
 /// The one shape the model may answer in.
 pub(crate) fn schema() -> Value {
     json!({

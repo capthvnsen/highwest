@@ -1440,6 +1440,7 @@ impl Gate {
                 )
             }
         };
+        let began = Instant::now();
         let asked = tokio::task::spawn_blocking(blocking);
         let result = match tokio::time::timeout(Duration::from_secs(10), asked).await {
             Ok(Ok(answer)) => answer,
@@ -1458,7 +1459,13 @@ impl Gate {
                 google,
             )
         };
-        match self.asking(Class::Call, Seen::fresh(), work).await {
+        let thought = began.elapsed().as_millis();
+        let done = self.asking(Class::Call, Seen::fresh(), work).await;
+        eprintln!(
+            "phone turn: model {thought} ms, all {} ms",
+            began.elapsed().as_millis()
+        );
+        match done {
             Ok(twiml) => xml(twiml),
             Err(res) => res,
         }
