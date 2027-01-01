@@ -151,6 +151,21 @@ impl AppState {
     }
 }
 
+/// A setting HighWest needs: its own, or what BlueWest gives every project it runs, so a copy
+/// launched there signs people in with their BlueWest account and nothing to fill in.
+pub fn setting(name: &str, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    env(name).or_else(|| match name {
+        "HW_ISSUER" => env("BLUEWEST_ISSUER"),
+        "HW_INSTALL_ID" => env("BLUEWEST_PROJECT_ID"),
+        "HW_IDENTITY_URL" => env("BLUEWEST_KEYS_URL"),
+        // The keys are at the project's own address.
+        "HW_PUBLIC_URL" => env("BLUEWEST_KEYS_URL")?
+            .strip_suffix("/.well-known/tent-identity")
+            .map(str::to_owned),
+        _ => None,
+    })
+}
+
 /// HighWest's own origin from `HW_PUBLIC_URL`, written the way browsers send it: exactly
 /// `scheme://host[:port]` with an optional `/`, the default port dropped. Anything else is `None`.
 pub fn origin_of(url: &str) -> Option<String> {

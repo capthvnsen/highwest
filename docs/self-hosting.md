@@ -42,6 +42,8 @@ docker run -d --name highwest --restart unless-stopped \
   ghcr.io/capthvnsen/highwest:v0.2.3
 ```
 
+On [BlueWest](https://bluewest.io), a project that has `BLUEWEST_ISSUER`, `BLUEWEST_PROJECT_ID` and `BLUEWEST_KEYS_URL` needs none of these four: HighWest reads them from there, and people sign in with their BlueWest account. Set `HW_PUBLIC_URL` yourself if you use a domain of your own. In the project's Settings, Sign-in has to be on, and the project must not be open to anyone with its address, because BlueWest then names nobody.
+
 With a sign-in service, HighWest does not start without these four. It stops with, for example, `HW_ISSUER is not set` (see `docker logs highwest`).
 
 | Setting | What it is |

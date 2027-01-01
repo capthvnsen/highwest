@@ -1200,6 +1200,38 @@ fn the_origin_is_written_the_way_browsers_send_it() {
     }
 }
 
+#[test]
+fn on_bluewest_the_sign_in_settings_are_found_and_its_own_win() {
+    use highwest::setting;
+    let bluewest = |name: &str| {
+        let value = match name {
+            "BLUEWEST_ISSUER" => "https://bluewest.example",
+            "BLUEWEST_PROJECT_ID" => "app-1",
+            "BLUEWEST_KEYS_URL" => "https://crm.example.com/.well-known/tent-identity",
+            _ => return None,
+        };
+        Some(value.to_owned())
+    };
+    for (name, value) in [
+        ("HW_ISSUER", "https://bluewest.example"),
+        ("HW_INSTALL_ID", "app-1"),
+        (
+            "HW_IDENTITY_URL",
+            "https://crm.example.com/.well-known/tent-identity",
+        ),
+        ("HW_PUBLIC_URL", "https://crm.example.com"),
+    ] {
+        assert_eq!(setting(name, bluewest).as_deref(), Some(value), "{name}");
+        assert_eq!(setting(name, |_| None), None, "{name}");
+        let own = |asked: &str| match asked == name {
+            true => Some("own".to_owned()),
+            false => bluewest(asked),
+        };
+        assert_eq!(setting(name, own).as_deref(), Some("own"), "{name}");
+    }
+    assert_eq!(setting("HW_SECRET", bluewest), None);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probe_a_a_cancelled_request_does_not_throw_the_key_fetch_away() {
     let t = setup_timed(by_hand(&Clock::stopped())).await;

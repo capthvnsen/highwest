@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn need(name: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| {
+    highwest::setting(name, |name| std::env::var(name).ok()).unwrap_or_else(|| {
         eprintln!("{name} is not set");
         std::process::exit(2);
     })
