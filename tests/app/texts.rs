@@ -6258,6 +6258,19 @@ async fn a_live_call_follows_the_owners_words_and_tries_a_person_first() {
     let (_, said) = live_turn(&t, token, &key, "CAlive", "Hello there", None).await;
     assert_eq!(said["say"], "Hi. What can I do?", "{said}");
     let asked = asked + 2;
+    // A message that still asks something does not end the call.
+    model.will(Ok(voice_message(
+        "Ada Lane",
+        "a leak",
+        "",
+        "Thanks, Ada. When suits you?",
+    )));
+    let (_, said) = live_turn(&t, token, &key, "CAlive", "Ada Lane, a leak", None).await;
+    assert_eq!(
+        said,
+        json!({ "say": "Thanks, Ada. When suits you?", "then": "listen" })
+    );
+    let asked = asked + 1;
     // Other words than those guessed are asked afresh.
     model.will(Ok(voice_reply("continue", "Unheard.")));
     guess("Yes").await;
