@@ -256,6 +256,17 @@ const fn call_voice(id: &'static str, provider: &'static str, name: &'static str
     CallVoice { id, provider, name }
 }
 
+impl CallVoice {
+    /// Its name in a `<Say>`, where Twilio wants the maker's name in front.
+    pub fn in_say(&self) -> String {
+        match self.provider {
+            "Google" => format!("Google.{}", self.id),
+            "Amazon" => format!("Polly.{}", self.id),
+            _ => self.id.to_owned(),
+        }
+    }
+}
+
 /// The most characters of a greeting and of the instructions.
 pub const GREETING_MAX: usize = 300;
 pub const INSTRUCTIONS_MAX: usize = 2_000;
@@ -267,9 +278,9 @@ pub const CALL_VOICES: [CallVoice; 9] = [
     call_voice("en-US-Chirp3-HD-Puck", "Google", "Puck, a man's voice"),
     call_voice("Joanna-Neural", "Amazon", "Joanna, a woman's voice"),
     call_voice("Matthew-Neural", "Amazon", "Matthew, a man's voice"),
+    call_voice("Telnyx.Ultra.Callie", "Telnyx", "Callie"),
     call_voice("Telnyx.NaturalHD.astra", "Telnyx", "Astra"),
     call_voice("Telnyx.Natural.abbie", "Telnyx", "Abbie"),
-    call_voice("Telnyx.Ultra.Callie", "Telnyx", "Callie"),
 ];
 
 /// The voices a text provider's calls can be spoken in.

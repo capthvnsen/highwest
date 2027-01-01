@@ -5499,7 +5499,7 @@ async fn a_receptionist_call_takes_a_message_and_retries_are_idempotent() {
     let (code, _, answer) = t.send(held(&w, &turn)).await;
     assert_eq!(code, StatusCode::OK, "{answer}");
     assert!(
-        answer.contains("<Say>Thanks Ada, I&apos;ll pass that on. Goodbye.</Say><Hangup/>"),
+        answer.contains(r#"<Say voice="Google.en-US-Chirp3-HD-Aoede">Thanks Ada, I&apos;ll pass that on. Goodbye.</Say><Hangup/>"#),
         "{answer}"
     );
     assert!(!answer.contains("<Gather"), "{answer}");
@@ -6409,7 +6409,15 @@ async fn a_telnyx_number_is_answered_live_and_put_back_afterwards() {
     // Telnyx does not say why the live line ended; HighWest knows it was to reach a person.
     let token = t.state.voice.token();
     model.will(Ok(voice_reply("transfer", "One moment.")));
-    let (_, said) = live_turn(&t, token, &key, "v3:ada", "A person, please", None).await;
+    // The live line names the call in another way than the posts do, so HighWest's own id for it,
+    // given to the program as the line opened, says which it is.
+    let id = t.sql_i64("SELECT id FROM voice_calls").await;
+    for wrong in [key.clone(), format!("{key}/{}", id + 1), format!("{key}/x")] {
+        let (code, _) = live_turn(&t, token, &wrong, "v2:line", "Hello", None).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{wrong}");
+    }
+    let line = format!("{key}/{id}");
+    let (_, said) = live_turn(&t, token, &line, "v2:line", "A person, please", None).await;
     assert_eq!(said["then"], "transfer", "{said}");
     let mut ended = call.to_vec();
     ended.extend([

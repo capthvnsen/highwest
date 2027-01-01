@@ -5,7 +5,7 @@
 use crate::email::Secret;
 use crate::webhooks::{Net, Outcome, failure, pinned};
 use serde_json::{Value, json};
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 use std::time::{Duration, Instant};
 
 const HOST: &str = "openrouter.ai";
@@ -54,6 +54,18 @@ pub trait ChatModel: Send + Sync {
         schema: &Value,
         max_tokens: u32,
     ) -> Result<Value, ModelError>;
+    /// The same, telling `so_far` what has come in as it grows. One that can't just answers.
+    fn answer_aloud(
+        &self,
+        key: &Secret,
+        model: &str,
+        prompt: &Prompt,
+        schema: &Value,
+        max_tokens: u32,
+        _so_far: &mut dyn FnMut(&str),
+    ) -> Result<Value, ModelError> {
+        self.answer(key, model, prompt, schema, max_tokens)
+    }
 }
 
 pub struct OpenRouter {
@@ -126,12 +138,19 @@ fn refusal(status: i64, error: &Value) -> ModelError {
 impl OpenRouter {
     /// One request to `openrouter.ai` and nowhere else: no redirect, no proxy, public addresses
     /// only. The only headers of ours are the key and the content type.
-    fn ask(&self, key: &Secret, path: &str, body: Option<&Value>) -> Result<Value, ModelError> {
+    fn open(
+        &self,
+        key: &Secret,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<ureq::Response, ModelError> {
         let started = Instant::now();
         let url = format!("{BASE}{path}");
-        // Room over the answer for the encrypted handshake.
-        let (agent, url) =
-            pinned(&self.net, HOST, &url, started, 2 * MAX_ANSWER).map_err(unanswered)?;
+        // Room over the answer for the encrypted handshake, and for the wrapping of every word
+        // when it is streamed.
+        let streams = body.is_some_and(|b| b["stream"] == true);
+        let most = MAX_ANSWER * if streams { 5 } else { 2 };
+        let (agent, url) = pinned(&self.net, HOST, &url, started, most).map_err(unanswered)?;
         let method = if body.is_some() { "POST" } else { "GET" };
         let request = agent
             .request(method, &url)
@@ -142,27 +161,74 @@ impl OpenRouter {
                 .send_string(&body.to_string()),
             None => request.call(),
         };
-        let response = match answered {
-            Ok(r) if r.status() == 200 => r,
-            Ok(r) | Err(ureq::Error::Status(_, r)) => return Err(refused(r)),
-            Err(ureq::Error::Transport(t)) => return Err(unanswered(failure(&t))),
-        };
+        match answered {
+            Ok(r) if r.status() == 200 => Ok(r),
+            Ok(r) | Err(ureq::Error::Status(_, r)) => Err(refused(r)),
+            Err(ureq::Error::Transport(t)) => Err(unanswered(failure(&t))),
+        }
+    }
+
+    fn ask(&self, key: &Secret, path: &str, body: Option<&Value>) -> Result<Value, ModelError> {
         let mut text = Vec::new();
-        response
+        self.open(key, path, body)?
             .into_reader()
             .take(MAX_ANSWER as u64 + 1)
             .read_to_end(&mut text)
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
-                    ModelError::Temporary("timeout")
-                }
-                _ => ModelError::BadOutput("cut_off"),
-            })?;
+            .map_err(|e| broken(&e))?;
         if text.len() > MAX_ANSWER {
             return Err(ModelError::BadOutput("oversized"));
         }
         serde_json::from_slice(&text).map_err(|_| ModelError::BadOutput("unreadable"))
     }
+}
+
+fn broken(e: &io::Error) -> ModelError {
+    match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ModelError::Temporary("timeout"),
+        _ => ModelError::BadOutput("cut_off"),
+    }
+}
+
+/// Puts a streamed chat completion together as the whole one it stands for.
+fn streamed(from: impl Read, so_far: &mut dyn FnMut(&str)) -> Result<Value, ModelError> {
+    let mut text = String::new();
+    let mut refusal = String::new();
+    let mut finish = Value::Null;
+    let mut lines = io::BufReader::new(from.take(4 * MAX_ANSWER as u64));
+    let mut line = Vec::new();
+    while {
+        line.clear();
+        lines.read_until(b'\n', &mut line).map_err(|e| broken(&e))? != 0
+    } {
+        // Anything else is a comment that keeps the connection open.
+        let Some(data) = line.strip_prefix(b"data: ") else {
+            continue;
+        };
+        if data.starts_with(b"[DONE]") {
+            break;
+        }
+        let part: Value =
+            serde_json::from_slice(data).map_err(|_| ModelError::BadOutput("unreadable"))?;
+        let choice = &part["choices"][0];
+        if !part["error"].is_null() || !choice["error"].is_null() {
+            return Ok(part);
+        }
+        refusal += choice["delta"]["refusal"].as_str().unwrap_or("");
+        if !choice["finish_reason"].is_null() {
+            finish = choice["finish_reason"].clone();
+        }
+        if let Some(more) = choice["delta"]["content"]
+            .as_str()
+            .filter(|m| !m.is_empty())
+        {
+            text += more;
+            so_far(&text);
+        }
+    }
+    Ok(json!({ "choices": [{
+        "finish_reason": finish,
+        "message": { "content": text, "refusal": refusal },
+    }] }))
 }
 
 /// The JSON object a chat completion answered with, or why there is none.
@@ -210,8 +276,29 @@ impl ChatModel for OpenRouter {
         schema: &Value,
         max_tokens: u32,
     ) -> Result<Value, ModelError> {
-        // The model id goes in the body only, never in the address or a header.
-        let body = json!({
+        let body = question(model, prompt, schema, max_tokens);
+        content(&self.ask(key, "/chat/completions", Some(&body))?)
+    }
+
+    fn answer_aloud(
+        &self,
+        key: &Secret,
+        model: &str,
+        prompt: &Prompt,
+        schema: &Value,
+        max_tokens: u32,
+        so_far: &mut dyn FnMut(&str),
+    ) -> Result<Value, ModelError> {
+        let mut body = question(model, prompt, schema, max_tokens);
+        body["stream"] = true.into();
+        let response = self.open(key, "/chat/completions", Some(&body))?;
+        content(&streamed(response.into_reader(), so_far)?)
+    }
+}
+
+// The model id goes in the body only, never in the address or a header.
+fn question(model: &str, prompt: &Prompt, schema: &Value, max_tokens: u32) -> Value {
+    json!({
             "model": model,
             "messages": [
                 { "role": "system", "content": prompt.system },
@@ -227,7 +314,5 @@ impl ChatModel for OpenRouter {
             // retention. The owner's own OpenRouter settings decide whether `zdr` also admits
             // ones that keep it to check for abuse.
             "provider": { "require_parameters": true, "data_collection": "deny", "zdr": true },
-        });
-        content(&self.ask(key, "/chat/completions", Some(&body))?)
-    }
+    })
 }

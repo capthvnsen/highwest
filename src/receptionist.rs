@@ -156,7 +156,9 @@ pub struct Ask {
 /// One turn of a live call, as the `voice` program asks it.
 #[derive(Deserialize)]
 pub struct LiveTurn {
-    /// The key in the call's address, and Twilio's id for the call.
+    /// The key in the call's address, with HighWest's own id for the call after a slash when it
+    /// knew that as the line opened, and the provider's id for the call. Telnyx's is not the
+    /// one it posts.
     line: String,
     call: String,
     speech: String,
@@ -251,8 +253,10 @@ fn go_live(
         call.state.pass = crate::inbox::random_key();
         socket = format!("{socket}?pass={}", call.state.pass);
         format!(
-            r#"language="en" transcriptionProvider="deepgram" voice="{}""#,
-            voice.map_or("Telnyx.NaturalHD.astra", |v| v.id)
+            r#"language="en" transcriptionProvider="deepgram" speechModel="flux" voice="{}""#,
+            voice
+                .or_else(|| texts::call_voices("telnyx").next())
+                .map_or("", |v| v.id)
         )
     } else {
         let voice = voice.map_or(String::new(), |v| {
@@ -268,17 +272,46 @@ fn go_live(
     )))
 }
 
-/// Whether `pass` opens a live call of this connection. Each opens one connection.
-pub(crate) fn take_pass(c: &Connection, connection: i64, pass: &str) -> rusqlite::Result<bool> {
+/// The live call of this connection that `pass` opens. Each opens one connection.
+pub(crate) fn take_pass(
+    c: &Connection,
+    connection: i64,
+    pass: &str,
+) -> rusqlite::Result<Option<i64>> {
     if pass.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
-    let taken = c.execute(
+    c.query_row(
         "UPDATE voice_calls SET state = json_set(state, '$.pass', '')
-         WHERE connection_id = ?1 AND outcome = 'active' AND json_extract(state, '$.pass') = ?2",
+         WHERE connection_id = ?1 AND outcome = 'active' AND json_extract(state, '$.pass') = ?2
+         RETURNING id",
         params![connection, pass],
-    )?;
-    Ok(taken == 1)
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// The voice for words outside the live conversation, so a call keeps one voice throughout.
+pub(crate) fn say_voice(c: &Connection, connection: i64) -> rusqlite::Result<Option<String>> {
+    let chosen = current_mode(c, connection)?.and_then(|m| m.voice);
+    let provider: Option<String> = c
+        .query_row(
+            "SELECT provider FROM connections WHERE id = ?1",
+            [connection],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(chosen
+        .or_else(|| texts::call_voices(provider.as_deref()?).next())
+        .map(texts::CallVoice::in_say))
+}
+
+/// Gives every `<Say>` of an answer that voice. Spoken words are escaped, so none is one.
+pub(crate) fn said_in(twiml: &str, voice: Option<&str>) -> String {
+    voice.map_or_else(
+        || twiml.to_owned(),
+        |v| twiml.replace("<Say>", &format!(r#"<Say voice="{}">"#, xml(v))),
+    )
 }
 
 fn xml(s: &str) -> String {
@@ -892,15 +925,33 @@ pub fn prepare(
 /// heard. None when there is no such call going on.
 pub fn live_turn(c: &Connection, t: &LiveTurn, now: i64) -> rusqlite::Result<Option<VoicePost>> {
     let tx = db::unit(c)?;
-    let Some(conn) = crate::email::by_key(&tx, &t.line)?.filter(|x| x.channel == "text") else {
+    let (key, id) = t
+        .line
+        .split_once('/')
+        .map_or((t.line.as_str(), None), |(key, id)| (key, Some(id)));
+    let Some(conn) = crate::email::by_key(&tx, key)?.filter(|x| x.channel == "text") else {
         return Ok(None);
+    };
+    let sid: String = match id {
+        None => t.call.clone(),
+        Some(id) => {
+            let known = tx
+                .query_row(
+                    "SELECT provider_sid FROM voice_calls WHERE connection_id = ?1 AND id = ?2",
+                    params![conn.id, id.parse::<i64>().unwrap_or(0)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(sid) = known else { return Ok(None) };
+            sid
+        }
     };
     let mut speech: String = t.speech.chars().take(1_000).collect();
     let keys = one_line(&t.key, 20);
     if !keys.is_empty() {
         speech = format!("{speech} (pressed {keys})").trim().to_owned();
     }
-    let Some(mut call) = load_call(&tx, conn.id, &t.call)? else {
+    let Some(mut call) = load_call(&tx, conn.id, &sid)? else {
         return Ok(None);
     };
     if t.gone {
@@ -920,8 +971,8 @@ pub fn live_turn(c: &Connection, t: &LiveTurn, now: i64) -> rusqlite::Result<Opt
     save_call(&tx, call.id, &call.state, &call.transcript)?;
     let post = VoicePost {
         connection_id: conn.id,
-        key: t.line.clone(),
-        sid: t.call.clone(),
+        key: key.to_owned(),
+        sid,
         from: call_caller(&tx, call.id)?,
         to: String::new(),
         turn: Some(next_turn(&tx, call.id)?),

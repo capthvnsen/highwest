@@ -64,7 +64,7 @@ impl Voice {
 
     /// Passes a call's connection on to the program, whose own words complete the handshake.
     /// None when this is no such request or the program will not take it.
-    pub(crate) async fn connect(&self, key: &str, req: &mut Parts) -> Option<Response> {
+    pub(crate) async fn connect(&self, line: &str, req: &mut Parts) -> Option<Response> {
         let port = self.port.load(Ordering::Relaxed);
         let upgrade = req.extensions.remove::<OnUpgrade>()?;
         let wanted = |name: header::HeaderName| req.headers.get(name)?.to_str().ok();
@@ -73,7 +73,7 @@ impl Voice {
         }
         let nonce = wanted(header::SEC_WEBSOCKET_KEY)?;
         let hello = format!(
-            "GET /call/{key} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {nonce}\r\nX-Voice-Token: {}\r\n\r\n",
+            "GET /call/{line} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {nonce}\r\nX-Voice-Token: {}\r\n\r\n",
             self.token
         );
         let opened = tokio::time::timeout(ANSWER_WITHIN, open(port, &hello)).await;
