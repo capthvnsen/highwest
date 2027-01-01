@@ -54,7 +54,7 @@ priv fn said(message: str) -> str fails { std.json.Bad } { std.json.Cursor.new(m
 
 /// What `calls` heard, run against the real server and the stand-in HighWest.
 priv fn with_server(calls: |u16| -> Vec<str>) -> Vec<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, tls.Tls }
     fails { std.sys.IoError }
 {
     let front = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128 })?

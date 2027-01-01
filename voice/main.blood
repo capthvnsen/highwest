@@ -57,7 +57,7 @@ priv linear struct Server {
     highwest: u16,
 }
 
-priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+priv fn now_ms() -> u64 needs { std.sys.Clock, std.sys.Stdio } { std.sys.Clock.now() / 1_000_000 }
 
 priv fn Server.open(token: str, highwest: u16) -> Server needs { std.sys.Poll } fails { std.sys.IoError } {
     Server {
@@ -118,7 +118,7 @@ priv fn Server.drop_peer(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.
 }
 
 /// Sends what is queued for `slot`. Closes it when it is broken, or was only waiting for that.
-priv fn Server.flush(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.flush(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let broken = false
     let full = false
     if s.fds[slot] is .Some(fd) {
@@ -177,7 +177,7 @@ priv fn header(head: str, name: str) -> str {
 }
 
 /// Answers a connection's opening request: a call that proves it comes from HighWest is taken up.
-priv fn Server.greet(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.greet(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let size = s.peers[slot].rx.len()
     let end = std.bytes.find(s.peers[slot].rx.view_of(), 0, size, b"\r\n\r\n")
     if end >= size {
@@ -214,7 +214,7 @@ priv fn Server.greet(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll
 }
 
 /// Takes every whole frame that has arrived for the call in `slot`.
-priv fn Server.read_frames(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.read_frames(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let serial = s.peers[slot].serial
     loop {
         if s.peers[slot].serial != serial || s.peers[slot].last { return }
@@ -238,7 +238,7 @@ priv fn Server.read_frames(mut s: Server, slot: u64) needs { std.sys.Net, std.sy
     s.flush(slot)
 }
 
-priv fn Server.take_frame(mut s: Server, slot: u64, frame: http.WsFrame) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.take_frame(mut s: Server, slot: u64, frame: http.WsFrame) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let op = frame.opcode
     if op == http.WS_OPCODE_PING {
         http.ws_encode_frame_into(mut s.peers[slot].tx, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
@@ -261,6 +261,7 @@ priv fn Server.take_frame(mut s: Server, slot: u64, frame: http.WsFrame) needs {
     }
     if !frame.fin { return }
     let message = std.mem.replace(mut s.peers[slot].part, std.bytes.Bytes.new())
+    std.sys.Stdio.eprintln("line in ${now_ms() % 1000000} ${std.bytes.to_str(message.view_of()) ?? ""}")
     s.peers[slot].call.receive(message.view_of(), now_ms(), mut acts)
     if s.peers[slot].call.id.len() > 0 && !s.peers[slot].call.ended { s.peers[slot].until = .None }
     s.perform(slot, acts)
@@ -275,7 +276,7 @@ priv fn question_body(line: str, call: str, speech: str, key: str, heard: Option
 }
 
 /// Carries out what a call's rules decided.
-priv fn Server.perform(mut s: Server, slot: u64, acts: Vec<Act>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.perform(mut s: Server, slot: u64, acts: Vec<Act>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     for act in acts {
         let message: str = match act {
             Act.Speak { text, open, last } => {
@@ -301,12 +302,13 @@ priv fn Server.perform(mut s: Server, slot: u64, acts: Vec<Act>) needs { std.sys
                 continue
             },
         }
+        std.sys.Stdio.eprintln("line out ${now_ms() % 1000000} $message")
         http.ws_encode_frame_into(mut s.peers[slot].tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(message).view_of(), .None)
     }
 }
 
 /// Posts one question to HighWest, for the call in `slot` while that is still `serial`.
-priv fn Server.question(mut s: Server, slot: u64, serial: u64, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.question(mut s: Server, slot: u64, serial: u64, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let started: Option<std.os.TcpConnectStart> = try {
         Option.Some(std.sys.Net.connect_start(std.sys.SocketAddr.localhost(s.highwest))?)
     } catch { _ => Option.None }
@@ -350,19 +352,19 @@ priv fn read_answer(line: [u8]) -> Option<(str, Then)> {
 
 /// Tells HighWest why a call left this program and what the caller said last. Not every phone
 /// service passes the reason on.
-priv fn Server.report(mut s: Server, slot: u64, reason: str, said: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.report(mut s: Server, slot: u64, reason: str, said: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     s.question(slot, 0, "{\"line\":${std.json.encode(s.peers[slot].line)},\"call\":${std.json.encode(s.peers[slot].call.id)},\"speech\":${std.json.encode(said)},\"key\":\"\",\"gone\":true,\"reason\":\"$reason\"}")
 }
 
 /// The same when the line closes by itself, if anything was left unasked.
-priv fn Server.pass_on(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.pass_on(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let said = s.peers[slot].call.unasked()
     if said.len() > 0 { s.report(slot, "", said) }
 }
 
 /// Gives the call in `slot` its answer, if it is still the same call.
 priv fn Server.answered(mut s: Server, slot: u64, serial: u64, answer: Option<(str, Then)>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
 {
     if serial == 0 || s.peers[slot].serial != serial { return }
     let acts: Vec<Act> = []
@@ -377,7 +379,7 @@ priv fn Server.answered(mut s: Server, slot: u64, serial: u64, answer: Option<(s
 }
 
 /// Gives a question's call every whole line of the reply that has come.
-priv fn Server.read_lines(mut s: Server, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.read_lines(mut s: Server, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let Role.Question { slot, serial } = s.peers[at].role else { return }
     if !s.peers[at].replying {
         let size = s.peers[at].rx.len()
@@ -406,7 +408,7 @@ priv fn Server.read_lines(mut s: Server, at: u64) needs { std.sys.Net, std.sys.P
 }
 
 /// A question's connection has closed: what is left is the end of the reply.
-priv fn Server.finished(mut s: Server, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.finished(mut s: Server, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let to: Option<(u64, u64)> = match s.peers[at].role {
         Role.Question { slot, serial } => .Some((slot, serial)),
         _ => .None,
@@ -416,7 +418,7 @@ priv fn Server.finished(mut s: Server, at: u64) needs { std.sys.Net, std.sys.Pol
     if to is .Some((slot, serial)) { s.answered(slot, serial, answer) }
 }
 
-priv fn Server.ready(mut s: Server, slot: u64, writable: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.ready(mut s: Server, slot: u64, writable: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let serial = s.peers[slot].serial
     if writable && s.peers[slot].blocked {
         s.flush(slot)
@@ -454,7 +456,7 @@ priv fn Server.ready(mut s: Server, slot: u64, writable: bool) needs { std.sys.N
 }
 
 /// Moves every call's own clock on, and drops connections past their time.
-priv fn Server.tick(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.tick(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let now = now_ms()
     for slot in 0..s.peers.len() {
         if s.fds[slot].is_none() { continue }
@@ -471,7 +473,7 @@ priv fn Server.tick(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Cl
     }
 }
 
-priv fn Server.accept(mut s: Server, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.accept(mut s: Server, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     loop {
         let came = try std.sys.Net.accept_nonblocking(listener)
         match move came {
@@ -489,7 +491,7 @@ priv fn Server.accept(mut s: Server, listener: std.os.Fd) needs { std.sys.Net, s
 
 /// Serves calls on `listener` until `stop`.
 priv fn serve(listener: std.os.Fd, token: str, highwest: u16, stop: std.sync.Atomic<bool>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
 {
     std.sys.Net.set_nonblocking(listener, true)?
     let s = Server.open(token, highwest)?

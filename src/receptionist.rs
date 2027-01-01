@@ -284,6 +284,10 @@ fn go_live(
         });
         format!(r#"language="en-US"{voice} ignoreBackchannel="true" applicationReconnect="true""#)
     };
+    // Test copy only: other settings of the live line, without a new build.
+    let how = db::setting(c, "test_relay")?
+        .filter(|h| provider == "telnyx" && !h.is_empty())
+        .unwrap_or(how);
     Ok(document(&format!(
         r#"<Connect action="{}" method="POST"><ConversationRelay url="{}" {how} welcomeGreeting="{}" welcomeGreetingInterruptible="any" interruptible="any" dtmfDetection="true" events="speaker-events"/></Connect>"#,
         xml(&format!("{origin}/c/{}?relay=1", post.key)),

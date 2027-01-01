@@ -709,6 +709,72 @@ pub async fn try_it(
     .await
 }
 
+/// Test copy only: asks Telnyx for the few things the automatic test caller needs.
+pub async fn robot(State(s): S, Extension(me): Extension<Person>, Form(f): F) -> Response {
+    if me.role != Role::Admin {
+        return admin_only();
+    }
+    let get = |k: &str| f.get(k).cloned().unwrap_or_default();
+    let (method, path, body) = (get("method"), get("path"), get("body"));
+    if let Some(attributes) = f.get("relay").cloned() {
+        let saved =
+            s.db.call(move |c| crate::db::set_setting(c, "test_relay", &attributes))
+                .await;
+        return format!("{:?}", saved.is_ok()).into_response();
+    }
+    let allowed = [
+        "/v2/whoami",
+        "/v2/texml/Accounts/",
+        "/v2/texml_applications",
+        "/v2/outbound_voice_profiles",
+        "/v2/recordings",
+        "/v2/call_events",
+        "/v2/balance",
+    ];
+    if !allowed.iter().any(|a| path.starts_with(a)) || path.contains("..") {
+        return bare(StatusCode::FORBIDDEN, "Not one of those.");
+    }
+    let seal = s.seal.clone();
+    let key =
+        s.db.call(move |c| {
+            let id: i64 = c.query_row(
+                "SELECT id FROM connections WHERE provider = 'telnyx'",
+                [],
+                |r| r.get(0),
+            )?;
+            let sealed: Vec<u8> = c.query_row(
+                "SELECT secret_sealed FROM connections WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            Ok(seal
+                .and_then(|k| k.unseal(id, &sealed))
+                .and_then(|p| serde_json::from_slice::<serde_json::Value>(&p).ok())
+                .and_then(|v| v["apiKey"].as_str().map(str::to_owned)))
+        })
+        .await;
+    let Ok(Some(key)) = key else { return oops() };
+    let out = tokio::task::spawn_blocking(move || {
+        let req = crate::email::agent()
+            .request(&method, &format!("https://api.telnyx.com{path}"))
+            .set("Authorization", &format!("Bearer {key}"));
+        let res = if body.is_empty() {
+            req.call()
+        } else {
+            req.set("Content-Type", "application/json")
+                .send_string(&body)
+        };
+        match res {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => {
+                format!("{} {}", r.status(), r.into_string().unwrap_or_default())
+            }
+            Err(e) => format!("no answer: {}", e.kind()),
+        }
+    })
+    .await;
+    out.unwrap_or_default().into_response()
+}
+
 /// Test copy only.
 pub async fn bench(
     State(s): S,

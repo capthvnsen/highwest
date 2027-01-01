@@ -338,6 +338,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/settings/cx/key", post(cx_ui::connect))
         .route("/settings/cx/try", post(cx_ui::try_it))
         .route("/settings/cx/bench", get(cx_ui::bench))
+        .route("/settings/cx/robot", post(cx_ui::robot))
         .route(
             "/settings/cx/key/remove",
             get(cx_ui::remove_key_page).post(cx_ui::remove_key),
