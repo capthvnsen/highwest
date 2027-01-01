@@ -924,6 +924,8 @@ impl Gate {
         };
         let (mut parts, _) = req.into_parts();
         let asked = item(class, key.clone(), &parts, Vec::new());
+        // What `voice` repeats with each question, to say which call it is.
+        let mut line = key.clone();
         let opens = if conn.provider == "telnyx" {
             let pass = asked.query.strip_prefix("pass=").unwrap_or("").to_owned();
             let id = conn.id;
@@ -931,7 +933,11 @@ impl Gate {
                 crate::receptionist::take_pass(c, id, &pass)
             });
             match taken.await {
-                Ok(taken) => taken,
+                Ok(Some(call)) => {
+                    line = format!("{key}/{call}");
+                    true
+                }
+                Ok(None) => false,
                 Err(res) => return res,
             }
         } else {
@@ -943,7 +949,7 @@ impl Gate {
             }
             return refuse(class, StatusCode::FORBIDDEN, UNREAD);
         }
-        match self.app.voice.connect(&key, &mut parts).await {
+        match self.app.voice.connect(&line, &mut parts).await {
             Some(res) => res,
             None => refuse(class, StatusCode::SERVICE_UNAVAILABLE, AGAIN),
         }
@@ -1370,7 +1376,21 @@ impl Gate {
         } else {
             "text/xml; charset=utf-8"
         };
-        let xml = |body: String| ([(header::CONTENT_TYPE, kind)], body).into_response();
+        let id = post.connection_id;
+        let voice = if kind == "application/json" {
+            None
+        } else {
+            let found = self
+                .job(Class::Call, false, move |c| {
+                    crate::receptionist::say_voice(c, id)
+                })
+                .await;
+            found.ok().flatten()
+        };
+        let xml = |body: String| {
+            let body = crate::receptionist::said_in(&body, voice.as_deref());
+            ([(header::CONTENT_TYPE, kind)], body).into_response()
+        };
         if let Some(session) = post.session.clone().filter(|_| !post.status_callback) {
             let origin = self.app.origin.clone();
             let at = self.app.call_time();
