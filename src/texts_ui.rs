@@ -538,7 +538,7 @@ fn number_of(f: &HashMap<String, String>) -> Result<String, (&'static str, &'sta
     let typed = f.get("typed_number").map_or(String::new(), |v| clean(v));
     let raw = if typed.is_empty() { picked } else { typed };
     match typed_phone(&raw) {
-        Ok(Some(n)) if texts::textable(&n) => Ok(n),
+        Ok(Some(n)) if texts::textable(&n) || n.starts_with("+18") => Ok(n),
         _ => Err((
             "number",
             "Use your US or Canadian texting number, like +1 415 555 0123.",
