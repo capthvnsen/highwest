@@ -271,3 +271,37 @@ test "a caller who keeps pausing sets off only a few guesses" {
     let _ = answers(mut c, "A lot.", Then.Listen, 600)
     assert hears(mut c, EAGER, 2_000).len() == 1
 }
+
+test "words that are probably finished are not waited for long" {
+    let c = started()
+    assert hears(mut c, EAGER, 100).len() == 1
+    assert at(mut c, 449).len() == 0
+    assert at(mut c, 450) == [asked("How much?", .None)]
+    // The phone service being certain at last adds nothing.
+    assert says(mut c, "How much?", 1_000).len() == 0
+    assert answers(mut c, "A lot.", Then.Listen, 1_100) == [spoke("A lot.")]
+    assert says(mut c, "How much?", 5_000) == [asked("How much?", .None)]
+    // A caller who was not finished after all is asked about for the rest only.
+    let d = started()
+    let _ = hears(mut d, EAGER, 100)
+    let _ = at(mut d, 450)
+    let _ = hears(mut d, "{\"type\":\"turnResumed\"}", 500)
+    assert says(mut d, "How much, for a roof?", 900).len() == 0
+    assert answers(mut d, "A lot.", Then.Listen, 1_000) == [asked("for a roof?", .Some(""))]
+}
+
+test "a longer word is not taken for the same words going on" {
+    let c = started()
+    let _ = hears(mut c, "{\"type\":\"eagerEndOfTurn\",\"voicePrompt\":\"Can I\"}", 100)
+    let _ = at(mut c, 450)
+    assert says(mut c, "Can Ivy help é?", 900).len() == 0
+    assert answers(mut c, "Yes?", Then.Listen, 1_000) == [asked("Can Ivy help é?", .Some(""))]
+}
+
+test "a caller who goes on is waited for" {
+    let c = started()
+    let _ = hears(mut c, EAGER, 100)
+    let _ = hears(mut c, "{\"type\":\"turnResumed\"}", 300)
+    assert at(mut c, 1_000).len() == 0
+    assert says(mut c, "How much is it?", 1_500) == [asked("How much is it?", .None)]
+}

@@ -18,6 +18,8 @@ priv const FILLER_MS: u64 = 2_500
 priv const ANSWER_MS: u64 = 20_000
 /// Answers dropped in a row because the caller kept talking. The next is spoken anyway.
 priv const MOST_SKIPPED: u64 = 2
+/// Words that are probably finished are taken as finished after this long without more.
+priv const SETTLED_MS: u64 = 350
 /// How often HighWest may begin to think before the caller has certainly finished.
 priv const MOST_GUESSES: u64 = 3
 /// The most of the caller's words sent with one question.
@@ -74,6 +76,11 @@ pub struct Call {
     /// Whether the phone service still waits for the rest of what it was given to say.
     unfinished: bool = false,
     guesses: u64 = 0,
+    /// Words that are probably finished, and when they are taken as finished.
+    likely: str = "",
+    likely_at: Option<u64> = .None,
+    /// Words asked about before the phone service was certain, which it has yet to repeat.
+    settled: str = "",
     quiet_at: u64 = 0,
     /// Since when the caller has been speaking.
     talking: Option<u64> = .None,
@@ -120,6 +127,34 @@ pub fn Call.unasked(mut c: Call) -> str {
     said
 }
 
+/// What `said` adds to the words already asked about.
+priv fn Call.news(mut c: Call, said: str) -> str {
+    let before = std.mem.replace(mut c.settled, "")
+    if before.len() > 0 && said.starts_with(before) {
+        let rest = said[before.len()..said.len()]
+        // Not a longer word that only begins the same.
+        if rest.len() == 0 || marked(rest) { return bare(rest).clone() }
+    }
+    said.clone()
+}
+
+/// Whether `text` begins with a space or punctuation.
+priv fn marked(text: str) -> bool { text.floor_char_boundary(1) == 1 && " .,?!".contains(text[0..1]) }
+
+/// `text` without the spaces and punctuation before it.
+priv fn bare(text: str) -> str {
+    let from: u64 = 0
+    while marked(text[from..text.len()]) { from += 1 }
+    text[from..text.len()]
+}
+
+/// `text` without the punctuation at its end, which changes when the caller goes on.
+priv fn unpunctuated(text: str) -> str {
+    let end = text.len()
+    while end > 0 && ".,?!".contains(text[text.floor_char_boundary(end - 1)..end]) { end -= 1 }
+    text[0..end]
+}
+
 /// Whether the caller is in the middle of typing a number.
 priv fn Call.typing(c: Call, now: u64) -> bool { c.waiting_key.len() > 0 && now < c.keys_done_at }
 
@@ -160,17 +195,22 @@ priv fn Call.read(mut c: Call, message: [u8], now: u64, mut out: Vec<Act>) fails
         let said = m.str_or("voicePrompt", "")?.trim()
         let idle = c.asked_at.is_none() && c.closing.is_none()
         let free = idle && c.waiting.len() == 0 && c.waiting_key.len() == 0
-        if said.len() > 0 && free && c.guesses < MOST_GUESSES {
+        if said.len() == 0 || !free { return }
+        let speech = said[0..said.floor_char_boundary(MOST_WORDS)].clone()
+        c.likely = speech.clone()
+        c.likely_at = .Some(now + SETTLED_MS)
+        if c.guesses < MOST_GUESSES {
             c.guesses += 1
-            let speech = said[0..said.floor_char_boundary(MOST_WORDS)].clone()
             out.push(Act.Guess { call: c.id.clone(), speech: move speech, heard: c.heard.clone() })
         }
         return
     }
+    if kind == "turnResumed" || kind == "prompt" || kind == "dtmf" { c.likely_at = .None }
     if kind == "prompt" && m.bool_or("last", true)? {
-        let said = m.str_or("voicePrompt", "")?
-        if said.trim().len() == 0 { return }
+        let whole = m.str_or("voicePrompt", "")?
+        let said = c.news(whole.trim())
         c.talking = .None
+        if said.len() == 0 { return }
         if c.waiting.len() > 0 { c.waiting.push(" ") }
         c.waiting.push(said.trim())
         if c.waiting.len() > MOST_WORDS {
@@ -274,6 +314,15 @@ pub fn Call.tick(mut c: Call, now: u64, mut out: Vec<Act>) {
             c.filled = true
             c.speak("One moment, please.", now, mut out)
         }
+        return
+    }
+    if c.likely_at is .Some(at) {
+        if now < at { return }
+        c.likely_at = .None
+        c.talking = .None
+        c.waiting = std.mem.replace(mut c.likely, "")
+        c.settled = unpunctuated(c.waiting).clone()
+        c.ask(now, mut out)
         return
     }
     if now >= c.began + CALL_MS {
