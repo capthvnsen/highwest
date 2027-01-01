@@ -1704,7 +1704,13 @@ pub fn finalize(
         return Ok(answer);
     }
 
-    match reply.action {
+    // A call is not ended on a question to the caller. What was noted so far is kept.
+    let asks = valid_say && reply.say.ends_with('?');
+    let action = match reply.action {
+        "take_message" | "end" if asks => "continue",
+        action => action,
+    };
+    match action {
         "continue" => {
             let say = if valid_say && !reply.say.is_empty() {
                 reply.say.clone()
