@@ -252,3 +252,22 @@ test "very long speech is cut at a whole letter" {
         _ => assert false,
     }
 }
+
+test "an answer that turns out to be over is closed" {
+    let c = started()
+    let _ = says(mut c, "Hello?", 0)
+    let _ = answers(mut c, "Sure.", Then.More, 500)
+    assert answers(mut c, "", Then.Listen, 600) == [Act.Speak { text: "", open: true, last: true }]
+    let _ = says(mut c, "And?", 2_000)
+    let _ = answers(mut c, "Yes.", Then.Said, 2_500)
+    assert answers(mut c, "", Then.Listen, 2_600).len() == 0
+}
+
+test "a caller who keeps pausing sets off only a few guesses" {
+    let c = started()
+    for i in 0..3 { assert hears(mut c, EAGER, 100 * i).len() == 1 }
+    assert hears(mut c, EAGER, 400).len() == 0
+    let _ = says(mut c, "How much?", 500)
+    let _ = answers(mut c, "A lot.", Then.Listen, 600)
+    assert hears(mut c, EAGER, 2_000).len() == 1
+}

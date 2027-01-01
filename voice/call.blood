@@ -18,6 +18,8 @@ priv const FILLER_MS: u64 = 2_500
 priv const ANSWER_MS: u64 = 20_000
 /// Answers dropped in a row because the caller kept talking. The next is spoken anyway.
 priv const MOST_SKIPPED: u64 = 2
+/// How often HighWest may begin to think before the caller has certainly finished.
+priv const MOST_GUESSES: u64 = 3
 /// The most of the caller's words sent with one question.
 priv const MOST_WORDS: u64 = 1_000
 
@@ -69,6 +71,9 @@ pub struct Call {
     /// Whether part of an answer still on its way has been spoken, and whether the caller cut it off.
     begun: bool = false,
     cut: bool = false,
+    /// Whether the phone service still waits for the rest of what it was given to say.
+    unfinished: bool = false,
+    guesses: u64 = 0,
     quiet_at: u64 = 0,
     /// Since when the caller has been speaking.
     talking: Option<u64> = .None,
@@ -101,6 +106,8 @@ priv fn Call.ask(mut c: Call, now: u64, mut out: Vec<Act>) {
     c.answering = false
     c.begun = false
     c.cut = false
+    c.unfinished = false
+    c.guesses = 0
     c.nudged = false
     out.push(Act.Ask { call: c.id.clone(), speech: move speech, key: move key, heard: move heard })
 }
@@ -152,7 +159,9 @@ priv fn Call.read(mut c: Call, message: [u8], now: u64, mut out: Vec<Act>) fails
     if kind == "eagerEndOfTurn" {
         let said = m.str_or("voicePrompt", "")?.trim()
         let idle = c.asked_at.is_none() && c.closing.is_none()
-        if said.len() > 0 && idle && c.waiting.len() == 0 && c.waiting_key.len() == 0 {
+        let free = idle && c.waiting.len() == 0 && c.waiting_key.len() == 0
+        if said.len() > 0 && free && c.guesses < MOST_GUESSES {
+            c.guesses += 1
             let speech = said[0..said.floor_char_boundary(MOST_WORDS)].clone()
             out.push(Act.Guess { call: c.id.clone(), speech: move speech, heard: c.heard.clone() })
         }
@@ -208,6 +217,7 @@ pub fn Call.answer(mut c: Call, say: str, then: Then, now: u64, mut out: Vec<Act
         c.begun = true
         c.filled = true
         c.answering = true
+        c.unfinished = then is Then.More
         c.quiet_at = now + spoken_ms(say) + QUIET_MS
         out.push(Act.Speak { text: say.clone(), open: true, last: then is Then.Said })
         return
@@ -229,7 +239,10 @@ pub fn Call.answer(mut c: Call, say: str, then: Then, now: u64, mut out: Vec<Act
             if !c.cut && say.len() > 0 {
                 c.answering = true
                 c.speak(say, now, mut out)
+            } else if !c.cut && c.unfinished {
+                out.push(Act.Speak { text: "", open: true, last: true })
             }
+            c.unfinished = false
             c.begun = false
             if more && !c.typing(now) { c.ask(now, mut out) }
         },

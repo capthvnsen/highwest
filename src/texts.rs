@@ -1676,10 +1676,8 @@ impl TextProvider for Telnyx {
             voice_method: None,
             voice_fallback_url: None,
             voice_fallback_method: None,
-            voice_application_sid: row["connection_id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned),
+            voice_application_sid: VoiceRouting::text(&row, "connection_id")?
+                .filter(|id| !id.is_empty()),
         })
     }
 
@@ -1714,6 +1712,13 @@ impl TextProvider for Telnyx {
         let kind = header(held, "content-type");
         if kind.starts_with("application/x-www-form-urlencoded") {
             let mut f = crate::email::form_fields(kind, held.body);
+            // Telnyx may give how ringing a person went as the call's own status.
+            if held.url.ends_with("?dial=1")
+                && !f.contains_key("DialCallStatus")
+                && let Some(rang) = f.get("CallStatus").cloned()
+            {
+                f.insert("DialCallStatus".into(), rang);
+            }
             // On the post after ringing a person the status is that ringing's, not the
             // caller's, who is still there when nobody picked up.
             if held.url.ends_with("?through=1") {

@@ -79,11 +79,12 @@ impl Voice {
         guesses.insert(call, (question, answer));
     }
 
-    /// The answer already under way, when it was asked exactly `question`.
+    /// The answer already under way, when it was asked exactly `question` and has not failed.
     pub(crate) fn guess(&self, call: i64, question: &str) -> Option<Thinking> {
         let mut guesses = self.guesses.lock().unwrap_or_else(PoisonError::into_inner);
         let (asked, answer) = guesses.remove(&call)?;
-        (asked == question).then_some(answer)
+        let failed = matches!(answer.borrow().1, Some(Err(_)));
+        (asked == question && !failed).then_some(answer)
     }
 
     pub(crate) fn asks(&self, headers: &HeaderMap) -> bool {
