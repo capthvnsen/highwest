@@ -5680,7 +5680,10 @@ async fn a_receptionist_call_books_only_a_time_highwest_offers() {
     );
 
     // Asking for a time gets only times HighWest itself offers, read out to be picked.
-    model.will(Ok(voice_reply("offer_times", "Let me see what I have.")));
+    // Being unsure what the caller meant is no reason to keep them back.
+    let mut unsure = voice_reply("offer_times", "Let me see what I have.");
+    unsure["confident"] = false.into();
+    model.will(Ok(unsure));
     let turn1 = hold_twilio_turn(
         &mut w,
         &key,
