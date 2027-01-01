@@ -278,7 +278,6 @@ pub const CALL_VOICES: [CallVoice; 9] = [
     call_voice("en-US-Chirp3-HD-Puck", "Google", "Puck, a man's voice"),
     call_voice("Joanna-Neural", "Amazon", "Joanna, a woman's voice"),
     call_voice("Matthew-Neural", "Amazon", "Matthew, a man's voice"),
-    call_voice("Telnyx.Ultra.Callie", "Telnyx", "Callie"),
     call_voice("Telnyx.NaturalHD.astra", "Telnyx", "Astra"),
     call_voice("Telnyx.Natural.abbie", "Telnyx", "Abbie"),
 ];
