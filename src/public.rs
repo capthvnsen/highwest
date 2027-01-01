@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc, watch};
@@ -356,6 +356,26 @@ impl HttpBody for Lines {
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
         let line = self.0.poll_recv(cx);
         line.map(|l| l.map(|l| Ok(Frame::data(Bytes::from(l)))))
+    }
+}
+
+/// A model that has not begun to answer a live call by now is asked again. Most begin sooner.
+const SLOW_START: Duration = Duration::from_millis(900);
+
+/// Two askings of one question, of which the first to begin is heard.
+#[derive(Default)]
+struct Race {
+    first: Option<u8>,
+    running: u8,
+}
+
+impl Race {
+    fn of(race: &Mutex<Race>) -> MutexGuard<'_, Race> {
+        race.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn leads(&mut self, me: u8) -> bool {
+        *self.first.get_or_insert(me) == me
     }
 }
 
@@ -1517,22 +1537,48 @@ impl Gate {
         ([(header::CONTENT_TYPE, kind)], Body::new(Lines(lines))).into_response()
     }
 
-    /// Asks the model, which goes on by itself.
+    /// Asks the model, which goes on by itself. When it has not begun to answer a live call in
+    /// time it is asked once more, and the one that begins first is heard.
     fn think(&self, ask: &Arc<crate::receptionist::Ask>) -> crate::voice::Thinking {
         let (tell, hear) = watch::channel((String::new(), None));
+        let race = Arc::new(Mutex::new(Race::default()));
         let chat = self.app.cx.chat.clone();
-        let ask = ask.clone();
-        tokio::task::spawn_blocking(move || {
-            let done = chat.answer_aloud(
-                &ask.key,
-                &ask.model,
-                &ask.prompt,
-                &crate::receptionist::schema(),
-                crate::receptionist::MAX_TOKENS,
-                &mut |so_far| tell.send_modify(|t| so_far.clone_into(&mut t.0)),
-            );
-            tell.send_modify(|t| t.1 = Some(done));
-        });
+        let asked = ask.clone();
+        let once = move |me: u8| {
+            let (tell, race) = (tell.clone(), race.clone());
+            let (chat, ask) = (chat.clone(), asked.clone());
+            Race::of(&race).running += 1;
+            tokio::task::spawn_blocking(move || {
+                let done = chat.answer_aloud(
+                    &ask.key,
+                    &ask.model,
+                    &ask.prompt,
+                    &crate::receptionist::schema(),
+                    crate::receptionist::MAX_TOKENS,
+                    &mut |so_far| {
+                        if !so_far.is_empty() && Race::of(&race).leads(me) {
+                            tell.send_modify(|t| so_far.clone_into(&mut t.0));
+                        }
+                    },
+                );
+                let mut race = Race::of(&race);
+                race.running -= 1;
+                // One that fails before it began leaves the turn to the other.
+                if (done.is_ok() || race.running == 0 || race.first == Some(me)) && race.leads(me) {
+                    tell.send_modify(|t| t.1 = Some(done));
+                }
+            });
+        };
+        once(1);
+        if ask.live {
+            let mut begun = hear.clone();
+            tokio::spawn(async move {
+                let wait = begun.wait_for(|t| !t.0.is_empty() || t.1.is_some());
+                if tokio::time::timeout(SLOW_START, wait).await.is_err() {
+                    once(2);
+                }
+            });
+        }
         hear
     }
 

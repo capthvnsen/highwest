@@ -5183,6 +5183,8 @@ const VOICE_KEY: &str = "sk-or-v1-PLANTED-VOICE-KEY-77aa19c2e5";
 struct VoiceScript {
     asked: Vec<String>,
     next: VecDeque<Result<Value, ModelError>>,
+    /// The next question waits this long and then gets no answer.
+    stall: Option<Duration>,
 }
 
 /// The fake chat model the receptionist is tested against, scripted in turn order.
@@ -5218,6 +5220,12 @@ impl ChatModel for VoiceModel {
         max_tokens: u32,
         so_far: &mut dyn FnMut(&str),
     ) -> Result<Value, ModelError> {
+        let stall = self.0.lock().unwrap().stall.take();
+        if let Some(stall) = stall {
+            self.0.lock().unwrap().asked.push(prompt.user.clone());
+            std::thread::sleep(stall);
+            return Err(ModelError::Temporary("timeout"));
+        }
         let answer = self.answer(key, model, prompt, schema, max_tokens)?;
         let text = answer.to_string();
         for (at, _) in text.char_indices() {
@@ -6417,7 +6425,7 @@ async fn a_telnyx_number_is_answered_live_and_put_back_afterwards() {
     let on = [
         ("call_mode", "receptionist"),
         ("booking_type", "none"),
-        ("voice", "Telnyx.Ultra.Callie"),
+        ("voice", "Telnyx.NaturalHD.astra"),
         ("person_phone", BO_PHONE),
     ];
     let (status, _, page) = t.email_post("/settings/texts/calls", "admin", &on).await;
@@ -6432,10 +6440,7 @@ async fn a_telnyx_number_is_answered_live_and_put_back_afterwards() {
     });
     // Another provider's voice is not offered or taken.
     let page = t.get("/settings/texts", Some(&t.person("admin"))).await.2;
-    assert!(
-        page.contains("Callie") && !page.contains("Joanna"),
-        "{page}"
-    );
+    assert!(page.contains("Astra") && !page.contains("Joanna"), "{page}");
 
     t.state.voice.listens_at(9);
     let mut w = Strangers::new();
@@ -6457,7 +6462,7 @@ async fn a_telnyx_number_is_answered_live_and_put_back_afterwards() {
     let id = hold_texml(&mut w, &key, "", &call);
     let (_, _, body) = t.send(held(&w, &id)).await;
     assert!(
-        body.contains(r#"voice="Telnyx.Ultra.Callie""#) && body.contains("?relay=1"),
+        body.contains(r#"voice="Telnyx.NaturalHD.astra""#) && body.contains("?relay=1"),
         "{body}"
     );
     let pass = body
@@ -6489,8 +6494,14 @@ async fn a_telnyx_number_is_answered_live_and_put_back_afterwards() {
         assert_eq!(code, StatusCode::NOT_FOUND, "{wrong}");
     }
     let line = format!("{key}/{id}");
+    // A model slow to begin is asked once more, and its failing later changes nothing.
+    let before = model.asks();
+    model.0.lock().unwrap().stall = Some(Duration::from_secs(4));
+    let asked = std::time::Instant::now();
     let (_, said) = live_turn(&t, token, &line, "v2:line", "A person, please", None).await;
     assert_eq!(said["then"], "transfer", "{said}");
+    assert!(asked.elapsed() < Duration::from_secs(4), "waited it out");
+    assert_eq!(model.asks() - before, 2);
     let mut ended = call.to_vec();
     ended.extend([
         ("Reason", "ended"),

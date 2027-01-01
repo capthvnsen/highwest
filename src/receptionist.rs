@@ -31,7 +31,7 @@ pub const LIVE_CALL_MS: i64 = 10 * 60_000;
 pub const CALLS_PER_HOUR: i64 = 20;
 /// Receptionist model requests in an hour and in a day, apart from Cx Agent's own limit: a busy
 /// phone does not silence the inbox. Every turn is counted before it is asked, so a restart or
-/// retry cannot hand the credit back.
+/// retry cannot hand the credit back. One a live call had to ask twice counts once.
 pub const MODELS_PER_HOUR: i64 = 400;
 pub const MODELS_PER_DAY: i64 = 1200;
 /// A turn left unanswered this long is presumed lost with the process that was answering it.
