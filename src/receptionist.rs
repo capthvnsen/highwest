@@ -165,6 +165,8 @@ pub struct Ask {
     pub transfer: Option<Forwarding>,
     /// What was spoken of the answer before it was whole, once that is settled.
     pub early: OnceLock<String>,
+    /// Whether the answer is one guessed at before, whose cost is counted already.
+    pub guessed: bool,
 }
 
 /// One turn of a live call, as the `voice` program asks it.
@@ -531,14 +533,15 @@ fn prune(c: &Connection, now: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn model_room(c: &Connection, now: i64) -> rusqlite::Result<bool> {
+/// Whether the model may be asked again within `percent` of its limits.
+fn model_room(c: &Connection, now: i64, percent: i64) -> rusqlite::Result<bool> {
     let (day, hour): (i64, i64) = c.query_row(
         "SELECT count(*) FILTER (WHERE at > ?1), count(*) FILTER (WHERE at > ?2) FROM cx_calls
          WHERE contact_id < 0",
         params![now - DAY, now - HOUR],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok(day < MODELS_PER_DAY && hour < MODELS_PER_HOUR)
+    Ok(100 * day < percent * MODELS_PER_DAY && 100 * hour < percent * MODELS_PER_HOUR)
 }
 
 fn count_model(c: &Connection, call: i64, now: i64) -> rusqlite::Result<()> {
@@ -891,7 +894,7 @@ pub fn prepare(
     let cx_settings = cx::settings(&tx)?;
     let no_key_or_room = match cx::open_key(&tx, seal)? {
         None => Some("no_key"),
-        Some(_) if !model_room(&tx, now)? => Some("limit_reached"),
+        Some(_) if !model_room(&tx, now, 100)? => Some("limit_reached"),
         _ => None,
     };
     if let Some(error) = no_key_or_room {
@@ -949,6 +952,7 @@ pub fn prepare(
         caller: post.from.clone(),
         transfer,
         early: OnceLock::new(),
+        guessed: false,
     })))
 }
 
@@ -965,6 +969,10 @@ pub fn guess(
     let Some(post) = live_turn(&tx, t, now)? else {
         return Ok(None);
     };
+    // The last of the allowance is for callers who have certainly finished speaking.
+    if !model_room(&tx, now, 90)? {
+        return Ok(None);
+    }
     let Prepare::Ask(ask) = prepare(&tx, &post, origin, seal, now)? else {
         return Ok(None);
     };
@@ -1620,6 +1628,12 @@ pub fn finalize(
     if let Some((Some(answer), _)) = turn_row(&tx, ask.call_id, ask.turn)? {
         tx.commit()?;
         return Ok(answer);
+    }
+    if ask.guessed {
+        tx.execute(
+            "DELETE FROM cx_calls WHERE id = (SELECT max(id) FROM cx_calls WHERE contact_id = ?1)",
+            [-ask.call_id],
+        )?;
     }
     let Some(mut call) = tx
         .query_row(

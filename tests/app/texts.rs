@@ -6219,6 +6219,8 @@ async fn a_live_call_follows_the_owners_words_and_tries_a_person_first() {
     // until they are certain.
     let turns = "SELECT count(*) FROM voice_turns";
     let (asked, kept) = (model.asks(), t.sql_i64(turns).await);
+    let counted = "SELECT count(*) FROM cx_calls";
+    let cost = t.sql_i64(counted).await;
     let guess = |speech: &str| {
         let body =
             json!({ "line": key, "call": "CAlive", "speech": speech, "key": "", "guess": true });
@@ -6238,6 +6240,21 @@ async fn a_live_call_follows_the_owners_words_and_tries_a_person_first() {
         json!({ "say": "Got it. Is it leaking?", "then": "listen" })
     );
     assert_eq!(model.asks(), asked + 1, "the guess was the answer");
+    assert_eq!(t.sql_i64(counted).await, cost + 1, "and cost one question");
+    // A guess that fails is not the answer: the question is asked again.
+    model.will(Err(ModelError::Temporary("busy")));
+    guess("Hello there").await;
+    for _ in 0..100 {
+        if model.asks() == asked + 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    model.will(Ok(voice_reply("continue", "Hi. What can I do?")));
+    let (_, said) = live_turn(&t, token, &key, "CAlive", "Hello there", None).await;
+    assert_eq!(said["say"], "Hi. What can I do?", "{said}");
+    let asked = asked + 2;
     // Other words than those guessed are asked afresh.
     model.will(Ok(voice_reply("continue", "Unheard.")));
     guess("Yes").await;
@@ -6551,6 +6568,31 @@ async fn a_telnyx_number_is_answered_live_and_put_back_afterwards() {
         let app = &s.telnyx_applications[0];
         assert_eq!(app["outbound"]["outbound_voice_profile_id"], "ovp-1");
     });
+
+    // Ringing a person instead: nobody picking up, which Telnyx gives as the call's own status,
+    // is a missed call.
+    let forward = [
+        ("call_mode", "forward"),
+        ("forward_phone", BO_PHONE),
+        ("ring_seconds", "20"),
+    ];
+    let (status, _, page) = t
+        .email_post("/settings/texts/calls", "admin", &forward)
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    let missed = "SELECT count(*) FROM events WHERE type = 'call_missed'";
+    let before = t.sql_i64(missed).await;
+    for (sid, how, count) in [("v3:one", "completed", 0), ("v3:two", "no-answer", 1)] {
+        let rang = [
+            ("CallSid", sid),
+            ("From", ADA_PHONE),
+            ("To", OURS),
+            ("CallStatus", how),
+        ];
+        let id = hold_texml(&mut w, &key, "dial=1", &rang);
+        assert_eq!(t.send(held(&w, &id)).await.0, StatusCode::OK);
+        assert_eq!(t.sql_i64(missed).await - before, count, "{how}");
+    }
 }
 
 /// A message to the phone agent's connection, as Twilio frames it.

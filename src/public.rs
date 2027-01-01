@@ -1507,10 +1507,11 @@ impl Gate {
                 }
             }
         };
-        let ask = Arc::new(*ask);
-        let began = Instant::now();
+        let mut ask = *ask;
         let guess = self.app.voice.guess(ask.call_id, &ask.prompt.user);
-        let guessed = guess.is_some();
+        ask.guessed = guess.is_some();
+        let ask = Arc::new(ask);
+        let (began, guessed) = (Instant::now(), ask.guessed);
         let thinking = guess.unwrap_or_else(|| self.think(&ask));
         if !ask.live {
             let result = thought(thinking, |_| ()).await;
