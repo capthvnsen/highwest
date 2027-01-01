@@ -12,6 +12,9 @@ priv layer Echo: http.App {
         if (req.header("X-Voice-Token") ?? "") != TOKEN { return http.Response.status(404u16) }
         if body.contains("break") { return http.Response.status(500u16) }
         let then = if body.contains("goodbye") { "end" } else if body.contains("a person") { "transfer" } else { "listen" }
+        if body.contains("slowly") {
+            return http.Response.ok("{\"say\":\"One.\",\"then\":\"more\"}\n{\"say\":\"Two.\",\"then\":\"listen\"}\n")
+        }
         http.Response.ok("{\"say\":${std.json.encode(body)},\"then\":\"$then\"}")
     }
 }
@@ -100,6 +103,11 @@ test "a whole call runs over real connections" {
                 heard.push(said(next(mut c)?)?)
                 c.send_ping(b"x", std.sys.Clock.now() + 2_000_000_000)?
                 heard.push(next(mut c)?)
+                // A guess is answered with nothing, and what comes after it is unharmed.
+                tell(mut c, "{\"type\":\"eagerEndOfTurn\",\"voicePrompt\":\"slow\"}")?
+                tell(mut c, prompt("slowly"))?
+                heard.push(next(mut c)?)
+                heard.push(next(mut c)?)
                 tell(mut c, prompt("break"))?
                 heard.push(next(mut c)?)
             } catch { _ => heard.push("failed") }
@@ -111,6 +119,8 @@ test "a whole call runs over real connections" {
         "{\"line\":\"line-1\",\"call\":\"CA1\",\"speech\":\"Do you \\\"clean\\\" gutters?\",\"key\":\"\"}",
         "{\"line\":\"line-1\",\"call\":\"CA1\",\"speech\":\"Café?\",\"key\":\"\",\"heard\":\"We do\"}",
         "pong",
+        "{\"type\":\"text\",\"token\":\"One. \",\"last\":false,\"interruptible\":true}",
+        "{\"type\":\"text\",\"token\":\"Two.\",\"last\":true,\"interruptible\":true}",
         "{\"type\":\"end\",\"handoffData\":\"{\\\"reason\\\":\\\"failed\\\"}\"}",
     ]
 }

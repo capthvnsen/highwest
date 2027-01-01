@@ -5341,6 +5341,68 @@ mod adapter {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_for_a_call_comes_word_by_word_and_without_thinking_first() {
+        let (said, addr) = server().await;
+        let m = model(addr, PUBLIC, Duration::from_secs(30));
+        let aloud = || {
+            let m = m.clone();
+            tokio::task::spawn_blocking(move || {
+                let prompt = Prompt {
+                    system: "SYS",
+                    user: "USER".into(),
+                };
+                let (key, shape) = (Secret(KEY.into()), json!({ "type": "object" }));
+                let mut heard = Vec::new();
+                let mut so_far = |s: &str| heard.push(s.to_owned());
+                let end = m.answer_aloud(&key, "a/b", &prompt, &shape, 77, &mut so_far);
+                (end, heard)
+            })
+        };
+        let part = |delta: Value, finish: Value| {
+            let part = json!({ "choices": [{ "delta": delta, "finish_reason": finish }] });
+            format!("data: {part}\n\n")
+        };
+        let first = part(
+            json!({ "role": "assistant", "content": "{\"a\"" }),
+            json!(null),
+        );
+        let rest = part(json!({ "content": ":1}" }), json!(null));
+        let stop = part(json!({ "content": "" }), json!("stop"));
+        let whole = format!(": OPENROUTER PROCESSING\n\n{first}{rest}{stop}data: [DONE]\n\n");
+        said.lock().unwrap().body = whole;
+        let (end, heard) = aloud().await.unwrap();
+        assert_eq!(end, Ok(json!({ "a": 1 })));
+        assert_eq!(heard, ["{\"a\"", "{\"a\":1}"]);
+        let asked =
+            |n: usize| -> Value { serde_json::from_str(&said.lock().unwrap().got[n].3).unwrap() };
+        let body = asked(0);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["reasoning"], json!({ "enabled": false }));
+        assert_eq!(
+            body["provider"],
+            json!({ "require_parameters": true, "data_collection": "deny", "zdr": true, "sort": "latency" })
+        );
+        // One that stops short, or fails on the way, is no answer.
+        said.lock().unwrap().body = first.clone();
+        assert_eq!(
+            aloud().await.unwrap().0,
+            Err(ModelError::BadOutput("unreadable"))
+        );
+        let error = json!({ "error": { "code": 429, "message": KEY }, "choices": [] });
+        said.lock().unwrap().body = format!("{first}data: {error}\n\n");
+        assert_eq!(
+            aloud().await.unwrap().0,
+            Err(ModelError::Temporary("rate_limited"))
+        );
+        // A model that won't go without thinking is asked to think little.
+        said.lock().unwrap().status = 400;
+        said.lock().unwrap().body = json!({ "error": { "code": 400 } }).to_string();
+        assert!(aloud().await.unwrap().0.is_err());
+        assert_eq!(said.lock().unwrap().got.len(), 5);
+        assert_eq!(asked(4)["reasoning"], json!({ "effort": "low" }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_way_openrouter_fails_is_a_code_and_nothing_of_the_answer() {
         let (said, addr) = server().await;
         let m = model(addr, PUBLIC, Duration::from_secs(30));

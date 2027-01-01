@@ -8,9 +8,10 @@ use crate::auth::Need;
 use crate::flowhook;
 use crate::google::Seen;
 use crate::inbox::{self, Class, Hooks, Item};
+use crate::openrouter::ModelError;
 use crate::{AppState, now_ms};
 use axum::Json;
-use axum::body::{Body, HttpBody, to_bytes};
+use axum::body::{Body, Bytes, HttpBody, to_bytes};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -18,15 +19,19 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use hyper::body::Frame;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 use rusqlite::Connection;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc, watch};
 
 /// Requests a minute from one visitor, and to one form or provider connection. Signed webhooks
 /// have neither: a provider sends everyone's from the same few addresses, and not every provider
@@ -336,6 +341,47 @@ impl Drop for Place {
             }
         }
     }
+}
+
+/// A reply that grows line by line.
+struct Lines(mpsc::UnboundedReceiver<String>);
+
+impl HttpBody for Lines {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let line = self.0.poll_recv(cx);
+        line.map(|l| l.map(|l| Ok(Frame::data(Bytes::from(l)))))
+    }
+}
+
+/// How the model's answer ends, telling `so_far` what has come whenever there is more.
+async fn thought(
+    mut thinking: crate::voice::Thinking,
+    mut so_far: impl FnMut(&str),
+) -> Result<Value, ModelError> {
+    let end = async {
+        loop {
+            {
+                let now = thinking.borrow_and_update();
+                so_far(&now.0);
+                if let Some(done) = &now.1 {
+                    return done.clone();
+                }
+            }
+            if thinking.changed().await.is_err() {
+                return Err(ModelError::Permanent("failed"));
+            }
+        }
+    };
+    let slow = Err(ModelError::Temporary("timeout"));
+    tokio::time::timeout(Duration::from_secs(10), end)
+        .await
+        .unwrap_or(slow)
 }
 
 pub struct Gate {
@@ -819,7 +865,7 @@ impl Gate {
 
     /// A text provider's call post. The record is made first; a manually configured Telnyx
     /// call's rejection command runs after its 200, while Twilio's rejection is the response.
-    async fn call(&self, key: String, req: Request) -> Response {
+    async fn call(self: &Arc<Self>, key: String, req: Request) -> Response {
         let class = Class::Call;
         if req.method() != Method::POST {
             return refuse(class, StatusCode::METHOD_NOT_ALLOWED, UNREAD);
@@ -956,7 +1002,7 @@ impl Gate {
     }
 
     /// One turn of a live call, asked by the `voice` program.
-    async fn voice_turn(&self, req: Request) -> Response {
+    async fn voice_turn(self: &Arc<Self>, req: Request) -> Response {
         let read = to_bytes(req.into_body(), 16 * 1024);
         let Ok(Ok(body)) = tokio::time::timeout(BODY_WITHIN, read).await else {
             return StatusCode::BAD_REQUEST.into_response();
@@ -965,6 +1011,21 @@ impl Gate {
             return StatusCode::BAD_REQUEST.into_response();
         };
         let at = self.app.call_time();
+        if turn.guess {
+            let (seal, origin) = (self.app.seal.clone(), self.app.origin.clone());
+            let asked = self
+                .job(Class::Call, false, move |c| {
+                    crate::receptionist::guess(c, &turn, &origin, seal.as_ref(), at)
+                })
+                .await;
+            if let Ok(Some(ask)) = asked {
+                let ask = Arc::new(*ask);
+                let question = ask.prompt.user.clone();
+                let voice = &self.app.voice;
+                voice.guessed(ask.call_id, question, self.think(&ask));
+            }
+            return StatusCode::NO_CONTENT.into_response();
+        }
         let post = self
             .job(Class::Call, false, move |c| {
                 crate::receptionist::live_turn(c, &turn, at)
@@ -1369,7 +1430,7 @@ impl Gate {
     /// Answers one checked voice post for a number in AI receptionist mode. The model is asked
     /// with the database free, as in Cx Agent's passes; Twilio is never left waiting longer
     /// than a short answer takes, even when the model is slow.
-    async fn answer_voice(&self, post: crate::texts::VoicePost) -> Response {
+    async fn answer_voice(self: &Arc<Self>, post: crate::texts::VoicePost) -> Response {
         use crate::receptionist::Prepare;
         let kind = if post.live && post.turn.is_some() {
             "application/json"
@@ -1427,26 +1488,71 @@ impl Gate {
             }
         };
         let ask = Arc::new(*ask);
-        let chat = self.app.cx.chat.clone();
-        let blocking = {
-            let ask = ask.clone();
-            move || {
-                chat.answer(
-                    &ask.key,
-                    &ask.model,
-                    &ask.prompt,
-                    &crate::receptionist::schema(),
-                    crate::receptionist::MAX_TOKENS,
-                )
-            }
-        };
         let began = Instant::now();
-        let asked = tokio::task::spawn_blocking(blocking);
-        let result = match tokio::time::timeout(Duration::from_secs(10), asked).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(crate::openrouter::ModelError::Permanent("failed")),
-            Err(_) => Err(crate::openrouter::ModelError::Temporary("timeout")),
-        };
+        let guess = self.app.voice.guess(ask.call_id, &ask.prompt.user);
+        let guessed = guess.is_some();
+        let thinking = guess.unwrap_or_else(|| self.think(&ask));
+        if !ask.live {
+            let result = thought(thinking, |_| ()).await;
+            return self.finish_turn(ask, result).await.map_or_else(|r| r, xml);
+        }
+        // The program reads lines: what may be spoken already, then how the turn ends.
+        let (tell, lines) = mpsc::unbounded_channel();
+        let gate = self.clone();
+        tokio::spawn(async move {
+            let mut said = String::new();
+            let result = thought(thinking, |so_far| {
+                if let Some((all, whole)) = crate::receptionist::early(so_far, &ask, &said) {
+                    let then = if whole { "said" } else { "more" };
+                    let line = json!({ "say": all[said.len()..].trim_start(), "then": then });
+                    let _ = tell.send(format!("{line}\n"));
+                    eprintln!(
+                        "phone turn: words at {} ms, guessed {guessed}",
+                        began.elapsed().as_millis()
+                    );
+                    said = all;
+                }
+            })
+            .await;
+            let failed = result.as_ref().err().map(|e| e.code());
+            eprintln!(
+                "phone turn: model done at {} ms, guessed {guessed}, {failed:?}",
+                began.elapsed().as_millis()
+            );
+            let _ = ask.early.set(said);
+            // Without a last line the program knows that it failed.
+            if let Ok(answer) = gate.finish_turn(ask, result).await {
+                let _ = tell.send(answer + "\n");
+            }
+        });
+        ([(header::CONTENT_TYPE, kind)], Body::new(Lines(lines))).into_response()
+    }
+
+    /// Asks the model, which goes on by itself.
+    fn think(&self, ask: &Arc<crate::receptionist::Ask>) -> crate::voice::Thinking {
+        let (tell, hear) = watch::channel((String::new(), None));
+        let chat = self.app.cx.chat.clone();
+        let ask = ask.clone();
+        tokio::task::spawn_blocking(move || {
+            let done = chat.answer_aloud(
+                &ask.key,
+                &ask.model,
+                &ask.prompt,
+                &crate::receptionist::schema(),
+                crate::receptionist::MAX_TOKENS,
+                &mut |so_far| tell.send_modify(|t| so_far.clone_into(&mut t.0)),
+            );
+            tell.send_modify(|t| t.1 = Some(done));
+        });
+        hear
+    }
+
+    /// Writes a turn down and says what the caller hears of it.
+    async fn finish_turn(
+        &self,
+        ask: Arc<crate::receptionist::Ask>,
+        result: Result<Value, ModelError>,
+    ) -> Result<String, Response> {
         let origin = self.app.origin.clone();
         let clock = self.app.clone();
         let work = move |c: &mut Connection, google: &Seen| {
@@ -1459,16 +1565,7 @@ impl Gate {
                 google,
             )
         };
-        let thought = began.elapsed().as_millis();
-        let done = self.asking(Class::Call, Seen::fresh(), work).await;
-        eprintln!(
-            "phone turn: model {thought} ms, all {} ms",
-            began.elapsed().as_millis()
-        );
-        match done {
-            Ok(twiml) => xml(twiml),
-            Err(res) => res,
-        }
+        self.asking(Class::Call, Seen::fresh(), work).await
     }
 
     /// Who is asking, for the visitor limits: the bucket of a host's signed visitor statement,

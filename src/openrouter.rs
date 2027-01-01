@@ -332,7 +332,18 @@ impl ChatModel for OpenRouter {
     ) -> Result<Value, ModelError> {
         let mut body = question(model, prompt, schema, max_tokens);
         body["stream"] = true.into();
-        let response = self.open(key, "/chat/completions", Some(&body))?;
+        // Somebody is waiting on the phone: no thinking first, and the quickest provider.
+        body["provider"]["sort"] = "latency".into();
+        body["reasoning"] = json!({ "enabled": false });
+        let response = match self.open(key, "/chat/completions", Some(&body)) {
+            // Some models always think, and refuse to be told not to.
+            Err(ModelError::Permanent("not_accepted" | "no_provider")) => {
+                body["reasoning"] = json!({ "effort": "low" });
+                body["max_tokens"] = (4 * max_tokens).into();
+                self.open(key, "/chat/completions", Some(&body))
+            }
+            opened => opened,
+        }?;
         content(&streamed(response.into_reader(), so_far)?)
     }
 }

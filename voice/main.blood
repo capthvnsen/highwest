@@ -33,6 +33,8 @@ priv struct Peer {
     rx: std.bytes.Bytes = std.bytes.Bytes.new(),
     tx: std.bytes.Bytes = std.bytes.Bytes.new(),
     sent: u64 = 0,
+    /// For a question: whether its reply's head has been read, and was good.
+    replying: bool = false,
     blocked: bool = false,
     /// Whether its connection is still being made.
     dialing: bool = false,
@@ -264,12 +266,28 @@ priv fn Server.take_frame(mut s: Server, slot: u64, frame: http.WsFrame) needs {
     s.perform(slot, acts)
 }
 
+priv fn question_body(line: str, call: str, speech: str, key: str, heard: Option<str>, more: str) -> str {
+    let cut: str = match heard {
+        .Some(words) => ",\"heard\":${std.json.encode(words)}",
+        .None => "",
+    }
+    "{\"line\":${std.json.encode(line)},\"call\":${std.json.encode(call)},\"speech\":${std.json.encode(speech)},\"key\":${std.json.encode(key)}$cut$more}"
+}
+
 /// Carries out what a call's rules decided.
 priv fn Server.perform(mut s: Server, slot: u64, acts: Vec<Act>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     for act in acts {
         let message: str = match act {
-            Act.Speak { text, open } => {
-                "{\"type\":\"text\",\"token\":${std.json.encode(text)},\"last\":true,\"interruptible\":$open}"
+            Act.Speak { text, open, last } => {
+                // The next words follow without a space of their own.
+                let token: str = if last { text.clone() } else { "$text " }
+                "{\"type\":\"text\",\"token\":${std.json.encode(token)},\"last\":$last,\"interruptible\":$open}"
+            },
+            Act.Guess { call, speech, heard } => {
+                let body = question_body(s.peers[slot].line, call, speech, "", heard, ",\"guess\":true")
+                // Nobody waits for the reply, so it belongs to no call.
+                s.question(slot, 0, body)
+                continue
             },
             Act.End { reason, said } => {
                 s.peers[slot].until = .Some(now_ms() + LINGER_MS)
@@ -278,12 +296,8 @@ priv fn Server.perform(mut s: Server, slot: u64, acts: Vec<Act>) needs { std.sys
                 "{\"type\":\"end\",\"handoffData\":${std.json.encode(data)}}"
             },
             Act.Ask { call, speech, key, heard } => {
-                let cut: str = match heard {
-                    .Some(words) => ",\"heard\":${std.json.encode(words)}",
-                    .None => "",
-                }
-                let body = "{\"line\":${std.json.encode(s.peers[slot].line)},\"call\":${std.json.encode(call)},\"speech\":${std.json.encode(speech)},\"key\":${std.json.encode(key)}$cut}"
-                s.question(slot, body)
+                let body = question_body(s.peers[slot].line, call, speech, key, heard, "")
+                s.question(slot, s.peers[slot].serial, body)
                 continue
             },
         }
@@ -291,8 +305,8 @@ priv fn Server.perform(mut s: Server, slot: u64, acts: Vec<Act>) needs { std.sys
     }
 }
 
-/// Posts one question to HighWest, for the call in `slot`.
-priv fn Server.question(mut s: Server, slot: u64, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// Posts one question to HighWest, for the call in `slot` while that is still `serial`.
+priv fn Server.question(mut s: Server, slot: u64, serial: u64, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let started: Option<std.os.TcpConnectStart> = try {
         Option.Some(std.sys.Net.connect_start(std.sys.SocketAddr.localhost(s.highwest))?)
     } catch { _ => Option.None }
@@ -302,7 +316,7 @@ priv fn Server.question(mut s: Server, slot: u64, body: str) needs { std.sys.Net
                 std.os.TcpConnectStart.Connected { fd } => move fd,
                 std.os.TcpConnectStart.InProgress { fd } => move fd,
             }
-            let role = Role.Question { slot, serial: s.peers[slot].serial }
+            let role = Role.Question { slot, serial }
             s.adopt(move fd, role, true, now_ms() + ANSWER_MS)
         },
         .None => .None,
@@ -310,20 +324,21 @@ priv fn Server.question(mut s: Server, slot: u64, body: str) needs { std.sys.Net
     match asked {
         .Some(at) => {
             s.peers[at].dialing = true
-            s.peers[at].tx.push_str("POST /voice/turn HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Voice-Token: ${s.token.expose()}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+            // 1.0, so the reply comes as plain lines until it closes.
+            s.peers[at].tx.push_str("POST /voice/turn HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Voice-Token: ${s.token.expose()}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
             s.peers[at].tx.push_str(body)
         },
-        .None => s.answered(slot, s.peers[slot].serial, .None),
+        .None => s.answered(slot, serial, .None),
     }
 }
 
-/// Reads HighWest's whole reply. `None` when it is not a good answer.
-priv fn read_answer(reply: [u8]) -> Option<(str, Then)> {
-    let parsed = http.parse_reply(reply, false) catch { _ => return .None }
-    if parsed.status != 200 { return .None }
+/// Reads one line of HighWest's reply. `None` when it is not a good answer.
+priv fn read_answer(line: [u8]) -> Option<(str, Then)> {
     try {
-        let m = std.json.Cursor.new(parsed.body.view_of())
+        let m = std.json.Cursor.new(line)
         let then: Then = match m.str_or("then", "")? {
+            "more" => Then.More,
+            "said" => Then.Said,
             "listen" => Then.Listen,
             "end" => Then.End,
             "transfer" => Then.Transfer,
@@ -336,7 +351,7 @@ priv fn read_answer(reply: [u8]) -> Option<(str, Then)> {
 /// Tells HighWest why a call left this program and what the caller said last. Not every phone
 /// service passes the reason on.
 priv fn Server.report(mut s: Server, slot: u64, reason: str, said: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    s.question(slot, "{\"line\":${std.json.encode(s.peers[slot].line)},\"call\":${std.json.encode(s.peers[slot].call.id)},\"speech\":${std.json.encode(said)},\"key\":\"\",\"gone\":true,\"reason\":\"$reason\"}")
+    s.question(slot, 0, "{\"line\":${std.json.encode(s.peers[slot].line)},\"call\":${std.json.encode(s.peers[slot].call.id)},\"speech\":${std.json.encode(said)},\"key\":\"\",\"gone\":true,\"reason\":\"$reason\"}")
 }
 
 /// The same when the line closes by itself, if anything was left unasked.
@@ -349,7 +364,7 @@ priv fn Server.pass_on(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Po
 priv fn Server.answered(mut s: Server, slot: u64, serial: u64, answer: Option<(str, Then)>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
-    if s.peers[slot].serial != serial { return }
+    if serial == 0 || s.peers[slot].serial != serial { return }
     let acts: Vec<Act> = []
     let now = now_ms()
     match answer {
@@ -361,13 +376,42 @@ priv fn Server.answered(mut s: Server, slot: u64, serial: u64, answer: Option<(s
     s.flush(slot)
 }
 
-/// A question's connection has closed: what came is the whole reply.
+/// Gives a question's call every whole line of the reply that has come.
+priv fn Server.read_lines(mut s: Server, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Role.Question { slot, serial } = s.peers[at].role else { return }
+    if !s.peers[at].replying {
+        let size = s.peers[at].rx.len()
+        let end = std.bytes.find(s.peers[at].rx.view_of(), 0, size, b"\r\n\r\n")
+        if end >= size { return }
+        let head = std.bytes.to_str(s.peers[at].rx.view_of()[0..end]) ?? ""
+        if (head.split(" ").get_cloned(1) ?? "") != "200" {
+            s.drop_peer(at)
+            s.answered(slot, serial, .None)
+            return
+        }
+        s.peers[at].rx.consume(end + 4)
+        s.peers[at].replying = true
+    }
+    loop {
+        let size = s.peers[at].rx.len()
+        let end = std.bytes.find(s.peers[at].rx.view_of(), 0, size, b"\n")
+        if end >= size { return }
+        let answer = read_answer(s.peers[at].rx.view_of()[0..end])
+        s.peers[at].rx.consume(end + 1)
+        let goes_on = if answer is .Some((_, then)) { then is Then.More || then is Then.Said } else { false }
+        if !goes_on { s.drop_peer(at) }
+        s.answered(slot, serial, answer)
+        if !goes_on { return }
+    }
+}
+
+/// A question's connection has closed: what is left is the end of the reply.
 priv fn Server.finished(mut s: Server, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let to: Option<(u64, u64)> = match s.peers[at].role {
         Role.Question { slot, serial } => .Some((slot, serial)),
         _ => .None,
     }
-    let answer: Option<(str, Then)> = if to.is_some() { read_answer(s.peers[at].rx.view_of()) } else { .None }
+    let answer: Option<(str, Then)> = if s.peers[at].replying { read_answer(s.peers[at].rx.view_of()) } else { .None }
     s.drop_peer(at)
     if to is .Some((slot, serial)) { s.answered(slot, serial, answer) }
 }
@@ -398,7 +442,8 @@ priv fn Server.ready(mut s: Server, slot: u64, writable: bool) needs { std.sys.N
         Role.Question { .. } => 2,
     }
     if role == 2 {
-        if closed || s.peers[slot].rx.len() > MOST_MESSAGE { s.finished(slot) }
+        s.read_lines(slot)
+        if s.peers[slot].serial == serial && (closed || s.peers[slot].rx.len() > MOST_MESSAGE) { s.finished(slot) }
         return
     }
     if role == 0 { s.greet(slot) } else { s.read_frames(slot) }
