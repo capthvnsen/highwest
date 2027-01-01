@@ -271,7 +271,7 @@ impl CallVoice {
 pub const GREETING_MAX: usize = 300;
 pub const INSTRUCTIONS_MAX: usize = 2_000;
 
-pub const CALL_VOICES: [CallVoice; 9] = [
+pub const CALL_VOICES: [CallVoice; 8] = [
     call_voice("en-US-Chirp3-HD-Aoede", "Google", "Aoede, a woman's voice"),
     call_voice("en-US-Chirp3-HD-Kore", "Google", "Kore, a woman's voice"),
     call_voice("en-US-Chirp3-HD-Charon", "Google", "Charon, a man's voice"),
