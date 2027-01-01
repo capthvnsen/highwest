@@ -24,8 +24,10 @@ priv const MOST_WORDS: u64 = 1_000
 /// Something the connection must do for the call.
 @derive(std.Eq, std.Show)
 pub enum Act {
-    /// Words to speak. The caller can cut in only when `open`.
-    Speak { text: str, open: bool },
+    /// Words to speak. The caller can cut in only when `open`. More of the same follow unless `last`.
+    Speak { text: str, open: bool, last: bool },
+    /// Let HighWest begin to think about words the caller has probably finished saying.
+    Guess { call: str, speech: str, heard: Option<str> },
     /// Ask HighWest what to say to `speech`.
     Ask { call: str, speech: str, key: str, heard: Option<str> },
     /// Give the call back to HighWest, saying why and what the caller said that was never asked.
@@ -34,6 +36,10 @@ pub enum Act {
 
 @derive(std.Eq, std.Show, Copy)
 pub enum Then {
+    /// The words begin an answer that goes on.
+    More,
+    /// The words are all of an answer whose outcome is still to come.
+    Said,
     Listen,
     End,
     Transfer,
@@ -60,6 +66,9 @@ pub struct Call {
     heard: Option<str> = .None,
     /// Whether the words now being spoken are HighWest's answer, not a filler of this program's.
     answering: bool = false,
+    /// Whether part of an answer still on its way has been spoken, and whether the caller cut it off.
+    begun: bool = false,
+    cut: bool = false,
     quiet_at: u64 = 0,
     /// Since when the caller has been speaking.
     talking: Option<u64> = .None,
@@ -73,12 +82,12 @@ priv fn spoken_ms(text: str) -> u64 { 1_000 + text.len() * 75 }
 
 priv fn Call.speak(mut c: Call, text: str, now: u64, mut out: Vec<Act>) {
     c.quiet_at = now + spoken_ms(text) + QUIET_MS
-    out.push(Act.Speak { text: text.clone(), open: true })
+    out.push(Act.Speak { text: text.clone(), open: true, last: true })
 }
 
 /// Says `text`, then ends once it has been heard.
 priv fn Call.close(mut c: Call, text: str, reason: str, now: u64, mut out: Vec<Act>) {
-    if text.len() > 0 { out.push(Act.Speak { text: text.clone(), open: false }) }
+    if text.len() > 0 { out.push(Act.Speak { text: text.clone(), open: false, last: true }) }
     let takes: u64 = if text.len() > 0 { spoken_ms(text) + 1_500 } else { 0 }
     c.closing = .Some(Closing { reason: reason.clone(), said_at: now, end_at: now + takes })
 }
@@ -90,6 +99,8 @@ priv fn Call.ask(mut c: Call, now: u64, mut out: Vec<Act>) {
     c.asked_at = .Some(now)
     c.filled = false
     c.answering = false
+    c.begun = false
+    c.cut = false
     c.nudged = false
     out.push(Act.Ask { call: c.id.clone(), speech: move speech, key: move key, heard: move heard })
 }
@@ -130,11 +141,21 @@ priv fn Call.read(mut c: Call, message: [u8], now: u64, mut out: Vec<Act>) fails
     if kind == "interrupt" {
         // Goodbyes are said to the end.
         if c.closing.is_some() { return }
-        if c.answering && c.asked_at.is_none() {
+        if c.answering {
             c.heard = .Some(m.str_or("utteranceUntilInterrupt", "")?)
             c.answering = false
+            c.cut = c.begun
         }
         c.talking = .Some(now)
+        return
+    }
+    if kind == "eagerEndOfTurn" {
+        let said = m.str_or("voicePrompt", "")?.trim()
+        let idle = c.asked_at.is_none() && c.closing.is_none()
+        if said.len() > 0 && idle && c.waiting.len() == 0 && c.waiting_key.len() == 0 {
+            let speech = said[0..said.floor_char_boundary(MOST_WORDS)].clone()
+            out.push(Act.Guess { call: c.id.clone(), speech: move speech, heard: c.heard.clone() })
+        }
         return
     }
     if kind == "prompt" && m.bool_or("last", true)? {
@@ -179,13 +200,25 @@ priv fn Call.speaker(mut c: Call, name: str, value: str, now: u64) {
 /// Takes HighWest's answer to the question last asked.
 pub fn Call.answer(mut c: Call, say: str, then: Then, now: u64, mut out: Vec<Act>) {
     if c.asked_at.is_none() || c.ended { return }
+    let more = c.waiting.len() > 0 || c.waiting_key.len() > 0
+    let stale = more && !c.begun && c.skipped < MOST_SKIPPED
+    if then is Then.More || then is Then.Said {
+        // A stale one is dropped whole when its outcome comes.
+        if stale || c.cut || say.len() == 0 { return }
+        c.begun = true
+        c.filled = true
+        c.answering = true
+        c.quiet_at = now + spoken_ms(say) + QUIET_MS
+        out.push(Act.Speak { text: say.clone(), open: true, last: then is Then.Said })
+        return
+    }
     c.asked_at = .None
     match then {
+        Then.More | Then.Said => (),
         Then.End => { c.close(say, "done", now, mut out) },
         Then.Transfer => { c.close(say, "transfer", now, mut out) },
         Then.Listen => {
-            let more = c.waiting.len() > 0 || c.waiting_key.len() > 0
-            if more && c.skipped < MOST_SKIPPED {
+            if stale {
                 // The caller has said more, so the answer is already out of date.
                 c.skipped += 1
                 c.heard = .Some("")
@@ -193,8 +226,11 @@ pub fn Call.answer(mut c: Call, say: str, then: Then, now: u64, mut out: Vec<Act
                 return
             }
             c.skipped = 0
-            c.answering = true
-            c.speak(say, now, mut out)
+            if !c.cut && say.len() > 0 {
+                c.answering = true
+                c.speak(say, now, mut out)
+            }
+            c.begun = false
             if more && !c.typing(now) { c.ask(now, mut out) }
         },
     }

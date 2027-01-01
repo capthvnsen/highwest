@@ -38,7 +38,11 @@ priv fn asked(speech: str, heard: Option<str>) -> Act {
     Act.Ask { call: "CA1", speech: speech.clone(), key: "", heard: heard.clone() }
 }
 
-priv fn spoke(text: str) -> Act { Act.Speak { text: text.clone(), open: true } }
+priv fn spoke(text: str) -> Act { Act.Speak { text: text.clone(), open: true, last: true } }
+
+priv fn begins(text: str) -> Act { Act.Speak { text: text.clone(), open: true, last: false } }
+
+priv const EAGER: str = "{\"type\":\"eagerEndOfTurn\",\"voicePrompt\":\"How much?\"}"
 
 test "a question is asked, answered and spoken" {
     let c = started()
@@ -68,6 +72,36 @@ test "an interrupted answer says how much was heard" {
     assert says(mut c, "Fine", 6_000) == [asked("Fine", .None)]
 }
 
+test "a likely end of speech is thought about, and asked only once it is certain" {
+    let c = started()
+    assert hears(mut c, EAGER, 100) == [Act.Guess { call: "CA1", speech: "How much?", heard: .None }]
+    assert hears(mut c, "{\"type\":\"turnResumed\"}", 200).len() == 0
+    assert says(mut c, "How much is a roof?", 900) == [asked("How much is a roof?", .None)]
+    // Nothing is guessed while an answer is on its way.
+    assert hears(mut c, EAGER, 1_000).len() == 0
+}
+
+test "an answer is spoken as it comes" {
+    let c = started()
+    let _ = says(mut c, "How much?", 0)
+    assert answers(mut c, "It depends.", Then.More, 400) == [begins("It depends.")]
+    assert at(mut c, 3_000).len() == 0
+    assert answers(mut c, "Where is it?", Then.Said, 600) == [spoke("Where is it?")]
+    assert answers(mut c, "", Then.Listen, 700).len() == 0
+    assert hears(mut c, "{\"type\":\"interrupt\",\"utteranceUntilInterrupt\":\"It\"}", 800).len() == 0
+    assert says(mut c, "Provo", 1_500) == [asked("Provo", .Some("It"))]
+}
+
+test "the rest of an answer cut off while it comes is not spoken" {
+    let c = started()
+    let _ = says(mut c, "How much?", 0)
+    let _ = answers(mut c, "It depends.", Then.More, 400)
+    let _ = hears(mut c, "{\"type\":\"interrupt\",\"utteranceUntilInterrupt\":\"It\"}", 500)
+    assert says(mut c, "Roughly", 700).len() == 0
+    assert answers(mut c, "Where is it?", Then.Said, 800).len() == 0
+    assert answers(mut c, "", Then.Listen, 900) == [asked("Roughly", .Some("It"))]
+}
+
 test "words said while thinking replace the unheard answer" {
     let c = started()
     let _ = says(mut c, "I'd like to book", 0)
@@ -91,7 +125,7 @@ test "a goodbye is finished before the call ends" {
     let c = started()
     let _ = says(mut c, "That's all", 0)
     let bye = "Thank you for calling. Goodbye."
-    assert answers(mut c, bye, Then.End, 1_000) == [Act.Speak { text: bye, open: false }]
+    assert answers(mut c, bye, Then.End, 1_000) == [Act.Speak { text: bye, open: false, last: true }]
     // The end of an earlier line does not cut it off, and nothing more is asked.
     let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"agentSpeaking\",\"value\":\"off\"}", 1_100)
     assert says(mut c, "wait", 1_200).len() == 0

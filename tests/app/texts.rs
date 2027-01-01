@@ -5208,6 +5208,25 @@ impl ChatModel for VoiceModel {
             .pop_front()
             .unwrap_or_else(|| Ok(voice_reply("continue", "How can I help you?")))
     }
+
+    fn answer_aloud(
+        &self,
+        key: &Secret,
+        model: &str,
+        prompt: &Prompt,
+        schema: &Value,
+        max_tokens: u32,
+        so_far: &mut dyn FnMut(&str),
+    ) -> Result<Value, ModelError> {
+        let answer = self.answer(key, model, prompt, schema, max_tokens)?;
+        let text = answer.to_string();
+        for (at, _) in text.char_indices() {
+            so_far(&text[..at]);
+            // Slow enough that the listener sees the answer grow.
+            std::thread::sleep(Duration::from_micros(300));
+        }
+        Ok(answer)
+    }
 }
 
 impl VoiceModel {
@@ -5224,9 +5243,9 @@ fn voice_reply(action: &str, say: &str) -> Value {
     json!({
         "action": action,
         "say": say,
-        "caller_name": "",
-        "message": "",
-        "callback": "",
+        "their_name": "",
+        "their_message": "",
+        "their_number": "",
         "slot": 0,
         "confident": true,
     })
@@ -5236,9 +5255,9 @@ fn voice_message(name: &str, message: &str, callback: &str, say: &str) -> Value 
     json!({
         "action": "take_message",
         "say": say,
-        "caller_name": name,
-        "message": message,
-        "callback": callback,
+        "their_name": name,
+        "their_message": message,
+        "their_number": callback,
         "slot": 0,
         "confident": true,
     })
@@ -5668,8 +5687,8 @@ async fn a_receptionist_call_books_only_a_time_highwest_offers() {
     // Picking the first books it through the booking rules: a booking is made for the caller,
     // and the caller hears the confirmation.
     model.will(Ok(json!({
-        "action": "book", "say": "Booking that now.", "caller_name": "Ada Lane",
-        "message": "", "callback": "", "slot": 1, "confident": true,
+        "action": "book", "say": "Booking that now.", "their_name": "Ada Lane",
+        "their_message": "", "their_number": "", "slot": 1, "confident": true,
     })));
     let turn2 = hold_twilio_turn(
         &mut w,
@@ -5716,8 +5735,8 @@ async fn a_receptionist_call_books_only_a_time_highwest_offers() {
     let voice2 = hold_twilio_call(&mut w, &key, at, &twilio_call(BO_PHONE, "CAbogus"), None);
     t.send(held(&w, &voice2)).await;
     model.will(Ok(json!({
-        "action": "book", "say": "Booking that.", "caller_name": "",
-        "message": "", "callback": "", "slot": 2, "confident": true,
+        "action": "book", "say": "Booking that.", "their_name": "",
+        "their_message": "", "their_number": "", "slot": 2, "confident": true,
     })));
     let bogus = hold_twilio_turn(
         &mut w,
@@ -5768,8 +5787,8 @@ async fn a_receptionist_call_books_only_a_time_highwest_offers() {
     );
     t.send(held(&w, &more1)).await;
     model.will(Ok(json!({
-        "action": "book", "say": "Booking that.", "caller_name": "Ada Lane",
-        "message": "", "callback": "", "slot": 1, "confident": true,
+        "action": "book", "say": "Booking that.", "their_name": "Ada Lane",
+        "their_message": "", "their_number": "", "slot": 1, "confident": true,
     })));
     let more2 = hold_twilio_turn(
         &mut w,
@@ -6071,7 +6090,20 @@ async fn live_turn(
         .body(Body::from(body.to_string()))
         .unwrap();
     let (code, _, body) = t.send(req).await;
-    (code, serde_json::from_str(&body).unwrap_or_default())
+    // What was spoken as the answer came, and then how it ended.
+    let lines: Vec<Value> = body
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let Some(last) = lines.last() else {
+        return (code, Value::Null);
+    };
+    let said: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l["say"].as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (code, json!({ "say": said.join(" "), "then": last["then"] }))
 }
 
 /// Twilio handing a call back, at `?relay=1` or `?through=1`.
@@ -6174,6 +6206,46 @@ async fn a_live_call_follows_the_owners_words_and_tries_a_person_first() {
         "{}",
         last_asked()
     );
+
+    // Words the caller has probably finished saying are thought about once, and change nothing
+    // until they are certain.
+    let turns = "SELECT count(*) FROM voice_turns";
+    let (asked, kept) = (model.asks(), t.sql_i64(turns).await);
+    let guess = |speech: &str| {
+        let body =
+            json!({ "line": key, "call": "CAlive", "speech": speech, "key": "", "guess": true });
+        t.send(
+            Request::post(highwest::voice::TURN)
+                .header("x-voice-token", token)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    model.will(Ok(voice_reply("continue", "Got it. Is it leaking?")));
+    assert_eq!(guess("12 Elm Street").await.0, StatusCode::NO_CONTENT);
+    assert_eq!(t.sql_i64(turns).await, kept);
+    let (_, said) = live_turn(&t, token, &key, "CAlive", "12 Elm Street", None).await;
+    assert_eq!(
+        said,
+        json!({ "say": "Got it. Is it leaking?", "then": "listen" })
+    );
+    assert_eq!(model.asks(), asked + 1, "the guess was the answer");
+    // Other words than those guessed are asked afresh.
+    model.will(Ok(voice_reply("continue", "Unheard.")));
+    guess("Yes").await;
+    for _ in 0..100 {
+        if model.asks() == asked + 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    model.will(Ok(voice_reply(
+        "continue",
+        "Take your time. Anything else?",
+    )));
+    let (_, said) = live_turn(&t, token, &key, "CAlive", "Yes but slowly", None).await;
+    assert_eq!(said["say"], "Take your time. Anything else?", "{said}");
+    assert!(!last_asked().contains("Unheard"), "{}", last_asked());
     model.will(Ok(voice_reply("transfer", "One moment.")));
     let (_, said) = live_turn(&t, token, &key, "CAlive", "A person, please", None).await;
     assert_eq!(said["then"], "transfer", "{said}");

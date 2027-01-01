@@ -3,6 +3,7 @@
 //! passes Twilio's checked connections through to it, and answers each turn it asks about at
 //! `/voice/turn`. While it is not running, calls go the plain `<Gather>` way.
 
+use crate::openrouter::ModelError;
 use crate::{AppState, email, inbox};
 use axum::body::Body;
 use axum::http::request::Parts;
@@ -10,13 +11,16 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
+use serde_json::Value;
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 /// Where `voice` asks for each turn.
 pub const TURN: &str = "/voice/turn";
@@ -31,13 +35,23 @@ pub struct Voice {
     token: String,
     /// Where the program listens on this machine, 0 while it does not run.
     port: AtomicU16,
+    /// Answers being thought about before the caller has certainly finished, by call, with the
+    /// question each was for.
+    guesses: Mutex<HashMap<i64, (String, Thinking)>>,
 }
+
+/// What a model has written so far, and how it ended.
+pub type Thinking = watch::Receiver<(String, Option<Result<Value, ModelError>>)>;
+
+/// More calls than this at once leave no guesses worth keeping.
+const MOST_GUESSES: usize = 256;
 
 impl Default for Voice {
     fn default() -> Self {
         Voice {
             token: inbox::random_key() + &inbox::random_key(),
             port: AtomicU16::new(0),
+            guesses: Mutex::default(),
         }
     }
 }
@@ -54,6 +68,22 @@ impl Voice {
 
     pub fn running(&self) -> bool {
         self.port.load(Ordering::Relaxed) != 0
+    }
+
+    /// Keeps the answer to `question` for the turn that may soon ask it. A newer one replaces it.
+    pub(crate) fn guessed(&self, call: i64, question: String, answer: Thinking) {
+        let mut guesses = self.guesses.lock().unwrap_or_else(PoisonError::into_inner);
+        if guesses.len() >= MOST_GUESSES {
+            guesses.clear();
+        }
+        guesses.insert(call, (question, answer));
+    }
+
+    /// The answer already under way, when it was asked exactly `question`.
+    pub(crate) fn guess(&self, call: i64, question: &str) -> Option<Thinking> {
+        let mut guesses = self.guesses.lock().unwrap_or_else(PoisonError::into_inner);
+        let (asked, answer) = guesses.remove(&call)?;
+        (asked == question).then_some(answer)
     }
 
     pub(crate) fn asks(&self, headers: &HeaderMap) -> bool {
