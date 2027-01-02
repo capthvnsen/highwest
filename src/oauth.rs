@@ -473,7 +473,10 @@ fn authorize_markup(me: &Person, h: &HeaderMap, valid: &AuthValid) -> Markup {
         theme_of(h),
         "/today",
         "Connect a tool",
-        &[("Today", "/today"), ("Connect a tool", "/oauth/authorize")],
+        &[
+            ("Dashboard", "/today"),
+            ("Connect a tool", "/oauth/authorize"),
+        ],
         body,
     )
 }

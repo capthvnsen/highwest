@@ -106,7 +106,20 @@ pub struct VoicePost {
     pub speech: Option<String>,
     /// Twilio's final call-status callback, which never carries speech.
     pub status_callback: bool,
+    /// Whether the `voice` program can hold this call, filled in by the gate.
+    pub live: bool,
+    /// Set when Twilio reports the end of what the call was last handed to.
+    pub session: Option<Session>,
     pub at: i64,
+}
+
+/// What a call Twilio hands back was doing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Session {
+    /// The live conversation, with the reason the `voice` program gave, empty when it broke.
+    Relay(String),
+    /// Ringing a person, and whether they picked up.
+    Through(bool),
 }
 
 /// The voice routing a Twilio number had before HighWest took it over. `None` is what
@@ -221,6 +234,60 @@ pub fn forwarding(settings: &Value) -> Option<Forwarding> {
 pub struct Receptionist {
     /// None answers messages only; a booking type the admin picked may offer times.
     pub booking_type: Option<i64>,
+    /// The words a call opens with, empty for HighWest's own.
+    pub greeting: String,
+    /// How the business wants its calls handled, in its own words.
+    pub instructions: String,
+    /// None is Twilio's own choice.
+    pub voice: Option<&'static CallVoice>,
+    /// The person a caller may be passed to. None takes a message instead.
+    pub transfer: Option<Forwarding>,
+}
+
+/// A voice Twilio can speak a live call in.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CallVoice {
+    pub id: &'static str,
+    pub provider: &'static str,
+    pub name: &'static str,
+}
+
+const fn call_voice(id: &'static str, provider: &'static str, name: &'static str) -> CallVoice {
+    CallVoice { id, provider, name }
+}
+
+impl CallVoice {
+    /// Its name in a `<Say>`, where Twilio wants the maker's name in front.
+    pub fn in_say(&self) -> String {
+        match self.provider {
+            "Google" => format!("Google.{}", self.id),
+            "Amazon" => format!("Polly.{}", self.id),
+            _ => self.id.to_owned(),
+        }
+    }
+}
+
+/// The most characters of a greeting and of the instructions.
+pub const GREETING_MAX: usize = 300;
+pub const INSTRUCTIONS_MAX: usize = 2_000;
+
+pub const CALL_VOICES: [CallVoice; 8] = [
+    call_voice("en-US-Chirp3-HD-Aoede", "Google", "Aoede, a woman's voice"),
+    call_voice("en-US-Chirp3-HD-Kore", "Google", "Kore, a woman's voice"),
+    call_voice("en-US-Chirp3-HD-Charon", "Google", "Charon, a man's voice"),
+    call_voice("en-US-Chirp3-HD-Puck", "Google", "Puck, a man's voice"),
+    call_voice("Joanna-Neural", "Amazon", "Joanna, a woman's voice"),
+    call_voice("Matthew-Neural", "Amazon", "Matthew, a man's voice"),
+    call_voice("Telnyx.NaturalHD.astra", "Telnyx", "Astra"),
+    call_voice("Telnyx.Natural.abbie", "Telnyx", "Abbie"),
+];
+
+/// The voices a text provider's calls can be spoken in.
+pub fn call_voices(kind: &str) -> impl Iterator<Item = &'static CallVoice> {
+    let telnyx = kind == "telnyx";
+    CALL_VOICES
+        .iter()
+        .filter(move |v| (v.provider == "Telnyx") == telnyx)
 }
 
 pub fn receptionist(settings: &Value) -> Option<Receptionist> {
@@ -233,7 +300,21 @@ pub fn receptionist(settings: &Value) -> Option<Receptionist> {
         Some(v) => Some(v.as_i64()?),
     };
     saved_voice(settings)?;
-    Some(Receptionist { booking_type })
+    let text = |k: &str| calls[k].as_str().unwrap_or("").trim().to_owned();
+    let transfer = calls["transferTo"]
+        .as_str()
+        .filter(|to| textable(to))
+        .map(|to| Forwarding {
+            to: to.to_owned(),
+            ring_seconds: 20,
+        });
+    Some(Receptionist {
+        booking_type,
+        greeting: text("greeting"),
+        instructions: text("instructions"),
+        voice: CALL_VOICES.iter().find(|v| calls["voice"] == v.id),
+        transfer,
+    })
 }
 
 /// Whether the AI receptionist answers, which is the only voicemail HighWest hears of.
@@ -267,6 +348,14 @@ pub(crate) fn xml(s: &str) -> String {
 fn forward_twiml(held: &HeldRequest, forwarding: &Forwarding, caller: &str) -> String {
     let base = held.url.split_once('?').map_or(held.url, |(base, _)| base);
     let action = format!("{base}?dial=1");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Response>{}</Response>"#,
+        dial_verb(forwarding, &action, caller)
+    )
+}
+
+/// `<Dial>` for the business's own phone, posting its result to `action`.
+pub(crate) fn dial_verb(forwarding: &Forwarding, action: &str, caller: &str) -> String {
     // A withheld or odd caller id would make Twilio refuse the dial; its default is used instead.
     let caller_id = if phone_shaped(caller) {
         format!(r#" callerId="{}""#, xml(caller))
@@ -274,9 +363,9 @@ fn forward_twiml(held: &HeldRequest, forwarding: &Forwarding, caller: &str) -> S
         String::new()
     };
     format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><Response><Dial timeout="{}" action="{}" method="POST"{caller_id}>{}</Dial></Response>"#,
+        r#"<Dial timeout="{}" action="{}" method="POST"{caller_id}>{}</Dial>"#,
         forwarding.ring_seconds,
-        xml(&action),
+        xml(action),
         xml(&forwarding.to)
     )
 }
@@ -319,6 +408,10 @@ pub trait TextProvider: Send + Sync {
     fn read_hook(&self, held: &HeldRequest) -> Result<Hook, ProviderError>;
     /// The same for a call-status report or incoming-call webhook.
     fn read_call(&self, held: &HeldRequest) -> Result<CallHook, ProviderError>;
+    /// Whether Twilio signed this request to open a live call's connection.
+    fn opens_live(&self, _held: &HeldRequest) -> bool {
+        false
+    }
     /// The provider's own word for where the number stands on a US texting campaign, "" when it
     /// is on none. None when one question can't tell: Twilio would have to be asked about every
     /// Messaging Service in the account.
@@ -330,21 +423,17 @@ pub trait TextProvider: Send + Sync {
         Ok(())
     }
 
-    /// Reads the number's voice routing. Only Twilio can do this without a manual Call
-    /// Control application.
-    fn read_voice(&self) -> Result<VoiceRouting, ProviderError> {
-        Err(ProviderError::Permanent("unsupported"))
-    }
+    /// Reads the number's voice routing.
+    fn read_voice(&self) -> Result<VoiceRouting, ProviderError>;
 
     /// Points the number at HighWest again without reading its current routing into the saved one.
-    fn point_voice(&self, _voice_url: &str) -> Result<(), ProviderError> {
-        Err(ProviderError::Permanent("unsupported"))
-    }
+    fn point_voice(&self, voice_url: &str) -> Result<(), ProviderError>;
+
+    /// Whether calls to the number now come to `voice_url`.
+    fn voice_points_at(&self, voice_url: &str) -> Result<bool, ProviderError>;
 
     /// Writes back a routing `read_voice` returned, empty values included.
-    fn restore_voice(&self, _saved: &VoiceRouting) -> Result<(), ProviderError> {
-        Err(ProviderError::Permanent("unsupported"))
-    }
+    fn restore_voice(&self, saved: &VoiceRouting) -> Result<(), ProviderError>;
     /// One page of texts in (Twilio) or blocked numbers (Telnyx) since `since`, from the
     /// provider's own list, for the start-up backstop; `page` is what an earlier call gave as
     /// the next one.
@@ -780,6 +869,18 @@ impl TextProvider for Twilio {
         self.point_voice_at(&path, voice_url)
     }
 
+    fn voice_points_at(&self, voice_url: &str) -> Result<bool, ProviderError> {
+        let now = self.read_voice()?;
+        // A TwiML application supersedes the voice address, and Twilio's answer need not say
+        // that clearing it failed.
+        Ok(now.voice_url.as_deref() == Some(voice_url)
+            && now
+                .voice_method
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("POST"))
+            && matches!(now.voice_application_sid.as_deref(), None | Some("")))
+    }
+
     fn restore_voice(&self, saved: &VoiceRouting) -> Result<(), ProviderError> {
         let path = self.number_path()?;
         answer(self.post(&path).send_form(&saved.form()), false).map_err(|(e, _)| e)?;
@@ -960,6 +1061,10 @@ impl TextProvider for Twilio {
         Ok(Hook { once, items })
     }
 
+    fn opens_live(&self, held: &HeldRequest) -> bool {
+        held.method == "GET" && self.signed(held)
+    }
+
     fn read_call(&self, held: &HeldRequest) -> Result<CallHook, ProviderError> {
         if held.method != "POST" || !self.signed(held) {
             return Err(ProviderError::Permanent("bad_signature"));
@@ -969,111 +1074,12 @@ impl TextProvider for Twilio {
         if get("AccountSid") != self.account {
             return Err(ProviderError::Permanent("bad_signature"));
         }
-        // Twilio signs the whole URL it called, query included. `dial=1` is the post back of
-        // the `<Dial>` above, not the number's end-of-call status callback. `turn=N` is the
-        // receptionist's `<Gather>` speech post.
-        let mut dial_result = false;
-        let mut turn = None;
-        if let Some((_, q)) = held.url.split_once('?') {
-            for (k, v) in form_urlencoded::parse(q.as_bytes()) {
-                if k.as_ref() == "dial" && v.as_ref() == "1" {
-                    dial_result = true;
-                } else if k.as_ref() == "turn" {
-                    let read = v.parse::<u32>().ok().filter(|n| *n <= 100);
-                    if turn.is_some() || read.is_none() {
-                        return Err(ProviderError::Permanent("bad_turn"));
-                    }
-                    turn = read;
-                }
-            }
-        }
-        let sid = get("CallSid");
-        let at = held.received_at;
-        let ended = || {
-            vec![Incoming::CallEnded {
-                from: get("From").to_owned(),
-                to: get("To").to_owned(),
-                provider_id: sid.to_owned(),
-            }]
-        };
-        if dial_result {
-            let missed =
-                matches!(get("DialCallStatus"), "no-answer" | "busy" | "failed") && !sid.is_empty();
-            return Ok(CallHook {
-                once: missed.then(|| sid.to_owned()),
-                items: if missed {
-                    vec![Incoming::MissedCall {
-                        from: get("From").to_owned(),
-                        to: get("To").to_owned(),
-                        provider_id: Some(sid.to_owned()),
-                        at,
-                    }]
-                } else {
-                    ended()
-                },
-                answer: CallAnswer::DialResult,
-                reject: None,
-                voice: None,
-            });
-        }
-        // A final CallStatus is the number's status callback; anything else is a voice request
-        // asking what to do with the call. Twilio's signature carries no time: receipt time is
-        // when it happened.
-        let status = get("CallStatus");
-        let status_callback = matches!(
-            status,
-            "completed" | "busy" | "no-answer" | "failed" | "canceled"
-        );
         let inbound = get("Direction") == "inbound";
-        let voice_request = inbound && !status_callback;
-        // shortcut: `completed` is answered even when what answered was voicemail, so it is
-        // never a miss; `failed` and `canceled` are only documented as a dial failure and a
-        // REST cancellation, not as the caller hanging up while the business's phone rang.
-        // A forwarded call is not a miss before its dial result says so.
-        let missed = inbound
-            && !sid.is_empty()
-            && !self.receptionist
-            && ((voice_request && self.forwarding.is_none())
-                || matches!(status, "busy" | "no-answer"));
-        let speech = turn.and_then(|_| {
-            let said: String = get("SpeechResult").chars().take(1_000).collect();
-            (!said.trim().is_empty()).then(|| said.trim().to_owned())
-        });
-        let voice = (inbound && !sid.is_empty()).then(|| VoicePost {
-            connection_id: 0,
-            key: String::new(),
-            sid: sid.to_owned(),
-            from: get("From").to_owned(),
-            to: get("To").to_owned(),
-            turn,
-            speech,
-            status_callback,
-            at,
-        });
-        Ok(CallHook {
-            once: missed.then(|| sid.to_owned()),
-            items: if missed {
-                vec![Incoming::MissedCall {
-                    from: get("From").to_owned(),
-                    to: get("To").to_owned(),
-                    provider_id: Some(sid.to_owned()),
-                    at,
-                }]
-            } else if inbound && status_callback {
-                ended()
-            } else {
-                Vec::new()
-            },
-            answer: if status_callback {
-                CallAnswer::EmptyTwiml
-            } else if let Some(forwarding) = &self.forwarding {
-                CallAnswer::Twiml(forward_twiml(held, forwarding, get("From")))
-            } else {
-                CallAnswer::RejectBusy
-            },
-            reject: None,
-            voice,
-        })
+        let answers = Answers {
+            forwarding: self.forwarding.as_ref(),
+            receptionist: self.receptionist,
+        };
+        read_call_form(held, &f, inbound, &answers)
     }
 
     fn since(&self, since: i64, page: Option<&str>) -> Option<Result<Page, ProviderError>> {
@@ -1132,6 +1138,138 @@ impl TextProvider for Twilio {
     }
 }
 
+/// What HighWest does with a call to the number.
+struct Answers<'a> {
+    forwarding: Option<&'a Forwarding>,
+    receptionist: bool,
+}
+
+/// Reads a checked voice post in Twilio's form, which Telnyx's TeXML shares.
+fn read_call_form(
+    held: &HeldRequest,
+    f: &std::collections::BTreeMap<String, String>,
+    inbound: bool,
+    answers: &Answers,
+) -> Result<CallHook, ProviderError> {
+    let get = |k: &str| f.get(k).map_or("", String::as_str);
+    // Twilio signs the whole URL it called, query included. `dial=1` is the post back of
+    // the `<Dial>` above, not the number's end-of-call status callback. `turn=N` is the
+    // receptionist's `<Gather>` speech post.
+    // `relay=1` ends the receptionist's live conversation, and `through=1` its call to a person.
+    let mut dial_result = false;
+    let mut session = None;
+    let mut turn = None;
+    if let Some((_, q)) = held.url.split_once('?') {
+        for (k, v) in form_urlencoded::parse(q.as_bytes()) {
+            if k.as_ref() == "dial" && v.as_ref() == "1" {
+                dial_result = true;
+            } else if k.as_ref() == "through" {
+                let status = get("DialCallStatus");
+                session = Some(Session::Through(matches!(status, "completed" | "answered")));
+            } else if k.as_ref() == "relay" {
+                let handed: Value = serde_json::from_str(get("HandoffData")).unwrap_or_default();
+                let reason = handed["reason"].as_str().unwrap_or("");
+                let ended = matches!(get("SessionStatus"), "ended" | "");
+                session = Some(Session::Relay(if ended { reason } else { "" }.to_owned()));
+            } else if k.as_ref() == "turn" {
+                let read = v.parse::<u32>().ok().filter(|n| *n <= 100);
+                if turn.is_some() || read.is_none() {
+                    return Err(ProviderError::Permanent("bad_turn"));
+                }
+                turn = read;
+            }
+        }
+    }
+    let sid = get("CallSid");
+    let at = held.received_at;
+    let ended = || {
+        vec![Incoming::CallEnded {
+            from: get("From").to_owned(),
+            to: get("To").to_owned(),
+            provider_id: sid.to_owned(),
+        }]
+    };
+    if dial_result {
+        let missed =
+            matches!(get("DialCallStatus"), "no-answer" | "busy" | "failed") && !sid.is_empty();
+        return Ok(CallHook {
+            once: missed.then(|| sid.to_owned()),
+            items: if missed {
+                vec![Incoming::MissedCall {
+                    from: get("From").to_owned(),
+                    to: get("To").to_owned(),
+                    provider_id: Some(sid.to_owned()),
+                    at,
+                }]
+            } else {
+                ended()
+            },
+            answer: CallAnswer::DialResult,
+            reject: None,
+            voice: None,
+        });
+    }
+    // A final CallStatus is the number's status callback; anything else is a voice request
+    // asking what to do with the call. Twilio's signature carries no time: receipt time is
+    // when it happened.
+    let status = get("CallStatus");
+    let status_callback = matches!(
+        status,
+        "completed" | "busy" | "no-answer" | "failed" | "canceled"
+    );
+    let voice_request = inbound && !status_callback;
+    // shortcut: `completed` is answered even when what answered was voicemail, so it is
+    // never a miss; `failed` and `canceled` are only documented as a dial failure and a
+    // REST cancellation, not as the caller hanging up while the business's phone rang.
+    // A forwarded call is not a miss before its dial result says so.
+    let missed = inbound
+        && !sid.is_empty()
+        && !answers.receptionist
+        && ((voice_request && answers.forwarding.is_none())
+            || matches!(status, "busy" | "no-answer"));
+    let speech = turn.and_then(|_| {
+        let said: String = get("SpeechResult").chars().take(1_000).collect();
+        (!said.trim().is_empty()).then(|| said.trim().to_owned())
+    });
+    let voice = (inbound && !sid.is_empty()).then(|| VoicePost {
+        connection_id: 0,
+        key: String::new(),
+        sid: sid.to_owned(),
+        from: get("From").to_owned(),
+        to: get("To").to_owned(),
+        turn,
+        speech,
+        status_callback,
+        live: false,
+        session,
+        at,
+    });
+    Ok(CallHook {
+        once: missed.then(|| sid.to_owned()),
+        items: if missed {
+            vec![Incoming::MissedCall {
+                from: get("From").to_owned(),
+                to: get("To").to_owned(),
+                provider_id: Some(sid.to_owned()),
+                at,
+            }]
+        } else if inbound && status_callback {
+            ended()
+        } else {
+            Vec::new()
+        },
+        answer: if status_callback {
+            CallAnswer::EmptyTwiml
+        } else if let Some(forwarding) = answers.forwarding {
+            CallAnswer::Twiml(forward_twiml(held, forwarding, get("From")))
+        } else {
+            CallAnswer::RejectBusy
+        },
+        reject: None,
+        voice,
+    })
+}
+
 // ---- Telnyx -----------------------------------------------------------------------------------
 
 /// Telnyx says to refuse a post signed more than five minutes ago.
@@ -1143,6 +1281,8 @@ pub struct Telnyx {
     /// Telnyx's public key for webhook signatures, base64.
     pub public_key: String,
     pub number: String,
+    pub forwarding: Option<Forwarding>,
+    pub receptionist: bool,
 }
 
 impl Telnyx {
@@ -1168,6 +1308,62 @@ impl Telnyx {
             })
             .cloned()
             .ok_or(ProviderError::Permanent("unknown_number"))
+    }
+
+    /// Connects the number to one of the account's voice applications, or to none.
+    fn connect_number(&self, application: Option<&str>) -> Result<(), ProviderError> {
+        let row = self.number_row()?;
+        let id = row["id"].as_str().unwrap_or("");
+        let path = format!("/v2/phone_numbers/{}", crate::web::url_encode(id));
+        let to = json!({ "connection_id": application.unwrap_or("") });
+        answer(json_send(self.req("PATCH", &path), to), false).map_err(|(e, _)| e)?;
+        Ok(())
+    }
+
+    /// The account's TeXML application that answers at `voice_url`.
+    fn application(&self, voice_url: &str) -> Result<Option<Value>, ProviderError> {
+        let path = "/v2/texml_applications?page%5Bsize%5D=250";
+        let v = json_of(answer(self.req("GET", path).call(), false).map_err(|(e, _)| e)?);
+        let all = v["data"]
+            .as_array()
+            .ok_or(ProviderError::Temporary("unreadable"))?;
+        Ok(all.iter().find(|a| a["voice_url"] == voice_url).cloned())
+    }
+
+    /// Makes the application, or brings the one with this id up to date.
+    fn save_application(&self, voice_url: &str, id: Option<&str>) -> Result<String, ProviderError> {
+        // Without an outbound voice profile Telnyx lets no call out, so nobody could be put
+        // through to a person.
+        let v = json_of(
+            answer(self.req("GET", "/v2/outbound_voice_profiles").call(), false)
+                .map_err(|(e, _)| e)?,
+        );
+        let profile = v["data"]
+            .as_array()
+            .and_then(|all| all.iter().find(|p| p["enabled"] != false))
+            .and_then(|p| p["id"].as_str());
+        let mut wanted = json!({
+            "friendly_name": "HighWest",
+            "voice_url": voice_url,
+            "voice_method": "post",
+            "status_callback": voice_url,
+            "status_callback_method": "post",
+        });
+        if let Some(profile) = profile {
+            wanted["outbound"] = json!({ "outbound_voice_profile_id": profile });
+        }
+        let req = match id {
+            Some(id) => {
+                let id = crate::web::url_encode(id);
+                self.req("PATCH", &format!("/v2/texml_applications/{id}"))
+            }
+            None => self.req("POST", "/v2/texml_applications"),
+        };
+        let saved = answer(json_send(req, wanted), false);
+        json_of(saved.map_err(|(e, _)| e)?)["data"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(ProviderError::Temporary("unreadable"))
     }
 
     /// One page of the numbers Telnyx has blocked after a stop, since `since`.
@@ -1471,9 +1667,86 @@ impl TextProvider for Telnyx {
         Ok(Hook { once, items })
     }
 
+    // shortcut: only the application the number is connected to is saved, so one connected
+    // straight to a phone system comes back the same way; its other call settings are not touched.
+    fn read_voice(&self) -> Result<VoiceRouting, ProviderError> {
+        let row = self.number_row()?;
+        Ok(VoiceRouting {
+            voice_url: None,
+            voice_method: None,
+            voice_fallback_url: None,
+            voice_fallback_method: None,
+            voice_application_sid: VoiceRouting::text(&row, "connection_id")?
+                .filter(|id| !id.is_empty()),
+        })
+    }
+
+    fn point_voice(&self, voice_url: &str) -> Result<(), ProviderError> {
+        let old = self.application(voice_url)?;
+        let id = old.as_ref().and_then(|a| a["id"].as_str());
+        let calls_out = old
+            .as_ref()
+            .and_then(|a| a["outbound"]["outbound_voice_profile_id"].as_str())
+            .is_some_and(|profile| !profile.is_empty());
+        let application = match id {
+            Some(id) if calls_out => id.to_owned(),
+            _ => self.save_application(voice_url, id)?,
+        };
+        self.connect_number(Some(&application))
+    }
+
+    fn voice_points_at(&self, voice_url: &str) -> Result<bool, ProviderError> {
+        let now = self.read_voice()?.voice_application_sid;
+        let ours = self.application(voice_url)?;
+        Ok(now.is_some() && now.as_deref() == ours.as_ref().and_then(|a| a["id"].as_str()))
+    }
+
+    fn restore_voice(&self, saved: &VoiceRouting) -> Result<(), ProviderError> {
+        self.connect_number(saved.voice_application_sid.as_deref())
+    }
+
     fn read_call(&self, held: &HeldRequest) -> Result<CallHook, ProviderError> {
         if held.method != "POST" || !self.signed(held) {
             return Err(ProviderError::Permanent("bad_signature"));
+        }
+        let kind = header(held, "content-type");
+        if kind.starts_with("application/x-www-form-urlencoded") {
+            let mut f = crate::email::form_fields(kind, held.body);
+            // Telnyx may give how ringing a person went as the call's own status.
+            if held.url.ends_with("?dial=1")
+                && !f.contains_key("DialCallStatus")
+                && let Some(rang) = f.get("CallStatus").cloned()
+            {
+                f.insert("DialCallStatus".into(), rang);
+            }
+            // On the post after ringing a person the status is that ringing's, not the
+            // caller's, who is still there when nobody picked up.
+            if held.url.ends_with("?through=1") {
+                let rang = f.get("DialCallStatus").or(f.get("CallStatus"));
+                if !rang.is_some_and(|s| matches!(s.as_str(), "completed" | "answered")) {
+                    f.remove("CallStatus");
+                }
+            }
+            let get = |k: &str| f.get(k).map_or("", String::as_str);
+            let over = matches!(
+                get("CallStatus"),
+                "completed" | "busy" | "no-answer" | "failed" | "canceled"
+            );
+            // Telnyx also reports a call ringing and being answered, which asks for nothing. It
+            // names no direction, but a call in is one to this number. A post with a query is
+            // the next step of a call, whatever it says it is.
+            let news =
+                get("CallbackSource") == "call-progress-events" && !over && !held.url.contains('?');
+            let answers = Answers {
+                forwarding: self.forwarding.as_ref(),
+                receptionist: self.receptionist,
+            };
+            let inbound = !news && get("To") == self.number;
+            let mut read = read_call_form(held, &f, inbound, &answers)?;
+            if news {
+                read.answer = CallAnswer::EmptyTwiml;
+            }
+            return Ok(read);
         }
         let v: Value = serde_json::from_slice(held.body)
             .map_err(|_| ProviderError::Permanent("unreadable"))?;
@@ -1563,6 +1836,8 @@ pub fn provider(
             api_key: Secret(s(secret, "apiKey")),
             public_key: s(settings, "publicKey"),
             number: s(settings, "number"),
+            forwarding: forwarding(settings),
+            receptionist: receptionist(settings).is_some(),
         })),
         _ => None,
     }

@@ -256,6 +256,7 @@ pub(super) fn install(t: &mut T, google: Google, log: bool, agent: highwest::cx:
         cx: agent,
         tests: Default::default(),
         stopped_at: Default::default(),
+        voice: Default::default(),
         home_url: None,
         public_api: true,
         key_hashes: s.key_hashes.clone(),
@@ -1885,7 +1886,7 @@ async fn a_calendar_that_cannot_be_read_says_what_to_do_on_hours_and_today() {
             !t.page_of("/today", "admin")
                 .await
                 .1
-                .contains("HighWest can")
+                .contains("HighWest can\u{2019}t see")
         );
     }
 }

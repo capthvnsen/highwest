@@ -3,7 +3,7 @@
 use crate::auth::{Person, Role};
 use crate::email_ui::{Typed, admin_only, problem_notice};
 use crate::fields::{self, Field};
-use crate::web::{bare, oops, shell, theme_of};
+use crate::web::{bare, oops, shell, shell_tabbed, theme_of};
 use crate::{AppState, now_ms};
 use axum::extract::{Extension, Form, Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -21,6 +21,11 @@ fn page(me: &Person, h: &HeaderMap, here: Option<(&str, &str)>, body: Markup) ->
     let mut crumbs = vec![("Settings", "/settings"), ("Custom fields", HOME)];
     crumbs.extend(here);
     let (title, path) = here.unwrap_or(("Custom fields", HOME));
+    // The list is a tab of Contacts; one field's pages keep the way back.
+    if here.is_none() {
+        let tabs = crate::contacts_ui::tabs(me, HOME);
+        return shell_tabbed(me, theme_of(h), path, title, "Contacts", &tabs, body).into_response();
+    }
     shell(me, theme_of(h), path, title, &crumbs, body).into_response()
 }
 
@@ -62,7 +67,7 @@ async fn list(s: &AppState, me: &Person, h: &HeaderMap, typed: Typed<'_>) -> Res
     let refused = typed.problem.is_some();
     let body = html! {
         main.page.page-form {
-            div.page-head { h1.t-page { "Custom fields" } }
+            div.page-head { h2.t-page { "Custom fields" } }
             p.t-meta { "Keep more about each contact. Show fields on forms, fill them from a file, and use them in workflows and messages. " (fields::UNSAFE_NOTE) }
             (problem_notice(&typed))
             @if active.is_empty() {

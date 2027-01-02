@@ -692,7 +692,7 @@ async fn a_slow_model_holds_no_other_run_and_never_the_database() {
         t.tag(w.ada, "go", TYPED).await;
         assert_eq!(t.notes().await, "Another run");
         let page = t.cx_page("member", "/today").await;
-        assert!(page.contains("Today"), "{page}");
+        assert!(page.contains("Dashboard"), "{page}");
     })
     .await
     .expect("the model held the database");

@@ -27,10 +27,10 @@ Contacts, texts, email, bookings and follow-up for a small business,<br>in one s
 
 A lead fills in your form. Do they hear back in a minute, or tomorrow? HighWest sends the first text, waits for the answer, and tells you when it is your turn.
 
-- **Everything about a customer in one place.** Their texts, emails, calls, bookings, deals, notes and tasks are on one page.
+- **Everything about a customer in one place.** Their texts, emails, calls, bookings, opportunities, notes and tasks are on one page.
 - **Follow-up that runs by itself.** Draw a workflow once. It texts, emails, waits, branches and hands over to a person.
 - **Your data and your accounts.** One database file on your server. Texts and email go through your own provider accounts, at their prices, and HighWest adds no charge per contact, person or message.
-- **Your AI can work the whole lead.** Over MCP or the API it can look up a contact, draft the reply, book the visit, move the deal, and draft and test the workflow for next time. What it writes to a customer waits for a person, and only an admin can publish a workflow.
+- **Your AI can work the whole lead.** Over MCP or the API it can look up a contact, draft the reply, book the visit, move the opportunity, and draft and test the workflow for next time. What it writes to a customer waits for a person, and only an admin can publish a workflow.
 - **Simple on purpose.** Seven items in the menu, all about answering leads and following up.
 - **Small enough to forget about.** The image is about 16 MB, and with a small demo business it used under 10 MB of memory. No separate database, queue or cache to run.
 
@@ -63,14 +63,14 @@ Start from a form, tag, booking, reply, missed call, webhook or time of day. Eve
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/workflow-dark.webp">
-  <img src="docs/images/workflow-light.webp" alt="A workflow on a canvas: a form is submitted, a text is sent, a deal is created, then it waits up to four hours for a reply and branches">
+  <img src="docs/images/workflow-light.webp" alt="A workflow on a canvas: a form is submitted, a text is sent, an opportunity is created, then it waits up to four hours for a reply and branches">
 </picture>
 
 ### A pipeline that shows what is worth chasing
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/pipeline-dark.webp">
-  <img src="docs/images/pipeline-light.webp" alt="The pipeline board, with deals under New lead, Inspection booked, Estimate sent and Won">
+  <img src="docs/images/pipeline-light.webp" alt="The pipeline board, with opportunities under New lead, Inspection booked, Estimate sent and Won">
 </picture>
 
 ### Bookings customers make themselves
@@ -84,7 +84,7 @@ Give each kind of visit a public page. Customers pick a time, and get a private 
 
 ### Your day, on your phone
 
-Today lists what needs a person: replies, messages waiting for approval, bookings and tasks.
+The Dashboard lists what needs a person: replies, messages waiting for approval, bookings and tasks.
 
 <p align="center">
   <picture>
@@ -102,12 +102,12 @@ Today lists what needs a person: replies, messages waiting for approval, booking
 
 | | |
 |---|---|
-| **Texts and calls** | Your own Twilio or Telnyx account. With Twilio, calls can be forwarded, answered by an AI receptionist, or followed by a text when missed. |
+| **Texts and calls** | Your own Twilio or Telnyx account. Calls can be forwarded, answered by an AI receptionist, or followed by a text when missed. |
 | **Email** | Your own Mailgun or Postmark account, with plain or designed emails. |
 | **Forms** | For your own website, with custom fields. |
 | **Group messages** \* | One email or text to everyone in a group you choose. Email needs Mailgun. |
 | **AI replies** | Drafts written from what you told it, through your own OpenRouter key. |
-| **Phone notifications** \* | When a customer writes, or a message waits for you. |
+| **Phone notifications** \* | A customer writes, calls or books, a new lead comes in, or something waits for you. The app goes on the home screen, with a number on its icon. |
 | **API, webhooks and MCP** | For your own AI and your other apps. [How to connect them](docs/api.md) |
 | **Several businesses** \* | One HighWest each, and one page that shows which needs you. |
 
@@ -120,7 +120,7 @@ GoHighLevel does far more. If you use its funnels, courses, payments or ads, sta
 | | HighWest | GoHighLevel |
 |---|---|---|
 | **What you pay** | No licence fee. Your server, and what your text, email and AI providers charge you | [A monthly plan, plus usage](https://help.gohighlevel.com/support/solutions/articles/155000001156-highlevel-pricing-guide) for texts, email and some AI |
-| **What you get** | Leads, conversations, bookings, deals and follow-up | A whole marketing suite |
+| **What you get** | Leads, conversations, bookings, opportunities and follow-up | A whole marketing suite |
 | **AI over MCP** | About 40 tools for that one job. HighWest itself holds every message an AI writes to a customer until a person sends it | [Hundreds of actions](https://marketplace.gohighlevel.com/docs/other/mcp/index.html) across the suite. Being asked first depends on the AI app you use |
 | **Where your data lives** | One file, on a server you choose | Their cloud |
 | **The code** | Open: read it, change it, have your AI check it | Closed |
@@ -131,9 +131,9 @@ Compared in December 2026. HighWest is not connected with GoHighLevel. If we got
 
 An admin pastes in a read-only key, sees what will come, and presses go. HighWest only reads the old account, and the move itself sends nothing to your customers.
 
-- **Comes over:** contacts, notes, tasks, tags, custom fields, opt-outs, one pipeline's deals, recent texts and emails, and coming appointments.
+- **Comes over:** contacts, notes, tasks, tags, custom fields, opt-outs, every pipeline you tick, recent texts and emails, and coming appointments.
 - **Comes over as drafts:** workflows, turned off, each with a list of what to check.
-- **Has its own guided steps:** your phone number and your sending email address.
+- **Has its own guided steps:** [your phone number](docs/move-number.md) and [your sending email address](docs/move-email.md).
 - **You set up again:** forms, email templates, opening hours and other connections. The page lists them.
 
 This is on `main` too, and comes with the next release. [What moves, in detail](docs/guide.md#moving-an-account-in)
@@ -143,7 +143,7 @@ This is on `main` too, and comes with the next release. [What moves, in detail](
 HighWest is for a small business that captures leads and follows them up. It leaves these out:
 
 - Website and funnel builders, courses, communities, payments, invoices and social media messages.
-- More than one pipeline, or money in anything but US dollars.
+- Money in anything but US dollars.
 - Texting from numbers outside the US and Canada, or from toll-free ones.
 - Writing bookings into Google Calendar. It only reads when people are busy.
 
@@ -154,6 +154,7 @@ It is young. Its tests use stand-ins for the email, text and phone providers, an
 ## Docs
 
 - [Running HighWest yourself](docs/self-hosting.md): settings, sign-in, HTTPS and proxies, backups, Google Calendar.
+- [Move your email address](docs/move-email.md) and [move your phone number](docs/move-number.md): step by step.
 - [Using HighWest](docs/guide.md): workflows, imports, moving in, custom fields, photos, notifications.
 - [Keys, the API and MCP](docs/api.md)
 - [Working on HighWest](CONTRIBUTING.md): building, checks and releases.

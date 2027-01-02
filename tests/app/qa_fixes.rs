@@ -78,11 +78,11 @@ async fn today_names_each_owner_dates_old_tasks_with_their_year_and_drops_archiv
 async fn a_mistyped_address_or_a_refusal_is_a_page_in_the_app_with_the_way_back() {
     let t = setup().await;
     for (path, back) in [
-        ("/workflows/new", "Back to Workflows"),
-        ("/workflows/abc", "Back to Workflows"),
+        ("/workflows/new", "Back to Automation"),
+        ("/workflows/abc", "Back to Automation"),
         ("/contacts/abc", "Back to Contacts"),
         ("/settings/forms/99999999999999999999", "Back to Settings"),
-        ("/nope", "Back to Today"),
+        ("/nope", "Back to Dashboard"),
     ] {
         let (status, page) = seen(&t, "admin", path).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {page}");
@@ -98,14 +98,14 @@ async fn a_mistyped_address_or_a_refusal_is_a_page_in_the_app_with_the_way_back(
     }
     let (status, page) = seen(&t, "member", "/settings").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    for words in ["No access · HighWest", "Ask an admin", "Back to Today"] {
+    for words in ["No access · HighWest", "Ask an admin", "Back to Dashboard"] {
         assert!(page.contains(words), "{words}: {page}");
     }
     let (status, page) = seen(&t, "viewer", "/pipeline/deals/new").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     for words in [
         "You can see the pipeline but not change it.",
-        "Back to Pipeline",
+        "Back to Opportunities",
     ] {
         assert!(page.contains(words), "{words}: {page}");
     }

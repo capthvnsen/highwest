@@ -241,6 +241,7 @@ async fn setup_parts(
         cx: offline_cx(),
         tests: Default::default(),
         stopped_at: Default::default(),
+        voice: Default::default(),
         home_url: None,
         public_api: true,
         key_hashes: db.call(|c| highwest::api::Hashes::read(c)).await.unwrap(),
@@ -763,7 +764,7 @@ async fn the_list_pages_at_fifty() {
     .unwrap();
     let tok = t.person("admin");
     let (_, _, page1) = t.get("/contacts", Some(&tok)).await;
-    assert_eq!(page1.matches("class=\"row\"").count(), 50);
+    assert_eq!(page1.matches("class=\"who\"").count(), 50);
     assert!(page1.contains("P119") && page1.contains("P070") && !page1.contains("P069"));
     let next = page1
         .split("href=\"/contacts?from=")
@@ -782,7 +783,7 @@ async fn the_list_pages_at_fifty() {
         .next()
         .unwrap();
     let (_, _, page3) = t.get(&format!("/contacts?from={next}"), Some(&tok)).await;
-    assert_eq!(page3.matches("class=\"row\"").count(), 20);
+    assert_eq!(page3.matches("class=\"who\"").count(), 20);
     assert!(!page3.contains("Next page"));
 }
 
@@ -2669,11 +2670,10 @@ async fn pipeline_adds_shows_moves_and_tells_the_contact() {
 
     let (status, _, board) = t.get("/pipeline", Some(&tok)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(board.contains("Pipeline"));
-    assert!(board.contains("Add deal"));
-    for stage in ["New", "Talking", "Won", "Lost"] {
-        assert!(board.contains(stage), "missing {stage}");
-    }
+    assert!(board.contains(">Opportunities</h1>"));
+    assert!(board.contains("Add opportunity"));
+    assert!(board.contains("Opportunities are the jobs you hope to win"));
+    assert!(!board.contains("class=\"stage-col"), "no empty columns");
     assert!(
         board.contains("hw.js"),
         "the board loads its small enhancement script"
@@ -2687,7 +2687,10 @@ async fn pipeline_adds_shows_moves_and_tells_the_contact() {
     assert!(board.contains(">Move</a>"), "keyboard move control missing");
     assert!(board.contains("Website redesign"));
     assert!(board.contains("Ada Lovelace"));
-    assert!(board.contains("USD 1,200.50"));
+    assert!(board.contains("$1,200.50"));
+    for stage in ["New", "Talking", "Won", "Lost"] {
+        assert!(board.contains(stage), "missing {stage}");
+    }
 
     let (status, _, body) = t
         .post_form(
@@ -2729,13 +2732,19 @@ async fn pipeline_adds_shows_moves_and_tells_the_contact() {
     assert!(detail.contains("Talking"));
 
     let (_, _, page) = t.get(&format!("/contacts/{contact}"), Some(&tok)).await;
-    assert!(page.contains("Deals"), "contact page does not show deals");
+    assert!(
+        page.contains("Opportunities"),
+        "contact page does not show them"
+    );
     assert!(page.contains("Website redesign"));
-    assert!(page.contains("moved deal"), "move missing from timeline");
+    assert!(
+        page.contains("moved opportunity"),
+        "move missing from timeline"
+    );
 
     let (status, _, sheet) = t.get(&format!("/pipeline/deals/{deal}"), Some(&tok)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(sheet.contains("Deal"));
+    assert!(sheet.contains("aria-label=\"Opportunity\""));
     assert!(sheet.contains("Website redesign"));
     assert!(sheet.contains("Ada Lovelace"));
     assert!(sheet.contains("Talking"));
@@ -2745,7 +2754,7 @@ async fn pipeline_adds_shows_moves_and_tells_the_contact() {
     let (status, _, viewer_board) = t.get("/pipeline", Some(&viewer)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(viewer_board.contains("Website redesign"));
-    assert!(!viewer_board.contains("Add deal"));
+    assert!(!viewer_board.contains("Add opportunity"));
     assert!(!viewer_board.contains("draggable=\"true\""));
     assert!(!viewer_board.contains("deal-move"));
     let (status, _, viewer_sheet) = t
@@ -2760,7 +2769,7 @@ async fn pipeline_adds_shows_moves_and_tells_the_contact() {
         .get(&format!("/pipeline/deals/{deal}/move"), Some(&tok))
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(move_page.contains("Move deal"));
+    assert!(move_page.contains("Move opportunity"));
     assert!(move_page.contains("name=\"stage_id\""));
     let (status, _, _) = t
         .get(&format!("/pipeline/deals/{deal}/move"), Some(&viewer))
@@ -2915,11 +2924,11 @@ async fn a_busy_stage_pages_at_twenty_five_and_the_totals_count_everything() {
         "a stage draws at most 25 cards, not the whole stage"
     );
     assert!(
-        board.contains("USD 3,000.00"),
+        board.contains("$3,000"),
         "the stage total covers all 30 deals, not only the drawn page"
     );
     assert!(
-        board.contains("30 · USD 3,000.00"),
+        board.contains("<span>30 opportunities</span><strong>$3,000</strong>"),
         "the stage count and total cover all 30 deals"
     );
     let href = show_more_href(&board).expect("a full stage offers Show more");
@@ -2942,7 +2951,7 @@ async fn a_busy_stage_pages_at_twenty_five_and_the_totals_count_everything() {
         "the exhausted stage offers no further page"
     );
     assert!(
-        page2.contains("USD 3,000.00"),
+        page2.contains("$3,000"),
         "totals still cover every deal on later pages"
     );
 }
@@ -2982,8 +2991,8 @@ async fn the_delete_confirmation_names_the_deals_it_takes_with_it() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        page.contains("2 deals"),
-        "the confirmation never mentions the deals it removes"
+        page.contains("2 opportunities"),
+        "the confirmation never mentions the opportunities it removes"
     );
     assert!(
         page.contains("history"),
@@ -3366,7 +3375,7 @@ async fn today_is_the_first_screen_with_an_empty_state_and_no_empty_cards() {
     let tok = t.person("viewer");
     let (status, _, page) = t.get("/today", Some(&tok)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(page.contains("Today"));
+    assert!(page.contains("Dashboard"));
     assert!(page.contains("Nothing needs you"));
     assert!(!page.contains("Waiting for you"), "an empty card shows");
     assert!(
@@ -3854,7 +3863,7 @@ async fn deals_stored_in_other_currencies_show_in_their_own_minor_units_and_tota
     }
     let (_, _, board) = t.get("/pipeline", Some(&t.person("admin"))).await;
     for shown in [
-        "USD 200.00",
+        "$200",
         "JPY 1,200",
         "BHD 123.456",
         "ISK 1,200",
@@ -5483,6 +5492,7 @@ async fn the_scheduler_runs_a_step_soon_after_a_page_post() {
         cx: offline_cx(),
         tests: Default::default(),
         stopped_at: Default::default(),
+        voice: Default::default(),
         home_url: None,
         public_api: true,
         key_hashes: t.state.key_hashes.clone(),
@@ -6073,7 +6083,7 @@ async fn starting_by_hand_refuses_clearly_and_writes_nothing_on_a_refusal() {
 // ---- H6: workflow screens. ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_workflows_list_shows_state_waiting_runs_and_the_last_run() {
+async fn the_workflows_list_shows_status_and_who_is_enrolled() {
     let t = setup().await;
     let wf = t
         .live_workflow(
@@ -6111,9 +6121,15 @@ async fn the_workflows_list_shows_state_waiting_runs_and_the_last_run() {
         page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
         "{page}"
     );
-    assert!(page.contains("Off"));
-    assert!(page.contains("Waiting"));
-    assert!(page.contains("Last run"));
+    assert!(page.contains(">Published</span>"), "{page}");
+    assert!(
+        page.contains("data-label=\"Total enrolled\">1</td>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("data-label=\"Active enrolled\">1</td>"),
+        "{page}"
+    );
     assert!(!page.contains("Just now"));
 }
 
@@ -6169,7 +6185,7 @@ async fn the_builder_saves_an_invalid_draft_and_marks_the_bad_step() {
     assert!(page.contains("data-autosave"), "{page}");
     assert!(page.contains("step-problem"), "{page}");
     assert!(
-        page.contains("Step 1, Add a tag, then the run ends, 1 problem"),
+        page.contains("Step 1, Add a tag, then the enrollment ends, 1 problem"),
         "{page}"
     );
 
@@ -6338,7 +6354,7 @@ async fn the_builder_numbers_steps_maps_positions_and_shows_branch_problems() {
     .unwrap();
     let (_, _, page) = t.get(&format!("/workflows/{id}"), Some(&admin)).await;
     assert!(page.contains(">Publish</a>"), "{page}");
-    assert_eq!(page.matches("btn-primary").count(), 1, "{page}");
+    assert_eq!(page.matches("btn-primary").count(), 0, "{page}");
     assert_eq!(
         t.api_post(&format!("/api/workflows/{id}/publish"), &admin, json!({}))
             .await
@@ -6348,7 +6364,7 @@ async fn the_builder_numbers_steps_maps_positions_and_shows_branch_problems() {
     let (_, _, page) = t.get(&format!("/workflows/{id}"), Some(&admin)).await;
     assert!(page.contains(">Turn on</button>"), "{page}");
     assert!(!page.contains("Publish changes"), "{page}");
-    assert_eq!(page.matches("btn-primary").count(), 1, "{page}");
+    assert_eq!(page.matches("btn-primary").count(), 0, "{page}");
 
     let changed = json!({ "v": 1, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
         "a": { "type": "add_tag", "tag": "warmest", "next": null } } });
@@ -6531,12 +6547,12 @@ async fn run_history_shows_steps_waits_refusals_and_stopping_a_run() {
     let (status, _, page) = t.get(&format!("/workflows/{wf}/runs"), Some(&member)).await;
     assert_eq!(status, StatusCode::OK);
     for needle in [
-        "Runs",
+        "Enrollment history",
         "Ada",
         "Waiting",
         "Paused: too many runs this hour",
         "Started by hand",
-        "Started when Ada Lane moved a deal",
+        "Started when Ada Lane moved an opportunity",
         "Wed 31 Dec 1969 at 7:00 PM",
         &format!("href=\"/runs/{run}\""),
         &format!("href=\"/runs/{refused}\""),
@@ -6563,7 +6579,13 @@ async fn run_history_shows_steps_waits_refusals_and_stopping_a_run() {
 
     let (status, _, page) = t.get(&format!("/runs/{run}"), Some(&member)).await;
     assert_eq!(status, StatusCode::OK);
-    for needle in ["Add a tag", "Finished", "Wait", "Waiting", "Stop run"] {
+    for needle in [
+        "Add a tag",
+        "Finished",
+        "Wait",
+        "Waiting",
+        "Stop enrollment",
+    ] {
         assert!(page.contains(needle), "missing {needle}: {page}");
     }
     let (status, _, refused_page) = t.get(&format!("/runs/{refused}"), Some(&member)).await;
@@ -6575,7 +6597,7 @@ async fn run_history_shows_steps_waits_refusals_and_stopping_a_run() {
         !t.get(&format!("/runs/{run}"), Some(&viewer))
             .await
             .2
-            .contains("Stop run")
+            .contains("Stop enrollment")
     );
     assert_eq!(
         t.post_form(
@@ -9813,6 +9835,8 @@ struct FakeState {
     send_status: u16,
     send_body: Value,
     setup_status: u16,
+    /// Mailgun's webhook addresses, by event.
+    hooks: std::collections::HashMap<String, Vec<String>>,
     /// Whether `find` sees accepted sends (events and search lag in real life).
     find_visible: bool,
     /// Event records the events API answers, for the start-up backstop and chosen `find` cases.
@@ -9866,6 +9890,7 @@ impl Fake {
                 send_status: 200,
                 send_body: Value::Null,
                 setup_status: 200,
+                hooks: Default::default(),
                 find_visible: true,
                 events: Vec::new(),
                 events_status: 200,
@@ -10000,7 +10025,7 @@ impl Fake {
         }
         let domain_path = format!("/v3/domains/{MG_DOMAIN}");
         let p = path.split('?').next().unwrap();
-        if method == "GET" && p.starts_with("/v3/domains/") {
+        if method == "GET" && p.starts_with("/v3/domains/") && !p.ends_with("/webhooks") {
             return if p == domain_path {
                 json(
                     200,
@@ -10072,7 +10097,31 @@ impl Fake {
             );
         }
         if p.starts_with(&format!("{domain_path}/webhooks")) {
-            return json(st.setup_status, json!({ "message": "ok" }));
+            if st.setup_status != 200 {
+                return json(st.setup_status, json!({ "message": "no" }));
+            }
+            if method == "GET" {
+                let hooks: serde_json::Map<String, Value> = (st.hooks.iter())
+                    .map(|(id, urls)| (id.clone(), json!({ "urls": urls })))
+                    .collect();
+                return json(200, json!({ "webhooks": hooks }));
+            }
+            let sent = |key: &str| -> Vec<String> {
+                form_urlencoded::parse(&body)
+                    .filter(|(k, _)| k == key)
+                    .map(|(_, v)| v.into_owned())
+                    .collect()
+            };
+            let id = if method == "POST" {
+                sent("id").remove(0)
+            } else {
+                p.rsplit('/').next().unwrap().to_owned()
+            };
+            if method == "POST" && st.hooks.contains_key(&id) {
+                return json(400, json!({ "message": "already there" }));
+            }
+            st.hooks.insert(id, sent("url"));
+            return json(200, json!({ "message": "ok" }));
         }
         if method == "POST" && p == format!("/v3/{MG_DOMAIN}/messages") {
             if st.send_status != 200 {
@@ -10220,6 +10269,32 @@ impl T {
 
 fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mailgun_keeps_the_webhooks_another_app_already_has() {
+    let (t, fake) = setup_email().await;
+    let other = "https://other.example/hooks/mailgun".to_owned();
+    let old = format!("{ISS}/h/an-earlier-key");
+    let full: Vec<String> = (1..=3).map(|n| format!("{other}/{n}")).collect();
+    fake.set(|s| {
+        s.hooks.insert("delivered".into(), vec![other.clone()]);
+        s.hooks
+            .insert("complained".into(), vec![other.clone(), old]);
+        s.hooks.insert("unsubscribed".into(), full.clone());
+    });
+    let (status, h, _) = t.email_post("/settings/email", "admin", MAILGUN_FORM).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{h:?}");
+    let (_, settings, key, _) = t.connection().await.unwrap();
+    let ours = format!("{ISS}/h/{key}");
+    let hooks = fake.state.lock().unwrap().hooks.clone();
+    assert_eq!(hooks["delivered"], [other.clone(), ours.clone()]);
+    assert_eq!(hooks["complained"], [other, ours.clone()]);
+    assert_eq!(hooks["permanent_fail"], [ours]);
+    // No room for one more: nothing is pushed out, and the admin is told to look.
+    assert_eq!(hooks["unsubscribed"], full);
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["hookManual"], true);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12406,6 +12481,7 @@ async fn an_unknown_outcome_waits_for_a_person_and_temporary_failures_back_off()
         cx: offline_cx(),
         tests: Default::default(),
         stopped_at: Default::default(),
+        voice: Default::default(),
         home_url: None,
         public_api: true,
         key_hashes: t.state.key_hashes.clone(),
@@ -13301,7 +13377,9 @@ async fn today_has_no_filled_button_on_its_rows() {
         2,
         "{page}"
     );
-    assert!(page.matches("btn-primary").count() <= 1, "{page}");
+    // Past the invitations a phone may show above them.
+    let (_, rows) = page.split_once("data-later=\"hw-invite\"").unwrap();
+    assert!(rows.matches("btn-primary").count() <= 1, "{page}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13386,12 +13464,16 @@ mod past_run;
 #[path = "app/trial.rs"]
 mod trial;
 
+#[path = "app/contacts.rs"]
+mod contacts;
 #[path = "app/first_run.rs"]
 mod first_run;
 #[path = "app/google.rs"]
 mod google;
 #[path = "app/once.rs"]
 mod once;
+#[path = "app/opportunities.rs"]
+mod opportunities;
 
 #[path = "app/reply.rs"]
 mod reply;
@@ -13470,6 +13552,9 @@ mod rebuild;
 
 #[path = "app/stages.rs"]
 mod stages;
+
+#[path = "app/pipelines.rs"]
+mod pipelines;
 
 #[path = "app/runs.rs"]
 mod runs;

@@ -53,8 +53,15 @@ fn call_hook_url(origin: &str, key: &str) -> String {
 
 /// What was there before, without the addresses themselves: another service's webhook address
 /// can carry a token in its query, and the page is not where that secret is repeated.
-fn saved_voice_words(saved: &texts::VoiceRouting) -> String {
+fn saved_voice_words(kind: &str, saved: &texts::VoiceRouting) -> String {
     let filled = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.is_empty());
+    if kind == "telnyx" {
+        return if filled(&saved.voice_application_sid) {
+            "connected to another application in Telnyx".to_owned()
+        } else {
+            "not connected to anything in Telnyx".to_owned()
+        };
+    }
     let voice = if filled(&saved.voice_url) {
         let method = saved.voice_method.as_deref().unwrap_or("POST");
         format!("a voice address ({method})")
@@ -114,6 +121,20 @@ fn calls_card(conn: &Conn, typed: &Typed, types: &[(i64, String)]) -> Markup {
         )
     };
     let forward = mode_value == "forward";
+    // What was typed when the save was refused, else what is saved.
+    let shown = |field: &str, saved: Option<String>| match typed.fields {
+        Some(_) => typed.get(field).to_owned(),
+        None => saved.unwrap_or_default(),
+    };
+    let on = receptionist.as_ref();
+    let greeting = shown("greeting", on.map(|r| r.greeting.clone()));
+    let instructions = shown("instructions", on.map(|r| r.instructions.clone()));
+    let voice_value = shown("voice", on.and_then(|r| r.voice).map(|v| v.id.to_owned()));
+    let person = on.and_then(|r| r.transfer.as_ref());
+    let person_phone = shown(
+        "person_phone",
+        person.map(|p| shown_phone(&p.to).into_owned()),
+    );
     // The saved copy shows for what the connection is doing, not the mode last typed: it is
     // the promise that turning answering off can put the number back as it was.
     let answering = forwarding.is_some() || receptionist.is_some();
@@ -126,88 +147,117 @@ fn calls_card(conn: &Conn, typed: &Typed, types: &[(i64, String)]) -> Markup {
     };
     let saved_words = texts::saved_voice(&conn.settings)
         .as_ref()
-        .map(saved_voice_words);
+        .map(|saved| saved_voice_words(&conn.provider, saved));
     html! {
         section.card.section id="calls" {
             div.section-head {
                 h2.t-section { "Calls" }
                 span.t-meta { (mode_words) }
             }
-            @if conn.provider != "twilio" {
-                p { "Not available for Telnyx numbers." }
-            } @else {
-                dl.answers {
-                    dt { "Mode" } dd { (mode_words) }
-                    @if let Some(f) = &forwarding {
-                        dt { "Rings" } dd.mono { (shown_phone(&f.to)) }
-                        dt { "Ring time" } dd { (f.ring_seconds) " seconds" }
-                    }
-                    @if let Some(r) = &receptionist {
-                        dt { "Books" }
-                        dd {
-                            @match r.booking_type.and_then(|id| types.iter().find(|t| t.0 == id)) {
-                                Some((_, name)) => (name.clone()),
-                                None => "No booking; messages only",
-                            }
-                        }
-                    }
+            dl.answers {
+                dt { "Mode" } dd { (mode_words) }
+                @if let Some(f) = &forwarding {
+                    dt { "Rings" } dd.mono { (shown_phone(&f.to)) }
+                    dt { "Ring time" } dd { (f.ring_seconds) " seconds" }
                 }
-                @if answering {
-                    @match saved_words {
-                        Some(words) => p.t-meta { "Saved call setup: " (words) "." },
-                        None => div.notice.notice-danger role="alert" {
-                            (icon(ALERT))
-                            div.notice-body { span.notice-title { "The saved call setup is missing, so HighWest can't put the number back as it was." } }
-                        },
+                @if let Some(r) = &receptionist {
+                    dt { "Books" }
+                    dd {
+                        @match r.booking_type.and_then(|id| types.iter().find(|t| t.0 == id)) {
+                            Some((_, name)) => (name.clone()),
+                            None => "No booking; messages only",
+                        }
                     }
+                    dt { "Puts callers through to" }
+                    dd {
+                        @match &r.transfer {
+                            Some(to) => span.mono { (shown_phone(&to.to)) },
+                            None => "Nobody; takes a message",
+                        }
+                    }
+                    dt { "Voice" } dd { (r.voice.map_or("Standard", |v| v.name)) }
                 }
-                // Unchecked by the browser: a hidden box it won't take would leave Save dead. The server checks.
-                form.stack-sm method="post" action="/settings/texts/calls" novalidate {
-                    fieldset.field {
-                        legend.field-label { "Calls mode" }
-                        label.choice {
-                            input.radio type="radio" name="call_mode" value="off" checked[mode_value == "off"];
-                            span { "Off" }
-                        }
-                        label.choice {
-                            input.radio type="radio" name="call_mode" value="forward" checked[forward];
-                            span { "Forward to your phone" }
-                        }
-                        label.choice {
-                            input.radio type="radio" name="call_mode" value="receptionist" checked[mode_value == "receptionist"];
-                            span { "AI receptionist" }
-                        }
-                    }
-                    div.field.for-forward {
-                        label for="forward_phone" { "Phone to ring" }
-                        input.input.mono id="forward_phone" name="forward_phone" type="tel" autocomplete="off" maxlength="40" value=(phone_value) aria-invalid=[typed.bad("forward_phone")];
-                        div.t-meta { "A US or Canadian number, when forwarding." }
-                    }
-                    div.field.for-forward {
-                        label for="ring_seconds" { "Ring time in seconds" }
-                        input.input id="ring_seconds" name="ring_seconds" type="number" min="10" max="40" step="1" value=(ring_value) aria-invalid=[typed.bad("ring_seconds")];
-                        div.t-meta { "10 to 40 seconds. 20 is the usual choice." }
-                    }
-                    div.field.for-receptionist {
-                        label for="booking_type" { "What the receptionist may book" }
-                        select.select id="booking_type" name="booking_type" aria-invalid=[typed.bad("booking_type")] {
-                            option value="none" selected[type_value.is_empty() || type_value == "none"] { "No booking; messages only" }
-                            @for (id, name) in types {
-                                option value=(id) selected[type_value == id.to_string()] { (name) }
-                            }
-                        }
-                        div.t-meta { "Only times HighWest itself would offer. Everything else becomes a message." }
-                    }
-                    div.notice.for-forward role="note" {
+            }
+            @if answering {
+                @match saved_words {
+                    Some(words) => p.t-meta { "Saved call setup: " (words) "." },
+                    None => div.notice.notice-danger role="alert" {
                         (icon(ALERT))
-                        div.notice-body { span.notice-title { "Forward to your phone: HighWest will answer every call to this number and pass it to your phone. Turn this off to put the number back as it was." } }
-                    }
-                    div.notice.for-receptionist role="note" {
-                        (icon(ALERT))
-                        div.notice-body { span.notice-title { "AI receptionist: HighWest's assistant answers every call to this number. It says it's an automated assistant. Turn this off to put the number back as it was." } }
-                    }
-                    div.form-actions { button.btn type="submit" { "Save calls" } }
+                        div.notice-body { span.notice-title { "The saved call setup is missing, so HighWest can't put the number back as it was." } }
+                    },
                 }
+            }
+            // Unchecked by the browser: a hidden box it won't take would leave Save dead. The server checks.
+            form.stack-sm method="post" action="/settings/texts/calls" novalidate {
+                fieldset.field {
+                    legend.field-label { "Calls mode" }
+                    label.choice {
+                        input.radio type="radio" name="call_mode" value="off" checked[mode_value == "off"];
+                        span { "Off" }
+                    }
+                    label.choice {
+                        input.radio type="radio" name="call_mode" value="forward" checked[forward];
+                        span { "Forward to your phone" }
+                    }
+                    label.choice {
+                        input.radio type="radio" name="call_mode" value="receptionist" checked[mode_value == "receptionist"];
+                        span { "AI receptionist" }
+                    }
+                }
+                div.field.for-forward {
+                    label for="forward_phone" { "Phone to ring" }
+                    input.input.mono id="forward_phone" name="forward_phone" type="tel" autocomplete="off" maxlength="40" value=(phone_value) aria-invalid=[typed.bad("forward_phone")];
+                    div.t-meta { "A US or Canadian number, when forwarding." }
+                }
+                div.field.for-forward {
+                    label for="ring_seconds" { "Ring time in seconds" }
+                    input.input id="ring_seconds" name="ring_seconds" type="number" min="10" max="40" step="1" value=(ring_value) aria-invalid=[typed.bad("ring_seconds")];
+                    div.t-meta { "10 to 40 seconds. 20 is the usual choice." }
+                }
+                div.field.for-receptionist {
+                    label for="booking_type" { "What the receptionist may book" }
+                    select.select id="booking_type" name="booking_type" aria-invalid=[typed.bad("booking_type")] {
+                        option value="none" selected[type_value.is_empty() || type_value == "none"] { "No booking; messages only" }
+                        @for (id, name) in types {
+                            option value=(id) selected[type_value == id.to_string()] { (name) }
+                        }
+                    }
+                    div.t-meta { "Only times HighWest itself would offer. Everything else becomes a message." }
+                }
+                div.field.for-receptionist {
+                    label for="greeting" { "How it answers" }
+                    textarea.textarea id="greeting" name="greeting" rows="2" maxlength=(texts::GREETING_MAX) placeholder="Hello, this is the automated assistant for your business. How can I help you?" aria-invalid=[typed.bad("greeting")] { (greeting) }
+                    div.t-meta { "Leave empty for the usual greeting. Your own must say it's an automated assistant." }
+                }
+                div.field.for-receptionist {
+                    label for="instructions" { "How to handle calls" }
+                    textarea.textarea id="instructions" name="instructions" rows="5" maxlength=(texts::INSTRUCTIONS_MAX) placeholder="Ask what the job is and the address. If water is leaking, put them through." aria-invalid=[typed.bad("instructions")] { (instructions) }
+                    div.t-meta { "What to ask, what to say about common questions, and when to put a caller through. It also knows what Cx Agent settings say about your business." }
+                }
+                div.field.for-receptionist {
+                    label for="person_phone" { "Phone to put callers through to" }
+                    input.input.mono id="person_phone" name="person_phone" type="tel" autocomplete="off" maxlength="40" value=(person_phone) aria-invalid=[typed.bad("person_phone")];
+                    div.t-meta { "Rings for 20 seconds when a caller asks for a person. If nobody picks up, it takes a message. Leave empty to always take a message." }
+                }
+                div.field.for-receptionist {
+                    label for="voice" { "Voice" }
+                    select.select id="voice" name="voice" aria-invalid=[typed.bad("voice")] {
+                        option value="" selected[voice_value.is_empty()] { "Standard" }
+                        @for v in texts::call_voices(&conn.provider) {
+                            option value=(v.id) selected[voice_value == v.id] { (v.name) }
+                        }
+                    }
+                    div.t-meta { "Used in live calls, which need HighWest on a public https address." }
+                }
+                div.notice.for-forward role="note" {
+                    (icon(ALERT))
+                    div.notice-body { span.notice-title { "Forward to your phone: HighWest will answer every call to this number and pass it to your phone. Turn this off to put the number back as it was." } }
+                }
+                div.notice.for-receptionist role="note" {
+                    (icon(ALERT))
+                    div.notice-body { span.notice-title { "AI receptionist: HighWest's assistant answers every call to this number. It says it's an automated assistant. Turn this off to put the number back as it was." } }
+                }
+                div.form-actions { button.btn type="submit" { "Save calls" } }
             }
         }
     }
@@ -328,7 +378,7 @@ fn connected_markup(conn: &Conn, origin: &str, typed: &Typed, types: &[(i64, Str
             }
             p.t-meta { "If this number is only for texts, you may instead paste the call-status address as its voice address; HighWest will turn calls away as busy and text back." }
         } @else {
-            p.t-meta { "HighWest never changes how this number's calls are handled. It writes no Telnyx call webhook itself: Telnyx documents no automatic setup that only reports calls without changing call handling or writing the voice address." }
+            p.t-meta { "While Calls is off, HighWest never changes how this number's calls are handled. It writes no Telnyx call webhook itself: Telnyx documents no automatic setup that only reports calls without changing call handling or writing the voice address." }
             @if conn.settings["callHookManual"] != false || before_call_status_setup {
                 p.t-meta { "A number that takes calls has no non-destructive missed-call setup with Telnyx." }
             }
@@ -589,7 +639,7 @@ async fn set_up(s: &Arc<AppState>, id: i64, kind: &str, settings: Value, secret:
 }
 
 const RESTORE_FAILED: &str =
-    "Twilio would not restore the old call setup. The saved setup is still here; try again.";
+    "Your provider would not restore the old call setup. The saved setup is still here; try again.";
 const RESTORE_KEY: &str = "Paste the key again before HighWest can restore the old call setup.";
 const CHANGE_KEY: &str = "Paste the key again before HighWest can change this number's call setup.";
 const MISSING_SAVED: &str =
@@ -632,9 +682,6 @@ async fn restore_saved_voice(
             Ok(false)
         };
     };
-    if conn.provider != "twilio" {
-        return Err("Not available for Telnyx numbers.");
-    }
     let Some(secret) = secret else {
         return Err(RESTORE_KEY);
     };
@@ -658,6 +705,65 @@ fn forward_phone_of(f: &HashMap<String, String>) -> Result<String, (&'static str
     }
 }
 
+/// The receptionist's own words, voice and person, each only when given.
+fn receptionist_extras(
+    f: &HashMap<String, String>,
+    conn: &Conn,
+) -> Result<Vec<(&'static str, serde_json::Value)>, (&'static str, &'static str)> {
+    let own = conn.settings["number"].as_str();
+    let text = |k: &str| crate::web::clean_note(f.get(k).map_or("", String::as_str));
+    let mut out = Vec::new();
+    let greeting = text("greeting").replace('\n', " ");
+    if greeting.chars().count() > texts::GREETING_MAX {
+        return Err(("greeting", "Keep the greeting to 300 characters."));
+    }
+    if !greeting.is_empty() {
+        if !crate::cx::says_it_is_a_machine(&greeting) || crate::cx::claims_human(&greeting) {
+            return Err((
+                "greeting",
+                "Say in the greeting that this is an automated assistant.",
+            ));
+        }
+        out.push(("greeting", greeting.into()));
+    }
+    let instructions = text("instructions");
+    if instructions.chars().count() > texts::INSTRUCTIONS_MAX {
+        return Err((
+            "instructions",
+            "Keep how to handle calls to 2,000 characters.",
+        ));
+    }
+    if !instructions.is_empty() {
+        out.push(("instructions", instructions.into()));
+    }
+    let voice = f.get("voice").map_or("", String::as_str);
+    if !voice.is_empty() {
+        if !texts::call_voices(&conn.provider).any(|v| v.id == voice) {
+            return Err(("voice", "Pick a voice."));
+        }
+        out.push(("voice", voice.into()));
+    }
+    let phone = f.get("person_phone").map_or(String::new(), |v| clean(v));
+    if !phone.is_empty() {
+        match typed_phone(&phone) {
+            Ok(Some(n)) if own == Some(n.as_str()) => {
+                return Err((
+                    "person_phone",
+                    "Use a different phone from the texting number.",
+                ));
+            }
+            Ok(Some(n)) if texts::textable(&n) => out.push(("transferTo", n.into())),
+            _ => {
+                return Err((
+                    "person_phone",
+                    "Use a US or Canadian phone number, like +1 415 555 0123.",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn ring_seconds_of(f: &HashMap<String, String>) -> Result<u32, (&'static str, &'static str)> {
     let raw = f.get("ring_seconds").map_or(String::new(), |v| clean(v));
     let seconds = if raw.is_empty() {
@@ -678,11 +784,11 @@ fn voice_problem(e: email::ProviderError) -> (&'static str, &'static str) {
             "A SIP trunk answers this number in Twilio, so HighWest can't take over its calls.",
         ),
         email::ProviderError::Permanent("unknown_number") => {
-            ("", "That number isn't in this Twilio account.")
+            ("", "That number isn't in this account.")
         }
         _ => (
             "",
-            "Twilio wouldn't change this number's call setup. Nothing was saved; try again.",
+            "Your provider wouldn't change this number's call setup. Nothing was saved; try again.",
         ),
     }
 }
@@ -735,7 +841,7 @@ async fn point_calls_here(
             Err(_) => {
                 return Pointed::Refused(
                     "",
-                    "Twilio wouldn't read this number's call setup. Nothing was saved; try again.",
+                    "Your provider wouldn't read this number's call setup. Nothing was saved; try again.",
                 );
             }
         }
@@ -775,38 +881,24 @@ async fn point_calls_here(
             "A SIP trunk answers this number in Twilio, so HighWest can't take over its calls.",
         )),
         Ok(Err(email::ProviderError::Permanent("unknown_number"))) => {
-            Some(("", "That number isn't in this Twilio account."))
+            Some(("", "That number isn't in this account."))
         }
         Ok(Err(_)) | Err(_) => Some((
             "",
-            "Twilio wouldn't change this number's call setup. The old call setup is safe; try again.",
+            "Your provider wouldn't change this number's call setup. The old call setup is safe; try again.",
         )),
     };
     if problem.is_none() {
-        // A TwiML application supersedes the voice address whether or not Twilio's
-        // answer admits that clearing it failed. Read the number back before saying
-        // the mode is on.
+        // Read the number back before saying the mode is on.
         let checker = p.clone();
-        let expected = expected_voice.clone();
-        let effective = match tokio::task::spawn_blocking(move || {
-            checker.read_voice().map(|now| {
-                now.voice_url.as_deref() == Some(expected.as_str())
-                    && now
-                        .voice_method
-                        .as_deref()
-                        .is_some_and(|m| m.eq_ignore_ascii_case("POST"))
-                    && matches!(now.voice_application_sid.as_deref(), None | Some(""))
-            })
-        })
-        .await
-        {
-            Ok(Ok(effective)) => effective,
-            _ => false,
-        };
+        let effective = matches!(
+            tokio::task::spawn_blocking(move || checker.voice_points_at(&expected_voice)).await,
+            Ok(Ok(true))
+        );
         if !effective {
             problem = Some((
                 "",
-                "Twilio did not leave this number pointed at HighWest. The old call setup is safe; try again.",
+                "Your provider did not leave this number pointed at HighWest. The old call setup is safe; try again.",
             ));
         }
     }
@@ -871,13 +963,6 @@ pub async fn save_calls(
             render(&s, me, h, &kind, typed, status, None).await
         }
     };
-    if conn.provider != "twilio" {
-        return refuse(
-            ("", "Not available for Telnyx numbers."),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await;
-    }
     let mode = f.get("call_mode").map_or("", String::as_str);
     let actor = format!("person:{}", me.email);
     match mode {
@@ -1002,7 +1087,14 @@ pub async fn save_calls(
                 None if raw_type.is_empty() && types.len() == 1 => Some(types[0].id),
                 None => None,
             };
+            let extras = match receptionist_extras(&f, &conn) {
+                Ok(extras) => extras,
+                Err(p) => return refuse(p, StatusCode::UNPROCESSABLE_ENTITY).await,
+            };
             let mut calls = json!({ "mode": "receptionist" });
+            for (name, value) in extras {
+                calls[name] = value;
+            }
             if let Some(id) = booking_type {
                 calls["bookingType"] = id.into();
             }

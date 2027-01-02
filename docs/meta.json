@@ -1,0 +1,13 @@
+{
+  "pages": [
+    "index",
+    "---Set up---",
+    "self-hosting",
+    "---Move in---",
+    "move-email",
+    "move-number",
+    "---Use it---",
+    "guide",
+    "api"
+  ]
+}

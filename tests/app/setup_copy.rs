@@ -413,7 +413,7 @@ async fn a_hostile_setup_file_is_held_to_the_same_rules() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_setup_file_is_read_and_only_for_an_admin() {
     let t = setup().await;
-    let crowd: Vec<Value> = (0..201)
+    let crowd: Vec<Value> = (0..1101)
         .map(|n| json!({ "id": n, "name": format!("S{n}"), "kind": "open" }))
         .collect();
     let crowd = json!({ "highwestSetup": 1, "stages": crowd }).to_string();
@@ -435,7 +435,7 @@ async fn only_a_setup_file_is_read_and_only_for_an_admin() {
             "{\"highwestSetup\":2,\"stages\":7}",
             "This file is from a newer HighWest.",
         ),
-        (crowd.as_str(), "more than 200 of one kind"),
+        (crowd.as_str(), "more than 1,100 stages"),
         (big.as_str(), "Choose a setup file of up to 1 MB."),
     ] {
         let (status, page) = t.preview_setup("admin", file).await;

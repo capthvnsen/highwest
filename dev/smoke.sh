@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 PORT=${HW_DEV_PORT:-48480}
 URL=http://localhost:$PORT
 scripts/prune-builds.sh
+scripts/build-voice.sh >/dev/null 2>&1
 docker build -q --network none -t highwest-dev-app . >/dev/null 2>&1
 docker build -q --network none -f dev/signer/Dockerfile -t highwest-dev-signer . >/dev/null 2>&1
 compose() { docker compose -f dev/compose.yaml "$@"; }

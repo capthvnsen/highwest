@@ -3,12 +3,14 @@ mod alerts_ui;
 pub mod api;
 pub mod assets;
 pub mod auth;
+mod board_ui;
 pub mod booking_mail;
 mod booking_ui;
 pub mod calendar;
 mod calendar_ui;
 mod canvas;
 mod clients;
+mod contacts_ui;
 mod conversations;
 pub mod cx;
 mod cx_ui;
@@ -58,6 +60,7 @@ pub mod time;
 pub mod tools;
 mod trial;
 pub mod visits;
+pub mod voice;
 mod web;
 pub mod webhooks;
 mod webhooks_ui;
@@ -75,7 +78,6 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::{Service, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -125,6 +127,8 @@ pub struct AppState {
     pub known: public::Known,
     /// Google Calendar free and busy times, when this server is set up for them.
     pub google: google::Google,
+    /// The program that holds live calls.
+    pub voice: voice::Voice,
     /// The time a key's or an agent's call is made at: 0, as the program leaves it, is the
     /// machine's clock. A test stops it, so the times it books mean the same on any day.
     pub stopped_at: AtomicI64,
@@ -226,7 +230,7 @@ pub async fn serve(
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
         .header_read_timeout(headers_within);
-    let open = GracefulShutdown::new();
+    let (ending, ended) = tokio::sync::watch::channel(());
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
@@ -246,14 +250,25 @@ pub async fn serve(
             req.extensions_mut().insert(ConnectInfo(peer));
             router.call(req)
         });
-        let conn = open.watch(http.serve_connection(TokioIo::new(stream), service));
+        let conn = http
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades();
+        let mut ended = ended.clone();
         tokio::spawn(async move {
             let _place = place;
-            conn.await
+            let mut conn = std::pin::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => return,
+                _ = ended.changed() => conn.as_mut().graceful_shutdown(),
+            }
+            let _ = conn.await;
         });
     }
     drop(listener);
-    open.shutdown().await;
+    drop(ended);
+    let _ = ending.send(());
+    // Every connection holds a receiver until it is done.
+    ending.closed().await;
 }
 
 pub fn app(state: Arc<AppState>) -> Router {
@@ -392,6 +407,13 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/settings/stages/{id}/move", post(stages::shift_page))
         .route("/settings/stages/{id}/remove", post(stages::remove_page))
+        .route("/settings/pipelines", post(stages::new_pipeline))
+        .route("/settings/pipelines/{id}", post(stages::save_pipeline))
+        .route("/settings/pipelines/{id}/move", post(stages::move_pipeline))
+        .route(
+            "/settings/pipelines/{id}/remove",
+            post(stages::drop_pipeline),
+        )
         .route(
             "/settings/move/workflows",
             get(move_workflows_ui::list_page)
@@ -515,6 +537,9 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/conversations/{id}/photos/{photo}", get(photos::serve))
         .route("/phone", get(push::page).post(push::turn_on))
+        .route("/phone/test", post(push::test))
+        .route("/phone/state", get(push::state))
+        .route("/phone/renew", post(push::renew))
         .route("/phone/{id}/remove", post(push::turn_off))
         .route("/app.webmanifest", get(push::manifest))
         .route("/sw.js", get(push::worker))
@@ -541,8 +566,17 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/groups/{id}/stop", post(groups_ui::stop))
         .route("/groups/{id}/resume", post(groups_ui::resume))
         .route("/groups/{id}/delete", post(groups_ui::delete))
-        .route("/contacts", get(web::contacts).post(web::add_contact))
-        .route("/pipeline", get(web::pipeline))
+        .route(
+            "/contacts",
+            get(contacts_ui::contacts).post(web::add_contact),
+        )
+        .route("/contacts/lists", post(contacts_ui::add_list))
+        .route(
+            "/contacts/lists/{id}/delete",
+            post(contacts_ui::delete_list),
+        )
+        .route("/contacts/bulk", post(contacts_ui::bulk))
+        .route("/pipeline", get(board_ui::pipeline))
         .route("/pipeline/deals", post(web::add_deal))
         .route("/pipeline/deals/new", get(web::new_deal))
         .route(

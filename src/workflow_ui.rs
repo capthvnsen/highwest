@@ -6,8 +6,8 @@ use crate::inbox::Class;
 use crate::trial::{self, End};
 use crate::web::{
     ALERT, SEARCH, actor_label, actor_of, actor_words, bare, clean, contact_choice_title,
-    contact_choices, due_label, format_money, icon, need_member, not_found, oops, shell, theme_of,
-    url_encode,
+    contact_choices, due_label, format_money, icon, need_member, not_found, oops, shell,
+    shell_tabbed, theme_of, url_encode,
 };
 use crate::workflow_edit::{self as edit, duration_parts};
 use crate::{
@@ -123,18 +123,45 @@ pub(crate) fn step_label(kind: &str) -> &'static str {
         "remove_tag" => "Remove a tag",
         "add_task" => "Add a task",
         "add_note" => "Add a note",
-        "move_deal" => "Move deal",
+        "move_deal" => "Move opportunity",
         "assign_owner" => "Assign owner",
         "update_field" => "Update field",
-        "create_deal" => "Create deal",
+        "create_deal" => "Create opportunity",
         "opt_out" => "Opt out",
         "stop_workflow" => "Stop a workflow",
+        "start_workflow" => "Start another workflow",
         "if" => "If",
         "stop" => "Stop",
         "web_request" => "Web request",
         "ai_reply" => "AI reply",
         "not_moved" => "Not carried over",
         _ => "Unknown step",
+    }
+}
+
+/// What a step does, in a line: under its name in the picker and its panel.
+fn step_about(kind: &str) -> &'static str {
+    match kind {
+        "wait" => "Pauses before the next step.",
+        "send_email" => "Emails the contact.",
+        "send_text" => "Texts the contact from your number.",
+        "alert_team" => "Tells people on your team.",
+        "ai_reply" => "Has Cx Agent write back to the contact.",
+        "add_tag" => "Puts a tag on the contact.",
+        "remove_tag" => "Takes a tag off the contact.",
+        "add_task" => "Gives someone a task about them.",
+        "add_note" => "Writes a note on the contact.",
+        "move_deal" => "Moves their open opportunity to another stage.",
+        "create_deal" => "Adds an opportunity for them.",
+        "assign_owner" => "Picks who looks after them.",
+        "update_field" => "Changes one of their details.",
+        "opt_out" => "Stops email or texts to them.",
+        "if" => "Splits into a Yes and a No path.",
+        "stop" => "Ends the workflow here.",
+        "start_workflow" => "Puts them into another workflow.",
+        "stop_workflow" => "Takes them out of a workflow.",
+        "web_request" => "Sends data to another service.",
+        _ => "",
     }
 }
 
@@ -162,7 +189,7 @@ fn stage_name(stages: &[Stage], id: i64) -> String {
     stages
         .iter()
         .find(|stage| stage.id == id)
-        .map_or("that stage".to_owned(), |stage| stage.name.clone())
+        .map_or("that stage".to_owned(), |stage| stage.label.clone())
 }
 
 fn plural(value: i64, unit: &str) -> String {
@@ -218,7 +245,7 @@ fn condition_words(cond: &Value, parts: &Parts) -> String {
             trigger_label(&json!({ "type": value }))
         ),
         ("deal_stage", "is") => format!(
-            "deal stage is {}",
+            "opportunity stage is {}",
             stage_name(&parts.stages, value.as_i64().unwrap_or(0))
         ),
         ("text_consent", "yes") => "text consent is yes".into(),
@@ -269,8 +296,8 @@ fn awaited_words(e: &Value, parts: &Parts) -> String {
             tag => format!("tag {tag}"),
         },
         "deal_moved" => match e["stageId"].as_i64() {
-            Some(id) => format!("a deal moved to {}", stage_name(&parts.stages, id)),
-            None => "a moved deal".into(),
+            Some(id) => format!("an opportunity moved to {}", stage_name(&parts.stages, id)),
+            None => "a moved opportunity".into(),
         },
         "form_submitted" if e["formId"].is_null() => "any form".into(),
         "form_submitted" => named(&parts.forms, &e["formId"])
@@ -376,7 +403,7 @@ fn step_sentence(n: &Value, parts: &Parts) -> String {
         "alert_team" => format!("Alert the team{}", suffix_text(alerted(n, parts))),
         "add_note" => format!("Add a note{}", suffix_text(first_words(&txt(n, "body")))),
         "move_deal" => format!(
-            "Move deal to {}",
+            "Move opportunity to {}",
             stage_name(stages, n["stageId"].as_i64().unwrap_or(0))
         ),
         "assign_owner" => match txt(n, "owner") {
@@ -397,7 +424,7 @@ fn step_sentence(n: &Value, parts: &Parts) -> String {
         },
         // The stage goes first: lists and canvas cards cut the end off a long line.
         "create_deal" => format!(
-            "Create deal: {}{}{}",
+            "Create opportunity: {}{}{}",
             stage_name(stages, n["stageId"].as_i64().unwrap_or(0)),
             if n["ifOpen"] == "move" {
                 " (or move theirs)"
@@ -419,6 +446,10 @@ fn step_sentence(n: &Value, parts: &Parts) -> String {
         "stop_workflow" => match edit::shown_id(&n["workflowId"]) {
             id if id.is_empty() => "Stop a workflow".into(),
             id => format!("Stop a workflow: {}", parts.workflow_name(&id)),
+        },
+        "start_workflow" => match edit::shown_id(&n["workflowId"]) {
+            id if id.is_empty() => "Start another workflow".into(),
+            id => format!("Start a workflow: {}", parts.workflow_name(&id)),
         },
         kind => step_label(kind).into(),
     }
@@ -601,7 +632,7 @@ fn problem_markup(map: &HashMap<String, Vec<String>>, node: &str, admin: bool) -
 
 fn run_filter(id: i64, now: &str) -> Markup {
     let options = [
-        ("", "All runs"),
+        ("", "All enrollments"),
         ("waiting", "Waiting"),
         ("done", "Finished"),
         ("stopped", "Stopped"),
@@ -616,14 +647,16 @@ fn run_filter(id: i64, now: &str) -> Markup {
             state == now,
         )
     });
-    crate::web::pick("Runs", &options)
+    crate::web::pick("Enrollments", &options)
 }
 
-fn tabs(id: i64, active: &str) -> Markup {
+fn tabs(id: i64, active: &str, at: At) -> Markup {
+    let tab = |name: &str| (active == name).then_some("page");
     html! {
         nav.tabs aria-label="Workflow" {
-            a href=(format!("/workflows/{id}")) aria-current=[(active == "builder").then_some("page")] { "Editor" }
-            a href=(format!("/workflows/{id}/runs")) aria-current=[(active == "runs").then_some("page")] { "Runs" }
+            a href=(at.page(id, &Panel::Closed)) aria-current=[tab("builder")] { "Builder" }
+            a href=(at.page(id, &Panel::Settings)) aria-current=[tab("settings")] { "Settings" }
+            a href=(format!("/workflows/{id}/runs")) aria-current=[tab("runs")] { "Enrollment history" }
         }
     }
 }
@@ -687,6 +720,9 @@ fn start_text(run: &Value, staff: &[StaffRow]) -> String {
     }
     // Who started it is the start's own cause: a later event can make the run's stricter.
     let cause = txt(run, "eventCause");
+    if txt(run, "eventType") == "workflow_started" {
+        return "Started by another workflow".into();
+    }
     if cause == "agent" && actor.starts_with("agent:") {
         return format!("Started by {}", actor_words(&actor, staff));
     }
@@ -706,7 +742,8 @@ fn start_text(run: &Value, staff: &[StaffRow]) -> String {
         "a person".into()
     };
     match txt(run, "eventType").as_str() {
-        "deal_moved" => format!("Started when {person} moved a deal"),
+        "deal_moved" => format!("Started when {person} moved an opportunity"),
+        "deal_created" => format!("Started when {person} added an opportunity"),
         "tag_added" => format!("Started when {person} added a tag"),
         "contact_added" => format!("Started when {person} added a contact"),
         "form_submitted" => format!("Started when {person} sent a form"),
@@ -723,21 +760,90 @@ fn start_text(run: &Value, staff: &[StaffRow]) -> String {
 fn new_workflow() -> Markup {
     html! {
         form method="post" action="/workflows" {
-            button.btn.btn-primary type="submit" { (icon("M12 5v14M5 12h14")) "New workflow" }
+            button.btn.btn-primary type="submit" { (icon("M12 5v14M5 12h14")) "Create workflow" }
         }
     }
+}
+
+/// Published (or paused) once it is on, else a draft; and whether what is on is behind the
+/// draft.
+fn status_chips(on: bool, paused: bool, differs: bool) -> Markup {
+    html! {
+        span class=(if on && !paused { "state-chip state-running" } else { "state-chip" }) {
+            @if !on { "Draft" } @else if paused { "Paused" } @else { "Published" }
+        }
+        @if on && differs { " " span.state-chip.state-changed { "Unpublished changes" } }
+    }
+}
+
+/// What the list shows of a workflow that `engine::list` doesn't say.
+struct Listed {
+    created: i64,
+    differs: bool,
+    total: i64,
+    active: i64,
+}
+
+/// One read for the whole list. An enrollment is a run that was not refused.
+fn listed(c: &rusqlite::Connection) -> rusqlite::Result<HashMap<i64, Listed>> {
+    let mut st = c.prepare(
+        "SELECT w.id, w.created_at, w.draft, v.definition, coalesce(r.total, 0), coalesce(r.active, 0)
+         FROM workflows w
+         LEFT JOIN workflow_versions v ON v.id = w.live_version_id
+         LEFT JOIN (SELECT workflow_id, count(*) FILTER (WHERE state != 'refused') AS total,
+                           count(*) FILTER (WHERE state IN ('running', 'waiting')) AS active
+                    FROM runs GROUP BY workflow_id) r ON r.workflow_id = w.id
+         WHERE w.deleted_at IS NULL",
+    )?;
+    let read = |s: &str| serde_json::from_str::<Value>(s).ok();
+    st.query_map([], |r| {
+        let draft: String = r.get(2)?;
+        let live: Option<String> = r.get(3)?;
+        let listed = Listed {
+            created: r.get(1)?,
+            differs: live.is_some_and(|v| read(&v) != read(&draft)),
+            total: r.get(4)?,
+            active: r.get(5)?,
+        };
+        Ok((r.get(0)?, listed))
+    })?
+    .collect()
+}
+
+/// "Today, 8:02 AM", else the day.
+fn day_label(at: i64, zone: &str, now: i64) -> String {
+    let day = |at: i64| {
+        jiff::Timestamp::from_millisecond(at)
+            .ok()
+            .and_then(|t| t.in_tz(zone).ok())
+    };
+    match (day(at), day(now)) {
+        (Some(then), Some(now)) if then.date() == now.date() => {
+            format!("Today, {}", then.strftime(time::CLOCK))
+        }
+        (Some(then), _) => then.strftime("%-d %b %Y").to_string(),
+        _ => String::new(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct ListQuery {
+    show: Option<String>,
+    q: Option<String>,
 }
 
 pub async fn workflows_page(
     State(s): S,
     Extension(me): Extension<Person>,
     h: HeaderMap,
+    Query(query): Query<ListQuery>,
 ) -> Response {
-    let (rows_value, time_zone, drafts, staff) = match s
+    let (rows_value, mut more, time_zone, drafts, staff) = match s
         .db
         .call(|c| {
             Ok((
                 engine::list(c)?,
+                listed(c)?,
                 db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into()),
                 engine::agent_drafts(c)?,
                 db::names_list(c)?,
@@ -753,49 +859,99 @@ pub async fn workflows_page(
         .cloned()
         .unwrap_or_default();
     let can_write = me.role.can_write();
+    let show = query
+        .show
+        .as_deref()
+        .filter(|v| matches!(*v, "published" | "draft"))
+        .unwrap_or("");
+    let q = query.q.as_deref().unwrap_or("").trim();
+    let wanted = q.to_lowercase();
+    let shown: Vec<&Value> = rows
+        .iter()
+        .filter(|row| show.is_empty() || (row["state"] == "on") == (show == "published"))
+        .filter(|row| txt(row, "name").to_lowercase().contains(&wanted))
+        .collect();
+    let now = now_ms();
+    let tab = |to: &str| {
+        let mut parts = Vec::new();
+        if !to.is_empty() {
+            parts.push(format!("show={to}"));
+        }
+        if !q.is_empty() {
+            parts.push(format!("q={}", url_encode(q)));
+        }
+        match parts.is_empty() {
+            true => "/workflows".to_owned(),
+            false => format!("/workflows?{}", parts.join("&")),
+        }
+    };
     let body = html! {
-        main.page {
-            div.page-head {
-                h1.t-page { "Workflows" }
-                @if can_write && !rows.is_empty() { (new_workflow()) }
-            }
+        main.page.page-full.workflow-list {
+            link rel="stylesheet" href=(assets::url("canvas.css"));
             @if rows.is_empty() {
                 div.state {
                     h2.t-section { "No workflows yet" }
                     @if can_write { div.state-actions { (new_workflow()) } }
                 }
             } @else {
-                div.rows.workflow-rows {
-                    @for row in &rows {
-                        a.row.workflow-row href=(format!("/workflows/{}", row["id"])) {
-                            @let initial = txt(row, "name").chars().find(|c| c.is_alphanumeric()).map_or("W".to_owned(), |c| c.to_uppercase().collect());
-                            span.tile { (initial) }
-                            div.row-main {
-                                span.row-title { span { (txt(row, "name")) } }
-                                span.row-sub {
-                                    (state_of(row))
-                                    @if let Some(waiting) = row["waitingRuns"].as_i64().filter(|n| *n > 0) { " · Waiting " (waiting) }
-                                    @if let Some((_, _, by)) = drafts.iter().find(|d| row["id"] == d.0) { " · Drafted by " (crate::web::actor_label(by, &staff)) ", not published" }
-                                }
+                div.list-tools {
+                    nav.seg aria-label="Show" {
+                        @for (to, words) in [("", "All"), ("published", "Published"), ("draft", "Draft")] {
+                            a href=(tab(to)) aria-current=[(show == to).then_some("page")] { (words) }
+                        }
+                    }
+                    form.list-search method="get" action="/workflows" role="search" {
+                        @if !show.is_empty() { input type="hidden" name="show" value=(show); }
+                        div.search {
+                            (icon(SEARCH))
+                            input.input type="search" name="q" value=(q) maxlength="100" autocomplete="off" aria-label="Search workflows" placeholder="Search workflows";
+                        }
+                    }
+                    @if can_write { (new_workflow()) }
+                }
+                table.table.grid-table.flow-table {
+                    thead {
+                        tr {
+                            @for head in ["Name", "Status", "Total enrolled", "Active enrolled", "Last updated", "Created"] {
+                                th scope="col" { (head) }
                             }
-                            div.workflow-row-end {
-                                @if row["troubleRuns"].as_i64().unwrap_or(0) > 0 {
-                                    span.state-chip.state-warn { (row["troubleRuns"]) @if row["troubleRuns"].as_i64() == Some(1) { " needs attention" } @else { " need attention" } }
+                        }
+                    }
+                    tbody {
+                        @for row in &shown {
+                            @let listed = row["id"].as_i64().and_then(|id| more.remove(&id));
+                            @if let Some(listed) = listed {
+                                tr {
+                                    td.flow-name {
+                                        a href=(format!("/workflows/{}", row["id"])) { (txt(row, "name")) }
+                                        @if let Some((_, _, by)) = drafts.iter().find(|d| row["id"] == d.0) {
+                                            span.t-meta { "Drafted by " (crate::web::actor_label(by, &staff)) ", not published" }
+                                        }
+                                        @if let Some(n @ 1..) = row["troubleRuns"].as_i64() {
+                                            span.state-chip.state-warn { (n) @if n == 1 { " needs attention" } @else { " need attention" } }
+                                        }
+                                    }
+                                    td { (status_chips(row["state"] == "on", row["paused"] == true, listed.differs)) }
+                                    td data-label="Total enrolled" { (listed.total) }
+                                    td data-label="Active enrolled" { (listed.active) }
+                                    td data-label="Last updated" { (day_label(row["updatedAt"].as_i64().unwrap_or(0), &time_zone, now)) }
+                                    td data-label="Created" { (day_label(listed.created, &time_zone, now)) }
                                 }
-                                span.t-meta { @if let Some(at) = row["lastRunAt"].as_i64() { "Last run " (time::moment_label(at, &time_zone)) } @else { "Never run" } }
                             }
                         }
                     }
                 }
+                @if shown.is_empty() { p.t-meta { "No workflows match." } }
             }
         }
     };
-    shell(
+    shell_tabbed(
         &me,
         theme_of(&h),
         "/workflows",
-        "Workflows",
-        &[("Workflows", "/workflows")],
+        "Automation",
+        "Automation",
+        &[("Workflows", "/workflows", true)],
         body,
     )
     .into_response()
@@ -859,6 +1015,7 @@ enum Calls {
 struct Parts {
     view: Value,
     stages: Vec<Stage>,
+    pipelines: Vec<(i64, String)>,
     staff: Vec<StaffRow>,
     /// Who an "Alert the team" step may name.
     team: Vec<alerts::Person>,
@@ -908,8 +1065,22 @@ impl Parts {
     fn stage_rows(&self) -> Vec<(String, String)> {
         self.stages
             .iter()
-            .map(|s| (s.id.to_string(), s.name.clone()))
+            .map(|s| (s.id.to_string(), s.label.clone()))
             .collect()
+    }
+
+    fn pipeline_rows(&self) -> Vec<(String, String)> {
+        self.pipelines
+            .iter()
+            .map(|(id, name)| (id.to_string(), name.clone()))
+            .collect()
+    }
+
+    fn pipeline_name(&self, id: i64) -> String {
+        self.pipelines
+            .iter()
+            .find(|p| p.0 == id)
+            .map_or("that pipeline".to_owned(), |p| p.1.clone())
     }
 
     /// The custom fields in use, by key.
@@ -985,6 +1156,7 @@ fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Part
         origin: String::new(),
         zone: db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into()),
         stages: db::stage_list(c)?,
+        pipelines: db::pipelines(c)?,
         staff: db::names_list(c)?,
         team: alerts::staff(c)?,
         forms: crate::inbox::forms(c)?
@@ -1043,6 +1215,7 @@ fn workflow_names(
 fn names(c: &rusqlite::Connection) -> rusqlite::Result<Parts> {
     Ok(Parts {
         stages: db::stage_list(c)?,
+        pipelines: db::pipelines(c)?,
         staff: db::names_list(c)?,
         team: alerts::staff(c)?,
         forms: crate::inbox::form_names(c)?,
@@ -1218,7 +1391,7 @@ impl Panel {
 }
 
 /// How the person is looking at the workflow, carried on every link so it works without scripts.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct At {
     /// None is 100%; "fit", "50" or "75".
     zoom: Option<&'static str>,
@@ -1337,6 +1510,11 @@ fn trigger_line(t: &Value, parts: &Parts) -> String {
         "deal_moved" => match t["stageId"].as_i64() {
             Some(id) => format!("To {}", stage_name(stages, id)),
             None => "Pick a stage".into(),
+        },
+        "deal_created" => match (t["stageId"].as_i64(), t["pipelineId"].as_i64()) {
+            (Some(id), _) => format!("In {}", stage_name(stages, id)),
+            (None, Some(id)) => format!("In the {} pipeline", parts.pipeline_name(id)),
+            (None, None) => "Any new opportunity".into(),
         },
         "form_submitted" => match edit::shown_id(&t["formId"]) {
             id if id.is_empty() => "Any form".into(),
@@ -1505,7 +1683,7 @@ fn flow(
             let count = problems.get(node).map_or(0, Vec::len);
             let mut label = format!("Step {}, {sentence}", i + 1);
             for key in edit::outputs(n) {
-                let next = to_step(n[*key].as_str()).unwrap_or_else(|| "the run ends".into());
+                let next = to_step(n[*key].as_str()).unwrap_or_else(|| "the enrollment ends".into());
                 match line_label(n, key) {
                     "" => label.push_str(&format!(", then {next}")),
                     way => label.push_str(&format!(", {way}: {next}")),
@@ -1594,6 +1772,14 @@ fn plus(id: i64, f: &Flow, after: &str, key: &str, panel: &Panel, at: At) -> can
     }
 }
 
+fn add_trigger_link(id: i64, panel: &Panel, at: At) -> canvas::Link {
+    canvas::Link {
+        href: at.page(id, &Panel::AddTrigger),
+        label: "Add trigger".into(),
+        selected: matches!(panel, Panel::AddTrigger),
+    }
+}
+
 fn drawing(
     id: i64,
     start: Option<&str>,
@@ -1619,7 +1805,10 @@ fn drawing(
                 .collect(),
         })
         .collect();
-    let layout = canvas::layout(&steps, start, f.triggers.len());
+    // The card that adds another trigger, last in their row.
+    let add = (can_write && moving.is_none() && f.triggers.len() < 5)
+        .then(|| add_trigger_link(id, panel, at));
+    let layout = canvas::layout(&steps, start, f.triggers.len() + usize::from(add.is_some()));
     let mark = |after: &str, key: &str| match moving {
         Some(moving) => moving.value(after, key).map(|value| canvas::Mark::Put {
             value,
@@ -1641,6 +1830,7 @@ fn drawing(
     canvas::draw(&canvas::Drawing {
         layout: &layout,
         triggers: &f.triggers,
+        add,
         steps: &f.steps,
         wires: &wires,
         zoom: match at.zoom {
@@ -1655,6 +1845,7 @@ fn drawing(
 fn list_view(
     f: &Flow,
     moving: Option<&Moving>,
+    add_trigger: Option<canvas::Link>,
     add: impl Fn(&str, &str) -> Option<canvas::Link>,
 ) -> Markup {
     let row = |card: &canvas::Card, depth: usize, number: String, edge: &str, text: &str| {
@@ -1767,13 +1958,18 @@ fn list_view(
             @for card in &f.triggers {
                 (row(card, 0, String::new(), "When", &format!("{}: {}", card.name, card.line)))
             }
+            @if let Some(add) = &add_trigger {
+                li.flow-row {
+                    a.add-here href=(add.href) aria-current=[add.selected.then_some("true")] { "+ Add new trigger" }
+                }
+            }
             @if !f.ordered.is_empty() { (line("", "start", 0, "")) }
             @for item in &steps { (item) }
         }
     }
 }
 
-fn view_tools(page: impl Fn(At) -> String, at: At, add_trigger: Option<String>) -> Markup {
+fn view_tools(page: impl Fn(At) -> String, at: At) -> Markup {
     let zoom = |z: Option<&'static str>| page(At { zoom: z, ..at });
     let (out, in_) = match at.zoom {
         None => (Some("75"), None),
@@ -1789,9 +1985,6 @@ fn view_tools(page: impl Fn(At) -> String, at: At, add_trigger: Option<String>) 
     };
     html! {
         nav.flow-tools aria-label="View" {
-            @if let Some(add) = add_trigger {
-                a.btn href=(add) { "Add trigger" }
-            }
             div.zoom {
                 a.btn href=(zoom(out)) data-zoom="out" aria-label="Zoom out" { "\u{2212}" }
                 a.btn href=(zoom(in_)) data-zoom="in" aria-label="Zoom in" { "+" }
@@ -2148,6 +2341,16 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
             }
             p.t-meta { "Stops it for this contact, with any message it still had to send." }
         }
+        @if kind == "start_workflow" {
+            @let own = edit::shown_id(&parts.view["id"]);
+            @let others: Vec<(String, String)> = parts.workflows.iter().filter(|(id, _)| *id != own).cloned().collect();
+            label.field { span.field-label { "Workflow" }
+                select.select name="workflowId" disabled[!can_write] {
+                    (choices(&others, &edit::shown_id(&n["workflowId"]), "Choose a workflow", "A workflow that is gone"))
+                }
+            }
+            p.t-meta { "Starts it for this contact, if it is on and not paused. Its own rule on going through it again still holds." }
+        }
         @if kind == "not_moved" {
             p { (txt(n, "title")) }
         }
@@ -2160,23 +2363,23 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
                     (choices(&parts.stage_rows(), &edit::shown_id(&n["stageId"]), "Choose a stage", "A stage that is gone"))
                 }
             }
-            p.t-meta { "Skipped for someone with no open deal. Create deal can move one or make one." }
+            p.t-meta { "Skipped for someone with no open opportunity. Create opportunity can move one or make one." }
         }
         @if kind == "create_deal" {
-            (line_field("title", "Deal title", &n["title"], 200, can_write))
+            (line_field("title", "Opportunity title", &n["title"], 200, can_write))
             @let currency = edit::shown_currency(n);
             label.field { span.field-label { "Value (optional)" }
                 input.input type="text" inputmode="decimal" name="value" value=(edit::shown_value(n)) maxlength="32" disabled[!can_write];
             }
             @if currency != "USD" {
-                p.t-meta { "Typed in " (currency) ". Deals are in US dollars now: check the value and save." }
+                p.t-meta { "Typed in " (currency) ". Opportunities are in US dollars now: check the value and save." }
             }
             label.field { span.field-label { "Stage" }
                 select.select name="stageId" disabled[!can_write] {
                     (choices(&parts.stage_rows(), &edit::shown_id(&n["stageId"]), "Choose a stage", "A stage that is gone"))
                 }
             }
-            label.field { span.field-label { "If they already have an open deal" }
+            label.field { span.field-label { "If they already have an open opportunity" }
                 select.select name="ifOpen" disabled[!can_write] data-reload="" {
                     @let shown = edit::shown_text(&n["ifOpen"]);
                     // Written out, the default stays written out.
@@ -2709,7 +2912,7 @@ fn webhook_fields(t: &Value, parts: &Parts, can_write: bool) -> Markup {
             (pick_fields("Fields in the post", rows, t, webstep::MAX_POST_SAVES, &parts.added))
         }
         (more(t["existingOnly"] == true, switch_field("existingOnly", "Only for contacts you already have", t["existingOnly"] == true, can_write)))
-        p.t-meta { "Only what is picked here is kept with a run. The last post is kept for 7 days to pick fields from." }
+        p.t-meta { "Only what is picked here is kept with an enrollment. The last post is kept for 7 days to pick fields from." }
         @let why = if t["existingOnly"] == true { "matched no contact" } else { "had no email or phone" };
         @let why = if t["when"].is_null() { why.to_owned() } else { format!("{why}, or failed Only when") };
         @if unmatched == 1 { p.t-meta { "1 post " (why) ", so nothing happened." } }
@@ -2797,12 +3000,20 @@ fn then_fields(
     }
 }
 
-fn panel_foot(can_write: bool) -> Markup {
+/// Where canvas.js says that typing was saved; inside the form it saves.
+fn save_status(can_write: bool) -> Markup {
+    html! {
+        @if can_write { span.t-meta data-save-status="" aria-live="polite" {} }
+    }
+}
+
+/// The bottom of a panel. What is typed saves by itself, so the other button only closes.
+fn save_foot(can_write: bool, form: &str, words: &str, close: &str) -> Markup {
     html! {
         @if can_write {
-            div.panel-foot {
-                button.btn type="submit" { "Save" }
-                span.t-meta data-save-status="" aria-live="polite" {}
+            div.save-foot {
+                a.btn href=(close) data-close="" { "Close" }
+                button.btn.btn-primary type="submit" form=(form) { (words) }
             }
         }
     }
@@ -2821,8 +3032,9 @@ const MENU: &[(&str, &[&str])] = &[
         "Messages",
         &["send_email", "send_text", "alert_team", "ai_reply"],
     ),
+    ("Opportunities", &["create_deal", "move_deal"]),
     (
-        "Contact",
+        "Contacts",
         &[
             "add_tag",
             "remove_tag",
@@ -2833,10 +3045,11 @@ const MENU: &[(&str, &[&str])] = &[
             "update_field",
         ],
     ),
-    ("Deals", &["create_deal", "move_deal"]),
-    ("Timing", &["wait"]),
-    ("Logic", &["if", "stop", "stop_workflow"]),
-    ("Connect", &["web_request"]),
+    (
+        "Timing and logic",
+        &["wait", "if", "stop", "start_workflow", "stop_workflow"],
+    ),
+    ("Other", &["web_request"]),
 ];
 
 /// What a step still needs connected before its workflow can be published.
@@ -2924,20 +3137,20 @@ fn side_panel(
                 // A web request sends customer data outside: only an admin sets it up.
                 let sets = can_write && (!web || is_admin);
                 let body = html! {
-                    @if n["type"] == "stop" { p.t-meta { "The workflow ends here." } }
+                    p.t-meta { (step_about(n["type"].as_str().unwrap_or(""))) }
                     div data-live="problems" {
                         (problem_markup(problems, node, is_admin))
                         @for words in unfilled(n, parts) { p.step-problem { (problem_words(words, is_admin)) } }
                     }
                     @if web && !is_admin { p.t-meta { "Only an admin can change this step." } }
-                    form method="post" action=(at.post(id, "step")) data-autosave[sets] {
+                    form id="step-form" method="post" action=(at.post(id, "step")) data-autosave[sets] {
                         (enter_saves(can_write))
                         input type="hidden" name="step" value=(node);
                         input type="hidden" name="seen" value=(seal(n));
                         (step_fields(n, node, parts, sets))
                         @if web && sets { (test_request_fields(id, node, n, parts, at)) }
                         (then_fields(id, draft, node, f, panel, at, can_write))
-                        (panel_foot(can_write))
+                        (save_status(can_write))
                     }
                     @if sets {
                         div.panel-foot {
@@ -2947,6 +3160,7 @@ fn side_panel(
                             a.btn.btn-danger href=(at.page(id, &Panel::Step { id: node.clone(), removing: true })) { "Remove step" }
                         }
                     }
+                    (save_foot(can_write, "step-form", "Save step", &close))
                 };
                 (title, body)
             }
@@ -3000,6 +3214,20 @@ fn side_panel(
                             }
                         }
                     }
+                    @if kind == "deal_created" {
+                        @if parts.pipelines.len() > 1 || !t["pipelineId"].is_null() {
+                            label.field { span.field-label { "Pipeline" }
+                                select.select name="pipelineId" disabled[!can_write] {
+                                    (choices(&parts.pipeline_rows(), &edit::shown_id(&t["pipelineId"]), "Any pipeline", "A pipeline that is gone"))
+                                }
+                            }
+                        }
+                        label.field { span.field-label { "Stage" }
+                            select.select name="stageId" disabled[!can_write] {
+                                (choices(&parts.stage_rows(), &edit::shown_id(&t["stageId"]), "Any stage", "A stage that is gone"))
+                            }
+                        }
+                    }
                     @if kind == "form_submitted" {
                         label.field { span.field-label { "Form" }
                             select.select name="formId" disabled[!can_write] {
@@ -3037,7 +3265,7 @@ fn side_panel(
                         (address_fields(id, *index, parts, at, is_admin))
                         (webhook_fields(t, parts, can_write))
                     }
-                    (panel_foot(can_write))
+                    (save_status(can_write))
                 }
                 @if hook && can_write {
                     details.web-answer open[parts.hook.rows.is_empty()] {
@@ -3057,6 +3285,7 @@ fn side_panel(
                     @let add = plus(id, f, "", "start", panel, at);
                     a.btn.panel-add href=(add.href) { (add.label) }
                 }
+                (save_foot(can_write, "trigger-form", "Save trigger", &close))
             };
             ("Trigger".to_owned(), body)
         }
@@ -3106,7 +3335,10 @@ fn side_panel(
                                         // Kept over a lost send, or the resend is a second step.
                                         input type="hidden" name="seen" value=(seen) data-keep="";
                                         button.picker-button type="submit" {
-                                            span.picker-title { (label) }
+                                            span.picker-main {
+                                                span.picker-title { (label) }
+                                                span.picker-note { (step_about(kind)) }
+                                            }
                                             @if let Some(later) = unconnected(kind, parts.email, parts.text, parts.agent) {
                                                 span.picker-note { (later.trim_end_matches(" first.")) " to publish" }
                                             }
@@ -3198,7 +3430,7 @@ fn side_panel(
                 return None;
             }
             let body = html! {
-                p { "It can't be brought back. Messages it sent, and the runs of people it ran for, still show." }
+                p { "It can't be brought back. Messages it sent, and the enrollments of people it ran for, still show." }
                 @if parts.hook_key.is_some() { p { "Its webhook address stops working." } }
                 div.panel-foot {
                     form method="post" action=(at.post(id, "delete")) {
@@ -3264,7 +3496,7 @@ fn panel_frame(title: &str, close: &str, held: bool, body: Markup) -> Markup {
         aside.panel id="panel" role="region" aria-labelledby="panel-title" tabindex="-1" autofocus {
             div.panel-head {
                 h2.t-section id="panel-title" { (title) }
-                a.btn href=(close) data-close=(if held { "held" } else { "" }) { "Close" }
+                a.icon-link href=(close) aria-label="Close" data-close=(if held { "held" } else { "" }) { "\u{d7}" }
             }
             (body)
         }
@@ -3343,7 +3575,12 @@ fn editor(
     };
     let views = html! {
         div.canvas data-canvas="" { (drawing(id, shown["start"].as_str(), &f, panel, at, edits, moving.as_ref())) }
-        (list_view(&f, moving.as_ref(), |after, key| edits.then(|| plus(id, &f, after, key, panel, at))))
+        (list_view(
+            &f,
+            moving.as_ref(),
+            (edits && moving.is_none() && f.triggers.len() < 5).then(|| add_trigger_link(id, panel, at)),
+            |after, key| edits.then(|| plus(id, &f, after, key, panel, at)),
+        ))
     };
     let on = txt(view, "state") == "on";
     let paused = on && view["paused"] == true;
@@ -3357,12 +3594,6 @@ fn editor(
         // The empty state already says it.
         .filter(|message| !(f.ordered.is_empty() && *message == "Add a step."))
         .collect();
-    // Primary only to turn a published workflow on; stopping one is never the main thing to do.
-    let power = if differs || on {
-        "btn"
-    } else {
-        "btn btn-primary"
-    };
     let mut body_class = "flow-body".to_owned();
     if side.is_some() {
         body_class.push_str(" has-panel");
@@ -3388,12 +3619,11 @@ fn editor(
                     // Someone who can't rename it gets the name, not a box.
                     strong.name-form { (name) }
                 }
-                span class=(if on && !paused { "state-chip state-running" } else { "state-chip" }) { (state_of(view)) }
+                (status_chips(on, paused, unpublished(view)))
                 @if !changed.is_empty() { span.t-meta { "Changed by " (changed) } }
-                (tabs(id, "builder"))
+                (tabs(id, if matches!(panel, Panel::Settings) { "settings" } else { "builder" }, at))
                 div.workflow-actions data-live="actions" {
-                    a.btn href=(at.page(id, &Panel::Settings)) { "Settings" }
-                    @if can_write { a.btn href=(at.page(id, &Panel::Test(Test::default()))) { "Test" } }
+                    @if can_write { a.btn href=(at.page(id, &Panel::Test(Test::default()))) { "Test workflow" } }
                     @if can_write && unpublished(view) {
                         a.btn href=(at.page(id, &Panel::Discard)) { "Discard" }
                     }
@@ -3402,20 +3632,13 @@ fn editor(
                     } @else if !is_admin {
                         span.t-meta { @if !has_live || differs { "An admin publishes this." } @else { "An admin publishes changes." } }
                     }
-                    @if is_admin {
-                        @if !has_live {
-                            a.btn.btn-primary href=(format!("/workflows/{id}/publish")) { "Publish" }
-                        } @else {
-                            @if differs {
-                                a.btn.btn-primary href=(format!("/workflows/{id}/publish")) { "Publish changes" }
-                            }
-                            @if on {
-                                form method="post" action=(at.post(id, if paused { "resume" } else { "pause" })) {
-                                    button class=(if paused && !differs { "btn btn-primary" } else { "btn" }) type="submit" { @if paused { "Resume" } @else { "Pause" } }
-                                }
-                            }
-                            form method="post" action=(at.post(id, if on { "off" } else { "on" })) {
-                                button class=(power) type="submit" { @if on { "Turn off" } @else { "Turn on" } }
+                    @if is_admin && has_live {
+                        @if differs {
+                            a.btn.btn-primary href=(format!("/workflows/{id}/publish")) { "Publish changes" }
+                        }
+                        @if on {
+                            form method="post" action=(at.post(id, if paused { "resume" } else { "pause" })) {
+                                button class=(if paused && !differs { "btn btn-primary" } else { "btn" }) type="submit" { @if paused { "Resume" } @else { "Pause" } }
                             }
                         }
                     }
@@ -3423,9 +3646,26 @@ fn editor(
                         // The one thing left to do with a published workflow that waits to be started.
                         a class=(if differs { "btn" } else { "btn btn-primary" }) href=(format!("/workflows/{id}/start")) { "Start for a contact" }
                     }
+                    // A face on the same three things: publish (the review page), on and off.
+                    @if is_admin {
+                        div.publish {
+                            span.is-on[!on] aria-hidden="true" { "Draft" }
+                            @if !has_live {
+                                a.flow-switch href=(format!("/workflows/{id}/publish")) { "Publish" }
+                            } @else {
+                                form method="post" action=(at.post(id, if on { "off" } else { "on" })) {
+                                    button.flow-switch.on[on] type="submit" { @if on { "Turn off" } @else { "Turn on" } }
+                                }
+                            }
+                            span.is-on[on] aria-hidden="true" { "Publish" }
+                        }
+                    }
                 }
             }
-            @if is_admin && has_live && !on { (sends_itself(&view["live"]["definition"])) }
+            @if is_admin && has_live && !on {
+                (sends_itself(&view["live"]["definition"]))
+                @if differs { p { "Turning it on runs the version published before, without your changes since." } }
+            }
             @if paused { (paused_notice(parts)) }
             (moved_notice(parts, is_admin))
             @if parts.form_gone {
@@ -3443,11 +3683,7 @@ fn editor(
             }
             div class=(body_class) {
                 div.flow-main {
-                    (view_tools(
-                        |at| at.page(id, panel),
-                        at,
-                        (edits && f.triggers.len() < 5).then(|| at.page(id, &Panel::AddTrigger)),
-                    ))
+                    (view_tools(|at| at.page(id, panel), at))
                     @if edits && f.triggers.len() >= 5 { p.t-meta { "Five triggers is the most." } }
                     @if let Some(moving) = &moving {
                         div.move-bar tabindex="-1" autofocus {
@@ -3485,19 +3721,9 @@ fn editor(
         theme_of(h),
         &at.page(id, panel),
         &name,
-        &[("Workflows", "/workflows"), (&name, "")],
+        &[("Automation", "/workflows"), (&name, "")],
         body,
     )
-}
-
-fn state_of(workflow: &Value) -> &'static str {
-    if workflow["state"] != "on" {
-        "Off"
-    } else if workflow["paused"] == true {
-        "Paused"
-    } else {
-        "On"
-    }
 }
 
 /// What a pause holds, and what Resume then does.
@@ -3675,7 +3901,7 @@ async fn start_form(
         &here,
         "Start for a contact",
         &[
-            ("Workflows", "/workflows"),
+            ("Automation", "/workflows"),
             (&name, &back),
             ("Start for a contact", &here),
         ],
@@ -4137,13 +4363,18 @@ fn told(tested: &Tested, parts: &Parts) -> Value {
     })
 }
 
-/// A tag added or a deal moved is what a step can start another workflow with.
+/// A tag, a deal added or moved, or a step that names it: what a step starts another workflow with.
 fn starts_others(definition: &Value) -> bool {
     definition["nodes"]
         .as_object()
         .into_iter()
         .flat_map(Map::values)
-        .any(|n| matches!(n["type"].as_str(), Some("add_tag" | "move_deal")))
+        .any(|n| {
+            matches!(
+                n["type"].as_str(),
+                Some("add_tag" | "create_deal" | "move_deal" | "start_workflow")
+            )
+        })
 }
 
 /// What one tried step says: its box's colour and line, and the sentence in the panel.
@@ -4187,6 +4418,14 @@ fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
             format!("Would stop \u{201c}{name}\u{201d} for them if it is running."),
         );
     }
+    if n["type"] == "start_workflow" {
+        let name = parts.workflow_name(&edit::shown_id(&n["workflowId"]));
+        return say(
+            "would",
+            "Would start it",
+            format!("Would start \u{201c}{name}\u{201d} for them if it is on."),
+        );
+    }
     if n["type"] == "web_request" {
         let to = webstep::host(n).unwrap_or_else(|| "the address".into());
         let (mark, short, shown) = if step.state == "failed" {
@@ -4225,8 +4464,8 @@ fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
     if step.state == "skipped" && step.message.is_none() {
         return say(
             "skipped",
-            &format!("Skipped: {}", step.result),
-            format!("Would be skipped: {}.", step.result),
+            &format!("Skipped: {}", people_say(&step.result)),
+            format!("Would be skipped: {}.", people_say(&step.result)),
         );
     }
     let tag = txt(n, "tag").trim().to_lowercase();
@@ -4343,24 +4582,24 @@ fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
             format!("Would opt them out of {}.", channel_words(&n["channel"])),
         ),
         "create_deal" if step.result == engine::MOVED => (
-            "Would move the deal".into(),
+            "Would move the opportunity".into(),
             format!(
-                "Would move their open deal to {}.",
+                "Would move their open opportunity to {}.",
                 stage_name(stages, n["stageId"].as_i64().unwrap_or(0))
             ),
         ),
         "create_deal" => (
-            "Would create the deal".into(),
+            "Would create the opportunity".into(),
             format!(
-                "Would create the deal \u{201c}{}\u{201d} in {}.",
+                "Would create the opportunity \u{201c}{}\u{201d} in {}.",
                 txt(n, "title").trim(),
                 stage_name(stages, n["stageId"].as_i64().unwrap_or(0))
             ),
         ),
         "move_deal" => (
-            "Would move the deal".into(),
+            "Would move the opportunity".into(),
             format!(
-                "Would move their deal to {}.",
+                "Would move their opportunity to {}.",
                 stage_name(stages, n["stageId"].as_i64().unwrap_or(0))
             ),
         ),
@@ -4417,9 +4656,9 @@ fn would_send(step: &trial::Step, zone: &str) -> Would {
         ),
         ("waiting", _) => (
             "waits",
-            "Waits on Today".to_owned(),
+            "Waits on the Dashboard".to_owned(),
             format!(
-                "Would wait on Today: daily limits hold this {verb} to {} for more than 3 days.",
+                "Would wait on the Dashboard: daily limits hold this {verb} to {} for more than 3 days.",
                 m.to
             ),
         ),
@@ -4435,9 +4674,9 @@ fn would_send(step: &trial::Step, zone: &str) -> Would {
     match &step.waits {
         Some(why) => Would {
             mark: "waits",
-            short: "Waits on Today".into(),
+            short: "Waits on the Dashboard".into(),
             long: format!(
-                "Would wait on Today: {why}. The test goes on as if a person sent it at once. {fate}"
+                "Would wait on the Dashboard: {why}. The test goes on as if a person sent it at once. {fate}"
             ),
         },
         None => Would {
@@ -4625,10 +4864,10 @@ fn test_panel(
                     }
                 }
                 @match &walk.end {
-                    End::Finished => { p { "The run would finish here." } }
+                    End::Finished => { p { "The enrollment would finish here." } }
                     // The step itself already reads "Would stop here."
                     End::StoppedByStep => {}
-                    End::Failed => { div.step-problem role="alert" { "The run would need attention." } }
+                    End::Failed => { div.step-problem role="alert" { "The enrollment would need attention." } }
                     End::Problem(node) => {
                         @let number = f.positions.get(node).copied().unwrap_or(0);
                         p { "The test stops at step " (number) "." }
@@ -4720,7 +4959,7 @@ pub async fn email_preview_page(
         &here,
         "How it looks",
         &[
-            ("Workflows", "/workflows"),
+            ("Automation", "/workflows"),
             (&name, &format!("/workflows/{id}")),
             ("How it looks", ""),
         ],
@@ -5572,6 +5811,7 @@ fn diff_value_text(field: &str, v: &Value, node: &Value, parts: &Parts) -> Strin
     }
     match field {
         "stageId" => stage_name(&parts.stages, v.as_i64().unwrap_or(0)),
+        "pipelineId" => parts.pipeline_name(v.as_i64().unwrap_or(0)),
         "ifOpen" if v == "move" => "move it to this stage".into(),
         "ifOpen" => "make another".into(),
         "when" => "the conditions".into(),
@@ -5642,7 +5882,8 @@ fn diff_field_label<'a>(field: &'a str, kind: &str) -> &'a str {
         "yes" => "if yes",
         "no" => "if no",
         "stageId" => "stage",
-        "ifOpen" => "if they already have an open deal",
+        "pipelineId" => "pipeline",
+        "ifOpen" => "if they already have an open opportunity",
         "dueInDays" => "due in days",
         "when" => "conditions",
         "for" => "wait",
@@ -5945,7 +6186,7 @@ fn web_requests_section(draft: &Value) -> Markup {
                         }
                     }
                 }
-                p { "A web request is not a message. HighWest can't apply opt outs, consent or approval to what the other service does, and runs started by a form, a webhook or an agent make it without anyone approving." }
+                p { "A web request is not a message. HighWest can't apply opt outs, consent or approval to what the other service does, and enrollments started by a form, a webhook or an agent make it without anyone approving." }
             }
         }
     }
@@ -5970,7 +6211,7 @@ fn ai_replies_section(draft: &Value) -> Markup {
                         li { p { "Step " (number) ": " @if txt(n, "goal").is_empty() { "no goal" } @else { "goal \u{201c}" (txt(n, "goal")) "\u{201d}" } } }
                     }
                 }
-                p { "Each reply waits as a draft unless auto-reply is on and its rules allow it. In runs started or moved on by a form, a webhook, a booking page, a key or an agent, it always waits." }
+                p { "Each reply waits as a draft unless auto-reply is on and its rules allow it. In enrollments started or moved on by a form, a webhook, a booking page, a key or an agent, it always waits." }
             }
         }
     }
@@ -5999,7 +6240,7 @@ fn alerts_section(draft: &Value, parts: &Parts) -> Markup {
                     }
                 }
                 p { "Alerts go only to your own people, by themselves and at any hour, whoever or whatever starts the workflow. They don't count toward the limits on messages to customers." }
-                p.t-meta { "One person gets at most " (hour) " an hour by email and " (hour) " by text: at most " (outside) " of them set off by forms, webhooks, visitors and your own keys, and " (agents) " by agents and connected apps. More are dropped, and the run and Today say so." }
+                p.t-meta { "One person gets at most " (hour) " an hour by email and " (hour) " by text: at most " (outside) " of them set off by forms, webhooks, visitors and your own keys, and " (agents) " by agents and connected apps. More are dropped, and the enrollment and Today say so." }
             }
         }
     }
@@ -6092,7 +6333,7 @@ fn publish_page_markup(id: i64, parts: &Parts, me: &Person) -> Markup {
                 @if !changed.is_empty() { span.t-meta { "Changed by " (changed) } }
             }
         }
-        (tabs(id, "publish"))
+        (tabs(id, "publish", At::default()))
         (moved_notice(parts, true))
         @if !problem_map.is_empty() {
             div.notice.notice-bad {
@@ -6178,7 +6419,7 @@ pub async fn publish_diff_page(
         &format!("/workflows/{id}/publish"),
         "Review and publish",
         &[
-            ("Workflows", "/workflows"),
+            ("Automation", "/workflows"),
             (&txt(view, "name"), &format!("/workflows/{id}")),
             ("Publish", ""),
         ],
@@ -6237,7 +6478,7 @@ pub async fn publish_page(
                     &format!("/workflows/{id}/publish"),
                     "Review and publish",
                     &[
-                        ("Workflows", "/workflows"),
+                        ("Automation", "/workflows"),
                         (&txt(view, "name"), &format!("/workflows/{id}")),
                         ("Publish", ""),
                     ],
@@ -6386,13 +6627,13 @@ pub async fn run_history_page(
             div.page-head {
                 h1.t-page { (txt(&view, "name")) }
             }
-            (tabs(id, "runs"))
+            (tabs(id, "runs", At::default()))
             div.toolbar { (run_filter(id, state_now)) }
             @if more { p.t-meta { "The daily start has more people to reach. They start as places free up." } }
             @if rows.is_empty() {
                 div.state {
-                    h2.t-section { "No runs" }
-                    @if state_now.is_empty() { p.t-meta { "Each time this workflow runs for someone, it shows here." } }
+                    h2.t-section { "No enrollments" }
+                    @if state_now.is_empty() { p.t-meta { "Each time someone goes into this workflow, it shows here." } }
                 }
             } @else {
                 div.rows.run-rows {
@@ -6427,11 +6668,11 @@ pub async fn run_history_page(
         &me,
         theme_of(&h),
         &format!("/workflows/{id}/runs"),
-        "Runs",
+        "Enrollment history",
         &[
-            ("Workflows", "/workflows"),
+            ("Automation", "/workflows"),
             (&txt(&view, "name"), &format!("/workflows/{id}")),
-            ("Runs", ""),
+            ("Enrollment history", ""),
         ],
         body,
     )
@@ -6491,6 +6732,12 @@ struct Past {
     alert: Value,
 }
 
+/// A step's recorded result in the words of the pages: what is stored, and read by other
+/// programs, keeps "deal".
+fn people_say(result: &str) -> String {
+    result.replace("open deal", "open opportunity")
+}
+
 /// What became of the message a send step made: the run only records that it was queued.
 fn message_fate(m: &Value, zone: &str) -> (&'static str, String, String) {
     let say = |mark, short: &str, long: &str| (mark, short.to_owned(), long.to_owned());
@@ -6502,7 +6749,11 @@ fn message_fate(m: &Value, zone: &str) -> (&'static str, String, String) {
             say("would", "Sent", &format!("Sent{when}."))
         }
         "queued" | "sending" => say("waits", "Not sent yet", "Not sent yet."),
-        "waiting" | "unconfirmed" => say("waits", "Waits on Today", "Waits for a person on Today."),
+        "waiting" | "unconfirmed" => say(
+            "waits",
+            "Waits on the Dashboard",
+            "Waits for a person on the Dashboard.",
+        ),
         "failed" => {
             let why = send::reason(&txt(m, "channel"), &txt(m, "error"));
             let said = format!("Not sent: {why}");
@@ -6527,7 +6778,7 @@ fn past_step(run: &Value, node: &str, n: &Value, parts: &Parts, zone: &str, now:
             Some("failed") if here => (
                 "fails",
                 Some("Needs attention"),
-                "The run needs attention at this step.",
+                "The enrollment needs attention at this step.",
             ),
             _ => ("unreached", None, "Not reached."),
         };
@@ -6583,7 +6834,7 @@ fn past_step(run: &Value, node: &str, n: &Value, parts: &Parts, zone: &str, now:
             (
                 "skipped",
                 "Stopped while waiting".into(),
-                "The run ended while this step was waiting.".into(),
+                "The enrollment ended while this step was waiting.".into(),
             )
         }
         "waiting" if kind == "ai_reply" => {
@@ -6610,8 +6861,8 @@ fn past_step(run: &Value, node: &str, n: &Value, parts: &Parts, zone: &str, now:
             match (run["waitingFor"].as_str(), due) {
                 (Some("person"), _) => (
                     "waits",
-                    "Waits on Today".into(),
-                    "Waits for a person on Today.".into(),
+                    "Waits on the Dashboard".into(),
+                    "Waits for a person on the Dashboard.".into(),
                 ),
                 (waiting, Some(due)) => {
                     let what = if waiting == Some("reply") {
@@ -6651,12 +6902,12 @@ fn past_step(run: &Value, node: &str, n: &Value, parts: &Parts, zone: &str, now:
                     ),
                 )
             }
-            "stop" => said("would", "Stopped the run".into()),
+            "stop" => said("would", "Stopped the enrollment".into()),
             "add_tag" => said("would", "Added the tag".into()),
             "remove_tag" => said("would", "Removed the tag".into()),
             "add_task" => said("would", "Added the task".into()),
             "add_note" => said("would", "Added a note".into()),
-            "move_deal" => said("would", "Moved the deal".into()),
+            "move_deal" => said("would", "Moved the opportunity".into()),
             "assign_owner" => said("would", "Assigned the owner".into()),
             "update_field" if !result.is_empty() => (
                 "would",
@@ -6674,9 +6925,10 @@ fn past_step(run: &Value, node: &str, n: &Value, parts: &Parts, zone: &str, now:
                 let stage = stage_name(&parts.stages, n["stageId"].as_i64().unwrap_or(0));
                 said("would", format!("{result} to {stage}"))
             }
-            "create_deal" => said("would", "Created the deal".into()),
+            "create_deal" => said("would", "Created the opportunity".into()),
             "opt_out" => said("would", "Opted them out".into()),
             "stop_workflow" => said("would", "Stopped the workflow".into()),
+            "start_workflow" => said("would", "Started the workflow".into()),
             _ if result.is_empty() => said("would", "Done".into()),
             _ => said("would", result.clone()),
         },
@@ -6691,8 +6943,8 @@ fn past_step(run: &Value, node: &str, n: &Value, parts: &Parts, zone: &str, now:
     }
     Past {
         mark,
-        short: Some(short),
-        long,
+        short: Some(people_say(&short)),
+        long: people_say(&long),
         ..past
     }
 }
@@ -6731,7 +6983,7 @@ fn run_list(run: &Value, f: &Flow, past: &[Past], zone: &str) -> Markup {
     let mut listed = ran.map(|row| txt(row, "node")).chain(stands).peekable();
     html! {
         div.flow-list.step-flow.run-steps {
-            @if listed.peek().is_none() { p.t-meta { "This run didn't reach a step." } }
+            @if listed.peek().is_none() { p.t-meta { "This enrollment didn't reach a step." } }
             @for node in listed {
                 @if let Some(&number) = f.positions.get(&node) {
                     @let p = &past[number - 1];
@@ -6813,7 +7065,7 @@ pub async fn run_page(
         card.link.href = page(at, &Panel::Trigger(n));
         card.link.label = format!("Trigger, {}, {}", card.name, card.line);
         if trigger == Some(n) {
-            card.link.label.push_str(". The run started here.");
+            card.link.label.push_str(". The enrollment started here.");
             // A start that was refused went no further.
             if state == "refused" {
                 card.took = None;
@@ -6883,7 +7135,7 @@ pub async fn run_page(
                             p.t-meta.web-note { "Saved " (name) ": " (value.as_str().unwrap_or("")) }
                         }
                     } @else {
-                        p { "The run did not start here." }
+                        p { "The enrollment did not start here." }
                     }
                 },
             )
@@ -6899,7 +7151,7 @@ pub async fn run_page(
                 h1.t-page { (workflow_name(&run)) }
                 @if can_stop {
                     form method="post" action=(format!("/runs/{id}/stop")) {
-                        button.btn type="submit" { "Stop run" }
+                        button.btn type="submit" { "Stop enrollment" }
                     }
                 }
                 @if failed && no_retry.is_none() {
@@ -6929,7 +7181,7 @@ pub async fn run_page(
             }
             div class=(if side.is_some() { "flow-body has-panel" } else { "flow-body" }) {
                 div.flow-main {
-                    (view_tools(|at| page(at, &panel), at, None))
+                    (view_tools(|at| page(at, &panel), at))
                     div.flow {
                         div.canvas data-canvas="" {
                             (drawing(workflow_id, definition["start"].as_str(), &f, &panel, at, false, None))
@@ -6940,7 +7192,7 @@ pub async fn run_page(
                 @if let Some(side) = side { (side) }
             }
             @if run["workflowGone"] != true {
-                div.pager { a.btn href=(format!("/workflows/{workflow_id}/runs")) { "All runs" } }
+                div.pager { a.btn href=(format!("/workflows/{workflow_id}/runs")) { "All enrollments" } }
             }
         }
     };
@@ -6950,9 +7202,9 @@ pub async fn run_page(
         &format!("/runs/{id}"),
         &workflow_name(&run),
         &[
-            ("Workflows", "/workflows"),
+            ("Automation", "/workflows"),
             (&txt(&run, "workflowName"), &workflow_href),
-            ("Run", ""),
+            ("Enrollment", ""),
         ],
         body,
     )
@@ -6976,7 +7228,7 @@ pub async fn stop_run_page(
         Ok(engine::RunStopped::Yes) => Redirect::to(&format!("/runs/{id}")).into_response(),
         Ok(engine::RunStopped::AlreadyEnded) => bare(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "That run has already ended.",
+            "That enrollment has already ended.",
         ),
         Ok(engine::RunStopped::Missing) => bare(StatusCode::NOT_FOUND, "This page doesn't exist."),
         Err(_) => oops(),

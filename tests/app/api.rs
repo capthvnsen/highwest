@@ -225,6 +225,7 @@ impl T {
                 cx: offline_cx(),
                 tests: Default::default(),
                 stopped_at: Default::default(),
+                voice: Default::default(),
                 home_url: None,
                 public_api: false,
                 key_hashes: s.key_hashes.clone(),
@@ -1527,7 +1528,7 @@ async fn a_key_reopens_no_closed_deal() {
     let message = t.refused(&key, "move_deal", to(1)).await;
     assert_eq!(
         message,
-        "A key can't reopen a won or lost deal. A person can, on the pipeline."
+        "A key can't reopen a won or lost opportunity. A person can, on the pipeline."
     );
     // Between closed stages the day is kept.
     assert_eq!(t.v1(&key, "move_deal", to(lost)).await.0, StatusCode::OK);
@@ -1554,7 +1555,7 @@ async fn what_else_a_key_takes_off_is_named_on_the_timeline() {
     let page = t.page_of_admin(&format!("/contacts/{}", w.ada)).await;
     for words in [
         "Zapier removed tag: vip",
-        "Zapier moved deal: Cake order from ",
+        "Zapier moved opportunity: Cake order from ",
         "Zapier finished task: Call Ada",
     ] {
         assert!(page.contains(words), "{words}: {page}");
@@ -1733,7 +1734,7 @@ async fn a_restore_turns_every_key_off_and_new_ones_come_after_resume() {
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(
-        page.contains("Keys can be made after you press Resume on Today."),
+        page.contains("Keys can be made after you press Resume on the Dashboard."),
         "{page}"
     );
     assert!(!page.contains("hw_"), "{page}");
@@ -2907,7 +2908,7 @@ async fn a_key_reads_stages_staff_tags_and_what_is_connected() {
     let (_, out) = t.v1(&key, "list_stages", json!({})).await;
     assert_eq!(
         out["stages"][2],
-        json!({ "id": 3, "kind": "won", "untrusted": { "name": "Won" } }),
+        json!({ "id": 3, "kind": "won", "pipelineId": 1, "untrusted": { "name": "Won", "pipeline": "Sales" } }),
         "{out}"
     );
     assert_eq!(out["stages"].as_array().unwrap().len(), 4);
@@ -3203,25 +3204,25 @@ async fn agent_activity_lists_a_keys_writes_and_drafts_with_their_state_and_filt
     let page = t.page_of_admin("/settings/agents").await;
     for words in [
         "Zapier &lt;b&gt; drafted an email",
-        "Waiting for a person on Today",
+        "Waiting for a person on the Dashboard",
         "Discarded by",
         "Sent on",
         ", approved by",
         "key made by",
-        "edited deal",
+        "edited opportunity",
         "Undo",
     ] {
         assert!(page.contains(words), "{words}: {page}");
     }
     assert!(!page.contains(hostile) && page.contains("&lt;script&gt;alert(1)"));
     // The newest line is first.
-    assert!(page.find("edited deal").unwrap() < page.find("edited contact").unwrap());
+    assert!(page.find("edited opportunity").unwrap() < page.find("edited contact").unwrap());
     let mine = t.page_of_admin(&format!("/settings/agents?by={id}")).await;
-    assert!(mine.contains("drafted an email") && !mine.contains("edited deal"));
+    assert!(mine.contains("drafted an email") && !mine.contains("edited opportunity"));
     let theirs = t
         .page_of_admin(&format!("/settings/agents?by={other_id}"))
         .await;
-    assert!(theirs.contains("edited deal") && !theirs.contains("drafted an email"));
+    assert!(theirs.contains("edited opportunity") && !theirs.contains("drafted an email"));
     // Fifty to a page, the rest behind "Older".
     t.sql(&format!(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)

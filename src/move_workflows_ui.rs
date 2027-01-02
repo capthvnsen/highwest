@@ -180,11 +180,13 @@ pub(crate) fn to_check(c: &Connection, workflow: i64) -> rusqlite::Result<Option
 }
 
 pub(crate) fn here(c: &Connection, old_names: HashMap<String, String>) -> rusqlite::Result<Here> {
+    let stages = db::stage_list(c)?;
     Ok(Here {
-        stages: db::stage_list(c)?
-            .into_iter()
-            .map(|s| (s.id, s.name))
+        stages: stages.iter().map(|s| (s.id, s.label.clone())).collect(),
+        stage_names: (stages.into_iter())
+            .map(|s| (s.id, s.pipeline_id, s.name))
             .collect(),
+        pipelines: db::pipelines(c)?,
         forms: inbox::forms(c)?
             .into_iter()
             .map(|f| (f.id, f.name))

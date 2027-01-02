@@ -26,6 +26,7 @@ pub(super) fn built_in(t: &mut T, origin: &str) {
         cx: offline_cx(),
         tests: Default::default(),
         stopped_at: Default::default(),
+        voice: Default::default(),
         home_url: None,
         public_api: true,
         key_hashes: s.key_hashes.clone(),
@@ -587,6 +588,10 @@ async fn signing_out_ends_the_session_on_the_server() {
         let (status, _, page) = t.post_as("/phone", &session, &phone.form(false)).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
         assert_eq!(t.tally("SELECT count(*) FROM phones").await, 1);
+        // The session says they are still here, however long ago they looked.
+        t.sql("UPDATE staff SET last_seen_at = 1").await;
+        t.message(None, "received", "hello").await;
+        assert_eq!(t.tell(0).await, 1);
     }
     let (status, h, _) = t.post_as("/sign-out", &session, "").await;
     assert_eq!(status, StatusCode::SEE_OTHER);

@@ -1,0 +1,180 @@
+namespace voice
+
+priv const TOKEN: str = "test-token-0123456789-0123456789-0123"
+
+/// A stand-in HighWest: it says back the question it was sent, or does what the caller asks of it.
+priv layer Echo: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/voice/turn", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let body = std.bytes.to_str(req.body_bytes()) ?? ""
+        if (req.header("X-Voice-Token") ?? "") != TOKEN { return http.Response.status(404u16) }
+        if body.contains("break") { return http.Response.status(500u16) }
+        let then = if body.contains("goodbye") { "end" } else if body.contains("a person") { "transfer" } else { "listen" }
+        if body.contains("slowly") {
+            return http.Response.ok("{\"say\":\"One.\",\"then\":\"more\"}\n{\"say\":\"Two.\",\"then\":\"listen\"}\n")
+        }
+        http.Response.ok("{\"say\":${std.json.encode(body)},\"then\":\"$then\"}")
+    }
+}
+
+priv fn dial(port: u16, path: str, token: str) -> Option<http.WsConn>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+{
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+    try { Option.Some(http.WsConn.connect("ws://127.0.0.1:$port$path", [("X-Voice-Token", token.clone())], .None, config)?) } catch {
+        _ => Option.None,
+    }
+}
+
+priv fn tell(mut c: http.WsConn, message: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError }
+{
+    c.send_text(message, std.sys.Clock.now() + 2_000_000_000)?
+}
+
+/// The next message, or what ended the connection.
+priv fn next(mut c: http.WsConn) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError }
+{
+    loop {
+        match c.next_event(std.sys.Clock.now() + 5_000_000_000)? {
+            .Some(http.WsEvent.Message(http.WsMessage.Text(text))) => break text,
+            .Some(http.WsEvent.Pong(_)) => break "pong",
+            .Some(http.WsEvent.Closed(_)) | .None => break "closed",
+            .Some(_) => (),
+        }
+    }
+}
+
+priv fn prompt(words: str) -> str { "{\"type\":\"prompt\",\"voicePrompt\":\"$words\",\"last\":true}" }
+
+priv fn said(message: str) -> str fails { std.json.Bad } { std.json.Cursor.new(message).str_or("token", "")? }
+
+/// What `calls` heard, run against the real server and the stand-in HighWest.
+priv fn with_server(calls: |u16| -> Vec<str>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls }
+    fails { std.sys.IoError }
+{
+    let front = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128 })?
+    defer std.sys.Net.close_quiet(move front)
+    let back = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128 })?
+    defer std.sys.Net.close_quiet(move back)
+    let port = std.sys.Net.local_port(front)?
+    let highwest = std.sys.Net.local_port(back)?
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    scope {
+        let serving = fork {
+            let fault: str = try { serve(front, TOKEN, highwest, stop)?; "" } catch { e => "server: $e" }
+            fault
+        }
+        let answering = fork {
+            let fault: str = provide { Echo } {
+                try {
+                    http.serve_on(back, http.ServeOptions { tick_ms: .Some(20), drain_ms: 0 }) { _ =>
+                        if stop.load(std.sync.Ordering.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+                    }?
+                    ""
+                } catch { _ => "stand-in stopped" }
+            }
+            fault
+        }
+        let heard = calls(port)
+        stop.store(true, std.sync.Ordering.Release)
+        for fault in [serving.join_ok(), answering.join_ok()] {
+            if fault.len() > 0 { heard.push(fault.clone()) }
+        }
+        heard
+    }
+}
+
+test "a whole call runs over real connections" {
+    let heard: Vec<str> = provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup } {
+        with_server() { port =>
+            let heard: Vec<str> = []
+            let .Some(c) = dial(port, "/call/line-1", TOKEN) else { return ["refused"] }
+            try {
+                tell(mut c, HELLO)?
+                tell(mut c, prompt("Do you \\\"clean\\\" gutters?"))?
+                heard.push(said(next(mut c)?)?)
+                tell(mut c, "{\"type\":\"interrupt\",\"utteranceUntilInterrupt\":\"We do\"}")?
+                tell(mut c, prompt("Café?"))?
+                heard.push(said(next(mut c)?)?)
+                c.send_ping(b"x", std.sys.Clock.now() + 2_000_000_000)?
+                heard.push(next(mut c)?)
+                // A guess is answered with nothing, and what comes after it is unharmed.
+                tell(mut c, "{\"type\":\"eagerEndOfTurn\",\"voicePrompt\":\"slow\"}")?
+                tell(mut c, prompt("slowly"))?
+                heard.push(next(mut c)?)
+                heard.push(next(mut c)?)
+                tell(mut c, prompt("break"))?
+                heard.push(next(mut c)?)
+            } catch { _ => heard.push("failed") }
+            c.abort()
+            heard
+        }?
+    }
+    assert heard == [
+        "{\"line\":\"line-1\",\"call\":\"CA1\",\"speech\":\"Do you \\\"clean\\\" gutters?\",\"key\":\"\"}",
+        "{\"line\":\"line-1\",\"call\":\"CA1\",\"speech\":\"Café?\",\"key\":\"\",\"heard\":\"We do\"}",
+        "pong",
+        "{\"type\":\"text\",\"token\":\"One. \",\"last\":false,\"interruptible\":true}",
+        "{\"type\":\"text\",\"token\":\"Two.\",\"last\":true,\"interruptible\":true}",
+        "{\"type\":\"end\",\"handoffData\":\"{\\\"reason\\\":\\\"failed\\\"}\"}",
+    ]
+}
+
+test "two calls at once keep to themselves" {
+    let heard: Vec<str> = provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup } {
+        with_server() { port =>
+            let heard: Vec<str> = []
+            let .Some(a) = dial(port, "/call/one", TOKEN) else { return ["refused"] }
+            let .Some(b) = dial(port, "/call/two", TOKEN) else {
+                a.abort()
+                return ["refused"]
+            }
+            try {
+                tell(mut a, HELLO)?
+                tell(mut b, HELLO.replace("CA1", "CA2"))?
+                tell(mut b, prompt("from b"))?
+                tell(mut a, prompt("from a"))?
+                heard.push(said(next(mut a)?)?)
+                // One leaving mid-question leaves the other talking.
+                tell(mut a, prompt("bye"))?
+            } catch { _ => heard.push("failed") }
+            a.abort()
+            try {
+                heard.push(said(next(mut b)?)?)
+                tell(mut b, prompt("still here"))?
+                heard.push(said(next(mut b)?)?)
+            } catch { _ => heard.push("failed") }
+            b.abort()
+            heard
+        }?
+    }
+    assert heard == [
+        "{\"line\":\"one\",\"call\":\"CA1\",\"speech\":\"from a\",\"key\":\"\"}",
+        "{\"line\":\"two\",\"call\":\"CA2\",\"speech\":\"from b\",\"key\":\"\"}",
+        "{\"line\":\"two\",\"call\":\"CA2\",\"speech\":\"still here\",\"key\":\"\"}",
+    ]
+}
+
+test "a stranger is refused" {
+    let heard: Vec<str> = provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup } {
+        with_server() { port =>
+            let heard: Vec<str> = []
+            for (path, token) in [("/call/line-1", "wrong"), ("/other", TOKEN), ("/call/line-1", TOKEN)] {
+                let c = dial(port, path, token)
+                if move c is .Some(open) {
+                    heard.push("let in")
+                    open.abort()
+                } else {
+                    heard.push("refused")
+                }
+            }
+            heard
+        }?
+    }
+    assert heard == ["refused", "refused", "let in"]
+}

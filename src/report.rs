@@ -41,14 +41,18 @@ fn count(c: &Connection, sql: &str, from: i64, to: i64) -> rusqlite::Result<i64>
     c.query_row(sql, params![from, to], |r| r.get(0))
 }
 
-/// Deals that entered a won or lost stage in the window, by a move or by being added there. None
-/// that came with an old account: those closed there.
+/// Deals that entered a won or lost stage in the window, by a move or by being added there. A move
+/// from one pipeline's Won to another's is not a second win. None that came with an old account:
+/// those closed there.
 fn closed(c: &Connection, kind: &str, from: i64, to: i64) -> rusqlite::Result<i64> {
     c.query_row(
         "SELECT count(*) FROM events e
-         JOIN stages s ON s.id = CASE e.type WHEN 'deal_moved' THEN json_extract(e.data, '$.toStage')
-                                             ELSE json_extract(e.data, '$.stage') END
-         WHERE e.type IN ('deal_moved', 'deal_created') AND s.kind = ?3
+         LEFT JOIN stages s ON s.id = CASE e.type WHEN 'deal_moved' THEN json_extract(e.data, '$.toStage')
+                                                  ELSE json_extract(e.data, '$.stage') END
+         LEFT JOIN stages f ON f.id = json_extract(e.data, '$.fromStage')
+         WHERE e.type IN ('deal_moved', 'deal_created')
+           AND coalesce(json_extract(e.data, '$.toKind'), s.kind) = ?3
+           AND coalesce(json_extract(e.data, '$.fromKind'), f.kind, '') != ?3
            AND e.created_at >= ?1 AND e.created_at < ?2 AND substr(e.actor, 1, 7) != 'import:'",
         params![from, to, kind],
         |r| r.get(0),
@@ -142,9 +146,13 @@ fn reply(ms: Option<i64>) -> String {
 
 fn view(r: &Report, me: &Person) -> Markup {
     let rows: [(&str, String, String); 5] = [
-        ("Deals won", r.this.won.to_string(), r.last.won.to_string()),
         (
-            "Deals lost",
+            "Opportunities won",
+            r.this.won.to_string(),
+            r.last.won.to_string(),
+        ),
+        (
+            "Opportunities lost",
             r.this.lost.to_string(),
             r.last.lost.to_string(),
         ),
@@ -205,7 +213,7 @@ pub async fn page(
         theme_of(&h),
         "/report",
         "Weekly numbers",
-        &[("Today", "/today"), ("Weekly numbers", "/report")],
+        &[("Dashboard", "/today"), ("Weekly numbers", "/report")],
         view(&report, &me),
     )
     .into_response()

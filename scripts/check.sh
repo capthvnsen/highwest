@@ -24,7 +24,8 @@ echo "build image $IMAGE"
 run() { docker run --rm --init --network none -v "$PWD":/work:ro -w /work -e CARGO_TERM_COLOR=never "$@"; }
 cargo_step() {
   echo "== $1"; shift
-  run -v "$TARGET":/target -e CARGO_TARGET_DIR=/target -e CARGO_HOME=/cargo "$IMAGE" \
+  run -v "$TARGET":/target -e CARGO_TARGET_DIR=/target -e CARGO_HOME=/cargo \
+    -e HW_VOICE="/work/.voice/$(docker version -f '{{.Server.Arch}}')/voice" "$IMAGE" \
     scripts/shared-target.sh "$*"
 }
 plain_step() { echo "== $1"; shift; run "$IMAGE" sh -c "$*"; }
@@ -47,6 +48,7 @@ if wants code; then
   plain_step contract 'sha256sum --strict --quiet -c contract/SHA256SUMS'
 fi
 if wants tests; then
+  echo "== voice"; scripts/build-voice.sh
   cargo_step test 'cargo test --offline --locked --workspace'
 fi
 if wants storage; then

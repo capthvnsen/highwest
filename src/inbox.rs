@@ -197,6 +197,24 @@ fn read_call(
         .map(|p| p.read_call(&held))
 }
 
+/// Whether Twilio signed this request to open a live call at `/c/<key>/live`. Changes nothing.
+pub(crate) fn opens_live(conn: &crate::email::Conn, item: &Item, hooks: &Hooks) -> bool {
+    let socket = hooks.origin.replacen("https://", "wss://", 1);
+    let url = format!("{socket}/c/{}/live", conn.key);
+    let held = crate::email::HeldRequest {
+        url: &url,
+        method: &item.method,
+        headers: &item.headers,
+        body: &item.body,
+        received_at: item.received_at,
+    };
+    crate::email::opened(conn, hooks.seal.as_ref())
+        .and_then(|secret| {
+            crate::texts::provider(&conn.provider, &conn.settings, &secret, &hooks.endpoints)
+        })
+        .is_some_and(|p| p.opens_live(&held))
+}
+
 /// Whether a webhook carries its provider's good signature. Changes nothing.
 pub(crate) fn signed(conn: &crate::email::Conn, item: &Item, hooks: &Hooks) -> bool {
     crate::email::opened(conn, hooks.seal.as_ref())

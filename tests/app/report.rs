@@ -159,8 +159,8 @@ async fn the_five_numbers_count_what_the_owner_means() {
     let page = t.page_of_admin("/report").await;
     for words in [
         "Weekly numbers",
-        "Deals won",
-        "Deals lost",
+        "Opportunities won",
+        "Opportunities lost",
         "Median first reply time",
         "Bookings",
         "New contacts",

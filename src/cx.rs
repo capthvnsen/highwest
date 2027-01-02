@@ -2202,10 +2202,12 @@ fn repeated(c: &Connection, m: &Inbound) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
-/// Requests to the model in the last day, and in the last hour. Try it's count too.
+/// Requests to the model in the last day, and in the last hour. Try it's count too; the
+/// receptionist's, under negative ids, have a limit of their own.
 fn calls(c: &Connection, now: i64) -> rusqlite::Result<(i64, i64)> {
     c.query_row(
-        "SELECT count(*), count(*) FILTER (WHERE at > ?2) FROM cx_calls WHERE at > ?1",
+        "SELECT count(*), count(*) FILTER (WHERE at > ?2) FROM cx_calls
+         WHERE at > ?1 AND contact_id >= 0",
         params![now - DAY, now - HOUR],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
@@ -4570,7 +4572,8 @@ pub fn notices(c: &Connection, now: i64) -> rusqlite::Result<Notices> {
     let key = key(c)?;
     let lifts = c
         .query_row(
-            "SELECT at + ?2 FROM cx_calls WHERE at > ?1 ORDER BY at DESC LIMIT 1 OFFSET ?3",
+            "SELECT at + ?2 FROM cx_calls WHERE at > ?1 AND contact_id >= 0
+             ORDER BY at DESC LIMIT 1 OFFSET ?3",
             params![now - DAY, DAY, (s.daily_limit - 1).max(0)],
             |r| r.get(0),
         )

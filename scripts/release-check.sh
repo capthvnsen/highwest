@@ -90,15 +90,16 @@ if wants code; then
     [ "$size" -lt "$limit" ] || fail "$name gzip $size bytes is not under $limit"
     log "asset $name: gzip $size bytes, under $limit"
   }
-  budget "hw.js (every page)" 6144 assets/hw.js
-  budget "phone.js (conversations, phone notifications)" 2048 assets/phone.js
-  budget "sw.js (phones with notifications on)" 1024 assets/sw.js
+  budget "hw.js (every page)" 6400 assets/hw.js
+  budget "app.js (every page)" 1536 assets/app.js
+  budget "phone.js (conversations, Today, phone notifications)" 2560 assets/phone.js
+  budget "sw.js (phones)" 1792 assets/sw.js
   budget "canvas.js (workflow pages)" 3072 assets/canvas.js
-  budget "bw.css + hw.css (every page)" 12288 assets/bw.css assets/hw.css
-  budget "canvas.css (workflow pages)" 2560 assets/canvas.css
+  budget "bw.css + hw.css (every page)" 13312 assets/bw.css assets/hw.css
+  budget "canvas.css (workflow pages)" 3200 assets/canvas.css
   budget "visit.js (customers' own websites)" 1024 assets/visit.js
   # A new script or style file needs its own line above.
-  named="assets/bw.css assets/canvas.css assets/canvas.js assets/hw.css assets/hw.js assets/phone.js assets/sw.js assets/visit.js"
+  named="assets/app.js assets/bw.css assets/canvas.css assets/canvas.js assets/hw.css assets/hw.js assets/phone.js assets/sw.js assets/visit.js"
   found=$(find assets -maxdepth 1 \( -name '*.css' -o -name '*.js' \) | LC_ALL=C sort | tr '\n' ' ')
   [ "$found" = "$named " ] || fail "assets without a budget: $found"
 fi
@@ -123,6 +124,7 @@ build_arch() {
     *) fail "unknown architecture $arch" ;;
   esac
   log "== $arch image"
+  scripts/build-voice.sh "$arch" 2>&1 | tee -a "$OUT" || fail "$arch voice build failed"
   start=$(seconds)
   docker build --network none --platform "linux/$arch" \
     --build-arg "RUST_IMAGE=$rust_image" --build-arg "DISTROLESS_IMAGE=$distroless_image" \

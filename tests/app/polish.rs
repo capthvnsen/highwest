@@ -28,7 +28,7 @@ async fn an_empty_list_offers_its_button_once_and_says_what_goes_there() {
     assert_eq!(forms.matches("Add form</button>").count(), 1, "{forms}");
     let workflows = seen(&t, "admin", "/workflows").await;
     assert_eq!(
-        workflows.matches("New workflow</button>").count(),
+        workflows.matches("Create workflow</button>").count(),
         1,
         "{workflows}"
     );

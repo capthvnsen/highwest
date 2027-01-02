@@ -1,0 +1,543 @@
+/// The program around the calls: one thread, one poller. HighWest passes each call's WebSocket
+/// on to it, already checked as coming from the phone service, and it asks HighWest over the
+/// same machine's own network what to say. Both sides prove themselves with one shared token.
+namespace voice
+
+/// Calls held at once. Another is refused, and HighWest answers it the plain way.
+priv const MOST_CALLS: u64 = 64
+priv const MOST_HEAD: u64 = 16_384
+priv const MOST_MESSAGE: u64 = 65_536
+/// How long a new connection may take to introduce itself.
+priv const HEAD_MS: u64 = 5_000
+/// How long the phone service may take to hang up once told the call has ended.
+priv const LINGER_MS: u64 = 10_000
+priv const TICK_NS: u64 = 100_000_000
+priv const READ_BYTES: u64 = 16_384
+/// Poll tokens are a peer's serial and its slot, so an event for a closed one finds nobody.
+priv const SLOTS: u64 = 1_024
+priv const LISTENER: u64 = 0
+
+@derive(Copy)
+priv enum Role {
+    /// Has not finished its request.
+    Greeting,
+    /// A live call.
+    Line,
+    /// A question to HighWest for the call in `slot`.
+    Question { slot: u64, serial: u64 },
+}
+
+priv struct Peer {
+    serial: u64,
+    role: Role,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    /// For a question: whether its reply's head has been read, and was good.
+    replying: bool = false,
+    blocked: bool = false,
+    /// Whether its connection is still being made.
+    dialing: bool = false,
+    /// When to give up on this connection.
+    until: Option<u64> = .None,
+    /// Close once `tx` is out.
+    last: bool = false,
+    /// For a live call: the key in its address, its rules, and the message being put together.
+    line: str = "",
+    call: Call = Call {},
+    part: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv linear struct Server {
+    poller: std.sys.Poller,
+    fds: Vec<Option<std.os.Fd>>,
+    peers: Vec<Peer>,
+    serial: u64,
+    token: std.Redacted<str>,
+    highwest: u16,
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn Server.open(token: str, highwest: u16) -> Server needs { std.sys.Poll } fails { std.sys.IoError } {
+    Server {
+        poller: std.sys.Poll.open()?,
+        fds: Vec.new_linear<Option<std.os.Fd>>(),
+        peers: [],
+        serial: 0,
+        token: std.Redacted.new(token.clone()),
+        highwest,
+    }
+}
+
+priv fn Server.shut(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let Server { poller, fds, .. } = move s
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move held =>
+        if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Takes `fd` in, in the first empty slot. `None` when every slot is in use.
+priv fn Server.adopt(mut s: Server, move fd: std.os.Fd, role: Role, writing: bool, until: u64) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let slot: u64 = 0
+    while slot < s.peers.len() && s.fds[slot].is_some() { slot += 1 }
+    if slot >= SLOTS {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    s.serial += 1
+    let interest = std.sys.Interest.of(.Readable)
+    if writing { interest = interest.with(.Writable) }
+    let token = std.sys.Token { raw: s.serial * SLOTS + slot }
+    if (try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), token, interest)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let peer = Peer { serial: s.serial, role, blocked: writing, until: .Some(until) }
+    if slot == s.peers.len() {
+        s.peers.push(move peer)
+        s.fds.push_linear(.Some(move fd))
+    } else {
+        s.peers[slot] = move peer
+        let empty = std.mem.replace<Option<std.os.Fd>>(mut s.fds[slot], .Some(move fd))
+        if move empty is .Some(old) { std.sys.Net.close_quiet(move old) }
+    }
+    .Some(slot)
+}
+
+priv fn Server.drop_peer(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let held = std.mem.replace<Option<std.os.Fd>>(mut s.fds[slot], .None)
+    if move held is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut s.poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    s.peers[slot] = Peer { serial: 0, role: Role.Greeting }
+}
+
+/// Sends what is queued for `slot`. Closes it when it is broken, or was only waiting for that.
+priv fn Server.flush(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let broken = false
+    let full = false
+    if s.fds[slot] is .Some(fd) {
+        if s.peers[slot].dialing {
+            s.peers[slot].dialing = false
+            broken = (try std.sys.Net.connect_finish(fd)) is .Err(_)
+        }
+        while !broken && s.peers[slot].sent < s.peers[slot].tx.len() {
+            match (try std.sys.Net.send_from(fd, s.peers[slot].tx, s.peers[slot].sent)) {
+                .Ok(n) => { s.peers[slot].sent += n },
+                .Err(e) => {
+                    if e.is_interrupted() { continue }
+                    full = e.kind is std.sys.IoKind.WouldBlock
+                    broken = !full
+                    break
+                },
+            }
+        }
+        if full != s.peers[slot].blocked && !broken {
+            let interest = std.sys.Interest.of(.Readable)
+            if full { interest = interest.with(.Writable) }
+            let token = std.sys.Token { raw: s.peers[slot].serial * SLOTS + slot }
+            broken = (try std.sys.Poll.modify_fd(mut s.poller, fd.borrow(), token, interest)) is .Err(_)
+            s.peers[slot].blocked = full
+        }
+    } else {
+        return
+    }
+    if !full {
+        s.peers[slot].tx.clear()
+        s.peers[slot].sent = 0
+    }
+    if broken && s.peers[slot].role is Role.Question { .. } {
+        // Its call must hear that no answer is coming.
+        s.finished(slot)
+        return
+    }
+    if broken || (!full && s.peers[slot].last) { s.drop_peer(slot) }
+}
+
+priv fn Server.calls(s: Server) -> u64 {
+    let n: u64 = 0
+    for p in s.peers { if p.role is Role.Line { n += 1 } }
+    n
+}
+
+/// The value of header `name` in `head`, whose names come in any case.
+priv fn header(head: str, name: str) -> str {
+    for line in head.lines() {
+        let colon = line.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(line[0..colon], name) {
+            return line[colon + 1..line.len()].trim()
+        }
+    }
+    ""
+}
+
+/// Answers a connection's opening request: a call that proves it comes from HighWest is taken up.
+priv fn Server.greet(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let size = s.peers[slot].rx.len()
+    let end = std.bytes.find(s.peers[slot].rx.view_of(), 0, size, b"\r\n\r\n")
+    if end >= size {
+        if size > MOST_HEAD { s.drop_peer(slot) }
+        return
+    }
+    let head = std.bytes.to_str(s.peers[slot].rx.view_of()[0..end]) ?? ""
+    s.peers[slot].rx.consume(end + 4)
+    let line = (head.lines().get_cloned(0) ?? "").split(" ")
+    let path = line.get_cloned(1) ?? ""
+    let accept = http.websocket_accept_key(header(head, "sec-websocket-key"))
+    let known = s.token.eq_str(header(head, "x-voice-token"))
+    let refusal: str = if !known || !path.starts_with("/call/") {
+        "404 Not Found"
+    } else if accept.len() == 0 {
+        "400 Bad Request"
+    } else if s.calls() >= MOST_CALLS {
+        "503 Service Unavailable"
+    } else {
+        ""
+    }
+    if refusal.len() > 0 {
+        s.peers[slot].tx.push_str("HTTP/1.1 $refusal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        s.peers[slot].last = true
+        s.flush(slot)
+        return
+    }
+    s.peers[slot].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+    s.peers[slot].role = Role.Line
+    s.peers[slot].line = path[6..path.len()].clone()
+    // Still held to a deadline until it says which call it is.
+    s.peers[slot].until = .Some(now_ms() + HEAD_MS)
+    s.read_frames(slot)
+}
+
+/// Takes every whole frame that has arrived for the call in `slot`.
+priv fn Server.read_frames(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let serial = s.peers[slot].serial
+    loop {
+        if s.peers[slot].serial != serial || s.peers[slot].last { return }
+        match http.ws_decode_frame(s.peers[slot].rx.view_of(), MOST_MESSAGE) {
+            http.WsDecoded.Incomplete => break,
+            http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => {
+                s.drop_peer(slot)
+                return
+            },
+            http.WsDecoded.Frame { frame, consumed } => {
+                s.peers[slot].rx.consume(consumed)
+                // Everything a client sends is masked.
+                if !frame.masked {
+                    s.drop_peer(slot)
+                    return
+                }
+                s.take_frame(slot, frame)
+            },
+        }
+    }
+    s.flush(slot)
+}
+
+priv fn Server.take_frame(mut s: Server, slot: u64, frame: http.WsFrame) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let op = frame.opcode
+    if op == http.WS_OPCODE_PING {
+        http.ws_encode_frame_into(mut s.peers[slot].tx, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+        return
+    }
+    if op == http.WS_OPCODE_CLOSE {
+        http.ws_encode_frame_into(mut s.peers[slot].tx, true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), .None)
+        s.peers[slot].last = true
+        s.pass_on(slot)
+        s.flush(slot)
+        return
+    }
+    if op != http.WS_OPCODE_TEXT && op != http.WS_OPCODE_CONTINUATION { return }
+    let acts: Vec<Act> = []
+    if op == http.WS_OPCODE_TEXT { s.peers[slot].part.clear() }
+    s.peers[slot].part.push_bytes(frame.payload.view_of())
+    if s.peers[slot].part.len() > MOST_MESSAGE {
+        s.drop_peer(slot)
+        return
+    }
+    if !frame.fin { return }
+    let message = std.mem.replace(mut s.peers[slot].part, std.bytes.Bytes.new())
+    s.peers[slot].call.receive(message.view_of(), now_ms(), mut acts)
+    if s.peers[slot].call.id.len() > 0 && !s.peers[slot].call.ended { s.peers[slot].until = .None }
+    s.perform(slot, acts)
+}
+
+priv fn question_body(line: str, call: str, speech: str, key: str, heard: Option<str>, more: str) -> str {
+    let cut: str = match heard {
+        .Some(words) => ",\"heard\":${std.json.encode(words)}",
+        .None => "",
+    }
+    "{\"line\":${std.json.encode(line)},\"call\":${std.json.encode(call)},\"speech\":${std.json.encode(speech)},\"key\":${std.json.encode(key)}$cut$more}"
+}
+
+/// Carries out what a call's rules decided.
+priv fn Server.perform(mut s: Server, slot: u64, acts: Vec<Act>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for act in acts {
+        let message: str = match act {
+            Act.Speak { text, open, last } => {
+                // The next words follow without a space of their own.
+                let token: str = if last { text.clone() } else { "$text " }
+                "{\"type\":\"text\",\"token\":${std.json.encode(token)},\"last\":$last,\"interruptible\":$open}"
+            },
+            Act.Guess { call, speech, heard } => {
+                let body = question_body(s.peers[slot].line, call, speech, "", heard, ",\"guess\":true")
+                // Nobody waits for the reply, so it belongs to no call.
+                s.question(slot, 0, body)
+                continue
+            },
+            Act.End { reason, said } => {
+                s.peers[slot].until = .Some(now_ms() + LINGER_MS)
+                s.report(slot, reason, said)
+                let data = "{\"reason\":\"$reason\"}"
+                "{\"type\":\"end\",\"handoffData\":${std.json.encode(data)}}"
+            },
+            Act.Ask { call, speech, key, heard } => {
+                let body = question_body(s.peers[slot].line, call, speech, key, heard, "")
+                s.question(slot, s.peers[slot].serial, body)
+                continue
+            },
+        }
+        http.ws_encode_frame_into(mut s.peers[slot].tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(message).view_of(), .None)
+    }
+}
+
+/// Posts one question to HighWest, for the call in `slot` while that is still `serial`.
+priv fn Server.question(mut s: Server, slot: u64, serial: u64, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started: Option<std.os.TcpConnectStart> = try {
+        Option.Some(std.sys.Net.connect_start(std.sys.SocketAddr.localhost(s.highwest))?)
+    } catch { _ => Option.None }
+    let asked: Option<u64> = match move started {
+        .Some(state) => {
+            let fd: std.os.Fd = match move state {
+                std.os.TcpConnectStart.Connected { fd } => move fd,
+                std.os.TcpConnectStart.InProgress { fd } => move fd,
+            }
+            let role = Role.Question { slot, serial }
+            s.adopt(move fd, role, true, now_ms() + ANSWER_MS)
+        },
+        .None => .None,
+    }
+    match asked {
+        .Some(at) => {
+            s.peers[at].dialing = true
+            // 1.0, so the reply comes as plain lines until it closes.
+            s.peers[at].tx.push_str("POST /voice/turn HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Voice-Token: ${s.token.expose()}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+            s.peers[at].tx.push_str(body)
+        },
+        .None => s.answered(slot, serial, .None),
+    }
+}
+
+/// Reads one line of HighWest's reply. `None` when it is not a good answer.
+priv fn read_answer(line: [u8]) -> Option<(str, Then)> {
+    try {
+        let m = std.json.Cursor.new(line)
+        let then: Then = match m.str_or("then", "")? {
+            "more" => Then.More,
+            "said" => Then.Said,
+            "listen" => Then.Listen,
+            "end" => Then.End,
+            "transfer" => Then.Transfer,
+            _ => return .None,
+        }
+        Option.Some((m.str_or("say", "")?, then))
+    } catch { std.json.Bad { .. } => Option.None }
+}
+
+/// Tells HighWest why a call left this program and what the caller said last. Not every phone
+/// service passes the reason on.
+priv fn Server.report(mut s: Server, slot: u64, reason: str, said: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    s.question(slot, 0, "{\"line\":${std.json.encode(s.peers[slot].line)},\"call\":${std.json.encode(s.peers[slot].call.id)},\"speech\":${std.json.encode(said)},\"key\":\"\",\"gone\":true,\"reason\":\"$reason\"}")
+}
+
+/// The same when the line closes by itself, if anything was left unasked.
+priv fn Server.pass_on(mut s: Server, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let said = s.peers[slot].call.unasked()
+    if said.len() > 0 { s.report(slot, "", said) }
+}
+
+/// Gives the call in `slot` its answer, if it is still the same call.
+priv fn Server.answered(mut s: Server, slot: u64, serial: u64, answer: Option<(str, Then)>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if serial == 0 || s.peers[slot].serial != serial { return }
+    let acts: Vec<Act> = []
+    let now = now_ms()
+    match answer {
+        .Some((say, then)) => s.peers[slot].call.answer(say, then, now, mut acts),
+        .None => s.peers[slot].call.fail_over(now, mut acts),
+    }
+    s.peers[slot].call.tick(now, mut acts)
+    s.perform(slot, acts)
+    s.flush(slot)
+}
+
+/// Gives a question's call every whole line of the reply that has come.
+priv fn Server.read_lines(mut s: Server, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Role.Question { slot, serial } = s.peers[at].role else { return }
+    if !s.peers[at].replying {
+        let size = s.peers[at].rx.len()
+        let end = std.bytes.find(s.peers[at].rx.view_of(), 0, size, b"\r\n\r\n")
+        if end >= size { return }
+        let head = std.bytes.to_str(s.peers[at].rx.view_of()[0..end]) ?? ""
+        if (head.split(" ").get_cloned(1) ?? "") != "200" {
+            s.drop_peer(at)
+            s.answered(slot, serial, .None)
+            return
+        }
+        s.peers[at].rx.consume(end + 4)
+        s.peers[at].replying = true
+    }
+    loop {
+        let size = s.peers[at].rx.len()
+        let end = std.bytes.find(s.peers[at].rx.view_of(), 0, size, b"\n")
+        if end >= size { return }
+        let answer = read_answer(s.peers[at].rx.view_of()[0..end])
+        s.peers[at].rx.consume(end + 1)
+        let goes_on = if answer is .Some((_, then)) { then is Then.More || then is Then.Said } else { false }
+        if !goes_on { s.drop_peer(at) }
+        s.answered(slot, serial, answer)
+        if !goes_on { return }
+    }
+}
+
+/// A question's connection has closed: what is left is the end of the reply.
+priv fn Server.finished(mut s: Server, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let to: Option<(u64, u64)> = match s.peers[at].role {
+        Role.Question { slot, serial } => .Some((slot, serial)),
+        _ => .None,
+    }
+    let answer: Option<(str, Then)> = if s.peers[at].replying { read_answer(s.peers[at].rx.view_of()) } else { .None }
+    s.drop_peer(at)
+    if to is .Some((slot, serial)) { s.answered(slot, serial, answer) }
+}
+
+priv fn Server.ready(mut s: Server, slot: u64, writable: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let serial = s.peers[slot].serial
+    if writable && s.peers[slot].blocked {
+        s.flush(slot)
+        if s.peers[slot].serial != serial { return }
+    }
+    let closed = false
+    if s.fds[slot] is .Some(fd) {
+        loop {
+            match (try std.sys.Net.recv_upto(fd, mut s.peers[slot].rx, READ_BYTES)) {
+                .Ok(n) => { closed = n == 0; if n < READ_BYTES { break } },
+                .Err(e) => {
+                    if e.is_interrupted() { continue }
+                    closed = !(e.kind is std.sys.IoKind.WouldBlock)
+                    break
+                },
+            }
+            if s.peers[slot].rx.len() > MOST_MESSAGE * 2 { break }
+        }
+    }
+    let role: u8 = match s.peers[slot].role {
+        Role.Greeting => 0,
+        Role.Line => 1,
+        Role.Question { .. } => 2,
+    }
+    if role == 2 {
+        s.read_lines(slot)
+        if s.peers[slot].serial == serial && (closed || s.peers[slot].rx.len() > MOST_MESSAGE) { s.finished(slot) }
+        return
+    }
+    if role == 0 { s.greet(slot) } else { s.read_frames(slot) }
+    if closed && s.peers[slot].serial == serial {
+        s.pass_on(slot)
+        s.drop_peer(slot)
+    }
+}
+
+/// Moves every call's own clock on, and drops connections past their time.
+priv fn Server.tick(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = now_ms()
+    for slot in 0..s.peers.len() {
+        if s.fds[slot].is_none() { continue }
+        if s.peers[slot].until is .Some(until) && now >= until {
+            s.finished(slot)
+            continue
+        }
+        let acts: Vec<Act> = []
+        s.peers[slot].call.tick(now, mut acts)
+        if acts.len() > 0 {
+            s.perform(slot, acts)
+            s.flush(slot)
+        }
+    }
+}
+
+priv fn Server.accept(mut s: Server, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let came = try std.sys.Net.accept_nonblocking(listener)
+        match move came {
+            .Ok(fd) => {
+                if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let _ = s.adopt(move fd, Role.Greeting, false, now_ms() + HEAD_MS)
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Serves calls on `listener` until `stop`.
+priv fn serve(listener: std.os.Fd, token: str, highwest: u16, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    std.sys.Net.set_nonblocking(listener, true)?
+    let s = Server.open(token, highwest)?
+    defer Server.shut(move s)
+    std.sys.Poll.register_fd(mut s.poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let ticked: u64 = 0
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let _ = std.sys.Poll.wait(mut s.poller, mut events, .Some(TICK_NS))?
+        for i in 0..events.len() {
+            let raw = events[i].token.raw
+            if raw == LISTENER {
+                s.accept(listener)
+                continue
+            }
+            let slot = raw % SLOTS
+            if s.peers[slot].serial == raw / SLOTS { s.ready(slot, events[i].writable) }
+        }
+        let now = std.sys.Clock.now()
+        if now - ticked >= TICK_NS {
+            ticked = now
+            s.tick()
+        }
+    }
+}
+
+/// HighWest starts this with `VOICE_TOKEN` and `HIGHWEST_PORT` set, and reads the port to pass
+/// calls to from its first line.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let token = std.sys.Env.var("VOICE_TOKEN") ?? ""
+        let port = std.num.parse_u64(std.sys.Env.var("HIGHWEST_PORT") ?? "") ?? 0
+        if token.len() < 32 || port == 0 || port > 65_535 {
+            std.sys.Stdio.eprintln("voice: HighWest starts this program; it does nothing by itself")
+            return 2
+        }
+        try {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128 })?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.write_out("${std.sys.Net.local_port(listener)?}\n")?
+            let never: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            serve(listener, token, port.to_u16(), never)?
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("voice: stopped: $kind")
+                1
+            },
+        }
+    }
+}

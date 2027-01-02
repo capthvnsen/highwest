@@ -1,0 +1,307 @@
+namespace voice
+
+priv const HELLO: str = "{\"type\":\"setup\",\"callSid\":\"CA1\",\"from\":\"+15550100\"}"
+
+priv fn started() -> Call {
+    let c = Call {}
+    let out: Vec<Act> = []
+    c.receive(HELLO, 0, mut out)
+    assert out.len() == 0
+    c
+}
+
+priv fn says(mut c: Call, words: str, now: u64) -> Vec<Act> {
+    let out: Vec<Act> = []
+    c.receive("{\"type\":\"prompt\",\"voicePrompt\":\"$words\",\"lang\":\"en-US\",\"last\":true}", now, mut out)
+    out
+}
+
+priv fn hears(mut c: Call, message: str, now: u64) -> Vec<Act> {
+    let out: Vec<Act> = []
+    c.receive(message, now, mut out)
+    out
+}
+
+priv fn answers(mut c: Call, say: str, then: Then, now: u64) -> Vec<Act> {
+    let out: Vec<Act> = []
+    c.answer(say, then, now, mut out)
+    out
+}
+
+priv fn at(mut c: Call, now: u64) -> Vec<Act> {
+    let out: Vec<Act> = []
+    c.tick(now, mut out)
+    out
+}
+
+priv fn asked(speech: str, heard: Option<str>) -> Act {
+    Act.Ask { call: "CA1", speech: speech.clone(), key: "", heard: heard.clone() }
+}
+
+priv fn spoke(text: str) -> Act { Act.Speak { text: text.clone(), open: true, last: true } }
+
+priv fn begins(text: str) -> Act { Act.Speak { text: text.clone(), open: true, last: false } }
+
+priv const EAGER: str = "{\"type\":\"eagerEndOfTurn\",\"voicePrompt\":\"How much?\"}"
+
+test "a question is asked, answered and spoken" {
+    let c = started()
+    assert says(mut c, "Are you open today?", 100) == [asked("Are you open today?", .None)]
+    assert answers(mut c, "Yes, until five.", Then.Listen, 900) == [spoke("Yes, until five.")]
+}
+
+test "nothing is asked before the call says hello, or for a message it cannot read" {
+    let c = Call {}
+    assert says(mut c, "hi", 0).len() == 0
+    assert at(mut c, 1_000_000).len() == 0
+    let d = started()
+    assert hears(mut d, "not json", 1).len() == 0
+    assert hears(mut d, "{\"type\":\"prompt\",\"voicePrompt\":7}", 1).len() == 0
+    assert hears(mut d, "{\"type\":\"prompt\",\"voicePrompt\":\"half\",\"last\":false}", 1).len() == 0
+    assert hears(mut d, "{\"type\":\"new-thing\"}", 1).len() == 0
+}
+
+test "an interrupted answer says how much was heard" {
+    let c = started()
+    let _ = says(mut c, "What do you do?", 0)
+    let _ = answers(mut c, "We clean windows and gutters.", Then.Listen, 500)
+    assert hears(mut c, "{\"type\":\"interrupt\",\"utteranceUntilInterrupt\":\"We clean windows\",\"durationUntilInterruptMs\":460}", 900).len() == 0
+    assert says(mut c, "How much?", 1_500) == [asked("How much?", .Some("We clean windows"))]
+    // The next question starts afresh.
+    let _ = answers(mut c, "I can take a message.", Then.Listen, 2_000)
+    assert says(mut c, "Fine", 6_000) == [asked("Fine", .None)]
+}
+
+test "a likely end of speech is thought about, and asked only once it is certain" {
+    let c = started()
+    assert hears(mut c, EAGER, 100) == [Act.Guess { call: "CA1", speech: "How much?", heard: .None }]
+    assert hears(mut c, "{\"type\":\"turnResumed\"}", 200).len() == 0
+    assert says(mut c, "How much is a roof?", 900) == [asked("How much is a roof?", .None)]
+    // Nothing is guessed while an answer is on its way.
+    assert hears(mut c, EAGER, 1_000).len() == 0
+}
+
+test "an answer is spoken as it comes" {
+    let c = started()
+    let _ = says(mut c, "How much?", 0)
+    assert answers(mut c, "It depends.", Then.More, 400) == [begins("It depends.")]
+    assert at(mut c, 3_000).len() == 0
+    assert answers(mut c, "Where is it?", Then.Said, 600) == [spoke("Where is it?")]
+    assert answers(mut c, "", Then.Listen, 700).len() == 0
+    assert hears(mut c, "{\"type\":\"interrupt\",\"utteranceUntilInterrupt\":\"It\"}", 800).len() == 0
+    assert says(mut c, "Provo", 1_500) == [asked("Provo", .Some("It"))]
+}
+
+test "the rest of an answer cut off while it comes is not spoken" {
+    let c = started()
+    let _ = says(mut c, "How much?", 0)
+    let _ = answers(mut c, "It depends.", Then.More, 400)
+    let _ = hears(mut c, "{\"type\":\"interrupt\",\"utteranceUntilInterrupt\":\"It\"}", 500)
+    assert says(mut c, "Roughly", 700).len() == 0
+    assert answers(mut c, "Where is it?", Then.Said, 800).len() == 0
+    assert answers(mut c, "", Then.Listen, 900) == [asked("Roughly", .Some("It"))]
+}
+
+test "words said while thinking replace the unheard answer" {
+    let c = started()
+    let _ = says(mut c, "I'd like to book", 0)
+    assert says(mut c, "for Tuesday", 400).len() == 0
+    assert answers(mut c, "Which day?", Then.Listen, 900) == [asked("for Tuesday", .Some(""))]
+    assert answers(mut c, "Tuesday it is.", Then.Listen, 1_500) == [spoke("Tuesday it is.")]
+}
+
+test "a caller who never stops still gets an answer" {
+    let c = started()
+    let _ = says(mut c, "one", 0)
+    for i in 0..2 {
+        let _ = says(mut c, "more", 100 + i)
+        let _ = answers(mut c, "Unheard.", Then.Listen, 200 + i)
+    }
+    let _ = says(mut c, "more", 300)
+    assert answers(mut c, "Heard.", Then.Listen, 400) == [spoke("Heard."), asked("more", .None)]
+}
+
+test "a goodbye is finished before the call ends" {
+    let c = started()
+    let _ = says(mut c, "That's all", 0)
+    let bye = "Thank you for calling. Goodbye."
+    assert answers(mut c, bye, Then.End, 1_000) == [Act.Speak { text: bye, open: false, last: true }]
+    // The end of an earlier line does not cut it off, and nothing more is asked.
+    let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"agentSpeaking\",\"value\":\"off\"}", 1_100)
+    assert says(mut c, "wait", 1_200).len() == 0
+    assert at(mut c, 1_300).len() == 0
+    let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"agentSpeaking\",\"value\":\"off\"}", 4_000)
+    assert at(mut c, 4_001) == [Act.End { reason: "done", said: "wait" }]
+    assert at(mut c, 90_000).len() == 0
+}
+
+test "a goodbye ends on time when nobody reports the speaking" {
+    let c = started()
+    let _ = says(mut c, "Can I speak to someone?", 0)
+    let _ = answers(mut c, "I'll put you through.", Then.Transfer, 0)
+    assert at(mut c, 1_000).len() == 0
+    assert at(mut c, 10_000) == [Act.End { reason: "transfer", said: "" }]
+}
+
+test "silence is asked about once, then ends the call" {
+    let c = started()
+    let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"agentSpeaking\",\"value\":\"off\"}", 5_000)
+    assert at(mut c, 12_999).len() == 0
+    assert at(mut c, 13_000) == [spoke("Sorry, I didn't hear anything. Are you still there?")]
+    assert at(mut c, 14_000).len() == 0
+    let bye = at(mut c, 60_000)
+    assert bye.len() == 1
+    assert at(mut c, 90_000) == [Act.End { reason: "silent", said: "" }]
+}
+
+test "a caller who is speaking is not called silent" {
+    let c = started()
+    let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"agentSpeaking\",\"value\":\"off\"}", 1_000)
+    let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"clientSpeaking\",\"value\":\"on\"}", 8_000)
+    assert at(mut c, 20_000).len() == 0
+}
+
+test "a slow answer is covered once, and a lost one hands the call back" {
+    let c = started()
+    let _ = says(mut c, "Hello?", 0)
+    assert at(mut c, 2_499).len() == 0
+    assert at(mut c, 2_500) == [spoke("One moment, please.")]
+    assert at(mut c, 5_000).len() == 0
+    // Cutting into the filler says nothing about the answer.
+    let _ = hears(mut c, "{\"type\":\"interrupt\",\"utteranceUntilInterrupt\":\"One\"}", 5_100)
+    let _ = at(mut c, 20_000)
+    assert at(mut c, 20_100) == [Act.End { reason: "failed", said: "" }]
+    // Its answer comes too late to matter.
+    assert answers(mut c, "Hi", Then.Listen, 20_200).len() == 0
+}
+
+test "HighWest failing hands the call back at once" {
+    let c = started()
+    let _ = says(mut c, "Hello?", 0)
+    let out: Vec<Act> = []
+    c.fail_over(10, mut out)
+    c.tick(10, mut out)
+    assert out == [Act.End { reason: "failed", said: "" }]
+}
+
+test "typed keys go together once the typing stops" {
+    let c = started()
+    let digits = ["4", "1", "5"]
+    for i in 0..3 {
+        let digit = digits[i]
+        assert hears(mut c, "{\"type\":\"dtmf\",\"digit\":\"$digit\"}", 1_000 * i).len() == 0
+        assert at(mut c, 1_000 * i + 900).len() == 0
+    }
+    assert at(mut c, 3_500) == [Act.Ask { call: "CA1", speech: "", key: "415", heard: .None }]
+    // An answer that comes while the caller types waits for the rest.
+    let _ = hears(mut c, "{\"type\":\"dtmf\",\"digit\":\"2\"}", 4_000)
+    assert answers(mut c, "Yes?", Then.Listen, 4_100).len() == 0
+    assert at(mut c, 5_500) == [Act.Ask { call: "CA1", speech: "", key: "2", heard: .Some("") }]
+}
+
+test "a caller who cuts in and talks for a while is not hurried" {
+    let c = started()
+    let _ = says(mut c, "What do you do?", 0)
+    let _ = answers(mut c, "We clean windows and gutters.", Then.Listen, 500)
+    let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"clientSpeaking\",\"value\":\"on\"}", 3_000)
+    let _ = hears(mut c, "{\"type\":\"interrupt\",\"utteranceUntilInterrupt\":\"We clean\"}", 3_050)
+    let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"agentSpeaking\",\"value\":\"off\"}", 3_100)
+    assert at(mut c, 60_000).len() == 0
+    let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"clientSpeaking\",\"value\":\"off\"}", 60_100)
+    assert says(mut c, "A long story", 60_900) == [asked("A long story", .Some("We clean"))]
+}
+
+test "words no question carried go back with the call" {
+    let c = started()
+    let _ = says(mut c, "Ada, a leak", 0)
+    let _ = says(mut c, "call me on 415", 500)
+    let _ = answers(mut c, "Thanks. Goodbye.", Then.End, 1_000)
+    let _ = says(mut c, "555 0123", 1_200)
+    let _ = hears(mut c, "{\"type\":\"dtmf\",\"digit\":\"9\"}", 1_300)
+    assert at(mut c, 20_000) == [Act.End { reason: "done", said: "call me on 415 555 0123 (pressed 9)" }]
+}
+
+test "a noisy line does not hold a call open for ever" {
+    let c = started()
+    for i in 0..66 {
+        let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"clientSpeaking\",\"value\":\"on\"}", 10_000 * i)
+        let _ = hears(mut c, "{\"type\":\"info\",\"name\":\"clientSpeaking\",\"value\":\"off\"}", 10_000 * i + 5_000)
+        assert at(mut c, 10_000 * i + 9_000).len() == 0
+    }
+    assert at(mut c, 660_000).len() == 1
+    assert at(mut c, 700_000) == [Act.End { reason: "done", said: "" }]
+}
+
+test "a call picked up again asks soon for what was missed" {
+    let c = Call {}
+    assert hears(mut c, "{\"type\":\"setup\",\"callSid\":\"CA1\",\"connectionType\":\"reconnect\",\"reconnectAttempt\":1}", 0).len() == 0
+    assert at(mut c, 1_999).len() == 0
+    assert at(mut c, 2_000).len() == 1
+    let d = Call {}
+    let _ = hears(mut d, "{\"type\":\"setup\",\"callSid\":\"CA1\",\"connectionType\":\"reconnect\"}", 0)
+    assert says(mut d, "still here", 100) == [asked("still here", .None)]
+}
+
+test "very long speech is cut at a whole letter" {
+    let c = started()
+    let long = ""
+    for _i in 0..600 { long.push("éa") }
+    let out = says(mut c, long, 0)
+    match out[0] {
+        Act.Ask { speech, .. } => assert speech.len() <= 1_000 && speech.len() > 990,
+        _ => assert false,
+    }
+}
+
+test "an answer that turns out to be over is closed" {
+    let c = started()
+    let _ = says(mut c, "Hello?", 0)
+    let _ = answers(mut c, "Sure.", Then.More, 500)
+    assert answers(mut c, "", Then.Listen, 600) == [Act.Speak { text: "", open: true, last: true }]
+    let _ = says(mut c, "And?", 2_000)
+    let _ = answers(mut c, "Yes.", Then.Said, 2_500)
+    assert answers(mut c, "", Then.Listen, 2_600).len() == 0
+}
+
+test "a caller who keeps pausing sets off only a few guesses" {
+    let c = started()
+    for i in 0..3 { assert hears(mut c, EAGER, 100 * i).len() == 1 }
+    assert hears(mut c, EAGER, 400).len() == 0
+    let _ = says(mut c, "How much?", 500)
+    let _ = answers(mut c, "A lot.", Then.Listen, 600)
+    assert hears(mut c, EAGER, 2_000).len() == 1
+}
+
+test "words that are probably finished are not waited for long" {
+    let c = started()
+    assert hears(mut c, EAGER, 100).len() == 1
+    assert at(mut c, 449).len() == 0
+    assert at(mut c, 450) == [asked("How much?", .None)]
+    // The phone service being certain at last adds nothing.
+    assert says(mut c, "How much?", 1_000).len() == 0
+    assert answers(mut c, "A lot.", Then.Listen, 1_100) == [spoke("A lot.")]
+    assert says(mut c, "How much?", 5_000) == [asked("How much?", .None)]
+    // A caller who was not finished after all is asked about for the rest only.
+    let d = started()
+    let _ = hears(mut d, EAGER, 100)
+    let _ = at(mut d, 450)
+    let _ = hears(mut d, "{\"type\":\"turnResumed\"}", 500)
+    assert says(mut d, "How much, for a roof?", 900).len() == 0
+    assert answers(mut d, "A lot.", Then.Listen, 1_000) == [asked("for a roof?", .Some(""))]
+}
+
+test "a longer word is not taken for the same words going on" {
+    let c = started()
+    let _ = hears(mut c, "{\"type\":\"eagerEndOfTurn\",\"voicePrompt\":\"Can I\"}", 100)
+    let _ = at(mut c, 450)
+    assert says(mut c, "Can Ivy help é?", 900).len() == 0
+    assert answers(mut c, "Yes?", Then.Listen, 1_000) == [asked("Can Ivy help é?", .Some(""))]
+}
+
+test "a caller who goes on is waited for" {
+    let c = started()
+    let _ = hears(mut c, EAGER, 100)
+    let _ = hears(mut c, "{\"type\":\"turnResumed\"}", 300)
+    assert at(mut c, 1_000).len() == 0
+    assert says(mut c, "How much is it?", 1_500) == [asked("How much is it?", .None)]
+}

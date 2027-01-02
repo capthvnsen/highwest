@@ -113,11 +113,11 @@ impl TodayMail {
 }
 
 /// A message of theirs nobody has marked done. One asking to stop has its own line.
-const UNANSWERED: &str = "direction = 'in' AND state = 'received' AND handled_at IS NULL
+pub(crate) const UNANSWERED: &str = "direction = 'in' AND state = 'received' AND handled_at IS NULL
     AND NOT (coalesce(flag, '') = 'asked_stop' AND flag_done_at IS NULL)";
 
 /// A message somebody is to look at: it failed since `?1`, and nothing after it got through.
-const UNSENT: &str = "m.state = 'failed' AND m.handled_at IS NULL
+pub(crate) const UNSENT: &str = "m.state = 'failed' AND m.handled_at IS NULL
            -- A group message's own page says who it didn't reach.
            AND (m.group_id IS NULL OR m.approved_by IS NOT NULL)
            AND max(m.created_at, coalesce(m.status_at, 0)) > ?1
@@ -693,7 +693,7 @@ pub fn sections(
 fn member_only() -> Response {
     bare(
         StatusCode::FORBIDDEN,
-        "You can see Today but not change it.",
+        "You can see the Dashboard but not change it.",
     )
 }
 
@@ -772,7 +772,7 @@ fn edit_markup(
         theme_of(h),
         &format!("/messages/{id}"),
         title,
-        &[("Today", "/today"), (title, "")],
+        &[("Dashboard", "/today"), (title, "")],
         body,
     )
 }
@@ -805,7 +805,7 @@ fn look_again(me: &Person, h: &HeaderMap, id: i64, w: &send::Waiting, saw: &str)
         theme_of(h),
         "/today",
         "Look again",
-        &[("Today", "/today"), ("Look again", "")],
+        &[("Dashboard", "/today"), ("Look again", "")],
         body,
     )
 }

@@ -248,6 +248,7 @@ pub(super) async fn boot_at(
         cx: super::offline_cx(),
         tests: Default::default(),
         stopped_at: Default::default(),
+        voice: Default::default(),
         home_url: None,
         public_api: true,
         key_hashes: db.call(|c| highwest::api::Hashes::read(c)).await.unwrap(),

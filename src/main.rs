@@ -127,6 +127,7 @@ async fn main() {
         proxies,
         known: Default::default(),
         google,
+        voice: Default::default(),
     });
     engine::spawn(db.clone(), wake, state.after_tick(), state.outbox.clone());
     highwest::send::spawn(state.clone());
@@ -143,6 +144,9 @@ async fn main() {
             eprintln!("cannot listen on {listen}: {e}");
             std::process::exit(1);
         });
+    if let Ok(here) = listener.local_addr() {
+        highwest::voice::spawn(state.clone(), here);
+    }
     eprintln!("ready in {} ms", started.elapsed().as_millis());
 
     let stop = Arc::new(tokio::sync::Notify::new());

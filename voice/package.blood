@@ -1,0 +1,16 @@
+/// The live side of the AI phone agent: one small program that holds each call's connection
+/// and asks HighWest for every word. HighWest starts it and is the only thing that talks to it.
+Package {
+    name: "voice"
+    version: "0.1.0"
+    entry: "voice.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

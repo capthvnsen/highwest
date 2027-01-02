@@ -69,7 +69,7 @@ fn boxed(page: &str, key: &str, mark: &str, words: &[&str]) {
 fn taken(page: &str) -> Vec<&str> {
     page.split("<path class=\"wire taken\" d=\"M")
         .skip(1)
-        .map(|rest| &rest[..rest.find(['C', 'h', 'l']).unwrap()])
+        .map(|rest| &rest[..rest.find(['L', 'Q', 'l']).unwrap()])
         .collect()
 }
 
@@ -198,7 +198,7 @@ async fn each_step_says_what_happened_and_how_long_it_took() {
         &page,
         "s4",
         "skipped",
-        &[">Skipped: No open deal<", ">Took under a second<"],
+        &[">Skipped: No open opportunity<", ">Took under a second<"],
     );
     let rows = list(&page);
     for needle in [
@@ -206,7 +206,7 @@ async fn each_step_says_what_happened_and_how_long_it_took() {
         "Took the No path.",
         "Took 2 days 3 hours",
         "Ran 3 hours late",
-        "Skipped: No open deal.",
+        "Skipped: No open opportunity.",
     ] {
         assert!(rows.contains(needle), "missing {needle}: {rows}");
     }
@@ -243,7 +243,7 @@ async fn a_box_opens_what_happened_there() {
         "Started ",
         "Waiting 4 days 23 hours",
         "Ran 5 minutes late",
-        ">Close<",
+        "aria-label=\"Close\"",
     ] {
         assert!(open.contains(needle), "missing {needle}: {open}");
     }
@@ -388,7 +388,7 @@ async fn every_way_a_wait_can_stand_or_end_is_drawn() {
 
     let page = run_page(&t, stopped).await;
     assert!(page.contains("Stopped by Ada Lane"), "{page}");
-    assert!(!page.contains("Stop run"), "{page}");
+    assert!(!page.contains("Stop enrollment"), "{page}");
     boxed(
         &page,
         "s0",
@@ -431,7 +431,7 @@ async fn finished_stopped_failed_and_refused_runs_are_drawn() {
     t.drain(now).await;
     let page = run_page(&t, by_step).await;
     assert!(page.contains(">Finished<"), "{page}");
-    boxed(&page, "s0", "would", &[">Stopped the run<"]);
+    boxed(&page, "s0", "would", &[">Stopped the enrollment<"]);
     assert_eq!(taken(&page).len(), 2, "nothing leaves a Stop");
     assert_eq!(took(&t, by_step).await, "a:-");
 
@@ -504,7 +504,7 @@ async fn finished_stopped_failed_and_refused_runs_are_drawn() {
         boxed(&page, key, "unreached", &["Not reached."]);
     }
     assert!(
-        list(&page).contains("This run didn't reach a step."),
+        list(&page).contains("This enrollment didn't reach a step."),
         "{page}"
     );
 
@@ -542,7 +542,7 @@ async fn a_send_step_says_what_became_of_its_message() {
     );
     let page = run_page(&t, run).await;
     assert!(page.contains(">Waiting<"), "{page}");
-    boxed(&page, "s0", "waits", &[">Waits on Today<"]);
+    boxed(&page, "s0", "waits", &[">Waits on the Dashboard<"]);
 
     let first = t.first_message().await;
     let seen = t.seen(first).await;
@@ -574,7 +574,7 @@ async fn a_send_step_says_what_became_of_its_message() {
             "fails",
             ">Not sent: It bounced<",
         ),
-        ("state = 'unconfirmed'", "waits", ">Waits on Today<"),
+        ("state = 'unconfirmed'", "waits", ">Waits on the Dashboard<"),
         ("state = 'discarded'", "skipped", "It was not sent."),
     ] {
         t.sql(&format!("UPDATE messages SET {set} WHERE id = {first}"))
@@ -604,10 +604,13 @@ async fn the_trigger_the_run_started_by_is_the_one_marked() {
     let run = t.sql_i64("SELECT max(id) FROM runs").await;
     let page = run_page(&t, run).await;
     assert!(
-        !node(&page, "t0").contains("The run started here"),
+        !node(&page, "t0").contains("The enrollment started here"),
         "{page}"
     );
-    assert!(node(&page, "t1").contains("The run started here"), "{page}");
+    assert!(
+        node(&page, "t1").contains("The enrollment started here"),
+        "{page}"
+    );
     assert!(
         node(&page, "t1").starts_with("<a class=\"node would\""),
         "{page}"
@@ -618,7 +621,7 @@ async fn the_trigger_the_run_started_by_is_the_one_marked() {
     );
     let other = see(&t, &format!("/runs/{run}?trigger=0")).await;
     assert!(
-        panel(&other).contains("The run did not start here."),
+        panel(&other).contains("The enrollment did not start here."),
         "{other}"
     );
 }
@@ -667,7 +670,7 @@ async fn a_past_run_offers_nothing_that_edits_and_keeps_its_plain_list() {
         assert!(list(&page).contains("Waiting until "), "{page}");
         assert!(main.contains("view=list"), "{main}");
         assert!(
-            main.contains(&format!("href=\"/workflows/{id}/runs\">All runs<")),
+            main.contains(&format!("href=\"/workflows/{id}/runs\">All enrollments<")),
             "{main}"
         );
     }
@@ -690,7 +693,7 @@ async fn a_run_is_seen_by_exactly_those_who_see_its_workflow() {
             let (status, _, page) = t.get(path, Some(&t.person(role))).await;
             assert_eq!(status, StatusCode::OK, "{role} {path}");
             assert_eq!(
-                page.contains("Stop run"),
+                page.contains("Stop enrollment"),
                 path != &paths[0] && role != "viewer",
                 "{role} {path}"
             );
@@ -784,7 +787,7 @@ async fn the_list_names_the_step_a_run_stands_on_without_a_record_of_it() {
     .await;
     let page = run_page(&t, run).await;
     assert!(
-        list(&page).contains("The run needs attention at this step."),
+        list(&page).contains("The enrollment needs attention at this step."),
         "{page}"
     );
     assert!(list(&page).contains("state-failed"), "{page}");

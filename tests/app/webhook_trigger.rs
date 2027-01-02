@@ -1518,7 +1518,7 @@ async fn testing_with_a_sample_contact_needs_no_post_and_writes_nothing() {
     let path = format!("/workflows/{send}?panel=test&contact=sample");
     let page = untouched(&t, &fake, &member, &path).await;
     assert!(
-        page.contains("Would email ") && !page.contains("Would wait on Today"),
+        page.contains("Would email ") && !page.contains("Would wait on the Dashboard"),
         "{page}"
     );
 }

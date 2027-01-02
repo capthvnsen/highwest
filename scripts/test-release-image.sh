@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the release image with no network and proves the test-only sign-in cannot be in it:
-# the image adds exactly /highwest and /data to the pinned distroless base, and the binary
+# the image adds exactly /highwest, /voice and /data to the pinned distroless base, and the binary
 # carries none of dev-signer's text.
 set -eu
 cd "$(dirname "$0")/.."
@@ -10,6 +10,7 @@ TAG=${1:-highwest-check-$id}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 scripts/prune-builds.sh
+scripts/build-voice.sh
 docker build -q --network none -t "$TAG" . >"$tmp/build.log" 2>&1 || { cat "$tmp/build.log"; exit 1; }
 files() {
   c=$(docker create --entrypoint /never-run "$1")  # created only to list files, never started
@@ -20,8 +21,8 @@ files() {
 files "$BASE" "$tmp/base"
 files "$TAG" "$tmp/ours" /highwest
 added=$(comm -13 "$tmp/base" "$tmp/ours" | tr '\n' ' ')
-if [ "$added" != "data highwest " ]; then
-  echo "FAIL: the release image adds more than /highwest and /data: $added"; exit 1
+if [ "$added" != "data highwest voice " ]; then
+  echo "FAIL: the release image adds more than /highwest, /voice and /data: $added"; exit 1
 fi
 if grep -a -q -e 'Local test sign-in' -e 'dev-signer' -e '_dev/signin' -e 'dev_person' "$tmp/bin"; then
   echo "FAIL: the release binary contains dev-signer text"; exit 1
