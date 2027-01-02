@@ -90,7 +90,45 @@ pub struct CallHook {
     pub reject: Option<CallReject>,
     /// A checked Twilio voice or speech post for the receptionist. Telnyx never has one.
     pub voice: Option<VoicePost>,
+    /// A post about one of HighWest's own calls to a person, and nothing else then.
+    pub leg: Option<LegPost>,
 }
+
+/// A checked post about a call HighWest made to a person: `calls` answers it.
+pub struct LegPost {
+    pub token: String,
+    /// What it reports or asks: `at` in the address HighWest gave for it.
+    pub step: String,
+    pub sid: String,
+    /// The call's own status, and how the customer's line that it dialled ended.
+    pub status: String,
+    pub dialled: String,
+    pub seconds: Option<i64>,
+    pub digits: String,
+}
+
+/// Whom HighWest calls for a person.
+pub enum Ring<'a> {
+    /// Their browser, as `login` signed it in.
+    Browser(&'a Value),
+    Cell(&'a str),
+}
+
+/// One call HighWest starts. The provider asks `url` what to do once it is answered.
+pub struct OutCall<'a> {
+    pub to: Ring<'a>,
+    pub url: &'a str,
+    pub status_url: &'a str,
+    pub ring_seconds: i64,
+}
+
+/// The longest any call lasts, in seconds.
+pub const CALL_SECONDS: u32 = 2 * 3600;
+/// How long a browser's login lasts. An hour is enough to start; the page asks again in a long call.
+const LOGIN_SECONDS: i64 = 3600;
+/// The most the calls HighWest starts may cost in one day, in US dollars, where the provider can
+/// hold it to that.
+pub const DAY_DOLLARS: &str = "25.00";
 
 /// The parts of one signed Twilio call post the receptionist needs. `connection_id` and `key`
 /// are filled in by the inbox, which knows which connection the secret address belongs to.
@@ -322,10 +360,13 @@ pub(crate) fn takes_messages(c: &rusqlite::Connection) -> rusqlite::Result<bool>
     Ok(crate::email::active(c, "text")?.is_some_and(|x| receptionist(&x.settings).is_some()))
 }
 
-/// Whether either answering mode is on, for switching between them without reading the
-/// number's routing again or overwriting the one saved copy.
+/// Whether HighWest answers the number, for switching between modes without reading the
+/// number's routing again or overwriting the one saved copy. Mode `people` is off in all but
+/// that: people ring first, and nothing answers after them.
 pub fn calls_answered(settings: &Value) -> bool {
-    forwarding(settings).is_some() || receptionist(settings).is_some()
+    forwarding(settings).is_some()
+        || receptionist(settings).is_some()
+        || (settings["calls"]["mode"] == "people" && saved_voice(settings).is_some())
 }
 
 /// The saved voice routing in a connection's settings, if a complete one is there.
@@ -434,6 +475,21 @@ pub trait TextProvider: Send + Sync {
 
     /// Writes back a routing `read_voice` returned, empty values included.
     fn restore_voice(&self, saved: &VoiceRouting) -> Result<(), ProviderError>;
+
+    /// Makes what calls from and to a browser need in the account. `made` keeps each thing as it
+    /// is made, so a try that broke off goes on from there and `unmake_calls` finds them all.
+    fn make_calls(&self, voice_url: &str, made: &mut Value) -> Result<(), ProviderError>;
+    /// Removes exactly what `made` names, and each thing from it once it is gone.
+    fn unmake_calls(&self, voice_url: &str, made: &mut Value) -> Result<(), ProviderError>;
+    /// What one person's browser signs in with.
+    fn make_caller(&self, made: &Value) -> Result<Value, ProviderError>;
+    /// A short-lived login for `make_caller`'s answer. It can be called and can call nobody.
+    fn login(&self, made: &Value, caller: &Value, now: i64) -> Option<String>;
+    /// Starts a call from the business's number; its id, when the provider's answer has one.
+    fn start_call(&self, made: &Value, call: &OutCall) -> Result<Option<String>, ProviderError>;
+    /// Sends a call on to the document at `url`, or ends it.
+    fn change_call(&self, made: &Value, sid: &str, url: Option<&str>) -> Result<(), ProviderError>;
+
     /// One page of texts in (Twilio) or blocked numbers (Telnyx) since `since`, from the
     /// provider's own list, for the start-up backstop; `page` is what an earlier call gave as
     /// the next one.
@@ -1082,6 +1138,95 @@ impl TextProvider for Twilio {
         read_call_form(held, &f, inbound, &answers)
     }
 
+    fn make_calls(&self, _voice_url: &str, made: &mut Value) -> Result<(), ProviderError> {
+        if made["key"].is_string() {
+            return Ok(());
+        }
+        let key = self
+            .post("/Keys.json")
+            .send_form(&[("FriendlyName", "HighWest calls")]);
+        let key = json_of(answer(key, false).map_err(|(e, _)| e)?);
+        let (Some(sid), Some(secret)) = (key["sid"].as_str(), key["secret"].as_str()) else {
+            return Err(ProviderError::Temporary("unreadable"));
+        };
+        made["key"] = sid.into();
+        made["secret"] = secret.into();
+        Ok(())
+    }
+
+    fn unmake_calls(&self, _voice_url: &str, made: &mut Value) -> Result<(), ProviderError> {
+        if let Some(sid) = made["key"].as_str() {
+            let path = self.path(&format!("/Keys/{}.json", crate::web::url_encode(sid)));
+            gone(
+                agent()
+                    .delete(&path)
+                    .set("Authorization", &self.auth())
+                    .call(),
+            )?;
+        }
+        *made = json!({});
+        Ok(())
+    }
+
+    fn make_caller(&self, _made: &Value) -> Result<Value, ProviderError> {
+        // Twilio takes letters, digits and underscores in a name.
+        let name = crate::email::random_token().replace('-', "_");
+        Ok(json!({ "id": format!("highwest_{name}") }))
+    }
+
+    fn login(&self, made: &Value, caller: &Value, now: i64) -> Option<String> {
+        let (key, at) = (made["key"].as_str()?, now / 1000);
+        // No outgoing application: this login only ever takes calls.
+        let claims = json!({
+            "jti": format!("{key}-{}", crate::email::random_token()),
+            "iss": key,
+            "sub": self.account,
+            "iat": at,
+            "exp": at + LOGIN_SECONDS,
+            "grants": { "identity": caller["id"].as_str()?, "voice": { "incoming": { "allow": true } } },
+        });
+        let head = json!({ "typ": "JWT", "alg": "HS256", "cty": "twilio-fpa;v=1" });
+        hs256(&head, &claims, made["secret"].as_str()?.as_bytes())
+    }
+
+    fn start_call(&self, _made: &Value, call: &OutCall) -> Result<Option<String>, ProviderError> {
+        let to = match call.to {
+            Ring::Browser(who) => format!("client:{}", who["id"].as_str().unwrap_or("")),
+            Ring::Cell(phone) => phone.to_owned(),
+        };
+        let started = answer(
+            self.post("/Calls.json").send_form(&[
+                ("To", to.as_str()),
+                ("From", &self.number),
+                ("Url", call.url),
+                ("Method", "POST"),
+                ("StatusCallback", call.status_url),
+                ("StatusCallbackMethod", "POST"),
+                ("Timeout", &call.ring_seconds.to_string()),
+                ("TimeLimit", &CALL_SECONDS.to_string()),
+            ]),
+            true,
+        );
+        let started = json_of(started.map_err(|(e, _)| e)?);
+        Ok(started["sid"].as_str().map(str::to_owned))
+    }
+
+    fn change_call(
+        &self,
+        _made: &Value,
+        sid: &str,
+        url: Option<&str>,
+    ) -> Result<(), ProviderError> {
+        let path = format!("/Calls/{}.json", crate::web::url_encode(sid));
+        let form = match url {
+            Some(url) => vec![("Url", url), ("Method", "POST")],
+            None => vec![("Status", "completed")],
+        };
+        answer(self.post(&path).send_form(&form), false)
+            .map(|_| ())
+            .map_err(|(e, _)| e)
+    }
+
     fn since(&self, since: i64, page: Option<&str>) -> Option<Result<Page, ProviderError>> {
         let q = format!(
             "/Messages.json?To={}&DateSent%3E={}&PageSize=100",
@@ -1144,6 +1289,55 @@ struct Answers<'a> {
     receptionist: bool,
 }
 
+/// A post about a call HighWest made to a person, which the address says.
+fn leg_post(held: &HeldRequest, f: &std::collections::BTreeMap<String, String>) -> Option<LegPost> {
+    let (_, q) = held.url.split_once('?')?;
+    let asked = |name: &str| {
+        form_urlencoded::parse(q.as_bytes())
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+    };
+    let get = |k: &str| f.get(k).cloned().unwrap_or_default();
+    // Telnyx may give how a dialled line went as the call's own status.
+    let dialled = match get("DialCallStatus") {
+        s if s.is_empty() => get("CallStatus"),
+        s => s,
+    };
+    Some(LegPost {
+        token: asked("leg")?,
+        step: asked("at").unwrap_or_default(),
+        sid: get("CallSid"),
+        status: get("CallStatus"),
+        dialled,
+        seconds: get("DialCallDuration").parse().ok(),
+        digits: get("Digits"),
+    })
+}
+
+/// A JSON Web Token signed with HMAC-SHA256.
+fn hs256(head: &Value, claims: &Value, key: &[u8]) -> Option<String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    let said = format!(
+        "{}.{}",
+        B64.encode(head.to_string()),
+        B64.encode(claims.to_string())
+    );
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).ok()?;
+    mac.update(said.as_bytes());
+    Some(format!(
+        "{said}.{}",
+        B64.encode(mac.finalize().into_bytes())
+    ))
+}
+
+/// What is already gone is as good as removed.
+fn gone(r: Result<ureq::Response, ureq::Error>) -> Result<(), ProviderError> {
+    match r {
+        Err(ureq::Error::Status(404, _)) => Ok(()),
+        r => answer(r, false).map(|_| ()).map_err(|(e, _)| e),
+    }
+}
+
 /// Reads a checked voice post in Twilio's form, which Telnyx's TeXML shares.
 fn read_call_form(
     held: &HeldRequest,
@@ -1159,6 +1353,16 @@ fn read_call_form(
     let mut dial_result = false;
     let mut session = None;
     let mut turn = None;
+    if let Some(leg) = leg_post(held, f) {
+        return Ok(CallHook {
+            once: None,
+            items: Vec::new(),
+            answer: CallAnswer::EmptyTwiml,
+            reject: None,
+            voice: None,
+            leg: Some(leg),
+        });
+    }
     if let Some((_, q)) = held.url.split_once('?') {
         for (k, v) in form_urlencoded::parse(q.as_bytes()) {
             if k.as_ref() == "dial" && v.as_ref() == "1" {
@@ -1207,6 +1411,7 @@ fn read_call_form(
             answer: CallAnswer::DialResult,
             reject: None,
             voice: None,
+            leg: None,
         });
     }
     // A final CallStatus is the number's status callback; anything else is a voice request
@@ -1267,6 +1472,7 @@ fn read_call_form(
         },
         reject: None,
         voice,
+        leg: None,
     })
 }
 
@@ -1330,18 +1536,53 @@ impl Telnyx {
         Ok(all.iter().find(|a| a["voice_url"] == voice_url).cloned())
     }
 
-    /// Makes the application, or brings the one with this id up to date.
-    fn save_application(&self, voice_url: &str, id: Option<&str>) -> Result<String, ProviderError> {
-        // Without an outbound voice profile Telnyx lets no call out, so nobody could be put
-        // through to a person.
+    /// The first of the account's outbound voice profiles that lets calls out, but not `except`.
+    fn calls_out_by(&self, except: Option<&str>) -> Result<Option<String>, ProviderError> {
         let v = json_of(
             answer(self.req("GET", "/v2/outbound_voice_profiles").call(), false)
                 .map_err(|(e, _)| e)?,
         );
-        let profile = v["data"]
+        Ok(v["data"]
             .as_array()
-            .and_then(|all| all.iter().find(|p| p["enabled"] != false))
-            .and_then(|p| p["id"].as_str());
+            .and_then(|all| {
+                all.iter()
+                    .find(|p| p["enabled"] != false && p["id"].as_str() != except)
+            })
+            .and_then(|p| p["id"].as_str())
+            .map(str::to_owned))
+    }
+
+    /// Makes one thing in the account; what Telnyx says of it, its id among that.
+    fn make(&self, path: &str, wanted: Value) -> Result<Value, ProviderError> {
+        let made = answer(json_send(self.req("POST", path), wanted), false);
+        let made = json_of(made.map_err(|(e, _)| e)?)["data"].take();
+        if made["id"].is_string() {
+            Ok(made)
+        } else {
+            Err(ProviderError::Temporary("unreadable"))
+        }
+    }
+
+    /// Where the account's calls are started and changed.
+    fn texml(&self, made: &Value) -> String {
+        let account = made["account"].as_str().unwrap_or("");
+        format!("/v2/texml/Accounts/{}", crate::web::url_encode(account))
+    }
+
+    /// Makes the application, or brings the one with this id up to date. Calls go out by
+    /// `profile`, or by the account's own.
+    fn save_application(
+        &self,
+        voice_url: &str,
+        id: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<String, ProviderError> {
+        // Without an outbound voice profile Telnyx lets no call out, so nobody could be put
+        // through to a person.
+        let profile = match profile {
+            Some(ours) => Some(ours.to_owned()),
+            None => self.calls_out_by(None)?,
+        };
         let mut wanted = json!({
             "friendly_name": "HighWest",
             "voice_url": voice_url,
@@ -1690,7 +1931,7 @@ impl TextProvider for Telnyx {
             .is_some_and(|profile| !profile.is_empty());
         let application = match id {
             Some(id) if calls_out => id.to_owned(),
-            _ => self.save_application(voice_url, id)?,
+            _ => self.save_application(voice_url, id, None)?,
         };
         self.connect_number(Some(&application))
     }
@@ -1776,6 +2017,7 @@ impl TextProvider for Telnyx {
             },
             answer: CallAnswer::Empty,
             voice: None,
+            leg: None,
             reject: (incoming && !control.is_empty()).then(|| CallReject {
                 call_control_id: control.to_owned(),
                 command_id: control.to_owned(),
@@ -1799,6 +2041,196 @@ impl TextProvider for Telnyx {
         )
         .map(|_| ())
         .map_err(|(e, _)| e)
+    }
+
+    fn make_calls(&self, voice_url: &str, made: &mut Value) -> Result<(), ProviderError> {
+        if !made["profile"].is_string() {
+            made["profile"] = self.make(
+                "/v2/outbound_voice_profiles",
+                json!({
+                    "name": "HighWest calls",
+                    "whitelisted_destinations": ["US", "CA"],
+                    "daily_spend_limit": DAY_DOLLARS,
+                    "daily_spend_limit_enabled": true,
+                }),
+            )?["id"]
+                .take();
+        }
+        if !made["connection"].is_string() {
+            // Nobody signs in with these: each person's browser gets a login of its own.
+            let word = || {
+                let plain = |b: &u8| b.is_ascii_alphanumeric();
+                let token = [crate::email::random_token(), crate::email::random_token()].concat();
+                String::from_utf8(token.bytes().filter(plain).take(30).collect())
+                    .unwrap_or_default()
+            };
+            made["connection"] = self.make(
+                "/v2/credential_connections",
+                // With no outbound voice profile, what signs in here can call no phone. Calls from
+                // HighWest's application only get through to it with `unrestricted`; the page takes
+                // no call but the one its person asked for.
+                json!({
+                    "connection_name": "HighWest calls",
+                    "user_name": format!("hw{}", word()),
+                    "password": word(),
+                    "sip_uri_calling_preference": "unrestricted",
+                }),
+            )?["id"]
+                .take();
+        }
+        if !made["app"].is_string() {
+            let old = self.application(voice_url)?;
+            made["profile_before"] = old.as_ref().map_or(Value::Null, |a| {
+                a["outbound"]["outbound_voice_profile_id"].clone()
+            });
+            let id = old.as_ref().and_then(|a| a["id"].as_str());
+            let app = self.save_application(voice_url, id, made["profile"].as_str())?;
+            made["app_made"] = old.is_none().into();
+            made["app"] = app.into();
+        }
+        if !made["account"].is_string() {
+            // The account's own id, which starting a call needs, comes with a credential.
+            let first = self.make_caller(made)?;
+            let account = first["user_id"].clone();
+            made["people"][""] = first;
+            if !account.is_string() {
+                return Err(ProviderError::Temporary("unreadable"));
+            }
+            made["account"] = account;
+        }
+        Ok(())
+    }
+
+    fn unmake_calls(&self, voice_url: &str, made: &mut Value) -> Result<(), ProviderError> {
+        let path = |what: &str, id: &str| format!("/v2/{what}/{}", crate::web::url_encode(id));
+        if let Some(app) = made["app"].as_str() {
+            let app = path("texml_applications", app);
+            let answers = self.voice_points_at(voice_url)?;
+            gone(if made["app_made"] == true && !answers {
+                self.req("DELETE", &app).call()
+            } else {
+                let before = match made["profile_before"].as_str() {
+                    Some(id) if !id.is_empty() => Some(id.to_owned()),
+                    _ => self.calls_out_by(made["profile"].as_str())?,
+                };
+                let back = json!({
+                    "friendly_name": "HighWest",
+                    "voice_url": voice_url,
+                    "voice_method": "post",
+                    "status_callback": voice_url,
+                    "status_callback_method": "post",
+                    "outbound": { "outbound_voice_profile_id": before },
+                });
+                json_send(self.req("PATCH", &app), back)
+            })?;
+            made["app"] = Value::Null;
+        }
+        let people = made["people"].as_object().cloned().unwrap_or_default();
+        for (who, person) in people {
+            let id = person["id"].as_str().unwrap_or("");
+            gone(
+                self.req("DELETE", &path("telephony_credentials", id))
+                    .call(),
+            )?;
+            if let Some(left) = made["people"].as_object_mut() {
+                left.remove(&who);
+            }
+        }
+        for (name, what) in [
+            ("connection", "credential_connections"),
+            ("profile", "outbound_voice_profiles"),
+        ] {
+            if let Some(id) = made[name].as_str() {
+                gone(self.req("DELETE", &path(what, id)).call())?;
+            }
+            made[name] = Value::Null;
+        }
+        *made = json!({});
+        Ok(())
+    }
+
+    fn make_caller(&self, made: &Value) -> Result<Value, ProviderError> {
+        let mut who = self.make(
+            "/v2/telephony_credentials",
+            json!({ "connection_id": made["connection"], "name": "HighWest", "tag": "HighWest" }),
+        )?;
+        let id = who["id"].as_str().unwrap_or("");
+        let path = format!(
+            "/v2/telephony_credentials/{}/token_material",
+            crate::web::url_encode(id)
+        );
+        let material = answer(self.req("GET", &path).call(), false).map_err(|(e, _)| e)?;
+        let keep = |v: &mut Value| v.take();
+        Ok(json!({
+            "id": keep(&mut who["id"]),
+            "user_id": keep(&mut who["user_id"]),
+            "sip_username": keep(&mut who["sip_username"]),
+            "expires_at": keep(&mut who["expires_at"]),
+            "material": json_of(material)["data"],
+        }))
+    }
+
+    /// Telnyx's way 1: signed here with the credential's own material, for an hour.
+    fn login(&self, _made: &Value, caller: &Value, now: i64) -> Option<String> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+        let (material, at) = (&caller["material"], now / 1000);
+        let secret = material["signing_secret"].as_str()?;
+        let key = B64.decode(secret.trim_end_matches('=')).ok()?;
+        let head = json!({
+            "alg": "HS256", "typ": "JWT", "cty": "telnyx-webrtc;v=1", "kid": material["kid"],
+        });
+        let claims = json!({
+            "sub": caller["id"],
+            "user_id": caller["user_id"],
+            "identity": caller["sip_username"],
+            "cred_exp": caller["expires_at"],
+            "tel_token": material["tel_token"],
+            "iat": at,
+            "nbf": at,
+            "exp": at + LOGIN_SECONDS,
+            "jti": crate::email::random_token(),
+        });
+        hs256(&head, &claims, &key)
+    }
+
+    fn start_call(&self, made: &Value, call: &OutCall) -> Result<Option<String>, ProviderError> {
+        let to = match call.to {
+            Ring::Browser(who) => {
+                format!(
+                    "sip:{}@sip.telnyx.com",
+                    who["sip_username"].as_str().unwrap_or("")
+                )
+            }
+            Ring::Cell(phone) => phone.to_owned(),
+        };
+        let wanted = json!({
+            "ApplicationSid": made["app"],
+            "To": to,
+            "From": self.number,
+            "Url": call.url,
+            "UrlMethod": "POST",
+            "StatusCallback": call.status_url,
+            "StatusCallbackMethod": "POST",
+            // Its answer names no id for the call, so the first report has to come at once.
+            "StatusCallbackEvent": "initiated ringing answered completed",
+            "Timeout": call.ring_seconds,
+            "TimeLimit": CALL_SECONDS,
+        });
+        let path = format!("{}/Calls", self.texml(made));
+        let started = answer(json_send(self.req("POST", &path), wanted), true);
+        let started = json_of(started.map_err(|(e, _)| e)?);
+        Ok(started["call_sid"].as_str().map(str::to_owned))
+    }
+
+    fn change_call(&self, made: &Value, sid: &str, url: Option<&str>) -> Result<(), ProviderError> {
+        let path = format!("{}/Calls/{}", self.texml(made), crate::web::url_encode(sid));
+        let form = match url {
+            Some(url) => vec![("Url", url), ("Method", "POST")],
+            None => vec![("Status", "completed")],
+        };
+        answer(self.req("POST", &path).send_form(&form), false)
+            .map(|_| ())
+            .map_err(|(e, _)| e)
     }
 
     /// Telnyx lists no texts in with their words, only the numbers it has blocked after a stop:
