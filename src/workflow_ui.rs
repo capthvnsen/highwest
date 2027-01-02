@@ -1774,7 +1774,7 @@ fn plus(id: i64, f: &Flow, after: &str, key: &str, panel: &Panel, at: At) -> can
     }
 }
 
-fn add_trigger(id: i64, panel: &Panel, at: At) -> canvas::Link {
+fn add_trigger_link(id: i64, panel: &Panel, at: At) -> canvas::Link {
     canvas::Link {
         href: at.page(id, &Panel::AddTrigger),
         label: "Add trigger".into(),
@@ -1808,8 +1808,8 @@ fn drawing(
         })
         .collect();
     // The card that adds another trigger, last in their row.
-    let add =
-        (can_write && moving.is_none() && f.triggers.len() < 5).then(|| add_trigger(id, panel, at));
+    let add = (can_write && moving.is_none() && f.triggers.len() < 5)
+        .then(|| add_trigger_link(id, panel, at));
     let layout = canvas::layout(&steps, start, f.triggers.len() + usize::from(add.is_some()));
     let mark = |after: &str, key: &str| match moving {
         Some(moving) => moving.value(after, key).map(|value| canvas::Mark::Put {
@@ -3580,7 +3580,7 @@ fn editor(
         (list_view(
             &f,
             moving.as_ref(),
-            (edits && moving.is_none() && f.triggers.len() < 5).then(|| add_trigger(id, panel, at)),
+            (edits && moving.is_none() && f.triggers.len() < 5).then(|| add_trigger_link(id, panel, at)),
             |after, key| edits.then(|| plus(id, &f, after, key, panel, at)),
         ))
     };
