@@ -28,6 +28,8 @@ pub const MAX_FILE: usize = 1_000_000;
 const VERSION: i64 = 1;
 /// Of each kind of thing in one file.
 const MOST: usize = 200;
+/// Stages: 50 pipelines, each with 20 open stages, Won and Lost.
+const MOST_STAGES: usize = 1100;
 const SETTINGS: [&str; 3] = ["reentry", "stopOnReply", "stopOnBooking"];
 
 const NAME: &str = "[business name]";
@@ -45,6 +47,7 @@ const NOT_A_SETUP: &str =
     "This isn't a setup file. Download one from Copy a setup in the other HighWest.";
 const NEWER: &str = "This file is from a newer HighWest. Update this one first.";
 const TOO_MUCH: &str = "This file holds more than 200 of one kind. It can't be brought in.";
+const TOO_MANY_STAGES: &str = "This file holds more than 1,100 stages. It can't be brought in.";
 
 // ---- The file -------------------------------------------------------------------------------
 
@@ -74,6 +77,12 @@ struct StageOf {
     id: i64,
     name: String,
     kind: String,
+    /// A file from before there were several pipelines has neither, and neither does a file of
+    /// one pipeline name it: its stages go to the first one here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pipeline_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pipeline: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,17 +145,19 @@ pub fn read(bytes: &[u8]) -> Result<Setup, &'static str> {
         _ => return Err(NOT_A_SETUP),
     }
     let file: Setup = serde_json::from_slice(bytes).map_err(|_| NOT_A_SETUP)?;
-    if file.crowded() {
-        Err(TOO_MUCH)
-    } else {
-        Ok(file)
+    match file.crowded() {
+        Some(why) => Err(why),
+        None => Ok(file),
     }
 }
 
 impl Setup {
-    fn crowded(&self) -> bool {
+    /// Why the file holds too much to bring in.
+    fn crowded(&self) -> Option<&'static str> {
+        if self.stages.len() > MOST_STAGES {
+            return Some(TOO_MANY_STAGES);
+        }
         [
-            self.stages.len(),
             self.fields.len(),
             self.forms.len(),
             self.booking_types.len(),
@@ -155,6 +166,7 @@ impl Setup {
         ]
         .iter()
         .any(|n| *n > MOST)
+        .then_some(TOO_MUCH)
     }
 }
 
@@ -400,11 +412,16 @@ fn own_name(had: &mut BTreeSet<String>, name: String) -> String {
 fn collect(c: &Connection, origin: &str) -> rusqlite::Result<Setup> {
     let private = Private::load(c, origin)?;
     let say = |text: &str| private.out(text, NAME);
+    let pipelines = db::pipelines(c)?;
     let stages = (db::stage_list(c)?.into_iter())
         .map(|s| StageOf {
             id: s.id,
             name: say(&s.name),
             kind: s.kind,
+            pipeline_id: Some(s.pipeline_id),
+            pipeline: (pipelines.iter())
+                .find(|p| pipelines.len() > 1 && p.0 == s.pipeline_id)
+                .map_or_else(String::new, |p| say(&p.1)),
         })
         .collect();
     let fields = (fields::active(c)?.into_iter())
@@ -540,6 +557,7 @@ impl Report {
 /// workflow's own checks then say.
 #[derive(Default)]
 struct Here {
+    pipelines: HashMap<i64, i64>,
     stages: HashMap<i64, i64>,
     forms: HashMap<i64, i64>,
     types: HashMap<i64, i64>,
@@ -580,6 +598,7 @@ impl Here {
                     }
                 };
                 for (key, map) in [
+                    ("pipelineId", &self.pipelines),
                     ("stageId", &self.stages),
                     ("formId", &self.forms),
                     ("typeId", &self.types),
@@ -700,26 +719,108 @@ fn by_name<T>(all: impl IntoIterator<Item = (T, String)>, name: &str) -> Option<
         .map(|(id, _)| id)
 }
 
+/// The pipeline of that name here, added when it isn't there, and whether it was. No name is the
+/// first pipeline. Names taken out of the file can leave two alike: the second gets a number.
+fn pipeline_here(
+    c: &Connection,
+    name: &str,
+    taken: &[i64],
+    actor: &str,
+    now: i64,
+    report: &mut Report,
+) -> rusqlite::Result<Option<(i64, bool)>> {
+    const WHAT: &str = "Pipeline";
+    let all = db::pipelines(c)?;
+    if name.is_empty() {
+        return Ok(all.first().map(|p| (p.0, false)));
+    }
+    let base: String = name.chars().take(56).collect();
+    let mut named = name.to_owned();
+    for n in 2.. {
+        match by_name(all.clone(), &named) {
+            None => break,
+            Some(id) if taken.contains(&id) => named = format!("{} {n}", base.trim()),
+            Some(id) => {
+                report.line(WHAT, &named, Did::Here);
+                return Ok(Some((id, false)));
+            }
+        }
+    }
+    Ok(match stages::add_pipeline(c, &named, actor, now)? {
+        Ok(id) => {
+            report.line(WHAT, &named, Did::Added(""));
+            Some((id, true))
+        }
+        Err(why) => {
+            report.line(WHAT, &named, Did::No(why.into()));
+            None
+        }
+    })
+}
+
 /// Adds what `file` has and this HighWest lacks. The preview runs it too, and rolls it back.
 fn bring(c: &Connection, file: Setup, me: &str, now: i64) -> rusqlite::Result<Report> {
     let actor = format!("person:{me}");
     let (mut report, mut here) = (Report::default(), Here::default());
 
+    // By the file's own pipeline, so that each is looked up, and reported, once.
+    let mut landed: HashMap<(Option<i64>, &str), Option<i64>> = HashMap::new();
     for s in &file.stages {
         const WHAT: &str = "Pipeline stage";
+        let theirs = (s.pipeline_id, s.pipeline.as_str());
+        let pipeline = match landed.get(&theirs) {
+            Some(had) => *had,
+            None => {
+                let taken: Vec<i64> = landed.values().filter_map(|had| *had).collect();
+                let had = pipeline_here(c, &s.pipeline, &taken, &actor, now, &mut report)?;
+                // A pipeline just added takes the file's names for its Won and Lost, before any
+                // open stage can want one of the words they start with.
+                if let Some((id, true)) = had {
+                    let ends = file.stages.iter().filter(|e| {
+                        (e.pipeline_id, e.pipeline.as_str()) == theirs
+                            && matches!(e.kind.as_str(), "won" | "lost")
+                    });
+                    for end in ends {
+                        let all = db::stage_list(c)?;
+                        if let Some(own) = all
+                            .iter()
+                            .find(|had| had.pipeline_id == id && had.kind == end.kind)
+                            && let Err(why) = stages::rename(c, own.id, &end.name, &actor, now)?
+                        {
+                            report.line(WHAT, &end.name, Did::No(why.into()));
+                        }
+                    }
+                }
+                let had = had.map(|had| had.0);
+                landed.insert(theirs, had);
+                had
+            }
+        };
+        let Some(pipeline) = pipeline else {
+            continue;
+        };
+        here.pipelines
+            .extend(s.pipeline_id.map(|id| (id, pipeline)));
+        let stages = |c: &Connection| -> rusqlite::Result<Vec<db::Stage>> {
+            let mut all = db::stage_list(c)?;
+            all.retain(|had| had.pipeline_id == pipeline);
+            Ok(all)
+        };
         let find = |c: &Connection| -> rusqlite::Result<Option<i64>> {
-            let all = db::stage_list(c)?.into_iter();
+            let all = stages(c)?.into_iter();
             Ok(by_name(all.map(|s| (s.id, s.name)), &s.name))
         };
         // Won and Lost are always there, whatever they are called.
         let id = if matches!(s.kind.as_str(), "won" | "lost") {
-            let all = db::stage_list(c)?;
-            all.iter().find(|had| had.kind == s.kind).map(|had| had.id)
+            stages(c)?
+                .iter()
+                .find(|had| had.kind == s.kind)
+                .map(|had| had.id)
         } else if let Some(id) = find(c)? {
             report.line(WHAT, &s.name, Did::Here);
             Some(id)
         } else {
-            match stages::create(c, &s.name, &actor, now)? {
+            match stages::create(c, pipeline, &s.name, &actor, now)? {
                 Ok(()) => report.line(WHAT, &s.name, Did::Added("")),
                 Err(why) => report.line(WHAT, &s.name, Did::No(why.into())),
             }
@@ -1074,7 +1175,7 @@ pub async fn download(State(s): S, Extension(me): Extension<Person>, h: HeaderMa
         let tx = c.transaction()?;
         let setup = collect(&tx, &origin)?;
         let bytes = serde_json::to_vec(&setup).unwrap_or_default();
-        if setup.crowded() || bytes.is_empty() || bytes.len() > MAX_FILE {
+        if setup.crowded().is_some() || bytes.is_empty() || bytes.len() > MAX_FILE {
             return Ok(None);
         }
         db::activity(&tx, &actor, "downloaded setup", "settings", "", now_ms())?;

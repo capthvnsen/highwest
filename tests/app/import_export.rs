@@ -1421,6 +1421,15 @@ fn the_h10_database_fixture_opens_with_every_table_intact() {
     // 0058 adds empty tables of voice calls and their turns.
     assert!(after.remove("voice_calls").unwrap().is_empty());
     assert!(after.remove("voice_turns").unwrap().is_empty());
+    // 0079 adds the first pipeline and puts every stage in it.
+    assert_eq!(after.remove("pipelines").unwrap().len(), 1);
+    for row in after.get_mut("stages").unwrap() {
+        assert_eq!(row.pop().as_deref(), Some("Integer(1)"));
+    }
+    after
+        .get_mut("sqlite_sequence")
+        .unwrap()
+        .retain(|row| row[0] != "Text(\"pipelines\")");
     assert_eq!(before, after, "migration changed a row");
     let version: i64 = c
         .query_row("PRAGMA user_version", [], |r| r.get(0))

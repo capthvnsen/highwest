@@ -129,6 +129,7 @@ pub(crate) fn step_label(kind: &str) -> &'static str {
         "create_deal" => "Create deal",
         "opt_out" => "Opt out",
         "stop_workflow" => "Stop a workflow",
+        "start_workflow" => "Start another workflow",
         "if" => "If",
         "stop" => "Stop",
         "web_request" => "Web request",
@@ -162,7 +163,7 @@ fn stage_name(stages: &[Stage], id: i64) -> String {
     stages
         .iter()
         .find(|stage| stage.id == id)
-        .map_or("that stage".to_owned(), |stage| stage.name.clone())
+        .map_or("that stage".to_owned(), |stage| stage.label.clone())
 }
 
 fn plural(value: i64, unit: &str) -> String {
@@ -419,6 +420,10 @@ fn step_sentence(n: &Value, parts: &Parts) -> String {
         "stop_workflow" => match edit::shown_id(&n["workflowId"]) {
             id if id.is_empty() => "Stop a workflow".into(),
             id => format!("Stop a workflow: {}", parts.workflow_name(&id)),
+        },
+        "start_workflow" => match edit::shown_id(&n["workflowId"]) {
+            id if id.is_empty() => "Start another workflow".into(),
+            id => format!("Start a workflow: {}", parts.workflow_name(&id)),
         },
         kind => step_label(kind).into(),
     }
@@ -687,6 +692,9 @@ fn start_text(run: &Value, staff: &[StaffRow]) -> String {
     }
     // Who started it is the start's own cause: a later event can make the run's stricter.
     let cause = txt(run, "eventCause");
+    if txt(run, "eventType") == "workflow_started" {
+        return "Started by another workflow".into();
+    }
     if cause == "agent" && actor.starts_with("agent:") {
         return format!("Started by {}", actor_words(&actor, staff));
     }
@@ -707,6 +715,7 @@ fn start_text(run: &Value, staff: &[StaffRow]) -> String {
     };
     match txt(run, "eventType").as_str() {
         "deal_moved" => format!("Started when {person} moved a deal"),
+        "deal_created" => format!("Started when {person} added a deal"),
         "tag_added" => format!("Started when {person} added a tag"),
         "contact_added" => format!("Started when {person} added a contact"),
         "form_submitted" => format!("Started when {person} sent a form"),
@@ -859,6 +868,7 @@ enum Calls {
 struct Parts {
     view: Value,
     stages: Vec<Stage>,
+    pipelines: Vec<(i64, String)>,
     staff: Vec<StaffRow>,
     /// Who an "Alert the team" step may name.
     team: Vec<alerts::Person>,
@@ -908,8 +918,22 @@ impl Parts {
     fn stage_rows(&self) -> Vec<(String, String)> {
         self.stages
             .iter()
-            .map(|s| (s.id.to_string(), s.name.clone()))
+            .map(|s| (s.id.to_string(), s.label.clone()))
             .collect()
+    }
+
+    fn pipeline_rows(&self) -> Vec<(String, String)> {
+        self.pipelines
+            .iter()
+            .map(|(id, name)| (id.to_string(), name.clone()))
+            .collect()
+    }
+
+    fn pipeline_name(&self, id: i64) -> String {
+        self.pipelines
+            .iter()
+            .find(|p| p.0 == id)
+            .map_or("that pipeline".to_owned(), |p| p.1.clone())
     }
 
     /// The custom fields in use, by key.
@@ -985,6 +1009,7 @@ fn read_parts(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Part
         origin: String::new(),
         zone: db::setting(c, "time_zone")?.unwrap_or_else(|| "Etc/UTC".into()),
         stages: db::stage_list(c)?,
+        pipelines: db::pipelines(c)?,
         staff: db::names_list(c)?,
         team: alerts::staff(c)?,
         forms: crate::inbox::forms(c)?
@@ -1043,6 +1068,7 @@ fn workflow_names(
 fn names(c: &rusqlite::Connection) -> rusqlite::Result<Parts> {
     Ok(Parts {
         stages: db::stage_list(c)?,
+        pipelines: db::pipelines(c)?,
         staff: db::names_list(c)?,
         team: alerts::staff(c)?,
         forms: crate::inbox::form_names(c)?,
@@ -1337,6 +1363,11 @@ fn trigger_line(t: &Value, parts: &Parts) -> String {
         "deal_moved" => match t["stageId"].as_i64() {
             Some(id) => format!("To {}", stage_name(stages, id)),
             None => "Pick a stage".into(),
+        },
+        "deal_created" => match (t["stageId"].as_i64(), t["pipelineId"].as_i64()) {
+            (Some(id), _) => format!("In {}", stage_name(stages, id)),
+            (None, Some(id)) => format!("In the {} pipeline", parts.pipeline_name(id)),
+            (None, None) => "Any new deal".into(),
         },
         "form_submitted" => match edit::shown_id(&t["formId"]) {
             id if id.is_empty() => "Any form".into(),
@@ -2148,6 +2179,16 @@ fn step_fields(n: &Value, node: &str, parts: &Parts, can_write: bool) -> Markup 
             }
             p.t-meta { "Stops it for this contact, with any message it still had to send." }
         }
+        @if kind == "start_workflow" {
+            @let own = edit::shown_id(&parts.view["id"]);
+            @let others: Vec<(String, String)> = parts.workflows.iter().filter(|(id, _)| *id != own).cloned().collect();
+            label.field { span.field-label { "Workflow" }
+                select.select name="workflowId" disabled[!can_write] {
+                    (choices(&others, &edit::shown_id(&n["workflowId"]), "Choose a workflow", "A workflow that is gone"))
+                }
+            }
+            p.t-meta { "Starts it for this contact, if it is on and not paused. Its own rule on going through it again still holds." }
+        }
         @if kind == "not_moved" {
             p { (txt(n, "title")) }
         }
@@ -2835,7 +2876,7 @@ const MENU: &[(&str, &[&str])] = &[
     ),
     ("Deals", &["create_deal", "move_deal"]),
     ("Timing", &["wait"]),
-    ("Logic", &["if", "stop", "stop_workflow"]),
+    ("Logic", &["if", "stop", "start_workflow", "stop_workflow"]),
     ("Connect", &["web_request"]),
 ];
 
@@ -2997,6 +3038,20 @@ fn side_panel(
                         label.field { span.field-label { "Stage" }
                             select.select name="stageId" disabled[!can_write] {
                                 (choices(&parts.stage_rows(), &edit::shown_id(&t["stageId"]), "Choose a stage", "A stage that is gone"))
+                            }
+                        }
+                    }
+                    @if kind == "deal_created" {
+                        @if parts.pipelines.len() > 1 || !t["pipelineId"].is_null() {
+                            label.field { span.field-label { "Pipeline" }
+                                select.select name="pipelineId" disabled[!can_write] {
+                                    (choices(&parts.pipeline_rows(), &edit::shown_id(&t["pipelineId"]), "Any pipeline", "A pipeline that is gone"))
+                                }
+                            }
+                        }
+                        label.field { span.field-label { "Stage" }
+                            select.select name="stageId" disabled[!can_write] {
+                                (choices(&parts.stage_rows(), &edit::shown_id(&t["stageId"]), "Any stage", "A stage that is gone"))
                             }
                         }
                     }
@@ -4137,13 +4192,18 @@ fn told(tested: &Tested, parts: &Parts) -> Value {
     })
 }
 
-/// A tag added or a deal moved is what a step can start another workflow with.
+/// A tag, a deal added or moved, or a step that names it: what a step starts another workflow with.
 fn starts_others(definition: &Value) -> bool {
     definition["nodes"]
         .as_object()
         .into_iter()
         .flat_map(Map::values)
-        .any(|n| matches!(n["type"].as_str(), Some("add_tag" | "move_deal")))
+        .any(|n| {
+            matches!(
+                n["type"].as_str(),
+                Some("add_tag" | "create_deal" | "move_deal" | "start_workflow")
+            )
+        })
 }
 
 /// What one tried step says: its box's colour and line, and the sentence in the panel.
@@ -4185,6 +4245,14 @@ fn would(step: &trial::Step, n: &Value, parts: &Parts, zone: &str) -> Would {
             "would",
             "Would stop it",
             format!("Would stop \u{201c}{name}\u{201d} for them if it is running."),
+        );
+    }
+    if n["type"] == "start_workflow" {
+        let name = parts.workflow_name(&edit::shown_id(&n["workflowId"]));
+        return say(
+            "would",
+            "Would start it",
+            format!("Would start \u{201c}{name}\u{201d} for them if it is on."),
         );
     }
     if n["type"] == "web_request" {
@@ -5572,6 +5640,7 @@ fn diff_value_text(field: &str, v: &Value, node: &Value, parts: &Parts) -> Strin
     }
     match field {
         "stageId" => stage_name(&parts.stages, v.as_i64().unwrap_or(0)),
+        "pipelineId" => parts.pipeline_name(v.as_i64().unwrap_or(0)),
         "ifOpen" if v == "move" => "move it to this stage".into(),
         "ifOpen" => "make another".into(),
         "when" => "the conditions".into(),
@@ -5642,6 +5711,7 @@ fn diff_field_label<'a>(field: &'a str, kind: &str) -> &'a str {
         "yes" => "if yes",
         "no" => "if no",
         "stageId" => "stage",
+        "pipelineId" => "pipeline",
         "ifOpen" => "if they already have an open deal",
         "dueInDays" => "due in days",
         "when" => "conditions",
@@ -6677,6 +6747,7 @@ fn past_step(run: &Value, node: &str, n: &Value, parts: &Parts, zone: &str, now:
             "create_deal" => said("would", "Created the deal".into()),
             "opt_out" => said("would", "Opted them out".into()),
             "stop_workflow" => said("would", "Stopped the workflow".into()),
+            "start_workflow" => said("would", "Started the workflow".into()),
             _ if result.is_empty() => said("would", "Done".into()),
             _ => said("would", result.clone()),
         },
