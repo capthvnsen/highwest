@@ -967,6 +967,9 @@ impl Mailgun {
     }
 }
 
+/// Addresses Mailgun tells about one kind of event, at most.
+const MAILGUN_HOOKS: usize = 3;
+
 impl EmailProvider for Mailgun {
     fn check(&self) -> Result<Account, ProviderError> {
         match answer(
@@ -984,23 +987,42 @@ impl EmailProvider for Mailgun {
     }
 
     fn set_up(&self, hook_url: &str) -> Result<SetUp, ProviderError> {
+        let path = format!("/v3/domains/{}/webhooks", self.domain);
+        let there = answer(self.get(&path).call(), false)
+            .map(json_of)
+            .unwrap_or(Value::Null);
+        // HighWest's own addresses differ only in the key at the end: an earlier one goes.
+        let own = hook_url.rsplit_once('/').map_or(hook_url, |(own, _)| own);
         let mut automatic = true;
         for id in ["delivered", "permanent_fail", "complained", "unsubscribed"] {
-            let path = format!("/v3/domains/{}/webhooks", self.domain);
-            let made = answer(
-                self.post(&path).send_form(&[("id", id), ("url", hook_url)]),
-                false,
-            );
-            let ok = made.is_ok()
-                || answer(
-                    agent()
-                        .put(&format!("{}{path}/{id}", self.base))
-                        .set("Authorization", &self.auth())
-                        .send_form(&[("url", hook_url)]),
-                    false,
-                )
-                .is_ok();
-            automatic &= ok;
+            let urls: Vec<&str> = there["webhooks"][id]["urls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if urls.contains(&hook_url) {
+                continue;
+            }
+            // A change replaces the whole list, so another app's addresses are sent along.
+            let form: Vec<(&str, &str)> = urls
+                .iter()
+                .filter(|u| u.rsplit_once('/').is_none_or(|(theirs, _)| theirs != own))
+                .map(|u| ("url", *u))
+                .chain([("url", hook_url)])
+                .collect();
+            let made = if urls.is_empty() {
+                self.post(&path).send_form(&[("id", id), ("url", hook_url)])
+            } else if form.len() > MAILGUN_HOOKS {
+                automatic = false;
+                continue;
+            } else {
+                agent()
+                    .put(&format!("{}{path}/{id}", self.base))
+                    .set("Authorization", &self.auth())
+                    .send_form(&form)
+            };
+            automatic &= answer(made, false).is_ok();
         }
         Ok(SetUp { automatic })
     }
