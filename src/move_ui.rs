@@ -26,7 +26,7 @@ const PERMISSIONS: [(&str, &str); 10] = [
     ("locations/customFields.readonly", "custom fields"),
     ("users.readonly", "whose contacts are whose"),
     ("contacts.readonly", "contacts, notes, tasks and opt-outs"),
-    ("opportunities.readonly", "pipelines and deals"),
+    ("opportunities.readonly", "pipelines and opportunities"),
     ("conversations/message.readonly", "emails and texts"),
     ("calendars.readonly", "calendars"),
     ("calendars/events.readonly", "appointments"),
@@ -163,7 +163,7 @@ fn stays_behind() -> Markup {
             ul.stack-sm {
                 li { "Forms: make each one in Settings, Forms, and put the new one on your website." }
                 li { "Emails kept as templates: copy their words into the workflow step that sends them." }
-                li { "Opening hours: set them in Calendar, Hours, before you turn a booking type on." }
+                li { "Opening hours: set them in Calendars, Hours, before you turn a booking type on." }
                 li { "Other apps that send to or read from the old account: give each its new webhook address or key." }
                 li { "Website pages, funnels and payments: HighWest has none, so keep them where they are or move them elsewhere." }
             }
@@ -232,7 +232,7 @@ fn preview(m: &Move, team: &HashSet<String>, dailies: &[String], problem: Option
                 }
                 (row(&count(kept, "custom field", "custom fields")))
                 @if d.pipelines.len() == 1 {
-                    (row(&count(d.pipelines[0].deals, "deal", "deals")))
+                    (row(&count(d.pipelines[0].deals, "opportunity", "opportunities")))
                 }
                 (row(&format!("About {}", count(d.texts, "text", "texts"))))
                 (row(&format!("About {}", count(d.emails, "email or email thread", "emails and email threads"))))
@@ -273,7 +273,7 @@ fn preview(m: &Move, team: &HashSet<String>, dailies: &[String], problem: Option
                 p { "Each calendar becomes a booking type that is off until you turn it on. The old account may still send its own reminders." }
             }
             @if d.pipelines.iter().any(|p| p.deals > 0) {
-                p { "Each pipeline comes with its stages and deals. One named like a pipeline here joins it. Won deals go to their pipeline's Won, lost and abandoned ones to its Lost. Amounts are taken as US dollars, because the old account doesn't give the currency." }
+                p { "Each pipeline comes with its stages and opportunities. One named like a pipeline here joins it. Won opportunities go to their pipeline's Won, lost and abandoned ones to its Lost. Amounts are taken as US dollars, because the old account doesn't give the currency." }
             }
             form.stack #move-start method="post" action="/settings/move/start" data-native {
                 @if d.pipelines.len() > 1 {
@@ -282,7 +282,7 @@ fn preview(m: &Move, team: &HashSet<String>, dailies: &[String], problem: Option
                         @for p in &d.pipelines {
                             label.choice {
                                 input.check type="checkbox" name=(format!("pipeline_{}", p.id)) value="yes" checked;
-                                span { (p.name) ", " (count(p.deals, "deal", "deals")) }
+                                span { (p.name) ", " (count(p.deals, "opportunity", "opportunities")) }
                             }
                         }
                     }
@@ -363,7 +363,7 @@ fn now_at(d: &Data) -> String {
         ),
         Some(At::Consents(_)) => "Who agreed to texts".into(),
         Some(At::Notes(_)) => "Notes and tasks, one contact at a time".into(),
-        Some(At::Stages | At::Deals(_)) => "Deals".into(),
+        Some(At::Stages | At::Deals(_)) => "Opportunities".into(),
         Some(At::Messages { email: false, .. }) => "Texts".into(),
         Some(At::Messages { .. }) => "Emails".into(),
         Some(At::Appointments(_)) => "Appointments".into(),
@@ -390,7 +390,7 @@ fn came(d: &Data) -> Markup {
         ("tasks", "open task", "open tasks"),
         ("pipelines", "pipeline added", "pipelines added"),
         ("stages", "stage added", "stages added"),
-        ("deals", "deal", "deals"),
+        ("deals", "opportunity", "opportunities"),
         ("texts", "text", "texts"),
         ("emails", "email", "emails"),
         (
@@ -518,7 +518,7 @@ fn done(m: &Move, list: &Tally, appointments: bool) -> Markup {
                 (press("finish", "Finish", true))
                 (press("again", "Bring in changes", false))
             }
-            p.t-meta { "Bringing in changes doesn't move or edit deals, tasks or appointments that already came." }
+            p.t-meta { "Bringing in changes doesn't move or edit opportunities, tasks or appointments that already came." }
         }
         (didnt(&m.data))
     }

@@ -581,7 +581,7 @@ test("the worker tells HighWest when the phone's address changes", async () => {
 });
 
 // app.js opened from the Home Screen. `here` is the address its browser has now, `on` what HighWest knows.
-const opened = async ({ here, on, kept = {}, permission = "granted" }) => {
+const opened = async ({ here, on, kept = {}, permission = "granted", home = true }) => {
   const store = new Map(Object.entries(kept));
   const invite = { hidden: true };
   const posts = [];
@@ -599,10 +599,10 @@ const opened = async ({ here, on, kept = {}, permission = "granted" }) => {
     URLSearchParams,
     Notification: { permission },
     localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) },
-    matchMedia: () => ({ matches: true }),
+    matchMedia: () => ({ matches: home }),
     document: { hidden: false, querySelector: () => invite, addEventListener() {} },
     navigator: {
-      standalone: true,
+      standalone: home,
       setAppBadge: async (n) => { badge.push(n); },
       serviceWorker: { register: async () => {}, getRegistration: async () => ({ pushManager }), ready: Promise.resolve({ pushManager }) },
     },
@@ -634,4 +634,42 @@ test("opening the app shows its number and puts a lost address right, but never 
   // Signed out since: asked once more, not turned on by itself.
   const back = await opened({ here: "a", on: {}, kept: { "hw-phone": "a", "hw-invite": "no" } });
   assert.deepEqual([back.posts, back.invite.hidden], [[], false]);
+  // In an ordinary tab only one that was on is put right, and nothing is asked.
+  const tab = await opened({ here: null, on: { a: true }, kept: { "hw-phone": "a" }, home: false });
+  assert.deepEqual([tab.posts.length, tab.invite.hidden], [1, true]);
+  const visitor = await opened({ here: null, on: {}, home: false });
+  assert.deepEqual([visitor.badge, visitor.invite.hidden], [[], true]);
+});
+
+test("a card dragged on a sorted board changes stage and leaves the order alone", () => {
+  const drag = (sorted, to) => {
+    const on = {};
+    const card = new Node({ dataset: { dealId: "7" }, attributes: { draggable: "true" } });
+    card.closest = () => card;
+    const here = new Node({ dataset: { stage: "1" } });
+    here.found.card = card;
+    const column = to === "here" ? here : new Node({ dataset: { stage: "2" } });
+    const other = new Node({ dataset: { dealId: "9" } });
+    other.getBoundingClientRect = () => ({ top: 100, height: 10 });
+    const cards = new Node({ found: { ".deal-card[data-deal-id]": [other] } });
+    cards.closest = (of) => (of === ".stage-cards" ? cards : column);
+    const board = new Node({ dataset: { board: "?owner=mine", ...(sorted ? { sorted: "" } : {}) } });
+    board.addEventListener = (type, run) => { on[type] = run; };
+    const page = load({ found: { "[data-board]": board } });
+    const posted = [];
+    page.document.createElement = () => {
+      const form = new Node({ inputs: [] });
+      form.append = (box) => form.inputs.push([box.name, box.value]);
+      form.submit = () => posted.push([form.action, Object.fromEntries(form.inputs)]);
+      return form;
+    };
+    page.document.body = { append() {} };
+    on.dragstart({ target: card, dataTransfer: { setData() {} } });
+    on.drop({ target: cards, clientY: 0, preventDefault() {} });
+    return posted;
+  };
+  const move = "/pipeline/deals/7/move?owner=mine";
+  assert.deepEqual(drag(false, "there"), [[move, { stage_id: "2", before: "9", after: "" }]]);
+  assert.deepEqual(drag(true, "there"), [[move, { stage_id: "2", before: "", after: "" }]]);
+  assert.deepEqual(drag(true, "here"), []);
 });

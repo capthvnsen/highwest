@@ -693,7 +693,7 @@ pub fn sections(
 fn member_only() -> Response {
     bare(
         StatusCode::FORBIDDEN,
-        "You can see Today but not change it.",
+        "You can see the Dashboard but not change it.",
     )
 }
 
@@ -772,7 +772,7 @@ fn edit_markup(
         theme_of(h),
         &format!("/messages/{id}"),
         title,
-        &[("Today", "/today"), (title, "")],
+        &[("Dashboard", "/today"), (title, "")],
         body,
     )
 }
@@ -805,7 +805,7 @@ fn look_again(me: &Person, h: &HeaderMap, id: i64, w: &send::Waiting, saw: &str)
         theme_of(h),
         "/today",
         "Look again",
-        &[("Today", "/today"), ("Look again", "")],
+        &[("Dashboard", "/today"), ("Look again", "")],
         body,
     )
 }

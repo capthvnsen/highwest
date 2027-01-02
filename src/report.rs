@@ -146,9 +146,13 @@ fn reply(ms: Option<i64>) -> String {
 
 fn view(r: &Report, me: &Person) -> Markup {
     let rows: [(&str, String, String); 5] = [
-        ("Deals won", r.this.won.to_string(), r.last.won.to_string()),
         (
-            "Deals lost",
+            "Opportunities won",
+            r.this.won.to_string(),
+            r.last.won.to_string(),
+        ),
+        (
+            "Opportunities lost",
             r.this.lost.to_string(),
             r.last.lost.to_string(),
         ),
@@ -209,7 +213,7 @@ pub async fn page(
         theme_of(&h),
         "/report",
         "Weekly numbers",
-        &[("Today", "/today"), ("Weekly numbers", "/report")],
+        &[("Dashboard", "/today"), ("Weekly numbers", "/report")],
         view(&report, &me),
     )
     .into_response()

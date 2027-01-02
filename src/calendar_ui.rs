@@ -435,7 +435,7 @@ fn week_page(w: &Week, h: &HeaderMap, sheet: Option<Markup>) -> Markup {
     let body = html! {
         main.page.page-wide {
             div.page-head.cal-head {
-                h1.t-page { "Calendar" }
+                h1.t-page { "Calendars" }
                 @if !write && w.connected {
                     div.cal-actions { a.btn href="/calendar/hours" { "Hours" } }
                 }
@@ -508,8 +508,8 @@ fn week_page(w: &Week, h: &HeaderMap, sheet: Option<Markup>) -> Markup {
         &w.me,
         theme_of(h),
         &w.here(),
-        "Calendar",
-        &[("Calendar", "/calendar")],
+        "Calendars",
+        &[("Calendars", "/calendar")],
         body,
     )
 }
@@ -1401,7 +1401,7 @@ pub(crate) fn plain_page(
     crumbs: &[(&str, &str)],
     body: Markup,
 ) -> Markup {
-    let title = crumbs.last().map_or("Calendar", |c| c.0);
+    let title = crumbs.last().map_or("Calendars", |c| c.0);
     shell(me, theme_of(h), path, title, crumbs, body)
 }
 
@@ -1471,7 +1471,7 @@ pub async fn types(
         &h,
         "/calendar/types",
         &[
-            ("Calendar", "/calendar"),
+            ("Calendars", "/calendar"),
             ("Booking types", "/calendar/types"),
         ],
         body,
@@ -1584,7 +1584,7 @@ fn type_form(
         h,
         &path,
         &[
-            ("Calendar", "/calendar"),
+            ("Calendars", "/calendar"),
             ("Booking types", "/calendar/types"),
             (title, &path),
         ],
@@ -1896,7 +1896,7 @@ fn hours_page(
         me,
         h,
         "/calendar/hours",
-        &[("Calendar", "/calendar"), ("Hours", "/calendar/hours")],
+        &[("Calendars", "/calendar"), ("Hours", "/calendar/hours")],
         body,
     )
 }
@@ -1972,7 +1972,7 @@ async fn own_connection(s: &AppState, me: &Person, h: &HeaderMap, who: Option<St
             (google_ui::section(&google, &me.name))
         }
     };
-    let crumbs = [("Calendar", "/calendar"), ("Hours", "/calendar/hours")];
+    let crumbs = [("Calendars", "/calendar"), ("Hours", "/calendar/hours")];
     plain_page(me, h, "/calendar/hours", &crumbs, body).into_response()
 }
 

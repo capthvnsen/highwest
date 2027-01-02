@@ -1,4 +1,5 @@
 use crate::auth::{Checked, Need, Person, need_for};
+use crate::board_ui::{self, PipelineQuery};
 use crate::db::{
     self, Added, Contact, ContactFilter, DealUpdate, DealWrite, MoveResult, NewContact, TaskWrite,
     UpdateResult,
@@ -291,11 +292,11 @@ fn framed(res: Response, me: &Person, theme: Theme, path: &str, get: bool) -> Re
     let (part, href) = match path.split('/').nth(1).unwrap_or("") {
         "conversations" | "messages" => ("Conversations", "/conversations"),
         "contacts" => ("Contacts", "/contacts"),
-        "pipeline" => ("Pipeline", "/pipeline"),
-        "calendar" => ("Calendar", "/calendar"),
-        "workflows" | "runs" => ("Workflows", "/workflows"),
+        "pipeline" => ("Opportunities", "/pipeline"),
+        "calendar" => ("Calendars", "/calendar"),
+        "workflows" | "runs" => ("Automation", "/workflows"),
         "settings" if admin => ("Settings", "/settings"),
-        _ => ("Today", "/today"),
+        _ => ("Dashboard", "/today"),
     };
     let forbidden = status == StatusCode::FORBIDDEN;
     let body = html! {
@@ -311,7 +312,7 @@ fn framed(res: Response, me: &Person, theme: Theme, path: &str, get: bool) -> Re
 }
 
 pub(crate) fn bare(status: StatusCode, msg: &str) -> Response {
-    bare_with(status, msg, "Back to Today")
+    bare_with(status, msg, "Back to Dashboard")
 }
 
 fn bare_with(status: StatusCode, msg: &str, way: &str) -> Response {
@@ -362,7 +363,7 @@ pub(crate) fn theme_of(h: &HeaderMap) -> Theme {
 }
 
 const USERS: &str = "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM2 20a7 7 0 0 1 14 0M16 3.5a4 4 0 0 1 0 7.5M18 13.5a7 7 0 0 1 4 6.5";
-const PLUS: &str = "M12 5v14M5 12h14";
+pub(crate) const PLUS: &str = "M12 5v14M5 12h14";
 pub(crate) const ALERT: &str = "M12 4 3 20h18L12 4ZM12 10v4M12 17h.01";
 const CHEVRON: &str = "m9 6 6 6-6 6";
 const DOWN: &str = "m6 9 6 6 6-6";
@@ -370,7 +371,6 @@ pub(crate) const SEARCH: &str = "m21 21-4.3-4.3M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6
 pub(crate) const DOTS: &str = "M12 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2ZM19 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2ZM5 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z";
 const BOARD: &str = "M4 5h5v14H4zM10 5h5v9h-5zM16 5h4v12h-4z";
 const MENU: &str = "M4 7h16M4 12h16M4 17h16";
-const CHECK: &str = "m5 12 4 4L19 6";
 const CALENDAR: &str = "M5 6h14v14H5zM5 10h14M9 4v4M15 4v4";
 const GEAR: &str = "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm8-3a8 8 0 0 1-.1 1.2l2 1.5-2 3.4-2.3-.9a8 8 0 0 1-2 1.2L15 21h-4l-.6-2.6a8 8 0 0 1-2-1.2l-2.3.9-2-3.4 2-1.5A8 8 0 0 1 6 12a8 8 0 0 1 .1-1.2l-2-1.5 2-3.4 2.3.9a8 8 0 0 1 2-1.2L11 3h4l.6 2.6a8 8 0 0 1 2 1.2l2.3-.9 2 3.4-2 1.5A8 8 0 0 1 20 12Z";
 
@@ -382,9 +382,14 @@ pub(crate) fn icon(d: &str) -> Markup {
 /// no script. `options` are address, words, and whether it is the one shown now.
 pub(crate) fn pick(label: &str, options: &[(String, &str, bool)]) -> Markup {
     let now = options.iter().find(|o| o.2).or(options.first());
+    pick_as(label, now.map_or("", |o| o.1), options)
+}
+
+/// `pick` whose button says `shown`.
+pub(crate) fn pick_as(label: &str, shown: &str, options: &[(String, &str, bool)]) -> Markup {
     html! {
         details.actions-menu.pick {
-            summary.btn { span.sr { (label) ": " } span { (now.map_or("", |o| o.1)) } (icon(DOWN)) }
+            summary.btn { span.sr { (label) ": " } span { (shown) } (icon(DOWN)) }
             nav.menu aria-label=(label) {
                 @for (href, words, current) in options {
                     a.menu-item href=(href) aria-current=[current.then_some("true")] { (words) }
@@ -442,18 +447,27 @@ fn profile(me: &Person, theme: Theme, back: &str) -> Markup {
     }
 }
 
+const DASHBOARD: &str = "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z";
+const AUTOMATION: &str = "M4 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 9a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm13-9a3 3 0 1 0 0 6 3 3 0 0 0 0-6ZM6 7h6a3 3 0 0 1 3 3M6 16h6a3 3 0 0 0 3-3";
+
 /// Every destination, once: the desktop sidebar and the phone sheet both draw this.
 fn menu(me: &Person, active: &str) -> Markup {
+    let admin = me.role == crate::auth::Role::Admin;
+    let items = [
+        ("Dashboard", "/today", DASHBOARD),
+        ("Conversations", "/conversations", "M4 5h16v11H8l-4 4V5Z"),
+        ("Calendars", "/calendar", CALENDAR),
+        ("Contacts", "/contacts", USERS),
+        ("Opportunities", "/pipeline", BOARD),
+        ("Automation", "/workflows", AUTOMATION),
+        ("Settings", "/settings", GEAR),
+    ];
     html! {
         nav.nav aria-label="HighWest" {
-            a href="/today" aria-current=[(active == "Today").then_some("page")] { (icon(CHECK)) span.name { "Today" } }
-            a href="/conversations" aria-current=[(active == "Conversations").then_some("page")] { (icon("M4 5h16v11H8l-4 4V5Z")) span.name { "Conversations" } }
-            a href="/contacts" aria-current=[(active == "Contacts").then_some("page")] { (icon(USERS)) span.name { "Contacts" } }
-            a href="/pipeline" aria-current=[(active == "Pipeline").then_some("page")] { (icon(BOARD)) span.name { "Pipeline" } }
-            a href="/calendar" aria-current=[(active == "Calendar").then_some("page")] { (icon(CALENDAR)) span.name { "Calendar" } }
-            a href="/workflows" aria-current=[(active == "Workflows").then_some("page")] { (icon("M4 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 9a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm13-9a3 3 0 1 0 0 6 3 3 0 0 0 0-6ZM6 7h6a3 3 0 0 1 3 3M6 16h6a3 3 0 0 0 3-3")) span.name { "Workflows" } }
-            @if me.role == crate::auth::Role::Admin {
-                a href="/settings" aria-current=[(active == "Settings").then_some("page")] { (icon(GEAR)) span.name { "Settings" } }
+            @for (name, href, sign) in items {
+                @if name != "Settings" || admin {
+                    a href=(href) aria-current=[(active == name).then_some("page")] { (icon(sign)) span.name { (name) } }
+                }
             }
         }
     }
@@ -468,7 +482,30 @@ pub(crate) fn shell(
     crumbs: &[(&str, &str)],
     body: Markup,
 ) -> Markup {
-    shell_parts(me, theme, back, title, crumbs, body, true)
+    shell_parts(me, theme, back, title, crumbs, None, body, true)
+}
+
+/// The frame with a section's name and tabs across the top in place of breadcrumbs. `tabs` are
+/// words, address, and whether it is the one shown.
+pub(crate) fn shell_tabbed(
+    me: &Person,
+    theme: Theme,
+    back: &str,
+    title: &str,
+    section: &str,
+    tabs: &[(&str, &str, bool)],
+    body: Markup,
+) -> Markup {
+    let bar = html! {
+        h1.t-object { (section) }
+        nav.tabs aria-label=(section) {
+            @for (words, href, current) in tabs {
+                a.tab href=(href) aria-current=[current.then_some("page")] { (words) }
+            }
+        }
+    };
+    let crumbs = [(section, "")];
+    shell_parts(me, theme, back, title, &crumbs, Some(bar), body, true)
 }
 
 /// The same frame for a page that has no use for the app script at all.
@@ -480,15 +517,17 @@ pub(crate) fn shell_without_script(
     crumbs: &[(&str, &str)],
     body: Markup,
 ) -> Markup {
-    shell_parts(me, theme, back, title, crumbs, body, false)
+    shell_parts(me, theme, back, title, crumbs, None, body, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shell_parts(
     me: &Person,
     theme: Theme,
     back: &str,
     title: &str,
     crumbs: &[(&str, &str)],
+    bar: Option<Markup>,
     body: Markup,
     script: bool,
 ) -> Markup {
@@ -536,21 +575,12 @@ fn shell_parts(
                 a.btn.skip href="#content" { "Skip to content" }
                 div.app {
                     aside.side {
+                        div.ws { (logo()) span { "HighWest" } }
                         (menu(me, active))
-                        div.side-foot { div.ws { (logo()) span { "HighWest" } } }
                     }
                     div.main {
                         div.surface {
-                            header.top {
-                                nav.crumbs aria-label="Breadcrumbs" {
-                                    @for (i, (label, href)) in crumbs.iter().enumerate() {
-                                        @if i > 0 { span.sep { (icon(CHEVRON)) } }
-                                        @if i + 1 == crumbs.len() { span aria-current="page" { (label) } }
-                                        @else { a href=(href) { (label) } }
-                                    }
-                                }
-                                div.top-end { (profile(me, theme, back)) }
-                            }
+                            // First, so that a tabbed page's bar comes under it on a phone.
                             header.mobile-top {
                                 span.logo { (logo()) "HighWest" }
                                 div.top-end {
@@ -560,6 +590,20 @@ fn shell_parts(
                                         (menu(me, active))
                                     }
                                 }
+                            }
+                            header.top.page-bar[bar.is_some()] {
+                                @if let Some(bar) = bar {
+                                    (bar)
+                                } @else {
+                                    nav.crumbs aria-label="Breadcrumbs" {
+                                        @for (i, (label, href)) in crumbs.iter().enumerate() {
+                                            @if i > 0 { span.sep { (icon(CHEVRON)) } }
+                                            @if i + 1 == crumbs.len() { span aria-current="page" { (label) } }
+                                            @else { a href=(href) { (label) } }
+                                        }
+                                    }
+                                }
+                                div.top-end { (profile(me, theme, back)) }
                             }
                             span.sr id="content" tabindex="-1" {}
                             (body)
@@ -620,21 +664,6 @@ pub(crate) fn url_encode(s: &str) -> String {
         .collect()
 }
 
-#[derive(Deserialize, Default)]
-pub struct ListQuery {
-    from: Option<String>,
-    before: Option<String>,
-    #[serde(default)]
-    q: String,
-    #[serde(default)]
-    tag: String,
-    #[serde(default)]
-    owner: String,
-    #[serde(default)]
-    state: String,
-    saved: Option<String>,
-}
-
 pub(crate) fn initials(first: &str, last: &str, fallback: &str) -> String {
     let pick: String = match (first.chars().next(), last.chars().next()) {
         (Some(a), Some(b)) => [a, b].into_iter().collect(),
@@ -688,32 +717,8 @@ pub(crate) fn title_of(
     shown_phone(found).into_owned()
 }
 
-fn list_path(q: &str, tag: &str, owner: &str, state: &str, from: Option<&str>) -> String {
-    let mut parts = Vec::new();
-    if !q.is_empty() {
-        parts.push(format!("q={}", url_encode(q)));
-    }
-    if !tag.is_empty() {
-        parts.push(format!("tag={}", url_encode(tag)));
-    }
-    if !owner.is_empty() {
-        parts.push(format!("owner={}", url_encode(owner)));
-    }
-    if !state.is_empty() {
-        parts.push(format!("state={}", url_encode(state)));
-    }
-    if let Some(from) = from {
-        parts.push(format!("from={from}"));
-    }
-    if parts.is_empty() {
-        "/contacts".into()
-    } else {
-        format!("/contacts?{}", parts.join("&"))
-    }
-}
-
 /// The way in while there is nobody yet: Contacts and an empty Today both lead with it.
-fn first_contact_actions(me: &Person) -> Markup {
+pub(crate) fn first_contact_actions(me: &Person) -> Markup {
     html! {
         @if me.role.can_write() {
             div.state-actions {
@@ -722,186 +727,6 @@ fn first_contact_actions(me: &Person) -> Markup {
             }
         }
     }
-}
-
-pub async fn contacts(
-    State(s): S,
-    Extension(me): Extension<Person>,
-    h: HeaderMap,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    if q.q.contains('\0') {
-        return bare(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Search text is not valid.",
-        );
-    }
-    let cursor = |f: &str| {
-        let (at, id) = f.split_once('.')?;
-        Some((at.parse().ok()?, id.parse().ok()?))
-    };
-    let before = q.before.as_deref().and_then(cursor);
-    let from = before.or_else(|| q.from.as_deref().and_then(cursor));
-    let filter = ContactFilter {
-        from,
-        before: before.is_some(),
-        q: q.q.trim().to_owned(),
-        tag: tag_name(&q.tag),
-        owner: match q.owner.as_str() {
-            "mine" => me.email.clone(),
-            other => other.to_owned(),
-        },
-        state: match q.state.as_str() {
-            "archived" | "all" => q.state.clone(),
-            _ => String::new(),
-        },
-        ..Default::default()
-    };
-    let result =
-        s.db.call(move |c| {
-            let rows = db::contacts_page(c, &filter)?;
-            let tags = db::tags_in_use(c)?;
-            let staff = db::staff_list(c)?;
-            Ok((
-                rows,
-                tags,
-                staff,
-                db::any_contact(c)?,
-                db::contact_spread(c)?,
-            ))
-        })
-        .await;
-    let Ok((mut rows, tags, staff, any, (owners_differ, archived))) = result else {
-        return oops();
-    };
-    if before.is_some() {
-        // Nothing before these: they are the first page.
-        if rows.len() <= db::PAGE {
-            return Redirect::to(&list_path(&q.q, &q.tag, &q.owner, &q.state, None))
-                .into_response();
-        }
-        rows.truncate(db::PAGE);
-        rows.reverse();
-    }
-    let more = before.is_some() || rows.len() > db::PAGE;
-    rows.truncate(db::PAGE);
-    let next = rows.last().filter(|_| more).map(|last| {
-        let f = format!("{}.{}", last.updated_at, last.id);
-        list_path(&q.q, &q.tag, &q.owner, &q.state, Some(&f))
-    });
-    let previous = from.map(|_| {
-        let first = list_path(&q.q, &q.tag, &q.owner, &q.state, None);
-        match rows.first() {
-            Some(r) => {
-                let and = if first.contains('?') { '&' } else { '?' };
-                format!("{first}{and}before={}.{}", r.updated_at, r.id)
-            }
-            None => first,
-        }
-    });
-    let now = now_ms();
-    let can_write = me.role.can_write();
-    let filtering =
-        !q.q.trim().is_empty() || !q.tag.is_empty() || !q.owner.is_empty() || !q.state.is_empty();
-    let empty = rows.is_empty() && from.is_none() && !filtering;
-    let no_match = rows.is_empty() && filtering;
-    let back = list_path(&q.q, &q.tag, &q.owner, &q.state, q.from.as_deref());
-    let body = html! {
-        main.page {
-            div.page-head {
-                h1.t-page { "Contacts" }
-                @if can_write && !empty { a.btn.btn-primary href="/contacts/new" { (icon(PLUS)) "Add contact" } }
-            }
-            @if q.saved.as_deref() == Some("deleted") { p.notice role="status" { "Contact deleted." } }
-            // Nothing to search until there is someone, archived or not.
-            @if any || filtering { form.toolbar method="get" action="/contacts" {
-                div.search {
-                    (icon(SEARCH))
-                    input.input type="search" name="q" value=(q.q) autocomplete="off" aria-label="Search" placeholder="Search contacts";
-                }
-                // A filter shows once it can narrow the list, and stays while it is narrowing it.
-                @if !tags.is_empty() || !q.tag.is_empty() {
-                    select.select.toolbar-select name="tag" aria-label="Tag" {
-                        option value="" selected[q.tag.is_empty()] { "All tags" }
-                        @for tag in &tags {
-                            option value=(tag) selected[*tag == q.tag] { (tag) }
-                        }
-                    }
-                }
-                @if owners_differ || !q.owner.is_empty() {
-                    select.select.toolbar-select name="owner" aria-label="Owner" {
-                        option value="" selected[q.owner.is_empty()] { "Everyone" }
-                        option value="mine" selected[q.owner == "mine"] { "Mine" }
-                        option value="__none" selected[q.owner == "__none"] { "Unassigned" }
-                        @for person in &staff {
-                            @if person.email != me.email {
-                                option value=(person.email) selected[person.email == q.owner] { (person.name) }
-                            }
-                        }
-                    }
-                }
-                @if archived || !q.state.is_empty() {
-                    select.select.toolbar-select name="state" aria-label="State" {
-                        option value="" selected[q.state.is_empty()] { "Active" }
-                        option value="archived" selected[q.state == "archived"] { "Archived" }
-                        option value="all" selected[q.state == "all"] { "All" }
-                    }
-                }
-                button.btn type="submit" { "Search" }
-            } }
-            @if !empty && !no_match && q.state != "archived" && me.role == crate::auth::Role::Admin && me.agent.is_none() {
-                p.t-meta {
-                    @if filtering {
-                        a.link-quiet href=(crate::groups_ui::new_path("", &q.q, &q.tag, &q.owner)) { "Message this group" }
-                    } @else { a.link-quiet href="/groups" { "Group messages" } }
-                }
-            }
-            @if empty {
-                div.state {
-                    h2.t-section { "No contacts yet" }
-                    p.t-meta { "People you add or import, and form answers, show here." }
-                    (first_contact_actions(&me))
-                }
-            } @else if no_match {
-                div.state {
-                    h2.t-section { "No contacts match" }
-                    div.state-actions { a.btn href="/contacts" { "Clear search" } }
-                }
-            } @else {
-                div.rows {
-                    @for r in &rows {
-                        @let name = format!("{} {}", r.first_name, r.last_name).trim().to_owned();
-                        @let title = [Some(name.as_str()), r.email.as_deref(), r.phone.as_deref()].into_iter().flatten().find(|t| !t.is_empty()).unwrap_or("");
-                        @let sub = [Some(r.company.as_str()), r.email.as_deref(), r.phone.as_deref()].into_iter().flatten().find(|t| !t.is_empty() && *t != title);
-                        @let (title, sub) = (shown_phone(title), sub.map(shown_phone));
-                        a.row href=(format!("/contacts/{}", r.id)) {
-                            span.tile { (initials(&r.first_name, &r.last_name, &title)) }
-                            div.row-main {
-                                span.row-title { span { (title) } }
-                                @if let Some(sub) = sub { span.row-sub { (sub) } }
-                            }
-                            span.row-end.t-meta { (ago(now, r.updated_at)) }
-                        }
-                    }
-                }
-                @if previous.is_some() || next.is_some() {
-                    div.pager {
-                        @if let Some(previous) = previous { a.btn href=(previous) { "Previous page" } }
-                        @if let Some(next) = next { a.btn href=(next) { "Next page" } }
-                    }
-                }
-            }
-        }
-    };
-    shell(
-        &me,
-        theme_of(&h),
-        &back,
-        "Contacts",
-        &[("Contacts", "/contacts")],
-        body,
-    )
-    .into_response()
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -1183,7 +1008,7 @@ pub(crate) fn contact_as_form(c: &Contact) -> ContactForm {
     }
 }
 
-fn viewer_refused() -> Response {
+pub(crate) fn viewer_refused() -> Response {
     bare(
         StatusCode::FORBIDDEN,
         "You can see contacts but not change them.",
@@ -1641,7 +1466,7 @@ fn inspector(
                     div.tertiary { "Unassigned" }
                 }
             }
-            section.card.section {
+            section.card.section id="tags" {
                 div.section-head { h2.t-section { "Tags" } }
                 @if let Some((msg, _)) = feedback.tag {
                     div.notice.notice-danger role="alert" { (icon(ALERT)) div.notice-body { span.notice-title { (msg) } } }
@@ -1674,13 +1499,13 @@ fn inspector(
             (custom_fields(view, can_write, id, feedback.fields.as_ref()))
             section.card.section {
                 div.section-head {
-                    h2.t-section { "Deals" }
+                    h2.t-section { "Opportunities" }
                     @if view.deal_count as usize > view.deals.len() {
                         span.t-meta { (format!("{} of {}", view.deals.len(), view.deal_count)) }
                     }
                 }
                 @if view.deals.is_empty() {
-                    div.tertiary { "No deals" }
+                    div.tertiary { "No opportunities" }
                 } @else {
                     div.rows.rows-compact {
                         @for deal in &view.deals {
@@ -1695,7 +1520,7 @@ fn inspector(
                     }
                 }
                 @if can_write {
-                    div { a.btn.btn-sm href=(format!("/pipeline/deals/new?contact={id}")) { "Add deal" } }
+                    div { a.btn.btn-sm href=(format!("/pipeline/deals/new?contact={id}")) { "Add opportunity" } }
                 }
             }
             section.card.section id="tasks" {
@@ -1869,7 +1694,7 @@ fn timeline(
                                 (actor_label(&row.actor, &view.names)) " changed the owner to "
                                 (owner_label(Some(row.text.as_str()).filter(|t| !t.is_empty()), &view.names))
                             } @else {
-                                @let action = if action == "created contact" { "added this contact" } else { action };
+                                @let action = if action == "created contact" { "added this contact" } else { action_words(action) };
                                 (format!("{} {action}", actor_label(&row.actor, &view.names)))
                             }
                             @if !row.text.is_empty() && !missed_call && action != "changed owner" {
@@ -1885,6 +1710,16 @@ fn timeline(
                 div.pager { a.btn href=(contact_href(id, Some((at, sort, rowid)), cursors.1)) { "Older" } }
             }
         }
+    }
+}
+
+/// A stored action as a person reads it. The log, the tools and the webhooks keep the old words.
+pub(crate) fn action_words(action: &str) -> &str {
+    match action {
+        "created deal" => "created opportunity",
+        "edited deal" => "edited opportunity",
+        "moved deal" => "moved opportunity",
+        other => other,
     }
 }
 
@@ -3144,8 +2979,8 @@ fn delete_page(
     let path = format!("/contacts/{}/delete", c.id);
     let removed = match deal_count {
         0 => "notes, tags and tasks".to_owned(),
-        1 => "notes, tags, tasks and 1 deal".to_owned(),
-        n => format!("notes, tags, tasks and {n} deals"),
+        1 => "notes, tags, tasks and 1 opportunity".to_owned(),
+        n => format!("notes, tags, tasks and {n} opportunities"),
     };
     let body = html! {
         main.page.page-form {
@@ -3460,33 +3295,30 @@ fn task_form(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn deal_task_problem(
     s: &AppState,
     me: &Person,
     h: &HeaderMap,
     id: i64,
+    keep: &PipelineQuery,
     status: StatusCode,
     msg: &'static str,
     f: &TaskForm,
 ) -> Response {
-    let loaded =
-        s.db.call(move |c| {
-            let Some(view) = db::deal_view(c, id, None)? else {
-                return Ok(None);
-            };
-            let board = db::pipeline_board(c, Some(view.deal.pipeline_id), &[])?;
-            Ok(Some((view, board)))
-        })
-        .await;
-    match loaded {
-        Ok(Some((view, board))) => {
-            let selected = view.deal.stage_id;
-            let sheet = deal_sheet(&view, &board.columns, me, None, None, Some((msg, f)));
-            (
-                status,
-                render_pipeline(me, h, &board, selected, &[], Some(sheet)),
-            )
-                .into_response()
+    match load_deal_page(s, me, id, keep, None).await {
+        Ok(Some((mut board, view))) => {
+            board.show_stage(view.deal.stage_id);
+            let sheet = deal_sheet(
+                &view,
+                &board.board.columns,
+                keep,
+                me,
+                None,
+                None,
+                Some((msg, f)),
+            );
+            (status, board_ui::render(me, h, &board, Some(sheet))).into_response()
         }
         Ok(None) => not_found().await,
         Err(_) => oops(),
@@ -3498,6 +3330,7 @@ pub async fn add_deal_task(
     Extension(me): Extension<Person>,
     h: HeaderMap,
     Path(id): Path<i64>,
+    Query(keep): Query<PipelineQuery>,
     Form(f): Form<TaskForm>,
 ) -> Response {
     if !me.role.can_write() {
@@ -3506,8 +3339,17 @@ pub async fn add_deal_task(
     let n = match validate_task(&f) {
         Ok(n) => n,
         Err((_, msg, _)) => {
-            return deal_task_problem(&s, &me, &h, id, StatusCode::UNPROCESSABLE_ENTITY, msg, &f)
-                .await;
+            return deal_task_problem(
+                &s,
+                &me,
+                &h,
+                id,
+                &keep,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                msg,
+                &f,
+            )
+            .await;
         }
     };
     let actor = actor_of(&me);
@@ -3517,7 +3359,9 @@ pub async fn add_deal_task(
         .call(move |c| db::add_deal_task(c, id, &n, &actor, now))
         .await
     {
-        Ok(TaskWrite::Yes(_)) => Redirect::to(&format!("/pipeline/deals/{id}")).into_response(),
+        Ok(TaskWrite::Yes(_)) => {
+            Redirect::to(&keep.url(&format!("/pipeline/deals/{id}"), &[])).into_response()
+        }
         Ok(TaskWrite::ParentMissing) => not_found().await,
         Ok(TaskWrite::OwnerUnknown) => {
             deal_task_problem(
@@ -3525,6 +3369,7 @@ pub async fn add_deal_task(
                 &me,
                 &h,
                 id,
+                &keep,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Pick someone in Owner.",
                 &f,
@@ -3589,7 +3434,7 @@ fn today_markup(
     let body = html! {
         main.page {
             div.page-head {
-                h1.t-page { "Today" }
+                h1.t-page { "Dashboard" }
                 a.btn href="/report" { "Weekly numbers" }
             }
             (invitations)
@@ -3684,8 +3529,8 @@ fn today_markup(
         me,
         theme_of(h),
         "/today",
-        "Today",
-        &[("Today", "/today")],
+        "Dashboard",
+        &[("Dashboard", "/today")],
         body,
     )
 }
@@ -4256,7 +4101,17 @@ pub async fn reopen_task(
     set_task_finished(&s, &me, id, false, &f.back).await
 }
 
+/// Money as people read it: US dollars as "$4,800", cents only when there are some.
 pub(crate) fn format_money(minor: i64, currency: &str) -> String {
+    let all = money_record(minor, currency);
+    match all.strip_prefix("USD ") {
+        Some(n) => format!("${}", n.strip_suffix(".00").unwrap_or(n)),
+        None => all,
+    }
+}
+
+/// Money as the activity log keeps it: an agent's change is read back from these words.
+pub(crate) fn money_record(minor: i64, currency: &str) -> String {
     let digits = currency_minor_units(currency);
     let scale = 10i64.pow(digits);
     let whole = minor / scale;
@@ -4465,7 +4320,7 @@ pub(crate) fn validate_new_deal(f: &DealForm) -> Result<db::NewDeal, Problem> {
     let title = validate_deal_title(&f.title)?;
     // US dollars only for now. A deal stored in another currency keeps it, but none is made.
     if !matches!(clean(&f.currency).to_uppercase().as_str(), "" | "USD") {
-        return Err(("currency", "Deals are in US dollars.", None));
+        return Err(("currency", "Opportunities are in US dollars.", None));
     }
     let (value_cents, currency) = validate_value_currency(&f.value, "USD")?;
     let owner_email = validate_owner(&f.owner_email)?;
@@ -4500,7 +4355,7 @@ pub(crate) fn contact_choice_title(c: &db::ContactRow) -> String {
     )
 }
 
-fn deal_contact_title(d: &db::Deal) -> String {
+pub(crate) fn deal_contact_title(d: &db::Deal) -> String {
     title_of(
         &d.contact_first_name,
         &d.contact_last_name,
@@ -4509,7 +4364,7 @@ fn deal_contact_title(d: &db::Deal) -> String {
     )
 }
 
-fn owner_label(email: Option<&str>, staff: &[db::StaffRow]) -> String {
+pub(crate) fn owner_label(email: Option<&str>, staff: &[db::StaffRow]) -> String {
     match email {
         None => "Unassigned".into(),
         Some(email) => staff
@@ -4595,7 +4450,7 @@ fn deal_form(
     let (stages, contacts, staff, search) = data;
     let body = html! {
         main.page.page-form {
-            div.page-head { h1.t-page { "Add deal" } }
+            div.page-head { h1.t-page { "Add opportunity" } }
             @if let Some((_, msg, _)) = problem {
                 div.notice.notice-danger role="alert" { (icon(ALERT)) div.notice-body { span.notice-title { (msg) } } }
             }
@@ -4651,7 +4506,7 @@ fn deal_form(
                     }
                 }
                 div.form-actions {
-                    button.btn.btn-primary type="submit" { "Add deal" }
+                    button.btn.btn-primary type="submit" { "Add opportunity" }
                     a.btn href="/pipeline" { "Cancel" }
                 }
             }
@@ -4661,10 +4516,10 @@ fn deal_form(
         me,
         theme_of(h),
         "/pipeline",
-        "Add deal",
+        "Add opportunity",
         &[
-            ("Pipeline", "/pipeline"),
-            ("Add deal", "/pipeline/deals/new"),
+            ("Opportunities", "/pipeline"),
+            ("Add opportunity", "/pipeline/deals/new"),
         ],
         body,
     )
@@ -4783,7 +4638,7 @@ pub async fn add_deal(
     }
 }
 
-fn format_totals(totals: &[(String, i64)]) -> String {
+pub(crate) fn format_totals(totals: &[(String, i64)]) -> String {
     totals
         .iter()
         .map(|(currency, cents)| format_money(*cents, currency))
@@ -4791,203 +4646,10 @@ fn format_totals(totals: &[(String, i64)]) -> String {
         .join(" · ")
 }
 
-fn board_markup(
-    board: &db::Board,
-    role: crate::auth::Role,
-    selected_stage: i64,
-    cursors: &[(i64, f64, i64)],
-    sheet_open: bool,
-    sheet: Option<Markup>,
-) -> Markup {
-    let can_write = role.can_write();
-    let columns = &board.columns;
-    let many = board.pipelines.len() > 1;
-    let (stages_page, new_deal) = if many {
-        (
-            format!("{}?pipeline={}", crate::stages::HOME, board.pipeline),
-            format!("/pipeline/deals/new?pipeline={}", board.pipeline),
-        )
-    } else {
-        (
-            crate::stages::HOME.to_owned(),
-            "/pipeline/deals/new".to_owned(),
-        )
-    };
-    html! {
-        main.page.page-wide.page-pipeline {
-            div.page-head {
-                h1.t-page { "Pipeline" }
-                div.cal-actions {
-                    @if role == crate::auth::Role::Admin { a.btn href=(stages_page) { "Stages" } }
-                    @if can_write {
-                        @if sheet_open {
-                            a.btn href=(new_deal) { (icon(PLUS)) "Add deal" }
-                        } @else {
-                            a.btn.btn-primary href=(new_deal) { (icon(PLUS)) "Add deal" }
-                        }
-                    }
-                }
-            }
-            @if many {
-                nav.tabs aria-label="Pipeline" {
-                    @for (id, name) in &board.pipelines {
-                        a.tab href=(format!("/pipeline?pipeline={id}")) aria-current=[(*id == board.pipeline).then_some("page")] { (name) }
-                    }
-                }
-            }
-            nav.stage-switch aria-label="Stage" {
-                @for column in columns {
-                    a href=(format!("/pipeline?stage={}", column.stage.id)) aria-current=[(column.stage.id == selected_stage).then_some("page")] { (column.stage.name) " " span.t-meta.num { (column.count) } }
-                }
-            }
-            div.board data-board="" {
-                @for column in columns {
-                    section.stage-col data-stage=(column.stage.id) data-selected=[(column.stage.id == selected_stage).then_some("true")] {
-                        header.stage-head {
-                            div {
-                                h2.t-section { (column.stage.name) }
-                                div.t-meta.num {
-                                    (column.count)
-                                    @if !column.totals.is_empty() {
-                                        " · " (format_totals(&column.totals))
-                                    }
-                                }
-                            }
-                        }
-                        div.stage-cards {
-                            @if column.deals.is_empty() { div.board-empty.tertiary { "No deals" } }
-                            @for deal in &column.deals {
-                                article.deal-card draggable=[can_write.then_some("true")] data-deal-id=(deal.id) {
-                                    div.deal-card-main {
-                                        a.deal-title href=(format!("/pipeline/deals/{}", deal.id)) { (deal.title) }
-                                        a.deal-contact href=(format!("/contacts/{}", deal.contact_id)) { (deal_contact_title(deal)) }
-                                        div.deal-value.num { (format_money(deal.value_cents, &deal.currency)) }
-                                    }
-                                    @if can_write { a.btn.btn-sm.deal-move href=(format!("/pipeline/deals/{}/move", deal.id)) { "Move" } }
-                                }
-                            }
-                            @if let Some((position, id)) = column.next {
-                                a.btn.stage-more href=(show_more_href(cursors, column.stage.id, position, id, selected_stage)) { "Show more" }
-                            }
-                        }
-                    }
-                }
-            }
-            @if let Some(sheet) = sheet { (sheet) }
-        }
-    }
-}
-
-fn render_pipeline(
-    me: &Person,
-    h: &HeaderMap,
-    board: &db::Board,
-    selected_stage: i64,
-    cursors: &[(i64, f64, i64)],
-    sheet: Option<Markup>,
-) -> Markup {
-    let title = if sheet.is_some() { "Deal" } else { "Pipeline" };
-    shell(
-        me,
-        theme_of(h),
-        "/pipeline",
-        title,
-        &[("Pipeline", "/pipeline")],
-        board_markup(
-            board,
-            me.role,
-            selected_stage,
-            cursors,
-            sheet.is_some(),
-            sheet,
-        ),
-    )
-}
-
-/// The stage a narrow screen shows: the one asked for, else the first with a deal in it.
-fn selected_stage(columns: &[db::BoardColumn], requested: Option<i64>) -> i64 {
-    requested
-        .filter(|id| columns.iter().any(|column| column.stage.id == *id))
-        .or_else(|| columns.iter().find(|c| c.count > 0).map(|c| c.stage.id))
-        .unwrap_or_else(|| columns.first().map(|column| column.stage.id).unwrap_or(0))
-}
-
-#[derive(Deserialize, Default)]
-pub struct PipelineQuery {
-    stage: Option<i64>,
-    /// Which pipeline to show. A `stage` asked for shows its own.
-    pipeline: Option<i64>,
-    /// Per-stage keyset cursors: "stage:position:id,stage:position:id".
-    #[serde(default)]
-    c: String,
-}
-
-fn parse_cursors(param: &str) -> Vec<(i64, f64, i64)> {
-    param
-        .split(',')
-        .filter_map(|entry| {
-            let mut parts = entry.splitn(3, ':');
-            let stage = parts.next()?.parse::<i64>().ok()?;
-            let position = parts.next()?.parse::<f64>().ok()?;
-            let id = parts.next()?.parse::<i64>().ok()?;
-            (stage > 0 && position.is_finite() && id > 0).then_some((stage, position, id))
-        })
-        .collect()
-}
-
-fn encode_cursors(cursors: &[(i64, f64, i64)]) -> String {
-    cursors
-        .iter()
-        .map(|(stage, position, id)| format!("{stage}:{position}:{id}"))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// The board URL with one stage paged to its next keyset cursor, every other
-/// stage's expansion preserved, and the mobile stage selection kept.
-fn show_more_href(
-    cursors: &[(i64, f64, i64)],
-    stage: i64,
-    position: f64,
-    id: i64,
-    selected: i64,
-) -> String {
-    let mut next: Vec<(i64, f64, i64)> = cursors
-        .iter()
-        .copied()
-        .filter(|(s, _, _)| *s != stage)
-        .collect();
-    next.push((stage, position, id));
-    format!("/pipeline?stage={}&c={}", selected, encode_cursors(&next))
-}
-
-pub async fn pipeline(
-    State(s): S,
-    Extension(me): Extension<Person>,
-    h: HeaderMap,
-    Query(q): Query<PipelineQuery>,
-) -> Response {
-    let cursors = parse_cursors(&q.c);
-    let (stage, pipeline) = (q.stage, q.pipeline);
-    let load = s.db.call(move |c| {
-        let stage = match stage {
-            Some(id) => db::stage(c, id)?,
-            None => None,
-        };
-        db::pipeline_board(c, stage.map(|s| s.pipeline_id).or(pipeline), &cursors)
-    });
-    match load.await {
-        Ok(board) => {
-            let selected = selected_stage(&board.columns, q.stage);
-            render_pipeline(&me, &h, &board, selected, &parse_cursors(&q.c), None).into_response()
-        }
-        Err(_) => oops(),
-    }
-}
-
 fn deal_sheet(
     view: &db::DealView,
     columns: &[db::BoardColumn],
+    keep: &PipelineQuery,
     me: &Person,
     edit_feedback: Option<(&DealEditForm, &'static str)>,
     note_feedback: Option<(&'static str, &str)>,
@@ -5009,10 +4671,10 @@ fn deal_sheet(
     // `held` close only once no typed words are left).
     let held = edit_feedback.is_some() || note_feedback.is_some() || task_feedback.is_some();
     html! {
-        aside.deal-sheet aria-label="Deal" tabindex="-1" autofocus {
+        aside.deal-sheet aria-label="Opportunity" tabindex="-1" autofocus {
             div.sheet-head {
                 h2.t-object { (d.title) }
-                a.btn.btn-icon href=(format!("/pipeline?stage={}", d.stage_id)) aria-label="Close" data-close=(if held { "held" } else { "" }) { "×" }
+                a.btn.btn-icon href=(keep.url("/pipeline", &[("stage", &d.stage_id.to_string())])) aria-label="Close" data-close=(if held { "held" } else { "" }) { "×" }
             }
             div.sheet-meta {
                 a.link-quiet href=(format!("/contacts/{}", d.contact_id)) { (deal_contact_title(d)) }
@@ -5020,7 +4682,7 @@ fn deal_sheet(
                 span.num { (format_money(d.value_cents, &d.currency)) }
                 // Past its column's first page there is no card behind to move it from.
                 @if can_write && !columns.iter().flat_map(|c| &c.deals).any(|card| card.id == d.id) {
-                    a.btn.btn-sm href=(format!("/pipeline/deals/{}/move", d.id)) { "Move" }
+                    a.btn.btn-sm href=(keep.url(&format!("/pipeline/deals/{}/move", d.id), &[])) { "Move" }
                 }
             }
             @if can_write {
@@ -5029,7 +4691,7 @@ fn deal_sheet(
                         div.notice.notice-danger role="alert" { (icon(ALERT)) div.notice-body { span.notice-title { (msg) } } }
                     }
                     // `data-saved`: the box holds the deal's own words, so Escape only minds a change.
-                    form.stack-sm method="post" action=(format!("/pipeline/deals/{}", d.id)) {
+                    form.stack-sm method="post" action=(keep.url(&format!("/pipeline/deals/{}", d.id), &[])) {
                         div.field data-saved[title_value == d.title] {
                             label for="deal-title" { "Title" }
                             input.input id="deal-title" name="title" type="text" autocomplete="off" value=(title_value) aria-invalid=[edit_feedback.filter(|(_, msg)| msg.contains("title")).map(|_| "true")];
@@ -5075,18 +4737,18 @@ fn deal_sheet(
                     }
                 }
                 @if let Some((msg, f)) = task_feedback {
-                    (task_form(&format!("/pipeline/deals/{}/tasks", d.id), &view.staff, &me.email, Some((f.title.as_str(), f.due_date.as_str(), f.owner_email.as_str())), Some(msg)))
+                    (task_form(&keep.url(&format!("/pipeline/deals/{}/tasks", d.id), &[]), &view.staff, &me.email, Some((f.title.as_str(), f.due_date.as_str(), f.owner_email.as_str())), Some(msg)))
                 } @else if can_write {
-                    (task_form(&format!("/pipeline/deals/{}/tasks", d.id), &view.staff, &me.email, None, None))
+                    (task_form(&keep.url(&format!("/pipeline/deals/{}/tasks", d.id), &[]), &view.staff, &me.email, None, None))
                 }
             }
-            section.card.section {
+            section.card.section id="notes" {
                 div.section-head { h3.t-section { "Notes" } }
                 @if can_write {
                     @if let Some((msg, _)) = note_feedback {
                         div.notice.notice-danger role="alert" { (icon(ALERT)) div.notice-body { span.notice-title { (msg) } } }
                     }
-                    form.stack-sm method="post" action=(format!("/pipeline/deals/{}/notes", d.id)) {
+                    form.stack-sm method="post" action=(keep.url(&format!("/pipeline/deals/{}/notes", d.id), &[])) {
                         textarea.textarea name="body" rows="3" autocomplete="off" aria-label="Add a note" aria-invalid=[note_feedback.map(|_| "true")] { (typed_note) }
                         button.btn.btn-sm type="submit" { "Save note" }
                     }
@@ -5111,19 +4773,19 @@ fn deal_sheet(
     }
 }
 
+/// The board behind an open sheet, as it was filtered, and the sheet's own opportunity.
 async fn load_deal_page(
     s: &AppState,
+    me: &Person,
     id: i64,
+    keep: &PipelineQuery,
     task_from: Option<db::TaskCursor>,
-) -> Result<Option<(db::Board, db::DealView)>, db::DbError> {
-    s.db.call(move |c| {
-        let Some(view) = db::deal_view(c, id, task_from)? else {
-            return Ok(None);
-        };
-        let board = db::pipeline_board(c, Some(view.deal.pipeline_id), &[])?;
-        Ok(Some((board, view)))
-    })
-    .await
+) -> Result<Option<(board_ui::View, db::DealView)>, db::DbError> {
+    let Some(view) = s.db.call(move |c| db::deal_view(c, id, task_from)).await? else {
+        return Ok(None);
+    };
+    let board = board_ui::load(s, me, keep.clone(), Some(view.deal.pipeline_id)).await?;
+    Ok(Some((board, view)))
 }
 
 #[derive(Deserialize, Default)]
@@ -5137,13 +4799,15 @@ pub async fn deal_page(
     h: HeaderMap,
     Path(id): Path<i64>,
     Query(q): Query<DealPageQuery>,
+    Query(mut keep): Query<PipelineQuery>,
 ) -> Response {
     let task_from = q.tasks_from.as_deref().and_then(task_cursor);
-    match load_deal_page(&s, id, task_from).await {
-        Ok(Some((board, view))) => {
-            let selected = view.deal.stage_id;
-            let sheet = deal_sheet(&view, &board.columns, &me, None, None, None);
-            render_pipeline(&me, &h, &board, selected, &[], Some(sheet)).into_response()
+    keep.stage = None;
+    match load_deal_page(&s, &me, id, &keep, task_from).await {
+        Ok(Some((mut board, view))) => {
+            board.show_stage(view.deal.stage_id);
+            let sheet = deal_sheet(&view, &board.board.columns, &keep, &me, None, None, None);
+            board_ui::render(&me, &h, &board, Some(sheet)).into_response()
         }
         Ok(None) => not_found().await,
         Err(_) => oops(),
@@ -5155,16 +4819,25 @@ async fn deal_edit_problem(
     me: &Person,
     h: &HeaderMap,
     id: i64,
+    keep: &PipelineQuery,
     f: &DealEditForm,
     msg: &'static str,
 ) -> Response {
-    match load_deal_page(s, id, None).await {
-        Ok(Some((board, view))) => {
-            let selected = view.deal.stage_id;
-            let sheet = deal_sheet(&view, &board.columns, me, Some((f, msg)), None, None);
+    match load_deal_page(s, me, id, keep, None).await {
+        Ok(Some((mut board, view))) => {
+            board.show_stage(view.deal.stage_id);
+            let sheet = deal_sheet(
+                &view,
+                &board.board.columns,
+                keep,
+                me,
+                Some((f, msg)),
+                None,
+                None,
+            );
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                render_pipeline(me, h, &board, selected, &[], Some(sheet)),
+                board_ui::render(me, h, &board, Some(sheet)),
             )
                 .into_response()
         }
@@ -5178,6 +4851,7 @@ pub async fn update_deal(
     Extension(me): Extension<Person>,
     h: HeaderMap,
     Path(id): Path<i64>,
+    Query(keep): Query<PipelineQuery>,
     Form(mut f): Form<DealEditForm>,
 ) -> Response {
     if !me.role.can_write() {
@@ -5190,7 +4864,7 @@ pub async fn update_deal(
     }
     let n = match validate_deal_edit(&f) {
         Ok(n) => n,
-        Err((_, msg, _)) => return deal_edit_problem(&s, &me, &h, id, &f, msg).await,
+        Err((_, msg, _)) => return deal_edit_problem(&s, &me, &h, id, &keep, &f, msg).await,
     };
     let actor = actor_of(&me);
     let now = now_ms();
@@ -5199,16 +4873,24 @@ pub async fn update_deal(
         .call(move |c| db::update_deal(c, id, &n, &actor, now))
         .await
     {
-        Ok(DealUpdate::Yes) => Redirect::to(&format!("/pipeline/deals/{id}")).into_response(),
+        Ok(DealUpdate::Yes) => {
+            Redirect::to(&keep.url(&format!("/pipeline/deals/{id}"), &[])).into_response()
+        }
         Ok(DealUpdate::Missing) => not_found().await,
         Ok(DealUpdate::OwnerUnknown) => {
-            deal_edit_problem(&s, &me, &h, id, &f, "Pick someone in Owner.").await
+            deal_edit_problem(&s, &me, &h, id, &keep, &f, "Pick someone in Owner.").await
         }
         Err(_) => oops(),
     }
 }
 
-fn move_page_markup(me: &Person, h: &HeaderMap, deal: &db::Deal, stages: &[db::Stage]) -> Markup {
+fn move_page_markup(
+    me: &Person,
+    h: &HeaderMap,
+    deal: &db::Deal,
+    stages: &[db::Stage],
+    keep: &PipelineQuery,
+) -> Markup {
     let id = deal.id;
     let page_path = format!("/pipeline/deals/{id}/move");
     // The next stage is chosen already (the one before, from the last), so Move moves.
@@ -5223,7 +4905,7 @@ fn move_page_markup(me: &Person, h: &HeaderMap, deal: &db::Deal, stages: &[db::S
         .map_or(deal.stage_id, |s| s.id);
     let body = html! {
         main.page.page-form {
-            div.page-head { h1.t-page { "Move deal" } }
+            div.page-head { h1.t-page { "Move opportunity" } }
             section.card.section {
                 div.section-head {
                     div {
@@ -5235,7 +4917,7 @@ fn move_page_markup(me: &Person, h: &HeaderMap, deal: &db::Deal, stages: &[db::S
                 @if let Some(stage) = stages.get(now).filter(|s| s.id == deal.stage_id) {
                     p { "Now in " span.badge { (stage.label) } }
                 }
-                form.stack method="post" action=(format!("/pipeline/deals/{id}/move")) {
+                form.stack method="post" action=(keep.url(&page_path, &[])) {
                     div.field {
                         label for="stage" { "Move to" }
                         select.select id="stage" name="stage_id" {
@@ -5248,7 +4930,7 @@ fn move_page_markup(me: &Person, h: &HeaderMap, deal: &db::Deal, stages: &[db::S
                     }
                     div.form-actions {
                         button.btn.btn-primary type="submit" { "Move" }
-                        a.btn href=(format!("/pipeline/deals/{id}")) { "Cancel" }
+                        a.btn href=(keep.url(&format!("/pipeline/deals/{id}"), &[])) { "Cancel" }
                     }
                 }
             }
@@ -5258,8 +4940,11 @@ fn move_page_markup(me: &Person, h: &HeaderMap, deal: &db::Deal, stages: &[db::S
         me,
         theme_of(h),
         &format!("/pipeline/deals/{id}"),
-        "Move deal",
-        &[("Pipeline", "/pipeline"), ("Move deal", &page_path)],
+        "Move opportunity",
+        &[
+            ("Opportunities", "/pipeline"),
+            ("Move opportunity", &page_path),
+        ],
         body,
     )
 }
@@ -5269,6 +4954,7 @@ pub async fn move_deal_page(
     Extension(me): Extension<Person>,
     h: HeaderMap,
     Path(id): Path<i64>,
+    Query(keep): Query<PipelineQuery>,
 ) -> Response {
     if !me.role.can_write() {
         return pipeline_refused();
@@ -5277,7 +4963,9 @@ pub async fn move_deal_page(
         s.db.call(move |c| Ok((db::deal(c, id)?, db::stage_list(c)?)))
             .await;
     match data {
-        Ok((Some(deal), stages)) => move_page_markup(&me, &h, &deal, &stages).into_response(),
+        Ok((Some(deal), stages)) => {
+            move_page_markup(&me, &h, &deal, &stages, &keep).into_response()
+        }
         Ok((None, _)) => not_found().await,
         Err(_) => oops(),
     }
@@ -5296,6 +4984,7 @@ pub async fn move_deal(
     State(s): S,
     Extension(me): Extension<Person>,
     Path(id): Path<i64>,
+    Query(keep): Query<PipelineQuery>,
     Form(f): Form<MoveDealForm>,
 ) -> Response {
     if !me.role.can_write() {
@@ -5330,7 +5019,14 @@ pub async fn move_deal(
         .call(move |c| db::move_deal(c, id, stage_id, before, after, &actor, now))
         .await
     {
-        Ok(MoveResult::Yes) => Redirect::to(&format!("/pipeline?stage={stage_id}")).into_response(),
+        Ok(MoveResult::Yes) => {
+            // The stage says which pipeline, so one carried over from the old one would lie.
+            let to = keep.url(
+                "/pipeline",
+                &[("pipeline", ""), ("stage", &stage_id.to_string())],
+            );
+            Redirect::to(&to).into_response()
+        }
         Ok(MoveResult::Missing) => not_found().await,
         Ok(MoveResult::StageMissing) => bare(StatusCode::UNPROCESSABLE_ENTITY, "Choose a stage."),
         Ok(MoveResult::BeforeMissing) => {
@@ -5345,16 +5041,25 @@ async fn deal_note_problem(
     me: &Person,
     h: &HeaderMap,
     id: i64,
+    keep: &PipelineQuery,
     msg: &'static str,
     typed: &str,
 ) -> Response {
-    match load_deal_page(s, id, None).await {
-        Ok(Some((board, view))) => {
-            let selected = view.deal.stage_id;
-            let sheet = deal_sheet(&view, &board.columns, me, None, Some((msg, typed)), None);
+    match load_deal_page(s, me, id, keep, None).await {
+        Ok(Some((mut board, view))) => {
+            board.show_stage(view.deal.stage_id);
+            let sheet = deal_sheet(
+                &view,
+                &board.board.columns,
+                keep,
+                me,
+                None,
+                Some((msg, typed)),
+                None,
+            );
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                render_pipeline(me, h, &board, selected, &[], Some(sheet)),
+                board_ui::render(me, h, &board, Some(sheet)),
             )
                 .into_response()
         }
@@ -5368,6 +5073,7 @@ pub async fn add_deal_note(
     Extension(me): Extension<Person>,
     h: HeaderMap,
     Path(id): Path<i64>,
+    Query(keep): Query<PipelineQuery>,
     Form(f): Form<NoteForm>,
 ) -> Response {
     if !me.role.can_write() {
@@ -5375,7 +5081,7 @@ pub async fn add_deal_note(
     }
     let body = clean_note(&f.body);
     if body.is_empty() {
-        return deal_note_problem(&s, &me, &h, id, "Add a note.", &f.body).await;
+        return deal_note_problem(&s, &me, &h, id, &keep, "Add a note.", &f.body).await;
     }
     if body.chars().count() > 10_000 {
         return deal_note_problem(
@@ -5383,6 +5089,7 @@ pub async fn add_deal_note(
             &me,
             &h,
             id,
+            &keep,
             "Keep notes under 10,000 characters.",
             &f.body,
         )
@@ -5395,7 +5102,7 @@ pub async fn add_deal_note(
         .call(move |c| db::add_deal_note(c, id, &body, &actor, now))
         .await
     {
-        Ok(true) => Redirect::to(&format!("/pipeline/deals/{id}")).into_response(),
+        Ok(true) => Redirect::to(&keep.url(&format!("/pipeline/deals/{id}"), &[])).into_response(),
         Ok(false) => not_found().await,
         Err(_) => oops(),
     }
@@ -6062,6 +5769,15 @@ mod tests {
             !contact.contains("action=\"/contacts/1/email\""),
             "{contact}"
         );
+    }
+
+    #[test]
+    fn money_as_people_and_as_the_log_write_it() {
+        assert_eq!(format_money(480_000, "USD"), "$4,800");
+        assert_eq!(format_money(120_050, "USD"), "$1,200.50");
+        assert_eq!(format_money(0, "USD"), "$0");
+        assert_eq!(format_money(480_000, "EUR"), "EUR 4,800.00");
+        assert_eq!(money_record(480_000, "USD"), "USD 4,800.00");
     }
 
     #[test]

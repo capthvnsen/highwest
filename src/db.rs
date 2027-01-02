@@ -1,6 +1,6 @@
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, copy};
 use std::mem::ManuallyDrop;
@@ -77,6 +77,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0076_workflow_moves.sql"),
     include_str!("../migrations/0077_more_notifications.sql"),
     include_str!("../migrations/0079_pipelines.sql"),
+    include_str!("../migrations/0080_contact_lists.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;
@@ -612,7 +613,21 @@ pub struct ContactFilter {
     pub since: Option<i64>,
     /// The rows just before `from` instead, nearest first: the page before it.
     pub before: bool,
+    pub sort: ContactSort,
 }
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum ContactSort {
+    /// Most recently changed first.
+    #[default]
+    Activity,
+    Newest,
+    Name,
+}
+
+/// The words a contact is known by, as `ContactSort::Name` orders them.
+const CONTACT_NAME: &str =
+    "lower(coalesce(nullif(trim(c.first_name || ' ' || c.last_name), ''), c.email, c.phone, ''))";
 
 fn fts_query(q: &str) -> String {
     q.split_whitespace()
@@ -643,28 +658,72 @@ fn like_query(q: &str) -> String {
     format!("%{escaped}%")
 }
 
-/// One page of contacts, most recent activity first; `from` is the last row of the previous page.
+/// One page of contacts in the filter's order; `from` is the sorted-by moment and id of the
+/// previous page's last row. A name is not carried: that page starts after the contact itself.
 pub fn contacts_page(c: &Connection, f: &ContactFilter) -> rusqlite::Result<Vec<ContactRow>> {
     let (at, id) = f.from.unwrap_or((i64::MAX, i64::MAX));
-    let (after, order) = if f.before {
+    let (key, largest_first) = match f.sort {
+        ContactSort::Activity => ("c.updated_at", true),
+        ContactSort::Newest => ("c.created_at", true),
+        ContactSort::Name => (CONTACT_NAME, false),
+    };
+    let (after, order) = if largest_first == f.before {
         (">", "ASC")
     } else {
         ("<", "DESC")
     };
-    let mut sql = format!(
+    let mut sql = String::from(
         "SELECT c.id, c.first_name, c.last_name, c.email, c.phone, c.company, c.updated_at
          FROM contacts c
-         WHERE (c.updated_at, c.id) {after} (?1, ?2)"
+         WHERE ",
     );
-    let mut args = vec![Value::Integer(at), Value::Integer(id)];
+    let mut args = Vec::new();
+    if f.sort != ContactSort::Name {
+        sql.push_str(&format!("({key}, c.id) {after} (?1, ?2)"));
+        args.extend([Value::Integer(at), Value::Integer(id)]);
+    } else if f.from.is_some() {
+        sql.push_str(&format!(
+            "(NOT EXISTS (SELECT 1 FROM contacts WHERE id = ?1)
+              OR ({key}, c.id) {after} (SELECT {key}, c.id FROM contacts c WHERE c.id = ?1))"
+        ));
+        args.push(Value::Integer(id));
+    } else {
+        sql.push('1');
+    }
     contact_where(f, &mut sql, &mut args);
-    sql.push_str(&format!(
-        " ORDER BY c.updated_at {order}, c.id {order} LIMIT ?"
-    ));
+    sql.push_str(&format!(" ORDER BY {key} {order}, c.id {order} LIMIT ?"));
     let limit = if f.limit == 0 { PAGE } else { f.limit };
     args.push(Value::Integer(limit as i64 + 1));
     let mut st = c.prepare(&sql)?;
     st.query_map(params_from_iter(args), contact_row)?.collect()
+}
+
+/// Every contact the search and filters match.
+pub fn count_contacts(c: &Connection, f: &ContactFilter) -> rusqlite::Result<i64> {
+    let mut sql = String::from("SELECT count(*) FROM contacts c WHERE 1");
+    let mut args = Vec::new();
+    contact_where(f, &mut sql, &mut args);
+    c.query_row(&sql, params_from_iter(args), |r| r.get(0))
+}
+
+/// When each of these contacts was added, and its tags: one query for a page of rows.
+pub fn contact_extras(
+    c: &Connection,
+    ids: &[i64],
+) -> rusqlite::Result<HashMap<i64, (i64, Vec<String>)>> {
+    let mut st = c.prepare(
+        "SELECT c.id, c.created_at, t.tag FROM contacts c
+         LEFT JOIN contact_tags t ON t.contact_id = c.id
+         WHERE c.id IN (SELECT value FROM json_each(?1))
+         ORDER BY t.tag",
+    )?;
+    let mut rows = st.query([serde_json::json!(ids).to_string()])?;
+    let mut out = HashMap::<i64, (i64, Vec<String>)>::new();
+    while let Some(r) = rows.next()? {
+        let entry = out.entry(r.get(0)?).or_insert((r.get(1)?, Vec::new()));
+        entry.1.extend(r.get::<_, Option<String>>(2)?);
+    }
+    Ok(out)
 }
 
 /// Adds the list's search and filters to a query over `contacts c` that has a WHERE already.
@@ -1809,6 +1868,37 @@ pub fn update_contact(
     }
 }
 
+/// Gives a contact to someone, or to nobody, saying so as an edit of the contact does. Unlike
+/// an edit it touches nothing else: nobody has looked at their email.
+pub fn set_owner(
+    c: &Connection,
+    id: i64,
+    owner: Option<&str>,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let Some(old) = contact(c, id)? else {
+        return Ok(());
+    };
+    if old.owner_email.as_deref() == owner {
+        return Ok(());
+    }
+    c.execute(
+        "UPDATE contacts SET owner_email = ?1, updated_at = ?2 WHERE id = ?3",
+        params![owner, now, id],
+    )?;
+    let to = owner.unwrap_or("");
+    let object = format!("contact:{id}");
+    if cause_of(actor) == "agent" {
+        let from = old.owner_email.as_deref().unwrap_or("(empty)");
+        let to = if to.is_empty() { "(empty)" } else { to };
+        let detail = format!("owner: {from} → {to}");
+        activity(c, actor, "edited contact", &object, &detail, now)
+    } else {
+        activity(c, actor, "changed owner", &object, to, now)
+    }
+}
+
 pub fn add_note(
     c: &Connection,
     id: i64,
@@ -2160,6 +2250,8 @@ pub struct Deal {
     /// `Stage::label` of its stage.
     pub stage_label: String,
     pub pipeline_id: i64,
+    /// How the contact first came: `contacts.source`.
+    pub contact_source: String,
 }
 
 fn deal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Deal> {
@@ -2183,6 +2275,7 @@ fn deal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Deal> {
         stage_kind: r.get(16)?,
         stage_label: r.get(17)?,
         pipeline_id: r.get(18)?,
+        contact_source: r.get(19)?,
     })
 }
 
@@ -2190,7 +2283,8 @@ const DEAL_SELECT: &str =
     "SELECT d.id, d.contact_id, d.title, d.value_cents, d.currency, d.stage_id,
        d.owner_email, d.position, d.created_at, d.updated_at, d.closed_at,
        c.first_name, c.last_name, c.email, c.phone, s.name, s.kind,
-       iif((SELECT count(*) FROM pipelines) > 1, p.name || ': ' || s.name, s.name), s.pipeline_id
+       iif((SELECT count(*) FROM pipelines) > 1, p.name || ': ' || s.name, s.name), s.pipeline_id,
+       c.source
        FROM deals d
        JOIN contacts c ON c.id = d.contact_id
        JOIN stages s ON s.id = d.stage_id
@@ -2245,25 +2339,151 @@ pub struct BoardColumn {
     pub totals: Vec<(String, i64)>,
     /// Every deal in the stage, including the ones not drawn.
     pub count: i64,
-    /// Keyset cursor after the last drawn card: (position, id). Set only when more exist.
-    pub next: Option<(f64, i64)>,
+    /// The last drawn card, which the next page starts after. Set only when more exist.
+    pub next: Option<i64>,
 }
 
 /// One pipeline's columns, with every pipeline's id and name for the switcher.
 pub struct Board {
     pub pipelines: Vec<(i64, String)>,
     pub pipeline: i64,
+    /// Whether the pipeline holds anything at all, whatever the filter says.
+    pub any: bool,
     pub columns: Vec<BoardColumn>,
 }
 
-/// One page of cards per stage of a pipeline, ordered for rendering. A pipeline that isn't there
-/// shows the first. `cursors` holds (stage, position, id)
-/// triples for stages being paged beyond their first page. Counts and totals are SQL
-/// aggregates over every deal, so they stay honest no matter which page is drawn.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum DealSort {
+    /// The order the cards were put in.
+    #[default]
+    Board,
+    Newest,
+    Oldest,
+    Value,
+    Name,
+}
+
+impl DealSort {
+    /// The columns ordered by, and whether the largest comes first. The id is always last, so
+    /// no two rows tie and a page can start after any one of them.
+    fn keys(self) -> (&'static str, bool) {
+        match self {
+            DealSort::Board => ("s.position, d.position, d.id", false),
+            DealSort::Newest => ("d.created_at, d.id", true),
+            DealSort::Oldest => ("d.created_at, d.id", false),
+            DealSort::Value => ("d.value_cents, d.id", true),
+            DealSort::Name => ("lower(d.title), d.id", false),
+        }
+    }
+}
+
+/// What the board and the list are narrowed to.
+#[derive(Default)]
+pub struct DealFilter {
+    /// Part of a title, or of the contact's name, email, phone or company.
+    pub q: String,
+    /// Empty means everyone; `__none` means unassigned; otherwise an exact staff email.
+    pub owner: String,
+    /// The contact's source; empty means any.
+    pub source: String,
+    /// A stage kind, `all`, or empty for the open ones.
+    pub status: String,
+    pub sort: DealSort,
+}
+
+impl DealFilter {
+    pub fn shows(&self, kind: &str) -> bool {
+        match self.status.as_str() {
+            "all" => true,
+            "" => kind == "open",
+            status => kind == status,
+        }
+    }
+
+    fn narrows(&self) -> bool {
+        !self.q.is_empty() || !self.owner.is_empty() || !self.source.is_empty()
+    }
+}
+
+/// Adds the search and filters to a query over `deals d` joined to `contacts c`.
+fn deal_where(f: &DealFilter, sql: &mut String, args: &mut Vec<Value>) {
+    if f.owner == "__none" {
+        sql.push_str(" AND d.owner_email IS NULL");
+    } else if !f.owner.is_empty() {
+        sql.push_str(" AND d.owner_email = ?");
+        args.push(Value::Text(f.owner.clone()));
+    }
+    if !f.source.is_empty() {
+        sql.push_str(" AND c.source = ?");
+        args.push(Value::Text(f.source.clone()));
+    }
+    if !f.q.is_empty() {
+        sql.push_str(
+            " AND (lower(d.title) LIKE lower(?) ESCAPE '\\' OR d.contact_id IN (SELECT c.id FROM contacts c WHERE 1",
+        );
+        args.push(Value::Text(like_query(&f.q)));
+        let contacts = ContactFilter {
+            q: f.q.clone(),
+            state: "all".into(),
+            ..Default::default()
+        };
+        contact_where(&contacts, sql, args);
+        sql.push_str("))");
+    }
+}
+
+/// At most `limit` opportunities of these stages in the filter's order, after the one `after`
+/// names. One that is gone starts from the top.
+pub fn deals_in(
+    c: &Connection,
+    stages: &[i64],
+    f: &DealFilter,
+    after: Option<i64>,
+    limit: usize,
+) -> rusqlite::Result<Vec<Deal>> {
+    let (keys, desc) = f.sort.keys();
+    // One stage needs no stage order, and leaving it out lets the index give the board order.
+    let keys = match stages {
+        [_] => keys.trim_start_matches("s.position, "),
+        _ => keys,
+    };
+    let marks = vec!["?"; stages.len()].join(",");
+    let mut sql = match stages {
+        [_] => format!("{DEAL_SELECT} WHERE d.stage_id = ?"),
+        _ => format!("{DEAL_SELECT} WHERE d.stage_id IN ({marks})"),
+    };
+    let mut args: Vec<Value> = stages.iter().map(|id| Value::Integer(*id)).collect();
+    deal_where(f, &mut sql, &mut args);
+    if let Some(after) = after {
+        let than = if desc { "<" } else { ">" };
+        sql.push_str(&format!(
+            " AND (NOT EXISTS (SELECT 1 FROM deals WHERE id = ?) OR ({keys}) {than}
+               (SELECT {keys} FROM deals d JOIN stages s ON s.id = d.stage_id WHERE d.id = ?))"
+        ));
+        args.extend([Value::Integer(after), Value::Integer(after)]);
+    }
+    let way = if desc { " DESC" } else { "" };
+    let order = keys
+        .split(", ")
+        .map(|key| format!("{key}{way}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    sql.push_str(&format!(" ORDER BY {order} LIMIT ?"));
+    args.push(Value::Integer(limit as i64));
+    let mut st = c.prepare(&sql)?;
+    st.query_map(params_from_iter(args), deal_row)?.collect()
+}
+
+/// One pipeline's stages that the filter shows, with a page of cards each, and every
+/// pipeline's id and name for the switcher. A pipeline that isn't there shows the first.
+/// `cursors` holds (stage, last card) for stages being paged beyond their first page. Counts
+/// and totals are SQL aggregates over everything the filter matches, so they stay honest no
+/// matter which page is drawn. A closed stage in the open view has its count and no cards.
 pub fn pipeline_board(
     c: &Connection,
     pipeline: Option<i64>,
-    cursors: &[(i64, f64, i64)],
+    cursors: &[(i64, i64)],
+    f: &DealFilter,
 ) -> rusqlite::Result<Board> {
     let pipelines = pipelines(c)?;
     let pipeline = pipeline
@@ -2275,11 +2495,17 @@ pub fn pipeline_board(
     let mut aggregates =
         std::collections::BTreeMap::<i64, std::collections::BTreeMap<String, (i64, i64)>>::new();
     {
-        let mut st = c.prepare(
-            "SELECT stage_id, currency, count(*), coalesce(sum(value_cents), 0)
-             FROM deals GROUP BY stage_id, currency",
-        )?;
-        let rows = st.query_map([], |r| {
+        let mut sql = String::from(
+            "SELECT d.stage_id, d.currency, count(*), coalesce(sum(d.value_cents), 0) FROM deals d",
+        );
+        let mut args = Vec::new();
+        if f.narrows() {
+            sql.push_str(" JOIN contacts c ON c.id = d.contact_id WHERE 1");
+            deal_where(f, &mut sql, &mut args);
+        }
+        sql.push_str(" GROUP BY d.stage_id, d.currency");
+        let mut st = c.prepare(&sql)?;
+        let rows = st.query_map(params_from_iter(args), |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -2295,30 +2521,26 @@ pub fn pipeline_board(
                 .insert(currency, (count, sum));
         }
     }
+    let any = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM deals d JOIN stages s ON s.id = d.stage_id
+         WHERE s.pipeline_id = ?1)",
+        [pipeline],
+        |r| r.get(0),
+    )?;
     let mut out = Vec::with_capacity(stages.len());
     for stage in stages {
-        let cursor = cursors
-            .iter()
-            .find(|(stage_id, _, _)| *stage_id == stage.id)
-            .map(|(_, position, id)| (*position, *id));
-        let mut sql = format!("{DEAL_SELECT} WHERE d.stage_id = ?1");
-        if cursor.is_some() {
-            sql.push_str(" AND (d.position, d.id) > (?2, ?3)");
+        let slim = !f.shows(&stage.kind);
+        if slim && !f.status.is_empty() {
+            continue;
         }
-        sql.push_str(" ORDER BY d.position, d.id LIMIT ?");
-        let mut args = vec![Value::Integer(stage.id)];
-        if let Some((position, id)) = cursor {
-            args.push(Value::Real(position));
-            args.push(Value::Integer(id));
+        let mut deals = Vec::new();
+        if !slim {
+            let after = cursors.iter().find(|c| c.0 == stage.id).map(|c| c.1);
+            deals = deals_in(c, &[stage.id], f, after, STAGE_PAGE + 1)?;
         }
-        args.push(Value::Integer(STAGE_PAGE as i64 + 1));
-        let mut st = c.prepare(&sql)?;
-        let mut deals = st
-            .query_map(params_from_iter(args), deal_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
         let next = if deals.len() > STAGE_PAGE {
             deals.truncate(STAGE_PAGE);
-            deals.last().map(|last| (last.position, last.id))
+            deals.last().map(|last| last.id)
         } else {
             None
         };
@@ -2339,8 +2561,44 @@ pub fn pipeline_board(
     Ok(Board {
         pipelines,
         pipeline,
+        any,
         columns: out,
     })
+}
+
+/// Open tasks per opportunity, and unread messages per contact for one reader: one query each
+/// for a whole page of cards.
+pub fn card_counts(
+    c: &Connection,
+    deals: &[i64],
+    contacts: &[i64],
+    reader: &str,
+) -> rusqlite::Result<(HashMap<i64, i64>, HashMap<i64, i64>)> {
+    let tasks = c
+        .prepare(
+            "SELECT deal_id, count(*) FROM tasks
+             WHERE deal_id IN (SELECT value FROM json_each(?1)) AND done_at IS NULL
+             GROUP BY deal_id",
+        )?
+        .query_map([serde_json::json!(deals).to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let unread = c
+        .prepare(
+            "SELECT m.contact_id, count(*) FROM messages m
+             LEFT JOIN conversation_reads r ON r.contact_id = m.contact_id AND r.user_email = ?2
+             WHERE m.contact_id IN (SELECT value FROM json_each(?1)) AND m.direction = 'in'
+               AND m.state = 'received' AND coalesce(m.flag, '') != 'stop'
+               AND m.id > coalesce(r.last_read_message_id, 0)
+             GROUP BY m.contact_id",
+        )?
+        .query_map(
+            params![serde_json::json!(contacts).to_string(), reader],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((tasks, unread))
 }
 
 #[derive(Clone)]
@@ -2564,8 +2822,8 @@ pub fn update_deal(
         ("title", old.title.clone(), n.title.clone()),
         (
             "value",
-            crate::web::format_money(old.value_cents, &old.currency),
-            crate::web::format_money(n.value_cents, &n.currency),
+            crate::web::money_record(old.value_cents, &old.currency),
+            crate::web::money_record(n.value_cents, &n.currency),
         ),
         ("owner", owner(&old.owner_email), owner(&n.owner_email)),
     ]

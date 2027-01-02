@@ -6,8 +6,8 @@ use crate::cx_ui::thousands;
 use crate::groups::{self, Confirmed, Group, Who};
 use crate::setup::{not_sent, queue_test};
 use crate::web::{
-    ALERT, actor_label, actor_of, bare, clean, clean_note, icon, oops, shell, tag_name, theme_of,
-    title_of, url_encode,
+    ALERT, actor_label, actor_of, bare, clean, clean_note, icon, oops, shell, shell_tabbed,
+    tag_name, theme_of, title_of, url_encode,
 };
 use crate::workflow_ui::{EMAIL_CSP, design_words, fillable};
 use crate::{AppState, db, design, fields, now_ms, send, texts, time};
@@ -365,10 +365,13 @@ fn draft_markup(g: &Group, d: &Draft, wrong: &Wrong, tested: bool) -> Markup {
 }
 
 fn frame_page(me: &Person, h: &HeaderMap, here: &str, title: &str, body: Markup) -> Markup {
-    let mut crumbs = vec![("Contacts", "/contacts"), ("Group messages", "/groups")];
-    if here != "/groups" {
-        crumbs.push((title, here));
+    // The list is a tab of Contacts; one message's pages keep the way back.
+    if here == "/groups" {
+        let tabs = crate::contacts_ui::tabs(me, here);
+        return shell_tabbed(me, theme_of(h), here, title, "Contacts", &tabs, body);
     }
+    let mut crumbs = vec![("Contacts", "/contacts"), ("Group messages", "/groups")];
+    crumbs.push((title, here));
     shell(me, theme_of(h), here, title, &crumbs, body)
 }
 
@@ -821,7 +824,7 @@ fn went_markup(g: &Group, w: &Went, blocked: Option<&str>) -> Markup {
                 }
                 table.table { tbody {
                     @for (label, n) in rows { tr { th scope="row" { (label) } td.num { (count(n)) } } }
-                    @if r.unconfirmed > 0 { tr { th scope="row" { "Not confirmed: " a href="/today" { "decide on Today" } } td.num { (count(r.unconfirmed)) } } }
+                    @if r.unconfirmed > 0 { tr { th scope="row" { "Not confirmed: " a href="/today" { "decide on the Dashboard" } } td.num { (count(r.unconfirmed)) } } }
                 } }
                 @if left > 0 {
                     p { (count(left)) " left out since it started:" }
@@ -946,7 +949,7 @@ pub async fn list(State(s): S, Extension(me): Extension<Person>, h: HeaderMap) -
     let body = html! {
         main.page {
             div.page-head {
-                h1.t-page { "Group messages" }
+                h2.t-page { "Group messages" }
                 a.btn.btn-primary href="/groups/new" { "New group message" }
             }
             @if all.is_empty() {

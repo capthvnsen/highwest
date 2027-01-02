@@ -1328,7 +1328,7 @@ async fn a_change_that_may_have_gone_before_a_restore_waits_for_a_person() {
     assert!(
         page(&t, "member", &format!("/runs/{posts}"))
             .await
-            .contains("Waits on Today")
+            .contains("Waits on the Dashboard")
     );
     let today = page(&t, "member", "/today").await;
     assert_eq!(today.matches("good.example").count(), 2, "{today}");

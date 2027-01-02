@@ -31,9 +31,9 @@ window.hwPhone = (() => {
     const here = (await (await worker.getRegistration("/"))?.pushManager.getSubscription())?.endpoint;
     const old = before in on ? before : here;
     if (!(old in on)) {
-      // Never on here, or signed out since. Turned off or "Not now" stays so.
+      // Never on here, or signed out or turned off elsewhere since. "Not now" or off here stays so.
       const invite = document.querySelector("[data-invite]");
-      if (invite && Notification.permission !== "denied" && (before || !kept.get("hw-invite"))) invite.hidden = false;
+      if (home && invite && Notification.permission !== "denied" && (before || !kept.get("hw-invite"))) invite.hidden = false;
       return;
     }
     if (Notification.permission !== "granted") return;
@@ -45,7 +45,7 @@ window.hwPhone = (() => {
   };
 
   if (worker && (home || small)) worker.register("/sw.js").catch(() => {});
-  if (home) {
+  if (home || kept.get("hw-phone")) {
     let busy = false;
     const open = async () => {
       if (busy || document.hidden) return;

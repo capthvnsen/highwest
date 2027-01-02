@@ -530,7 +530,7 @@ async fn an_old_account_moves_in_whole_and_twice_adds_nothing() {
         "{seen}"
     );
     assert!(
-        seen.contains("Lane &amp; Sons") && seen.contains("Repairs, 0 deals"),
+        seen.contains("Lane &amp; Sons") && seen.contains("Repairs, 0 opportunities"),
         "{seen}"
     );
     assert!(
@@ -640,7 +640,7 @@ async fn an_old_account_moves_in_whole_and_twice_adds_nothing() {
     );
     let report = page(&t).await;
     for said in [
-        "Deals whose contact isn't here",
+        "Opportunities whose contact isn't here",
         "Deal d4",
         "Messages whose contact isn't here",
         "already have something",
@@ -1046,7 +1046,7 @@ async fn a_list_that_never_comes_to_an_end_is_left_and_said() {
         run(&t, 1000).await;
         assert_eq!(state(&t).await, "done", "{round} {new_marks}");
         let report = page(&t).await;
-        for what in ["contacts", "deals"] {
+        for what in ["contacts", "opportunities"] {
             let said = format!("list of {what} didn't come to an end");
             assert!(report.contains(&said), "{round} {new_marks}: {report}");
         }

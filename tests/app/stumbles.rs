@@ -69,7 +69,8 @@ async fn the_list_offers_a_step_on_every_line() {
             "{line}: {rows}"
         );
     }
-    assert_eq!(rows.matches("class=\"add-here\"").count(), 4, "{rows}");
+    // Those four, and the one that adds a trigger.
+    assert_eq!(rows.matches("class=\"add-here\"").count(), 5, "{rows}");
     let viewer = list(&seen(&t, "viewer", &format!("/workflows/{id}")).await);
     assert!(!viewer.contains("add-here"), "{viewer}");
 }
@@ -418,7 +419,7 @@ async fn a_publish_address_refuses_with_a_page() {
                     .starts_with("text/html")
             );
             assert!(page.contains("Only an admin can publish"), "{page}");
-            assert!(page.contains("Back to Workflows"), "{page}");
+            assert!(page.contains("Back to Automation"), "{page}");
             assert!(!page.contains("not_allowed"), "{page}");
         }
     }

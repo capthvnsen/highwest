@@ -38,8 +38,8 @@ pub const TRIGGERS: [(&str, &str); 17] = [
     ("contact_added", "Contact added"),
     ("started_by_hand", "Started by hand"),
     ("tag_added", "Tag added"),
-    ("deal_moved", "Deal moved"),
-    ("deal_created", "Deal created"),
+    ("deal_moved", "Opportunity moved"),
+    ("deal_created", "Opportunity created"),
     ("form_submitted", "Form submitted"),
     ("contact_replied", "Contact replied"),
     ("call_missed", "Missed call"),
@@ -57,7 +57,7 @@ pub const TRIGGERS: [(&str, &str); 17] = [
 /// What a wait can wait for.
 pub const EVENTS: [(&str, &str); 4] = [
     ("tag_added", "A tag is added"),
-    ("deal_moved", "A deal is moved"),
+    ("deal_moved", "An opportunity is moved"),
     ("form_submitted", "A form is submitted"),
     ("booking_made", "A booking is made"),
 ];
@@ -234,7 +234,7 @@ pub const CONDITION_FIELDS: [(&str, &str); 12] = [
     ("email", "Email"),
     ("phone", "Phone"),
     ("owner", "Owner"),
-    ("deal_stage", "Deal stage"),
+    ("deal_stage", "Opportunity stage"),
     ("text_consent", "Text consent"),
     ("reply", "Reply"),
     ("no_show", "Booking"),

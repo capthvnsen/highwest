@@ -932,7 +932,7 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
                     Next::Page(next) => At::Deals(next),
                     end => {
                         let read = data.count("deals read") - data.read_before;
-                        data.miss_rest("deals", said, read, matches!(end, Next::Cut));
+                        data.miss_rest("opportunities", said, read, matches!(end, Next::Cut));
                         data.deals_of += 1;
                         data.read_before = data.count("deals read");
                         if data.deals_of < data.chosen().len() {
@@ -1676,7 +1676,7 @@ fn owner(c: &Connection, data: &mut Data, user: &Value) -> rusqlite::Result<Opti
     Ok(None)
 }
 
-const NO_OWNER: &str = "Contacts, deals and tasks that came with no owner, because whoever had them isn't on the team here with the same email";
+const NO_OWNER: &str = "Contacts, opportunities and tasks that came with no owner, because whoever had them isn't on the team here with the same email";
 
 fn write_fields(c: &Connection, data: &mut Data, by: &str, now: i64) -> rusqlite::Result<()> {
     for f in std::mem::take(&mut data.fields) {
@@ -2419,11 +2419,11 @@ fn write_deal(
         return Ok(());
     }
     let title = match short(words(d, "name"), 200) {
-        title if title.is_empty() => "Deal".into(),
+        title if title.is_empty() => "Opportunity".into(),
         title => title,
     };
     let Some(contact) = contact_here(c, &d["contactId"])? else {
-        data.miss("Deals whose contact isn't here", &title);
+        data.miss("Opportunities whose contact isn't here", &title);
         return Ok(());
     };
     let status = words(d, "status").to_lowercase();
@@ -2450,13 +2450,13 @@ fn write_deal(
         },
     };
     let Some(stage) = stage else {
-        data.miss("Deals whose stage couldn't be added", &title);
+        data.miss("Opportunities whose stage couldn't be added", &title);
         return Ok(());
     };
     let value = d["monetaryValue"].as_f64().unwrap_or(0.0);
     if !(0.0..1e12).contains(&value) {
         data.miss(
-            "Deals that came with no value, because it is below zero or too large",
+            "Opportunities that came with no value, because it is below zero or too large",
             &title,
         );
     }

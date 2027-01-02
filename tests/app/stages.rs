@@ -90,7 +90,15 @@ async fn an_admin_adds_renames_and_reorders_stages() {
             .await;
         assert_eq!(now, 1, "{name} keeps its id");
     }
+    // An empty pipeline draws no columns, so give the board something to stand them around.
+    let ada = t.contact_at("ada@example.com", ADMIN, T0).await;
+    t.sql(&format!(
+        "INSERT INTO deals (contact_id, title, value_cents, currency, stage_id, position, created_at, updated_at)
+         SELECT {ada}, 'Site', 0, 'USD', min(id), 1, 1, 1 FROM stages"
+    ))
+    .await;
     let page = t.page_of_admin("/pipeline").await;
+    t.sql("DELETE FROM deals").await;
     assert!(
         page.contains("Meeting booked") && page.contains("Signed") && page.contains(STAGES),
         "{page}"
@@ -155,7 +163,7 @@ async fn removing_a_stage_that_holds_deals_asks_where_they_go() {
     )
     .await;
     let page = t.page_of_admin(&format!("{STAGES}/{talking}")).await;
-    assert!(page.contains("Move its 2 deals to"), "{page}");
+    assert!(page.contains("Move its 2 opportunities to"), "{page}");
     let events = t.sql_i64("SELECT count(*) FROM events").await;
     let remove = format!("{STAGES}/{talking}/remove");
     // Not said, not there, itself, or a closed one: nothing changes.
@@ -164,7 +172,10 @@ async fn removing_a_stage_that_holds_deals_asks_where_they_go() {
             .page_post(&remove, "admin", &format!("deals_to={to}"))
             .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{to}");
-        assert!(page.contains("Pick the stage its deals move to."), "{page}");
+        assert!(
+            page.contains("Pick the stage its opportunities move to."),
+            "{page}"
+        );
     }
     assert_eq!(
         deals(&t).await,
@@ -347,10 +358,10 @@ async fn a_deal_step_moves_the_open_deal_instead_of_making_another() {
     assert_eq!(t.sql_i64(moves).await, before);
     // The run's page says which happened.
     for (run, want) in [
-        ("done", "Moved their open deal to Talking."),
+        ("done", "Moved their open opportunity to Talking."),
         (
             "skipped",
-            "Skipped: Their open deal is already in this stage.",
+            "Skipped: Their open opportunity is already in this stage.",
         ),
     ] {
         let id = t
@@ -781,8 +792,8 @@ async fn deal_steps_name_their_stage_wherever_they_are_listed() {
     let then = &page[page.find("name=\"yes\"").unwrap()..];
     let then = &then[..then.find("</select>").unwrap()];
     assert!(
-        then.contains("Create deal: New, ")
-            && then.contains("Create deal: Talking (or move theirs), "),
+        then.contains("Create opportunity: New, ")
+            && then.contains("Create opportunity: Talking (or move theirs), "),
         "{then}"
     );
     // The choice, by clicking: put back to the default it leaves no trace.

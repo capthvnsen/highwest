@@ -1123,7 +1123,7 @@ async fn the_starter_reminder_can_be_tested_on_a_sample_and_read_on_a_past_run()
             page.contains("Would wait until ") && page.contains("Would email "),
             "{page}"
         );
-        assert!(!page.contains("wait on Today"), "{page}");
+        assert!(!page.contains("wait on the Dashboard"), "{page}");
     }
     t.reminder().await;
     t.staff_booking(kind, "ada@example.com", NOON + 3 * DAY_MS, NOON)

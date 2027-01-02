@@ -727,11 +727,11 @@ pub async fn settle_hook(
         }
         Ok(flowhook::Resolved::Refused) => bare(
             StatusCode::CONFLICT,
-            "That choice no longer works. Open Today again.",
+            "That choice no longer works. Open the Dashboard again.",
         ),
         Ok(flowhook::Resolved::Off) => bare(
             StatusCode::CONFLICT,
-            "Turn the workflow on first. The post is kept on Today.",
+            "Turn the workflow on first. The post is kept on the Dashboard.",
         ),
         Err(_) => oops(),
     }
@@ -998,7 +998,7 @@ pub async fn held_page(
         theme_of(&h),
         &back,
         &page_data.form_name,
-        &[("Today", "/today"), (&page_data.form_name, &back)],
+        &[("Dashboard", "/today"), (&page_data.form_name, &back)],
         body,
     )
     .into_response()
@@ -1033,7 +1033,7 @@ pub struct ChoiceForm {
 fn viewer_refused() -> Response {
     bare(
         StatusCode::FORBIDDEN,
-        "You can see Today but not change it.",
+        "You can see the Dashboard but not change it.",
     )
 }
 

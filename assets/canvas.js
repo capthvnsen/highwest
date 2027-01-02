@@ -186,11 +186,11 @@
     const links = [...from.closest("svg").querySelectorAll("a")];
     const { k, up } = from.dataset;
     let to;
-    if (event.key === "ArrowRight") to = links.find((a) => a.dataset.up === k);
-    else if (event.key === "ArrowLeft") to = links.find((a) => a.dataset.k === up);
+    if (event.key === "ArrowDown") to = links.find((a) => a.dataset.up === k);
+    else if (event.key === "ArrowUp") to = links.find((a) => a.dataset.k === up);
     else {
       const beside = links.filter((a) => a.dataset.up === up);
-      to = beside[beside.indexOf(from) + (event.key === "ArrowDown" ? 1 : -1)];
+      to = beside[beside.indexOf(from) + (event.key === "ArrowRight" ? 1 : -1)];
     }
     event.preventDefault();
     to?.focus();

@@ -1,0 +1,9 @@
+{
+  "title": "HighWest",
+  "description": "How to run HighWest, a small CRM you host yourself, and move your email, phone number and contacts to it.",
+  "github": "https://github.com/capthvnsen/highwest",
+  "logo": "assets/logo-tile.svg",
+  "content": "docs",
+  "out": "target/docs-site",
+  "theme": { "palette": "amber", "neutral": "warm" }
+}
