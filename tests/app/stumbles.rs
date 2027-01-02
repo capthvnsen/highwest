@@ -69,7 +69,8 @@ async fn the_list_offers_a_step_on_every_line() {
             "{line}: {rows}"
         );
     }
-    assert_eq!(rows.matches("class=\"add-here\"").count(), 4, "{rows}");
+    // Those four, and the one that adds a trigger.
+    assert_eq!(rows.matches("class=\"add-here\"").count(), 5, "{rows}");
     let viewer = list(&seen(&t, "viewer", &format!("/workflows/{id}")).await);
     assert!(!viewer.contains("add-here"), "{viewer}");
 }

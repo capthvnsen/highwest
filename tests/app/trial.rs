@@ -282,7 +282,8 @@ async fn a_test_tries_the_draft_or_the_published_version_and_says_which() {
         panel(&page).contains("Would add the tag drafted."),
         "{page}"
     );
-    assert!(!page.contains("published"), "{page}");
+    // The chip above says "Unpublished changes"; the panel speaks of the draft alone.
+    assert!(!panel(&page).contains("published"), "{page}");
     let page = untouched(&t, &fake, &member, &link(&page, "Test version 1")).await;
     assert!(
         panel(&page).contains("Testing version 1, the published one."),
