@@ -261,11 +261,12 @@ pub fn layout(steps: &[Step<'_>], start: Option<&str>, tops: usize) -> Layout {
             });
         }
     }
+    // A lane can end in a join or a "to 4" with no box under it.
     let width = cells
         .iter()
         .chain(&tops)
         .map(|c| c.0 + W)
-        .chain(lines.iter().filter_map(|l| l.stop).map(|e| e.0 + W / 2))
+        .chain(lines.iter().filter_map(|l| l.at).map(|a| a.0 + W / 2))
         .max()
         .unwrap_or(W + SIDE);
     let height = cells
