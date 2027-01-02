@@ -108,7 +108,7 @@
 .view-auto .canvas,.view-auto .zoom{display:none}
 .view-auto .flow-list{display:grid}
 .view-auto .to-list{border-color:var(--accent);color:var(--accent-text)}
-.panel{position:fixed;inset:0;z-index:40;border:0;border-radius:0}
+.panel{position:fixed;inset:0;z-index:40;border:0;border-radius:0;padding-bottom:max(var(--s4),env(safe-area-inset-bottom))}
 .flow-top .workflow-actions{margin-left:0}
 .panel .select,.panel input.input{min-height:44px}
 .flow-tools .zoom .btn{min-width:44px}

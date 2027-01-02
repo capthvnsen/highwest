@@ -506,20 +506,137 @@ test("a tapped notification goes to its conversation, in the page that has it op
     registration: { showNotification: async (title, options) => { shown.push({ title, ...options }); } },
     clients: { matchAll: async () => [open], openWindow: async (url) => { opened.push(url); } },
   };
-  vm.runInNewContext(read("sw.js"), { self, URL });
-  assert.deepEqual(Object.keys(on).sort(), ["install", "notificationclick", "push"]);
+  const asked = [];
+  const badge = [];
+  self.navigator = { setAppBadge: async (n) => { badge.push(n); } };
+  vm.runInNewContext(read("sw.js"), { self, URL, Promise, fetch: async (url) => { asked.push(url); } });
   const fire = async (type, event) => {
     let work;
     on[type]({ ...event, waitUntil: (w) => { work = w; } });
     await work;
   };
-  await fire("push", { data: { json: () => ({ title: "Ada", body: "New text", tag: "/conversations/7", url: "/conversations/7" }) } });
+  await fire("push", { data: { json: () => ({ title: "Ada", body: "New text", tag: "/conversations/7", url: "/conversations/7", waiting: 2 }) } });
   // Phones end a page's notifications when one push shows none.
   await fire("push", { data: null });
-  assert.deepEqual(shown.map((n) => [n.title, n.data]), [["Ada", "/conversations/7"], ["HighWest", "/conversations"]]);
+  assert.deepEqual(shown.map((n) => [n.title, n.data]), [["Ada", "/conversations/7"], ["HighWest", "/today"]]);
+  assert.deepEqual([badge, asked], [[2], ["/phone/state", "/phone/state"]]);
   const tap = (data) => fire("notificationclick", { notification: { data, close() {} } });
   await tap("/conversations/7");
   assert.deepEqual([open.said, open.focused, opened], [["news"], true, []]);
   await tap("/conversations/8");
   assert.deepEqual(opened, ["https://crm.example/conversations/8"]);
+});
+
+// The worker, with what its page asked the network for. `gone` is no connection.
+const workerOf = ({ gone = false, subscribe } = {}) => {
+  const on = {};
+  const sent = [];
+  const self = {
+    addEventListener: (type, heard) => { on[type] = heard; },
+    registration: { pushManager: { subscribe } },
+  };
+  class Response { constructor(body, options) { Object.assign(this, { body, ...options }); } }
+  const fetch = async (to, options) => {
+    sent.push({ to, options });
+    if (gone) throw new TypeError("no connection");
+    return "from HighWest";
+  };
+  vm.runInNewContext(read("sw.js"), { self, URL, URLSearchParams, Promise, Response, fetch });
+  return { on, sent };
+};
+
+test("the worker answers a page only without a connection, and then only to say so", async () => {
+  const open = async (worker, request) => {
+    let answer;
+    worker.on.fetch({ request, respondWith: (a) => { answer = a; } });
+    return answer;
+  };
+  const page = { mode: "navigate", method: "GET" };
+  assert.equal(await open(workerOf(), page), "from HighWest");
+  const offline = await open(workerOf({ gone: true }), page);
+  assert.equal(offline.status, 503);
+  assert.match(offline.body, /You're offline.*Try again/s);
+  // Files, scripts' own requests and everything that saves go past it.
+  for (const other of [{ mode: "no-cors", method: "GET" }, { mode: "cors", method: "GET" }, { mode: "navigate", method: "POST" }]) {
+    const worker = workerOf({ gone: true });
+    assert.equal(await open(worker, other), undefined);
+    assert.equal(worker.sent.length, 0);
+  }
+  assert.doesNotMatch(read("sw.js"), /caches|indexedDB/);
+});
+
+test("the worker tells HighWest when the phone's address changes", async () => {
+  const fresh = { toJSON: () => ({ endpoint: "https://push.example/new", keys: { p256dh: "P", auth: "A" } }) };
+  const worker = workerOf({ subscribe: async (options) => { assert.equal(options, "same key"); return fresh; } });
+  let work;
+  worker.on.pushsubscriptionchange({
+    oldSubscription: { endpoint: "https://push.example/old", options: "same key" },
+    waitUntil: (w) => { work = w; },
+  });
+  await work;
+  assert.equal(worker.sent[0].to, "/phone/renew");
+  assert.deepEqual(Object.fromEntries(worker.sent[0].options.body), {
+    old: "https://push.example/old", endpoint: "https://push.example/new", p256dh: "P", auth: "A",
+  });
+});
+
+// app.js opened from the Home Screen. `here` is the address its browser has now, `on` what HighWest knows.
+const opened = async ({ here, on, kept = {}, permission = "granted", home = true }) => {
+  const store = new Map(Object.entries(kept));
+  const invite = { hidden: true };
+  const posts = [];
+  const badge = [];
+  const sub = (endpoint) => ({
+    endpoint,
+    unsubscribe: async () => { current = null; return true; },
+    toJSON: () => ({ endpoint, keys: { p256dh: "P", auth: "A" } }),
+  });
+  let current = here ? sub(here) : null;
+  const pushManager = { getSubscription: async () => current, subscribe: async () => { current = sub("fresh"); return current; } };
+  const window = { PushManager: {}, Notification: {} };
+  vm.runInNewContext(read("app.js"), {
+    window,
+    URLSearchParams,
+    Notification: { permission },
+    localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) },
+    matchMedia: () => ({ matches: home }),
+    document: { hidden: false, querySelector: () => invite, addEventListener() {} },
+    navigator: {
+      standalone: home,
+      setAppBadge: async (n) => { badge.push(n); },
+      serviceWorker: { register: async () => {}, getRegistration: async () => ({ pushManager }), ready: Promise.resolve({ pushManager }) },
+    },
+    fetch: async (url, options) => {
+      if (options) posts.push(Object.fromEntries(options.body));
+      return { ok: true, json: async () => ({ waiting: 3, key: "K", on }) };
+    },
+  });
+  await new Promise((done) => { setTimeout(done, 5); });
+  return { store, invite, posts, badge };
+};
+
+test("opening the app shows its number and puts a lost address right, but never one turned off", async () => {
+  const fine = await opened({ here: "a", on: { a: true } });
+  assert.deepEqual([fine.badge, fine.posts, fine.store.get("hw-phone")], [[3], [], "a"]);
+  for (const lost of [
+    { here: null, on: { a: true }, kept: { "hw-phone": "a" } },
+    { here: "a", on: { a: false }, kept: { "hw-phone": "a" } },
+    { here: "b", on: { a: true }, kept: { "hw-phone": "a" } },
+  ]) {
+    const { posts, store } = await opened(lost);
+    assert.deepEqual(posts, [{ old: "a", endpoint: "fresh", p256dh: "P", auth: "A" }]);
+    assert.equal(store.get("hw-phone"), "fresh");
+  }
+  const off = await opened({ here: "a", on: {}, kept: { "hw-invite": "no" } });
+  assert.deepEqual([off.posts, off.invite.hidden], [[], true]);
+  const never = await opened({ here: null, on: {}, permission: "default" });
+  assert.deepEqual([never.posts, never.invite.hidden], [[], false]);
+  // Signed out since: asked once more, not turned on by itself.
+  const back = await opened({ here: "a", on: {}, kept: { "hw-phone": "a", "hw-invite": "no" } });
+  assert.deepEqual([back.posts, back.invite.hidden], [[], false]);
+  // In an ordinary tab only one that was on is put right, and nothing is asked.
+  const tab = await opened({ here: null, on: { a: true }, kept: { "hw-phone": "a" }, home: false });
+  assert.deepEqual([tab.posts.length, tab.invite.hidden], [1, true]);
+  const visitor = await opened({ here: null, on: {}, home: false });
+  assert.deepEqual([visitor.badge, visitor.invite.hidden], [[], true]);
 });
