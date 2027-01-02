@@ -10003,7 +10003,7 @@ impl Fake {
         }
         let domain_path = format!("/v3/domains/{MG_DOMAIN}");
         let p = path.split('?').next().unwrap();
-        if method == "GET" && p.starts_with("/v3/domains/") {
+        if method == "GET" && p.starts_with("/v3/domains/") && !p.ends_with("/webhooks") {
             return if p == domain_path {
                 json(
                     200,
