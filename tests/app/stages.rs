@@ -781,8 +781,8 @@ async fn deal_steps_name_their_stage_wherever_they_are_listed() {
     let then = &page[page.find("name=\"yes\"").unwrap()..];
     let then = &then[..then.find("</select>").unwrap()];
     assert!(
-        then.contains("Create deal: New, ")
-            && then.contains("Create deal: Talking (or move theirs), "),
+        then.contains("Create opportunity: New, ")
+            && then.contains("Create opportunity: Talking (or move theirs), "),
         "{then}"
     );
     // The choice, by clicking: put back to the default it leaves no trace.

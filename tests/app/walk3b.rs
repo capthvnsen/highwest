@@ -227,7 +227,7 @@ async fn cards_do_not_say_their_title_twice_and_a_wait_says_which_kind() {
         assert!(canvas.contains(words), "{words}: {canvas}");
     }
     assert!(
-        !canvas.contains("y=\"52\">Send email") && !canvas.contains("y=\"52\">Stop<"),
+        !canvas.contains("y=\"55\">Send email") && !canvas.contains("y=\"55\">Stop<"),
         "{canvas}"
     );
     assert!(builder.contains("Wait until a time"), "{builder}");

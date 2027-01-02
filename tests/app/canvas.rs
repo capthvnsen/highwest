@@ -1120,8 +1120,8 @@ async fn every_box_and_line_is_named_in_order_and_the_panel_announced() {
             "Trigger, Contact added, Any new contact, then step 1",
             "Trigger, Started by hand, One contact at a time, then step 1",
             "Step 1, If email is set, Yes: step 2, No: step 3",
-            "Step 2, Wait 1 day, then the run ends",
-            "Step 3, Add a tag: no, then the run ends",
+            "Step 2, Wait 1 day, then the enrollment ends",
+            "Step 3, Add a tag: no, then the enrollment ends",
         ]
     );
     let mut plus = names("plus");
@@ -2106,4 +2106,120 @@ pub async fn draft_seen_of(t: &T, id: i64) -> String {
     let path = format!("/workflows/{id}?panel=trigger");
     let fields = form_at(t, &t.person("admin"), &path, "value=\"contact_added\"").await;
     fields.into_iter().find(|f| f.0 == "seen").unwrap().1
+}
+
+// ---- The list and the Draft / Publish switch ------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_changed_and_off_read_apart_and_only_an_admin_switches() {
+    let t = setup().await;
+    let admin = t.person("admin");
+    let waits = |days: i64| {
+        json!({ "v": 1, "triggers": [{ "type": "started_by_hand" }], "start": "a",
+            "nodes": { "a": { "type": "wait", "for": { "days": days }, "next": null } } })
+    };
+    let live = t.live_workflow(waits(1)).await;
+    let changed = t.live_workflow(waits(1)).await;
+    let off = t.live_workflow(waits(1)).await;
+    let next = waits(2);
+    t.db.call(move |c| {
+        engine::save_draft(c, changed, None, &next, ADMIN, T0)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    for (id, name) in [(live, "Alpha"), (changed, "Bravo"), (off, "Charlie")] {
+        t.sql(&format!(
+            "UPDATE workflows SET name = '{name}' WHERE id = {id}"
+        ))
+        .await;
+    }
+    let answer = post(&t, &admin, &format!("/workflows/{off}/off"), &[]).await;
+    assert_eq!(answer.0, StatusCode::SEE_OTHER, "{}", answer.2);
+    let contact = t.contact_at("ada@example.com", ADMIN, T0).await;
+    let (status, started) = t
+        .api_post(
+            &format!("/api/workflows/{live}/start"),
+            &admin,
+            json!({ "contactId": contact }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+
+    let open = async |path: &str| t.get(path, Some(&admin)).await.2;
+    let row = |page: &str, id: i64| {
+        let at = page
+            .find(&format!("href=\"/workflows/{id}\""))
+            .unwrap_or_else(|| panic!("no row {id}: {page}"));
+        page[at..at + page[at..].find("</tr>").unwrap()].to_owned()
+    };
+    let list = open("/workflows").await;
+    let alpha = row(&list, live);
+    assert!(alpha.contains(">Published<") && !alpha.contains("Unpublished changes"));
+    assert!(
+        alpha.contains("data-label=\"Total enrolled\">1</td>"),
+        "{alpha}"
+    );
+    assert!(
+        alpha.contains("data-label=\"Active enrolled\">1</td>"),
+        "{alpha}"
+    );
+    let bravo = row(&list, changed);
+    assert!(bravo.contains(">Published<") && bravo.contains(">Unpublished changes<"));
+    assert!(
+        bravo.contains("data-label=\"Total enrolled\">0</td>"),
+        "{bravo}"
+    );
+    let charlie = row(&list, off);
+    assert!(
+        charlie.contains(">Draft<") && !charlie.contains("Published<"),
+        "{charlie}"
+    );
+
+    let here = |page: &str, id: i64| page.contains(&format!("href=\"/workflows/{id}\""));
+    let published = open("/workflows?show=published").await;
+    assert!(here(&published, live) && here(&published, changed) && !here(&published, off));
+    let drafts = open("/workflows?show=draft").await;
+    assert!(!here(&drafts, live) && !here(&drafts, changed) && here(&drafts, off));
+    let found = open("/workflows?q=brav").await;
+    assert!(here(&found, changed) && !here(&found, live), "{found}");
+    assert!(
+        open("/workflows?q=nothing")
+            .await
+            .contains("No workflows match.")
+    );
+
+    let page = open(&format!("/workflows/{live}")).await;
+    assert!(
+        page.contains("class=\"flow-switch on\" type=\"submit\">Turn off<"),
+        "{page}"
+    );
+    assert!(!page.contains("Unpublished changes"), "{page}");
+    let page = open(&format!("/workflows/{changed}")).await;
+    assert!(page.contains(">Unpublished changes<") && page.contains(">Publish changes</a>"));
+    let page = open(&format!("/workflows/{off}")).await;
+    assert!(
+        page.contains("class=\"flow-switch\" type=\"submit\">Turn on<"),
+        "{page}"
+    );
+    assert!(page.contains(">Draft</span>"), "{page}");
+
+    for who in ["viewer", "member"] {
+        let person = t.person(who);
+        for id in [live, off] {
+            let page = t.get(&format!("/workflows/{id}"), Some(&person)).await.2;
+            assert!(!page.contains("flow-switch"), "{who}: {page}");
+        }
+        for path in [
+            format!("/workflows/{live}/off"),
+            format!("/workflows/{off}/on"),
+        ] {
+            let answer = post(&t, &person, &path, &[]).await;
+            assert_eq!(answer.0, StatusCode::FORBIDDEN, "{who} {path}");
+        }
+    }
+    let on = t
+        .sql_i64("SELECT count(*) FROM workflows WHERE state = 'on'")
+        .await;
+    assert_eq!(on, 2);
 }

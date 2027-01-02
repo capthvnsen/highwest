@@ -817,7 +817,7 @@ async fn the_new_steps_and_a_join_are_built_and_read_with_links_and_forms_alone(
     let list = &reader[reader.find("<ol class=\"flow-list").unwrap()..];
     for says in [
         "Assign owner: Kim Roe",
-        "Create deal: Talking, Website",
+        "Create opportunity: Talking, Website",
         "Wait up to 2 days for tag paid, now or later",
         "It happened: goes to step 5",
         "Time ran out: goes to step 5",
@@ -888,7 +888,7 @@ async fn testing_a_joined_workflow_walks_the_new_steps_and_writes_and_sends_noth
     let first = trial::untouched(&t, &fake, &tok, &path).await;
     for says in [
         "Would make Kim Roe their owner.",
-        "Would create the deal \u{201c}Website\u{201d} in Talking.",
+        "Would create the opportunity \u{201c}Website\u{201d} in Talking.",
         "Would wait for tag paid, at most 2 days. Shown: time runs out.",
         "Show the other path",
     ] {
@@ -939,8 +939,8 @@ async fn a_past_run_draws_the_new_steps_and_the_way_it_took_into_a_join() {
     for says in [
         "Assign owner: Kim Roe",
         "Assigned the owner",
-        "Create deal: New, Website",
-        "Created the deal",
+        "Create opportunity: New, Website",
+        "Created the opportunity",
         "Wait up to 2 days for tag paid",
         "It happened",
     ] {

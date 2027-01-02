@@ -5,25 +5,21 @@
 use maud::{Markup, html};
 use std::collections::{HashMap, HashSet};
 
-pub const W: i32 = 176;
-pub const H: i32 = 72;
-// Wider than 64: "Time ran out" and two 44 px targets have to fit between boxes.
-const GX: i32 = 96;
-const GY: i32 = 32;
-const TOP: i32 = 24;
+pub const W: i32 = 272;
+pub const H: i32 = 76;
+/// Between two lanes, and between two ranks.
+const GX: i32 = 32;
+const GY: i32 = 48;
+/// Under a step that branches, and over one that lines join: room for the bar, the labels,
+/// the + and the run into the joined step.
+const FAN: i32 = 104;
+/// Between the triggers and the first step.
+const UNDER_TRIGGERS: i32 = 72;
+const TOP: i32 = 16;
 const SIDE: i32 = 16;
-/// The straight start of a line that joins or runs long: its + sits there, on its own.
-const STUB: i32 = 40;
+const LANE: i32 = W + GX;
 /// Only a hand-written draft holds more steps than this; its joins are named, not drawn.
 const JOINS_DRAWN: usize = 100;
-
-fn x_of(col: i32) -> i32 {
-    SIDE + col * (W + GX)
-}
-
-fn y_of(row: i32) -> i32 {
-    TOP + row * (H + GY)
-}
 
 /// One step as the layout sees it: its id and, in drawing order, its outputs.
 pub struct Step<'a> {
@@ -33,7 +29,7 @@ pub struct Step<'a> {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum End {
-    /// Nothing follows: a short stub.
+    /// Nothing follows: "End".
     Open,
     /// The line to this step (an index into the steps).
     Step(usize),
@@ -54,23 +50,30 @@ pub struct Line {
     pub path: String,
     /// Where the + (or the "to 4" pill) sits. Trigger lines share one, on the first of them.
     pub at: Option<(i32, i32)>,
+    /// The middle of the branch's name.
     pub label: Option<(i32, i32)>,
+    /// The top middle of "End".
+    pub stop: Option<(i32, i32)>,
 }
 
 pub struct Layout {
-    /// (column, row) of each step, in the order given. Triggers fill column 0 from row 0.
+    /// Top left of each step, in the order given.
     pub cells: Vec<(i32, i32)>,
+    /// Top left of each card in the row of triggers.
+    pub tops: Vec<(i32, i32)>,
     pub lines: Vec<Line>,
     pub width: i32,
     pub height: i32,
 }
 
-/// A step's column is the longest path to it from the first one. The first output keeps the
-/// row and each further one takes the next row below the branch before it, so a step two lines
-/// join sits on the row of the first that reaches it. Steps nothing leads to go in bottom rows.
+/// Top to bottom. A step's rank is the longest path to it from the first one. Sideways, each
+/// path's end takes the next lane, left to right in output order, and a step sits halfway
+/// between its first and last way out: so what is under one way never meets what is under
+/// another, and a line that joins comes down a lane of its own. Steps nothing leads to go in
+/// lanes to the right. `tops` cards share the top row, centred over the first step.
 /// A line that would close a loop is not followed, and nothing recurses, so a hand-written
 /// loop cannot hang it.
-pub fn layout(steps: &[Step<'_>], start: Option<&str>, triggers: usize) -> Layout {
+pub fn layout(steps: &[Step<'_>], start: Option<&str>, tops: usize) -> Layout {
     let index: HashMap<&str, usize> = steps.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
     let start = start.and_then(|id| index.get(id).copied());
     let target = |i: usize, k: usize| steps[i].outs[k].1.and_then(|to| index.get(to).copied());
@@ -82,13 +85,21 @@ pub fn layout(steps: &[Step<'_>], start: Option<&str>, triggers: usize) -> Layou
             }
         }
     }
-    let mut cells: Vec<(i32, i32)> = vec![(0, 0); steps.len()];
+    let mut rank = vec![1i32; steps.len()];
+    // The middle of each step, and of the lane each way out of it runs down.
+    let mut mid = vec![0i32; steps.len()];
+    let mut outs: Vec<Vec<i32>> = steps.iter().map(|s| vec![0; s.outs.len()]).collect();
+    // Without a first step the triggers lead to an "End" of their own, in the first lane.
+    let mut lanes = i32::from(start.is_none());
+    let mut lane = || {
+        lanes += 1;
+        (lanes - 1) * LANE + W / 2
+    };
     // 0 not reached, 1 on the path being walked, 2 done; and the walk that reached it.
     let mut state = vec![0u8; steps.len()];
     let mut walk = vec![0usize; steps.len()];
     // The lines drawn to their step, by step and output.
     let mut drawn: HashSet<(usize, usize)> = HashSet::new();
-    let mut last_row = 0;
     let roots = start
         .into_iter()
         .chain((0..steps.len()).filter(|i| !led_to[*i]))
@@ -97,38 +108,46 @@ pub fn layout(steps: &[Step<'_>], start: Option<&str>, triggers: usize) -> Layou
         if state[root] != 0 {
             continue;
         }
-        if !(n == 0 && start.is_some()) {
-            last_row = last_row.max(triggers as i32 - 1) + 1;
-            cells[root].1 = last_row;
-        }
-        (state[root], walk[root], cells[root].0) = (1, n, 1);
-        let mut path = vec![(root, 0)];
+        (state[root], walk[root]) = (1, n);
+        // The step, the next output to look at, and whether the last one led to a new step.
+        let mut path = vec![(root, 0, None::<usize>)];
         let mut finished = Vec::new();
-        while let Some((i, k)) = path.pop() {
+        while let Some((i, k, below)) = path.pop() {
+            if let Some(j) = below {
+                outs[i][k - 1] = mid[j];
+            }
             if k == steps[i].outs.len() {
                 state[i] = 2;
                 finished.push(i);
+                mid[i] = match (outs[i].first(), outs[i].last()) {
+                    (Some(a), Some(b)) => (a + b) / 2,
+                    _ => lane(),
+                };
                 continue;
             }
-            path.push((i, k + 1));
-            let Some(j) = target(i, k) else {
-                continue;
-            };
-            if state[j] == 0 {
-                let row = if k == 0 { cells[i].1 } else { last_row + 1 };
-                last_row = last_row.max(row);
-                (state[j], walk[j], cells[j].1) = (1, n, row);
-                drawn.insert((i, k));
-                path.push((j, 0));
-            } else if state[j] == 2 && walk[j] == n && steps.len() <= JOINS_DRAWN {
-                drawn.insert((i, k));
+            match target(i, k) {
+                Some(j) if state[j] == 0 => {
+                    (state[j], walk[j]) = (1, n);
+                    drawn.insert((i, k));
+                    path.push((i, k + 1, Some(j)));
+                    path.push((j, 0, None));
+                }
+                to => {
+                    if to.is_some_and(|j| {
+                        state[j] == 2 && walk[j] == n && steps.len() <= JOINS_DRAWN
+                    }) {
+                        drawn.insert((i, k));
+                    }
+                    outs[i][k] = lane();
+                    path.push((i, k + 1, None));
+                }
             }
         }
         // Finished last is first: every line into a step is counted before its own lines.
         for &i in finished.iter().rev() {
             for k in 0..steps[i].outs.len() {
                 if let Some(j) = target(i, k).filter(|_| drawn.contains(&(i, k))) {
-                    cells[j].0 = cells[j].0.max(cells[i].0 + 1);
+                    rank[j] = rank[j].max(rank[i] + 1);
                 }
             }
         }
@@ -139,51 +158,70 @@ pub fn layout(steps: &[Step<'_>], start: Option<&str>, triggers: usize) -> Layou
             into[j] += 1;
         }
     }
-    let boxes: HashSet<(i32, i32)> = cells.iter().copied().collect();
-    // Rows a long line runs along: (row, first column, last column, the step it goes to).
-    let mut along: Vec<(i32, i32, i32, usize)> = Vec::new();
 
-    let mut lines = Vec::new();
-    let port = |col: i32, row: i32, dy: i32| (x_of(col) + W, y_of(row) + dy);
-    match start {
-        Some(s) => {
-            let to = (x_of(cells[s].0), y_of(cells[s].1) + H / 2);
-            for t in 0..triggers.max(1) {
-                let from = port(0, t as i32, H / 2);
-                lines.push(Line {
-                    from: From::Trigger,
-                    end: End::Step(s),
-                    path: if triggers == 0 {
-                        String::new()
-                    } else {
-                        curve(from, to)
-                    },
-                    at: (t == 0).then_some((to.0 - 28, to.1)),
-                    label: None,
-                });
-            }
-        }
-        None => {
-            let from = port(0, 0, H / 2);
-            lines.push(Line {
-                from: From::Trigger,
-                end: End::Open,
-                path: format!("M{} {}h22", from.0, from.1),
-                at: Some((from.0 + 22, from.1)),
-                label: None,
-            });
+    // The top of each rank; 0 is the triggers'. One past the last holds its "End"s.
+    let last = rank.iter().copied().max().unwrap_or(0).max(1) as usize;
+    let mut branches = vec![false; last + 2];
+    let mut joined = vec![0i32; last + 2];
+    // Which of its rank's joined steps each is: their runs are kept apart.
+    let mut run = vec![0i32; steps.len()];
+    for (i, step) in steps.iter().enumerate() {
+        let r = rank[i] as usize;
+        branches[r] |= step.outs.len() > 1;
+        if into[i] > 1 {
+            run[i] = joined[r];
+            joined[r] += 1;
         }
     }
+    let mut top = vec![TOP, TOP + H + UNDER_TRIGGERS];
+    for r in 1..=last {
+        let gap = match (branches[r], joined[r + 1]) {
+            (false, 0) => GY,
+            (_, n) => FAN + 8 * (n - 1).max(0),
+        };
+        top.push(top[r] + H + gap);
+    }
+
+    // The triggers stand centred over the first step; everything moves right if they stick out.
+    let first = start.map_or(W / 2, |s| mid[s]);
+    let row = tops.max(1) as i32;
+    let left = first - ((row - 1) * LANE + W) / 2;
+    let shift = SIDE - left.min(0);
+    let tops: Vec<(i32, i32)> = (0..tops as i32)
+        .map(|t| (left + t * LANE + shift, TOP))
+        .collect();
+    let first = first + shift;
+    let cells: Vec<(i32, i32)> = (0..steps.len())
+        .map(|i| (mid[i] - W / 2 + shift, top[rank[i] as usize]))
+        .collect();
+
+    let mut lines = Vec::new();
+    let under = TOP + H;
+    let stop = start.is_none().then_some((first, top[1] + 4));
+    let (end, y) = match start {
+        Some(s) => (End::Step(s), top[rank[s] as usize]),
+        None => (End::Open, top[1] + 4),
+    };
+    for t in 0..tops.len().max(1) {
+        let path = tops.get(t).map_or(String::new(), |&(x, _)| {
+            let x = x + W / 2;
+            route(&[(x, under), (x, under + 20), (first, under + 20), (first, y)])
+        });
+        lines.push(Line {
+            from: From::Trigger,
+            end,
+            path,
+            at: (t == 0).then_some((first, under + 44)),
+            label: None,
+            stop: stop.filter(|_| t == 0),
+        });
+    }
     for (i, step) in steps.iter().enumerate() {
-        let (col, row) = cells[i];
+        let (x, y) = (cells[i].0 + W / 2, cells[i].1 + H);
+        let next = top[rank[i] as usize + 1];
         let two = step.outs.len() > 1;
         for (k, (key, to)) in step.outs.iter().enumerate() {
-            let dy = match (two, k) {
-                (false, _) => H / 2,
-                (true, 0) => 14,
-                (true, _) => 58,
-            };
-            let from = port(col, row, dy);
+            let lane = outs[i][k] + shift;
             let end = match to {
                 None => End::Open,
                 Some(to) => match index.get(to) {
@@ -192,91 +230,80 @@ pub fn layout(steps: &[Step<'_>], start: Option<&str>, triggers: usize) -> Layou
                     Some(j) => End::Elsewhere(*j),
                 },
             };
-            let stub = (from.0 + 22, from.1);
-            // A step only one line reaches is in the next column, level or below.
-            let mut alone = false;
-            let (path, at) = match end {
+            let at = (lane, y + if two { 58 } else { 24 });
+            let mut points = vec![(x, y)];
+            if lane != x {
+                points.extend([(x, y + 16), (lane, y + 16)]);
+            }
+            let mut stop = None;
+            match end {
                 End::Step(j) => {
-                    let to = (x_of(cells[j].0), y_of(cells[j].1) + H / 2);
-                    alone = into[j] == 1;
-                    if alone {
-                        // Three quarters along the curve, clear of the other output's stub.
-                        let x = from.0 + (to.0 - from.0) * 45 / 64;
-                        let y = from.1 + (to.1 - from.1) * 27 / 32;
-                        (curve(from, to), (x, y))
-                    } else {
-                        let out = (from.0 + STUB, from.1);
-                        let mut path = format!("M{} {}h{STUB}", from.0, from.1);
-                        let (first, last) = (col + 1, cells[j].0 - 1);
-                        if first > last {
-                            path += &bend(out, to);
-                        } else {
-                            let free = |at: &i32| {
-                                (first..=last).all(|c| !boxes.contains(&(c, *at)))
-                                    && along.iter().all(|&(r, a, b, other)| {
-                                        r != *at || other == j || b < first || a > last
-                                    })
-                            };
-                            // Its own row, the row it goes to, then the first free one below.
-                            let at = [row, cells[j].1]
-                                .into_iter()
-                                .chain(row.max(cells[j].1) + 1..)
-                                .find(free)
-                                .unwrap_or(row);
-                            along.push((at, first, last, j));
-                            let y = y_of(at) + H / 2;
-                            let leave = x_of(last) + W;
-                            path += &bend(out, (x_of(first), y));
-                            path += &format!("H{leave}");
-                            path += &bend((leave, y), to);
-                        }
-                        (path, stub)
+                    let (tx, ty) = (cells[j].0 + W / 2, cells[j].1);
+                    if tx != lane {
+                        let across = ty - 14 - 8 * run[j];
+                        points.extend([(lane, across), (tx, across)]);
                     }
+                    points.push((tx, ty));
                 }
-                _ => (format!("M{} {}h22", from.0, from.1), stub),
-            };
-            let label = two.then(|| {
-                let dy = match (k, alone) {
-                    (0, true) => 8,
-                    (0, false) => 0,
-                    (_, true) => 54,
-                    (_, false) => 82,
-                };
-                (from.0 + 4, y_of(row) + dy)
-            });
+                End::Open => {
+                    stop = Some((lane, next + 4));
+                    points.push((lane, next + 4));
+                }
+                End::Elsewhere(_) | End::Missing => points.push((lane, at.1 - 10)),
+            }
             lines.push(Line {
                 from: From::Out(i, key),
                 end,
-                path,
+                path: route(&points),
                 at: Some(at),
-                label,
+                label: two.then_some((lane, y + 34)),
+                stop,
             });
         }
     }
-    let cols = cells.iter().map(|c| c.0).max().unwrap_or(0);
-    let rows = cells
+    let width = cells
         .iter()
-        .map(|c| c.1)
-        .chain(along.iter().map(|a| a.0))
+        .chain(&tops)
+        .map(|c| c.0 + W)
+        .chain(lines.iter().filter_map(|l| l.stop).map(|e| e.0 + W / 2))
         .max()
-        .unwrap_or(0)
-        .max(triggers as i32 - 1);
+        .unwrap_or(W + SIDE);
+    let height = cells
+        .iter()
+        .chain(&tops)
+        .map(|c| c.1 + H)
+        .chain(lines.iter().filter_map(|l| l.stop).map(|e| e.1 + 20))
+        .chain(lines.iter().filter_map(|l| l.at).map(|a| a.1 + 22))
+        .max()
+        .unwrap_or(H + TOP);
     Layout {
         cells,
+        tops,
         lines,
-        width: x_of(cols) + W + GX + SIDE,
-        height: y_of(rows) + H + TOP,
+        width: width + SIDE,
+        height: height + TOP,
     }
 }
 
-fn curve(from: (i32, i32), to: (i32, i32)) -> String {
-    format!("M{} {}{}", from.0, from.1, bend(from, to))
-}
-
-/// An S from where the path stands to `to`, level at both ends.
-fn bend(from: (i32, i32), to: (i32, i32)) -> String {
-    let middle = (from.0 + to.0) / 2;
-    format!("C{middle} {} {middle} {} {} {}", from.1, to.1, to.0, to.1)
+/// A line through these points, each leg upright or level, its corners rounded.
+fn route(points: &[(i32, i32)]) -> String {
+    let mut path = format!("M{} {}", points[0].0, points[0].1);
+    for w in points.windows(3) {
+        let (a, b, c) = (w[0], w[1], w[2]);
+        // `b` moved `by` towards `to`; legs are upright or level, so one of the two is zero.
+        let towards = |to: (i32, i32), by: i32| {
+            (
+                b.0 + (to.0 - b.0).signum() * by,
+                b.1 + (to.1 - b.1).signum() * by,
+            )
+        };
+        let length = |to: (i32, i32)| (to.0 - b.0).abs() + (to.1 - b.1).abs();
+        let r = 10.min(length(a) / 2).min(length(c) / 2);
+        let (in_, out) = (towards(a, r), towards(c, r));
+        path += &format!("L{} {}Q{} {} {} {}", in_.0, in_.1, b.0, b.1, out.0, out.1);
+    }
+    let end = points[points.len() - 1];
+    path + &format!("L{} {}", end.0, end.1)
 }
 
 /// A link on the canvas: a box or a +.
@@ -298,13 +325,6 @@ pub enum Mark {
 
 pub const PUT_W: i32 = 80;
 
-/// Where the "Put it here" button of a + at `at` starts: inside the gap between two columns,
-/// as near the + as fits.
-fn put_x(at: i32) -> i32 {
-    let from = x_of((at - SIDE - W) / (W + GX)) + W;
-    (at - PUT_W / 2).clamp(from + 4, from + GX - 4 - PUT_W)
-}
-
 #[derive(Default)]
 pub struct Card {
     pub link: Link,
@@ -325,6 +345,8 @@ pub struct Card {
 pub struct Drawing<'a> {
     pub layout: &'a Layout,
     pub triggers: &'a [Card],
+    /// The "Add new trigger" card, last in the row of triggers.
+    pub add: Option<Link>,
     pub steps: &'a [Card],
     /// For each line of the layout: its + or "Put it here" (writers only) and its label.
     pub wires: &'a [(Option<Mark>, &'static str)],
@@ -386,12 +408,11 @@ fn short(text: &str, max: usize) -> String {
     text.chars().take(max - 1).chain(['…']).collect()
 }
 
-fn card(c: &Card, at: (i32, i32), trigger: bool, key: &str, up: &str) -> Markup {
-    let (x, y) = (x_of(at.0), y_of(at.1));
-    let left = if trigger { 22 } else { 12 };
+fn card(c: &Card, (x, y): (i32, i32), trigger: bool, key: &str, up: &str) -> Markup {
+    // "3  Send email": the number sits in the corner, where "to 3" and the panel can find it.
+    let (number, said) = c.name.split_once("  ").unwrap_or(("", &c.name));
     // The second line does not say the title again: "Send email: Welcome" reads "Welcome".
-    let said = c.name.split_once("  ").map_or(&*c.name, |(_, kind)| kind);
-    let bare = |s: &str| s.replacen(" a ", " ", 1);
+    let bare = |s: &str| s.replacen(" a ", " ", 1).replacen(" an ", " ", 1);
     let line = match bare(&c.line).strip_prefix(&bare(said)) {
         Some("") => String::new(),
         Some(rest) => rest.strip_prefix(": ").unwrap_or(&c.line).to_owned(),
@@ -401,20 +422,20 @@ fn card(c: &Card, at: (i32, i32), trigger: bool, key: &str, up: &str) -> Markup 
         a.node.sel[c.link.selected].(c.mark)[!c.mark.is_empty()] href=(c.link.href) aria-label=(c.link.label) aria-current=[c.link.selected.then_some("true")] data-k=(key) data-up=(up) {
             title { (c.line) }
             svg x=(x) y=(y) width=(W) height=(H) {
-                @if trigger {
-                    path.card d="M36 .5H167.5a8 8 0 0 1 8 8v55a8 8 0 0 1-8 8H36a35.5 35.5 0 0 1 0-71Z" {}
-                } @else {
-                    rect.card x="0.5" y="0.5" width="175" height="71" rx="8" {}
-                }
-                use.ico href=(format!("#i-{}", c.icon)) x=(left) y="12" width="18" height="18" {}
-                svg width="172" height=(H) {
-                    text.node-name x=(left + 24) y="26" { (short(&c.name, 19)) }
+                rect.card x="0.5" y="0.5" width=(W - 1) height=(H - 1) rx="10" {}
+                rect.plate.warm[trigger] x="14" y="20" width="36" height="36" rx="8" {}
+                use.ico href=(format!("#i-{}", c.icon)) x="23" y="29" width="18" height="18" {}
+                svg width=(W - 10) height=(H) {
+                    text.node-name x="62" y="33" { (short(said, 24)) }
                     @if c.foot.is_empty() {
-                        text x=(left) y="52" { (short(&line, 25)) }
+                        text x="62" y="55" { (short(&line, 29)) }
                     } @else {
-                        text x=(left) y="45" { (short(&line, 25)) }
-                        text x=(left) y="62" { (short(&c.foot, 26)) }
+                        text x="62" y="51" { (short(&line, 29)) }
+                        text x="62" y="68" { (short(&c.foot, 30)) }
                     }
+                }
+                @if !number.is_empty() {
+                    text.node-no x=(W - 10) y="18" text-anchor="end" aria-hidden="true" { (number) }
                 }
             }
             @if let Some(badge) = c.badge {
@@ -428,6 +449,20 @@ fn card(c: &Card, at: (i32, i32), trigger: bool, key: &str, up: &str) -> Markup 
                     circle r="10" {}
                     text y="4" text-anchor="middle" { "!" (c.problems) }
                 }
+            }
+        }
+    }
+}
+
+fn new_trigger(link: &Link, (x, y): (i32, i32)) -> Markup {
+    html! {
+        a.new-trigger.sel[link.selected] href=(link.href) aria-label=(link.label) aria-current=[link.selected.then_some("true")] data-k="add" data-up="" {
+            svg x=(x) y=(y) width=(W) height=(H) {
+                rect.card x="0.5" y="0.5" width=(W - 1) height=(H - 1) rx="10" {}
+                rect.plate x="14" y="20" width="36" height="36" rx="8" {}
+                path.ico d="M26 38h12M32 32v12" {}
+                text.node-name x="62" y="33" { "Add new trigger" }
+                text x="62" y="55" { "Start this another way" }
             }
         }
     }
@@ -466,11 +501,17 @@ pub fn draw(d: &Drawing<'_>) -> Markup {
         };
         html! {
             @if let Some((x, y)) = line.label {
-                text.wire-label x=(x) y=(y) aria-hidden="true" { (label) }
+                @let wide = label.chars().count() as i32 * 7 + 18;
+                rect.pill x=(x - wide / 2) y=(y - 10) width=(wide) height="20" rx="6" {}
+                text.wire-label x=(x) y=(y + 4) text-anchor="middle" aria-hidden="true" { (label) }
+            }
+            @if let Some((x, y)) = line.stop {
+                rect.pill x=(x - 22) y=(y) width="44" height="20" rx="6" {}
+                text.wire-label x=(x) y=(y + 14) text-anchor="middle" aria-hidden="true" { "End" }
             }
             @if let Some((x, y)) = line.at {
                 @if let End::Elsewhere(j) = line.end {
-                    text.wire-label x=(x) y=(y + 4) aria-hidden="true" { "to " (j + 1) }
+                    text.wire-label x=(x) y=(y + 4) text-anchor="middle" aria-hidden="true" { "to " (j + 1) }
                 } @else if let Some(Mark::Add(plus)) = mark {
                     a.plus.sel[plus.selected] href=(plus.href) aria-label=(plus.label) aria-current=[plus.selected.then_some("true")] data-k=(key) data-up=(source) {
                         g transform=(format!("translate({x} {y})")) {
@@ -480,14 +521,14 @@ pub fn draw(d: &Drawing<'_>) -> Markup {
                         }
                     }
                 } @else if let Some(Mark::Put { value, label }) = mark {
-                    foreignObject x=(put_x(x)) y=(y - 22) width=(PUT_W) height="44" {
+                    foreignObject x=(x - PUT_W / 2) y=(y - 22) width=(PUT_W) height="44" {
                         button.put type="submit" name="to" value=(value) aria-label=(label) { span { "Put it here" } }
                     }
                 }
             }
         }
     };
-    // The trigger lines come first, one a trigger.
+    // The trigger lines come first, one a card in the top row.
     let taken = |n: usize, line: &Line| match line.from {
         From::Trigger => d.triggers.get(n).is_some_and(|t| t.took.is_some()),
         From::Out(i, key) => d.steps[i].took == Some(key),
@@ -510,13 +551,16 @@ pub fn draw(d: &Drawing<'_>) -> Markup {
                     path.wire.gone[line.end == End::Missing].taken[taken] d=(line.path) {}
                     // An arrowhead into the box it leads to, so the order reads at a glance.
                     @if let End::Step(j) = line.end {
-                        @let (x, y) = (x_of(l.cells[j].0), y_of(l.cells[j].1) + H / 2);
-                        path.wire.taken[taken] d=(format!("M{} {}l6 4-6 4", x - 7, y - 4)) {}
+                        @let (x, y) = (l.cells[j].0 + W / 2, l.cells[j].1);
+                        path.wire.taken[taken] d=(format!("M{} {}l4 6 4-6", x - 4, y - 7)) {}
                     }
                 }
             }
-            @for (i, t) in d.triggers.iter().enumerate() {
-                (card(t, (0, i as i32), true, &format!("t{i}"), ""))
+            @for (i, (t, at)) in d.triggers.iter().zip(&l.tops).enumerate() {
+                (card(t, *at, true, &format!("t{i}"), ""))
+            }
+            @if let (Some(add), Some(at)) = (&d.add, l.tops.get(d.triggers.len())) {
+                (new_trigger(add, *at))
             }
             @for (n, line) in l.lines.iter().enumerate() {
                 @if matches!(line.from, From::Trigger) { (wire(n)) }
@@ -547,26 +591,25 @@ mod tests {
         a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
     }
 
-    /// Boxes, + circles and labels never cover each other, and everything is inside the drawing.
-    fn check(steps: &[Step<'_>], start: Option<&str>, triggers: usize) {
-        let l = layout(steps, start, triggers);
+    /// Boxes, + circles, labels and "End"s never cover each other, and everything is inside
+    /// the drawing. `tops` is the cards in the top row.
+    fn check(steps: &[Step<'_>], start: Option<&str>, tops: usize) {
+        let l = layout(steps, start, tops);
         assert_eq!(l.cells.len(), steps.len());
-        let boxed = |(col, row): (i32, i32)| (x_of(col), y_of(row), x_of(col) + W, y_of(row) + H);
-        let boxes: Vec<Area> = l
-            .cells
-            .iter()
-            .copied()
-            .chain((0..triggers as i32).map(|row| (0, row)))
-            .map(boxed)
-            .collect();
+        assert_eq!(l.tops.len(), tops);
+        let boxed = |(x, y): (i32, i32)| (x, y, x + W, y + H);
+        let boxes: Vec<Area> = l.cells.iter().chain(&l.tops).copied().map(boxed).collect();
         let mut marks: Vec<Area> = Vec::new();
         for line in &l.lines {
             if let Some((x, y)) = line.at {
                 marks.push((x - 10, y - 10, x + 10, y + 10));
             }
             if let Some((x, y)) = line.label {
-                // "Time ran out" at 11 px.
-                marks.push((x, y - 9, x + 70, y + 2));
+                // "Handed to you", the longest, as drawn.
+                marks.push((x - 55, y - 10, x + 55, y + 10));
+            }
+            if let Some((x, y)) = line.stop {
+                marks.push((x - 22, y, x + 22, y + 20));
             }
         }
         for (i, a) in boxes.iter().enumerate() {
@@ -588,7 +631,7 @@ mod tests {
             .iter()
             .filter(|line| !matches!(line.end, End::Elsewhere(_)))
             .filter_map(|line| line.at)
-            .map(|(x, y)| (put_x(x), y - 12, put_x(x) + PUT_W, y + 12))
+            .map(|(x, y)| (x - PUT_W / 2, y - 12, x + PUT_W / 2, y + 12))
             .collect();
         for (i, a) in puts.iter().enumerate() {
             for b in boxes.iter().chain(&puts[i + 1..]) {
@@ -603,15 +646,16 @@ mod tests {
                 l.height
             );
         }
-        // Every line runs rightwards from its box to the one it leads to, through no box.
+        // Every line runs downwards from its box to the one it leads to, through no box.
         for line in &l.lines {
             if let (From::Out(i, _), End::Step(j)) = (&line.from, line.end) {
-                assert!(l.cells[j].0 > l.cells[*i].0);
+                assert!(l.cells[j].1 > l.cells[*i].1);
             }
             let walked = walked(&line.path);
             if let (End::Step(j), Some(end)) = (line.end, walked.last()) {
-                assert_eq!(*end, (x_of(l.cells[j].0), y_of(l.cells[j].1) + H / 2));
+                assert_eq!(*end, (l.cells[j].0 + W / 2, l.cells[j].1));
             }
+            assert!(walked.windows(2).all(|w| w[1].1 >= w[0].1), "{}", line.path);
             for (x, y) in walked {
                 for b in &boxes {
                     assert!(
@@ -625,7 +669,7 @@ mod tests {
         }
     }
 
-    /// Points along a path of M, h, H and C, in order.
+    /// Points along a path of M, L and Q, in order.
     fn walked(path: &str) -> Vec<(i32, i32)> {
         let mut points = Vec::new();
         let mut at = (0, 0);
@@ -639,30 +683,26 @@ mod tests {
                 .map(|v| v.parse().unwrap())
                 .collect();
             rest = &rest[len + 1..];
-            let (a, b, c, d) = match command {
+            let (control, to) = match command {
                 'M' => {
                     at = (n[0], n[1]);
                     points.push(at);
                     continue;
                 }
-                'h' => (at, at, (at.0 + n[0], at.1), (at.0 + n[0], at.1)),
-                'H' => (at, at, (n[0], at.1), (n[0], at.1)),
-                'C' => (at, (n[0], n[1]), (n[2], n[3]), (n[4], n[5])),
+                'L' => (((at.0 + n[0]) / 2, (at.1 + n[1]) / 2), (n[0], n[1])),
+                'Q' => ((n[0], n[1]), (n[2], n[3])),
                 _ => panic!("{path}"),
             };
             for step in 1..=200 {
                 let t = f64::from(step) / 200.0;
                 let u = 1.0 - t;
-                let mix = |a: i32, b: i32, c: i32, d: i32| {
-                    (u * u * u * f64::from(a)
-                        + 3.0 * u * u * t * f64::from(b)
-                        + 3.0 * u * t * t * f64::from(c)
-                        + t * t * t * f64::from(d))
-                    .round() as i32
+                let mix = |a: i32, b: i32, c: i32| {
+                    (u * u * f64::from(a) + 2.0 * u * t * f64::from(b) + t * t * f64::from(c))
+                        .round() as i32
                 };
-                points.push((mix(a.0, b.0, c.0, d.0), mix(a.1, b.1, c.1, d.1)));
+                points.push((mix(at.0, control.0, to.0), mix(at.1, control.1, to.1)));
             }
-            at = d;
+            at = to;
         }
         points
     }
@@ -677,8 +717,9 @@ mod tests {
         for _ in 0..3000 {
             let count = 2 + next(&mut seed, 30);
             let mut outs: Vec<Vec<(&'static str, Option<&str>)>> = (0..count)
-                .map(|_| match next(&mut seed, 3) {
-                    0 => vec![("yes", None), ("no", None)],
+                .map(|_| match next(&mut seed, 6) {
+                    0 | 1 => vec![("yes", None), ("no", None)],
+                    2 => vec![("replied", None), ("failed", None), ("next", None)],
                     _ => vec![("next", None)],
                 })
                 .collect();
@@ -730,7 +771,8 @@ mod tests {
         for round in 0..4000 {
             let count = 1 + next(&mut seed, 50);
             let mut outs: Vec<Vec<(&'static str, Option<&str>)>> = (0..count)
-                .map(|_| match next(&mut seed, 4) {
+                .map(|_| match next(&mut seed, 5) {
+                    4 => vec![("replied", None), ("failed", None), ("next", None)],
                     0 => vec![("yes", None), ("no", None)],
                     1 if round % 7 == 0 => vec![],
                     _ => vec![("next", None)],
@@ -770,6 +812,41 @@ mod tests {
     }
 
     #[test]
+    fn a_workflow_reads_top_to_bottom_with_triggers_in_a_row_and_branches_side_by_side() {
+        let steps = [
+            Step {
+                id: "a",
+                outs: vec![("next", Some("b"))],
+            },
+            Step {
+                id: "b",
+                outs: vec![("yes", Some("c")), ("no", Some("d"))],
+            },
+            Step {
+                id: "c",
+                outs: vec![("next", None)],
+            },
+            Step {
+                id: "d",
+                outs: vec![("next", None)],
+            },
+        ];
+        let l = layout(&steps, Some("a"), 2);
+        let [a, b, c, d] = l.cells[..] else {
+            panic!("four steps")
+        };
+        assert!(a.1 < b.1 && b.1 < c.1 && c.1 == d.1, "{:?}", l.cells);
+        assert!(a.0 == b.0 && c.0 < b.0 && b.0 < d.0, "{:?}", l.cells);
+        assert_eq!(b.0 * 2, c.0 + d.0);
+        // Both triggers above, centred on the first step.
+        assert_eq!(l.tops[0].1, l.tops[1].1);
+        assert!(l.tops[0].1 < a.1);
+        assert_eq!(l.tops[0].0 + l.tops[1].0, 2 * a.0);
+        // Each path ends in its own "End".
+        assert_eq!(l.lines.iter().filter(|line| line.stop.is_some()).count(), 2);
+    }
+
+    #[test]
     fn each_line_into_a_step_ends_in_an_arrowhead() {
         let steps = [
             Step {
@@ -787,15 +864,16 @@ mod tests {
         let svg = draw(&Drawing {
             layout: &l,
             triggers: &cards[..1],
+            add: None,
             steps: &cards,
             wires: &wires,
             zoom: None,
         })
         .into_string();
         // One into each of the two steps; the open end of the last has none.
-        assert_eq!(svg.matches("l6 4-6 4").count(), 2, "{svg}");
-        for (col, row) in &l.cells {
-            let tip = format!("M{} {}l6 4-6 4", x_of(*col) - 7, y_of(*row) + H / 2 - 4);
+        assert_eq!(svg.matches("l4 6 4-6").count(), 2, "{svg}");
+        for (x, y) in &l.cells {
+            let tip = format!("M{} {}l4 6 4-6", x + W / 2 - 4, y - 7);
             assert!(svg.contains(&tip), "{tip} in {svg}");
         }
     }
@@ -810,7 +888,8 @@ mod tests {
             })
             .collect();
         let l = layout(&steps, Some("n0"), 1);
-        assert_eq!(l.cells[4999], (5000, 0));
+        let down = TOP + H + UNDER_TRIGGERS + 4999 * (H + GY);
+        assert_eq!(l.cells[4999], (SIDE, down));
         assert!(matches!(l.lines.last().unwrap().end, End::Elsewhere(0)));
     }
 }

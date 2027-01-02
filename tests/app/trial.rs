@@ -125,7 +125,7 @@ async fn testing_any_kind_of_step_writes_nothing_and_sends_nothing() {
         ),
         (
             json!({ "type": "move_deal", "stageId": 2 }),
-            "Would move their deal to ",
+            "Would move their opportunity to ",
         ),
         (json!({ "type": "stop" }), "Would stop here."),
     ];
@@ -218,7 +218,10 @@ async fn only_members_and_admins_test_a_workflow() {
     for role in ["member", "admin"] {
         let tok = t.person(role);
         let page = t.get(&format!("/workflows/{id}"), Some(&tok)).await.2;
-        assert_eq!(link(&page, "Test"), format!("/workflows/{id}?panel=test"));
+        assert_eq!(
+            link(&page, "Test workflow"),
+            format!("/workflows/{id}?panel=test")
+        );
         for path in &paths {
             untouched(&t, &fake, &tok, path).await;
         }
@@ -396,7 +399,7 @@ async fn bad_input_gets_a_plain_sentence_and_tries_nothing() {
     )
     .await;
     assert!(
-        panel(&page).contains("The run would finish here."),
+        panel(&page).contains("The enrollment would finish here."),
         "{page}"
     );
     let page = untouched(
@@ -458,7 +461,7 @@ async fn a_test_is_picked_and_the_other_path_shown_with_links_and_forms_alone() 
     t.named("bob@example.com", "Bob", highwest::now_ms()).await;
     let open = async |path: &str| untouched(&t, &fake, &member, path).await;
     let page = open(&format!("/workflows/{id}?view=list")).await;
-    let page = open(&link(&page, "Test")).await;
+    let page = open(&link(&page, "Test workflow")).await;
     assert!(panel(&page).contains("Sample person"), "{page}");
     assert!(panel(&page).contains("bob@example.com"), "{page}");
     // The search is a plain form; what it sends is the address it opens.
@@ -792,7 +795,7 @@ async fn bench_workflow_test() {
         for &(steps, id) in &ids {
             let path = format!("/workflows/{id}?panel=test&contact={ada}");
             let page = t.get(&path, Some(&bench_person(&t, &mut n))).await.2;
-            assert!(page.contains("The run would finish here."), "{page}");
+            assert!(page.contains("The enrollment would finish here."), "{page}");
             let (mut whole, mut waited) = (Vec::new(), Vec::new());
             for _ in 0..300 {
                 let tok = bench_person(&t, &mut n);
