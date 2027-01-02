@@ -16,11 +16,17 @@ An “Alert the team” step emails or texts your own people, never a customer. 
 
 Importing contacts starts no workflows and sends nothing.
 
+## Pipelines
+
+An admin adds, renames, reorders and removes pipelines in Settings, Pipeline stages. Each has its own stages and its own Won and Lost, and the board switches between them. A deal moves to another pipeline when you pick one of that pipeline's stages. A pipeline can't be removed while it holds deals or a workflow uses it, and the last one stays.
+
+A workflow can start when a deal is added, in any pipeline, one pipeline or one stage. It can also start another workflow for the same contact, if that one is on and not paused. A chain of workflows starting each other stops after four.
+
 ## Moving an account in
 
 An admin can bring a GoHighLevel account over in Settings, Import, "Move to HighWest". The page lists the read-only key it needs and how to make it. HighWest only reads the old account, shows what will come before anything is written, and the move itself sends nothing.
 
-- What comes: contacts with their notes, open tasks, tags, custom fields and opt-outs, one pipeline's deals, the last 12 months of texts and emails (the newest 10,000 and 2,000), and appointments in the next 12 months.
+- What comes: contacts with their notes, open tasks, tags, custom fields and opt-outs, the pipelines you tick with their stages and deals, the last 12 months of texts and emails (the newest 10,000 and 2,000), and appointments in the next 12 months.
 - Workflows come as drafts that are off, each with a list of what to check. A step with no match is marked and stops the draft from being published. The old account may not let its workflows be read; the page then has instructions for doing it with an AI agent instead.
 - Text consent comes only from a tag or custom field that an admin says is the business's record of it.
 - The phone number and the sending address have their own steps, in Settings, Texts and Settings, Email.
@@ -44,7 +50,7 @@ Export contacts writes the same columns, so an export can be imported again. An 
 
 ## Copying a setup
 
-An admin downloads one file in Settings, Import, "Copy a setup", and an admin of another HighWest brings it in there. It holds pipeline stages, custom fields, forms, booking types, saved values, sending hours and workflows. It never holds contacts, messages, people, keys, connections, webhook addresses or what a web request step sends to and signs in with. The business's name, logo, sending addresses and numbers and the postal address in its email footer, and its people's emails, phone numbers and full names, are taken out of the words too, with a mark such as `[phone number]` left in their place. Everything else somebody typed goes along as it is, links and saved values included, so read the file before you send it to anyone.
+An admin downloads one file in Settings, Import, "Copy a setup", and an admin of another HighWest brings it in there. It holds pipelines and their stages, custom fields, forms, booking types, saved values, sending hours and workflows. It never holds contacts, messages, people, keys, connections, webhook addresses or what a web request step sends to and signs in with. The business's name, logo, sending addresses and numbers and the postal address in its email footer, and its people's emails, phone numbers and full names, are taken out of the words too, with a mark such as `[phone number]` left in their place. Everything else somebody typed goes along as it is, links and saved values included, so read the file before you send it to anyone.
 
 The other HighWest shows what the file would do first. It adds only what is missing by name and changes nothing that is there. Forms, booking types and workflows come in turned off, workflows as drafts, each with a list of what to check. Sending hours are shown and never changed. The same file twice adds nothing twice.
 

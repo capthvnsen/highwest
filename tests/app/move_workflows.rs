@@ -25,6 +25,8 @@ fn here() -> Here {
     ];
     Here {
         stages: vec![(1, "New".into()), (9, "Talking".into())],
+        stage_names: vec![(1, 1, "New".into()), (9, 1, "Talking".into())],
+        pipelines: vec![(1, "Sales".into())],
         forms: vec![(7, "Quote form".into())],
         bookings: vec![(3, "Roof survey".into())],
         workflows: Vec::new(),

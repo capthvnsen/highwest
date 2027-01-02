@@ -1668,7 +1668,7 @@ fn inspector(
                             a.row.row-dense href=(format!("/pipeline/deals/{}", deal.id)) {
                                 div.row-main {
                                     span.row-title { span { (deal.title) } }
-                                    span.row-sub { (deal.stage_name) }
+                                    span.row-sub { (deal.stage_label) }
                                 }
                                 span.row-end.num { (format_money(deal.value_cents, &deal.currency)) }
                             }
@@ -3455,17 +3455,17 @@ async fn deal_task_problem(
             let Some(view) = db::deal_view(c, id, None)? else {
                 return Ok(None);
             };
-            let columns = db::pipeline_board(c, &[])?;
-            Ok(Some((view, columns)))
+            let board = db::pipeline_board(c, Some(view.deal.pipeline_id), &[])?;
+            Ok(Some((view, board)))
         })
         .await;
     match loaded {
-        Ok(Some((view, columns))) => {
+        Ok(Some((view, board))) => {
             let selected = view.deal.stage_id;
-            let sheet = deal_sheet(&view, &columns, me, None, None, Some((msg, f)));
+            let sheet = deal_sheet(&view, &board.columns, me, None, None, Some((msg, f)));
             (
                 status,
-                render_pipeline(me, h, &columns, selected, &[], Some(sheet)),
+                render_pipeline(me, h, &board, selected, &[], Some(sheet)),
             )
                 .into_response()
         }
@@ -4487,6 +4487,8 @@ fn owner_label(email: Option<&str>, staff: &[db::StaffRow]) -> String {
 #[derive(Deserialize, Default)]
 pub struct NewDealQuery {
     contact: Option<i64>,
+    /// Whose first open stage the form starts on.
+    pipeline: Option<i64>,
     /// Present when Search sent the form.
     contact_q: Option<String>,
 }
@@ -4608,7 +4610,7 @@ fn deal_form(
                     label for="stage_id" { "Stage" }
                     select.select id="stage_id" name="stage_id" aria-invalid=[problem.is_some_and(|(p, _, _)| p == "stage_id").then_some("true")] {
                         @for stage in stages {
-                            option value=(stage.id) selected[stage.id.to_string() == f.stage_id] { (stage.name) }
+                            option value=(stage.id) selected[stage.id.to_string() == f.stage_id] { (stage.label) }
                         }
                     }
                 }
@@ -4659,8 +4661,10 @@ pub async fn new_deal(
     if f.contact_id.is_empty() && data.1.len() == 1 {
         f.contact_id = data.1[0].id.to_string();
     }
+    let asked = |stage: &&db::Stage| q.pipeline.is_none_or(|p| stage.pipeline_id == p);
+    let mut open = data.0.iter().filter(|stage| stage.kind == "open");
     if f.stage_id.is_empty()
-        && let Some(stage) = data.0.iter().find(|stage| stage.kind == "open")
+        && let Some(stage) = open.clone().find(asked).or_else(|| open.next())
     {
         f.stage_id = stage.id.to_string();
     }
@@ -4752,7 +4756,7 @@ fn format_totals(totals: &[(String, i64)]) -> String {
 }
 
 fn board_markup(
-    columns: &[db::BoardColumn],
+    board: &db::Board,
     role: crate::auth::Role,
     selected_stage: i64,
     cursors: &[(i64, f64, i64)],
@@ -4760,18 +4764,38 @@ fn board_markup(
     sheet: Option<Markup>,
 ) -> Markup {
     let can_write = role.can_write();
+    let columns = &board.columns;
+    let many = board.pipelines.len() > 1;
+    let (stages_page, new_deal) = if many {
+        (
+            format!("{}?pipeline={}", crate::stages::HOME, board.pipeline),
+            format!("/pipeline/deals/new?pipeline={}", board.pipeline),
+        )
+    } else {
+        (
+            crate::stages::HOME.to_owned(),
+            "/pipeline/deals/new".to_owned(),
+        )
+    };
     html! {
         main.page.page-wide.page-pipeline {
             div.page-head {
                 h1.t-page { "Pipeline" }
                 div.cal-actions {
-                    @if role == crate::auth::Role::Admin { a.btn href=(crate::stages::HOME) { "Stages" } }
+                    @if role == crate::auth::Role::Admin { a.btn href=(stages_page) { "Stages" } }
                     @if can_write {
                         @if sheet_open {
-                            a.btn href="/pipeline/deals/new" { (icon(PLUS)) "Add deal" }
+                            a.btn href=(new_deal) { (icon(PLUS)) "Add deal" }
                         } @else {
-                            a.btn.btn-primary href="/pipeline/deals/new" { (icon(PLUS)) "Add deal" }
+                            a.btn.btn-primary href=(new_deal) { (icon(PLUS)) "Add deal" }
                         }
+                    }
+                }
+            }
+            @if many {
+                nav.tabs aria-label="Pipeline" {
+                    @for (id, name) in &board.pipelines {
+                        a.tab href=(format!("/pipeline?pipeline={id}")) aria-current=[(*id == board.pipeline).then_some("page")] { (name) }
                     }
                 }
             }
@@ -4821,7 +4845,7 @@ fn board_markup(
 fn render_pipeline(
     me: &Person,
     h: &HeaderMap,
-    columns: &[db::BoardColumn],
+    board: &db::Board,
     selected_stage: i64,
     cursors: &[(i64, f64, i64)],
     sheet: Option<Markup>,
@@ -4834,7 +4858,7 @@ fn render_pipeline(
         title,
         &[("Pipeline", "/pipeline")],
         board_markup(
-            columns,
+            board,
             me.role,
             selected_stage,
             cursors,
@@ -4855,6 +4879,8 @@ fn selected_stage(columns: &[db::BoardColumn], requested: Option<i64>) -> i64 {
 #[derive(Deserialize, Default)]
 pub struct PipelineQuery {
     stage: Option<i64>,
+    /// Which pipeline to show. A `stage` asked for shows its own.
+    pipeline: Option<i64>,
     /// Per-stage keyset cursors: "stage:position:id,stage:position:id".
     #[serde(default)]
     c: String,
@@ -4906,10 +4932,18 @@ pub async fn pipeline(
     Query(q): Query<PipelineQuery>,
 ) -> Response {
     let cursors = parse_cursors(&q.c);
-    match s.db.call(move |c| db::pipeline_board(c, &cursors)).await {
-        Ok(columns) => {
-            let selected = selected_stage(&columns, q.stage);
-            render_pipeline(&me, &h, &columns, selected, &parse_cursors(&q.c), None).into_response()
+    let (stage, pipeline) = (q.stage, q.pipeline);
+    let load = s.db.call(move |c| {
+        let stage = match stage {
+            Some(id) => db::stage(c, id)?,
+            None => None,
+        };
+        db::pipeline_board(c, stage.map(|s| s.pipeline_id).or(pipeline), &cursors)
+    });
+    match load.await {
+        Ok(board) => {
+            let selected = selected_stage(&board.columns, q.stage);
+            render_pipeline(&me, &h, &board, selected, &parse_cursors(&q.c), None).into_response()
         }
         Err(_) => oops(),
     }
@@ -4946,7 +4980,7 @@ fn deal_sheet(
             }
             div.sheet-meta {
                 a.link-quiet href=(format!("/contacts/{}", d.contact_id)) { (deal_contact_title(d)) }
-                span.badge { (d.stage_name) }
+                span.badge { (d.stage_label) }
                 span.num { (format_money(d.value_cents, &d.currency)) }
                 // Past its column's first page there is no card behind to move it from.
                 @if can_write && !columns.iter().flat_map(|c| &c.deals).any(|card| card.id == d.id) {
@@ -5045,10 +5079,13 @@ async fn load_deal_page(
     s: &AppState,
     id: i64,
     task_from: Option<db::TaskCursor>,
-) -> Result<Option<(Vec<db::BoardColumn>, db::DealView)>, db::DbError> {
+) -> Result<Option<(db::Board, db::DealView)>, db::DbError> {
     s.db.call(move |c| {
-        let board = db::pipeline_board(c, &[])?;
-        Ok(db::deal_view(c, id, task_from)?.map(|view| (board, view)))
+        let Some(view) = db::deal_view(c, id, task_from)? else {
+            return Ok(None);
+        };
+        let board = db::pipeline_board(c, Some(view.deal.pipeline_id), &[])?;
+        Ok(Some((board, view)))
     })
     .await
 }
@@ -5067,10 +5104,10 @@ pub async fn deal_page(
 ) -> Response {
     let task_from = q.tasks_from.as_deref().and_then(task_cursor);
     match load_deal_page(&s, id, task_from).await {
-        Ok(Some((columns, view))) => {
+        Ok(Some((board, view))) => {
             let selected = view.deal.stage_id;
-            let sheet = deal_sheet(&view, &columns, &me, None, None, None);
-            render_pipeline(&me, &h, &columns, selected, &[], Some(sheet)).into_response()
+            let sheet = deal_sheet(&view, &board.columns, &me, None, None, None);
+            render_pipeline(&me, &h, &board, selected, &[], Some(sheet)).into_response()
         }
         Ok(None) => not_found().await,
         Err(_) => oops(),
@@ -5086,12 +5123,12 @@ async fn deal_edit_problem(
     msg: &'static str,
 ) -> Response {
     match load_deal_page(s, id, None).await {
-        Ok(Some((columns, view))) => {
+        Ok(Some((board, view))) => {
             let selected = view.deal.stage_id;
-            let sheet = deal_sheet(&view, &columns, me, Some((f, msg)), None, None);
+            let sheet = deal_sheet(&view, &board.columns, me, Some((f, msg)), None, None);
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                render_pipeline(me, h, &columns, selected, &[], Some(sheet)),
+                render_pipeline(me, h, &board, selected, &[], Some(sheet)),
             )
                 .into_response()
         }
@@ -5143,9 +5180,10 @@ fn move_page_markup(me: &Person, h: &HeaderMap, deal: &db::Deal, stages: &[db::S
         .iter()
         .position(|s| s.id == deal.stage_id)
         .unwrap_or(0);
-    let next = stages
-        .get(now + 1)
-        .or_else(|| now.checked_sub(1).and_then(|i| stages.get(i)))
+    // Never into another pipeline unless the person picks it.
+    let beside = |i: usize| stages.get(i).filter(|s| s.pipeline_id == deal.pipeline_id);
+    let next = beside(now + 1)
+        .or_else(|| now.checked_sub(1).and_then(beside))
         .map_or(deal.stage_id, |s| s.id);
     let body = html! {
         main.page.page-form {
@@ -5159,7 +5197,7 @@ fn move_page_markup(me: &Person, h: &HeaderMap, deal: &db::Deal, stages: &[db::S
                     span.num { (format_money(deal.value_cents, &deal.currency)) }
                 }
                 @if let Some(stage) = stages.get(now).filter(|s| s.id == deal.stage_id) {
-                    p { "Now in " span.badge { (stage.name) } }
+                    p { "Now in " span.badge { (stage.label) } }
                 }
                 form.stack method="post" action=(format!("/pipeline/deals/{id}/move")) {
                     div.field {
@@ -5167,7 +5205,7 @@ fn move_page_markup(me: &Person, h: &HeaderMap, deal: &db::Deal, stages: &[db::S
                         select.select id="stage" name="stage_id" {
                             @for stage in stages {
                                 option value=(stage.id) selected[stage.id == next] {
-                                    (stage.name) @if stage.id == deal.stage_id { " (now)" }
+                                    (stage.label) @if stage.id == deal.stage_id { " (now)" }
                                 }
                             }
                         }
@@ -5275,12 +5313,12 @@ async fn deal_note_problem(
     typed: &str,
 ) -> Response {
     match load_deal_page(s, id, None).await {
-        Ok(Some((columns, view))) => {
+        Ok(Some((board, view))) => {
             let selected = view.deal.stage_id;
-            let sheet = deal_sheet(&view, &columns, me, None, Some((msg, typed)), None);
+            let sheet = deal_sheet(&view, &board.columns, me, None, Some((msg, typed)), None);
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                render_pipeline(me, h, &columns, selected, &[], Some(sheet)),
+                render_pipeline(me, h, &board, selected, &[], Some(sheet)),
             )
                 .into_response()
         }

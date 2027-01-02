@@ -406,7 +406,7 @@ async fn connect(t: &T) {
 
 async fn go(t: &T) {
     let (status, to) = t
-        .sends("/settings/move/start", "admin", &[("pipeline", "p1")])
+        .sends("/settings/move/start", "admin", &[("pipeline_p1", "yes")])
         .await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
 }
@@ -452,6 +452,46 @@ async fn everything(t: &T) -> String {
         all.push_str(&format!("{table}: {rows}\n"));
     }
     all
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_ticked_pipeline_comes_and_twice_adds_nothing() {
+    let mut old = an_account();
+    let mut won = old.deals[1].clone();
+    won["id"] = "d9".into();
+    won["name"] = "Repair won".into();
+    won["pipelineId"] = "p2".into();
+    won["pipelineStageId"] = "p2-a".into();
+    let mut open = won.clone();
+    open["id"] = "d10".into();
+    open["name"] = "Repair open".into();
+    open["pipelineStageId"] = "p2-b".into();
+    open["status"] = "open".into();
+    old.deals.extend([won, open]);
+    let (t, _fake) = setup_move(old).await;
+    connect(&t).await;
+    let both = [("pipeline_p1", "yes"), ("pipeline_p2", "yes")];
+    let go = async || {
+        let (status, to) = t.sends("/settings/move/start", "admin", &both).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
+        run(&t, 1000).await;
+        assert_eq!(state(&t).await, "done");
+    };
+    go().await;
+    let placed =
+        "SELECT group_concat(d.title || ' in ' || p.name || ' ' || s.name, ', ' ORDER BY d.title)
+        FROM deals d JOIN stages s ON s.id = d.stage_id JOIN pipelines p ON p.id = s.pipeline_id
+        WHERE d.title LIKE 'Repair%'";
+    assert_eq!(
+        t.sql_text(placed).await,
+        "Repair open in Repairs Quoted, Repair won in Repairs Won"
+    );
+    let after = everything(&t).await;
+    t.sends("/settings/move/again", "admin", &[]).await;
+    run(&t, 1000).await;
+    go().await;
+    assert_eq!(everything(&t).await, after);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM pipelines").await, 2);
 }
 
 const HERE_ALREADY: &str = "INSERT INTO contacts (first_name, email, phone, source, created_at, updated_at) VALUES

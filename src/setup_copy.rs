@@ -28,6 +28,8 @@ pub const MAX_FILE: usize = 1_000_000;
 const VERSION: i64 = 1;
 /// Of each kind of thing in one file.
 const MOST: usize = 200;
+/// Stages: 50 pipelines, each with 20 open stages, Won and Lost.
+const MOST_STAGES: usize = 1100;
 const SETTINGS: [&str; 3] = ["reentry", "stopOnReply", "stopOnBooking"];
 
 const NAME: &str = "[business name]";
@@ -74,6 +76,12 @@ struct StageOf {
     id: i64,
     name: String,
     kind: String,
+    /// A file from before there were several pipelines has neither, and neither does a file of
+    /// one pipeline name it: its stages go to the first one here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pipeline_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pipeline: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,8 +153,10 @@ pub fn read(bytes: &[u8]) -> Result<Setup, &'static str> {
 
 impl Setup {
     fn crowded(&self) -> bool {
+        if self.stages.len() > MOST_STAGES {
+            return true;
+        }
         [
-            self.stages.len(),
             self.fields.len(),
             self.forms.len(),
             self.booking_types.len(),
@@ -400,11 +410,16 @@ fn own_name(had: &mut BTreeSet<String>, name: String) -> String {
 fn collect(c: &Connection, origin: &str) -> rusqlite::Result<Setup> {
     let private = Private::load(c, origin)?;
     let say = |text: &str| private.out(text, NAME);
+    let pipelines = db::pipelines(c)?;
     let stages = (db::stage_list(c)?.into_iter())
         .map(|s| StageOf {
             id: s.id,
             name: say(&s.name),
             kind: s.kind,
+            pipeline_id: Some(s.pipeline_id),
+            pipeline: (pipelines.iter())
+                .find(|p| pipelines.len() > 1 && p.0 == s.pipeline_id)
+                .map_or_else(String::new, |p| say(&p.1)),
         })
         .collect();
     let fields = (fields::active(c)?.into_iter())
@@ -540,6 +555,7 @@ impl Report {
 /// workflow's own checks then say.
 #[derive(Default)]
 struct Here {
+    pipelines: HashMap<i64, i64>,
     stages: HashMap<i64, i64>,
     forms: HashMap<i64, i64>,
     types: HashMap<i64, i64>,
@@ -580,6 +596,7 @@ impl Here {
                     }
                 };
                 for (key, map) in [
+                    ("pipelineId", &self.pipelines),
                     ("stageId", &self.stages),
                     ("formId", &self.forms),
                     ("typeId", &self.types),
@@ -700,26 +717,77 @@ fn by_name<T>(all: impl IntoIterator<Item = (T, String)>, name: &str) -> Option<
         .map(|(id, _)| id)
 }
 
+/// The pipeline of that name here, added when it isn't there. No name is the first pipeline.
+fn pipeline_here(
+    c: &Connection,
+    name: &str,
+    actor: &str,
+    now: i64,
+    report: &mut Report,
+) -> rusqlite::Result<Option<i64>> {
+    const WHAT: &str = "Pipeline";
+    let all = db::pipelines(c)?;
+    if name.is_empty() {
+        return Ok(all.first().map(|p| p.0));
+    }
+    if let Some(id) = by_name(all, name) {
+        report.line(WHAT, name, Did::Here);
+        return Ok(Some(id));
+    }
+    Ok(match stages::add_pipeline(c, name, actor, now)? {
+        Ok(id) => {
+            report.line(WHAT, name, Did::Added(""));
+            Some(id)
+        }
+        Err(why) => {
+            report.line(WHAT, name, Did::No(why.into()));
+            None
+        }
+    })
+}
+
 /// Adds what `file` has and this HighWest lacks. The preview runs it too, and rolls it back.
 fn bring(c: &Connection, file: Setup, me: &str, now: i64) -> rusqlite::Result<Report> {
     let actor = format!("person:{me}");
     let (mut report, mut here) = (Report::default(), Here::default());
 
+    // By the name in the file, so that each pipeline is looked up, and reported, once.
+    let mut landed: HashMap<&str, Option<i64>> = HashMap::new();
     for s in &file.stages {
         const WHAT: &str = "Pipeline stage";
+        let pipeline = match landed.get(s.pipeline.as_str()) {
+            Some(had) => *had,
+            None => {
+                let had = pipeline_here(c, &s.pipeline, &actor, now, &mut report)?;
+                landed.insert(&s.pipeline, had);
+                had
+            }
+        };
+        let Some(pipeline) = pipeline else {
+            continue;
+        };
+        here.pipelines
+            .extend(s.pipeline_id.map(|id| (id, pipeline)));
+        let stages = |c: &Connection| -> rusqlite::Result<Vec<db::Stage>> {
+            let mut all = db::stage_list(c)?;
+            all.retain(|had| had.pipeline_id == pipeline);
+            Ok(all)
+        };
         let find = |c: &Connection| -> rusqlite::Result<Option<i64>> {
-            let all = db::stage_list(c)?.into_iter();
+            let all = stages(c)?.into_iter();
             Ok(by_name(all.map(|s| (s.id, s.name)), &s.name))
         };
         // Won and Lost are always there, whatever they are called.
         let id = if matches!(s.kind.as_str(), "won" | "lost") {
-            let all = db::stage_list(c)?;
-            all.iter().find(|had| had.kind == s.kind).map(|had| had.id)
+            stages(c)?
+                .iter()
+                .find(|had| had.kind == s.kind)
+                .map(|had| had.id)
         } else if let Some(id) = find(c)? {
             report.line(WHAT, &s.name, Did::Here);
             Some(id)
         } else {
-            match stages::create(c, &s.name, &actor, now)? {
+            match stages::create(c, pipeline, &s.name, &actor, now)? {
                 Ok(()) => report.line(WHAT, &s.name, Did::Added("")),
                 Err(why) => report.line(WHAT, &s.name, Did::No(why.into())),
             }

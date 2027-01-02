@@ -230,7 +230,7 @@ pub fn needs_version_2(n: &Value) -> bool {
     match n["type"].as_str() {
         Some(
             "assign_owner" | "create_deal" | "web_request" | "ai_reply" | "alert_team"
-            | "update_field" | "opt_out" | "stop_workflow",
+            | "update_field" | "opt_out" | "stop_workflow" | "start_workflow",
         ) => true,
         Some("add_task") => ["owner", "fallback", "body"]
             .iter()
@@ -287,6 +287,28 @@ fn workflow_exists(c: &Connection, id: i64) -> rusqlite::Result<bool> {
         [id],
         |r| r.get(0),
     )
+}
+
+/// A "Deal created" trigger may name a pipeline, a stage, or both when they agree.
+fn deal_created_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'static str>> {
+    let (stage, pipeline) = (&t["stageId"], &t["pipelineId"]);
+    let stage = match stage.as_i64() {
+        _ if stage.is_null() => None,
+        Some(id) => match db::stage(c, id)? {
+            Some(stage) => Some(stage),
+            None => return Ok(Some("Pick a stage.")),
+        },
+        None => return Ok(Some("Pick a stage.")),
+    };
+    if pipeline.is_null() {
+        return Ok(None);
+    }
+    if !db::pipelines(c)?.iter().any(|p| *pipeline == p.0) {
+        return Ok(Some("Pick a pipeline."));
+    }
+    Ok(stage
+        .filter(|s| *pipeline != s.pipeline_id)
+        .map(|_| "That stage is in another pipeline."))
 }
 
 /// The longest word or phrase a "Contact replied" trigger looks for.
@@ -465,6 +487,7 @@ pub fn trigger_problem(c: &Connection, t: &Value) -> rusqlite::Result<Option<&'s
         }
         Some("tag_added") => tag_of(&t["tag"]).is_none().then_some("Name the tag."),
         Some("deal_moved") => (!stage_exists(c, &t["stageId"])?).then_some("Pick a stage."),
+        Some("deal_created") => deal_created_problem(c, t)?,
         Some("form_submitted") => match &t["formId"] {
             Value::Null => None,
             id => match id.as_i64() {
@@ -871,6 +894,11 @@ pub fn validate_for(
                 id if id == workflow => Some("A workflow can't stop itself. Add a Stop step."),
                 Some(id) => (!workflow_exists(c, id)?).then_some("That workflow doesn't exist."),
             },
+            "start_workflow" => match n["workflowId"].as_i64() {
+                None => Some("Pick a workflow to start."),
+                id if id == workflow => Some("A workflow can't start itself."),
+                Some(id) => (!workflow_exists(c, id)?).then_some("That workflow doesn't exist."),
+            },
             "send_email" => {
                 let connected: bool = c.query_row(
                     "SELECT EXISTS (SELECT 1 FROM connections WHERE channel = 'email' AND state != 'removed')",
@@ -1109,6 +1137,11 @@ fn matches(t: &Value, workflow_id: i64, kind: &str, data: &Value) -> bool {
         "deal_moved" => {
             kind == "deal_moved" && t["stageId"].is_i64() && data["toStage"] == t["stageId"]
         }
+        "deal_created" => {
+            kind == "deal_created"
+                && (t["stageId"].is_null() || data["stage"] == t["stageId"])
+                && (t["pipelineId"].is_null() || data["pipeline"] == t["pipelineId"])
+        }
         "form_submitted" => {
             kind == "form_submitted" && (t["formId"].is_null() || data["formId"] == t["formId"])
         }
@@ -1218,7 +1251,8 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
     };
     for (workflow_id, version_id, definition, settings) in live {
         let def: Value = serde_json::from_str(&definition).unwrap_or(Value::Null);
-        let mut hit = false;
+        // Another workflow's step names the one it starts, whatever that one's triggers are.
+        let mut hit = kind == "workflow_started" && data["workflowId"] == workflow_id;
         for t in def["triggers"].as_array().into_iter().flatten() {
             hit = hit || happened(c, contact_id, t, workflow_id, &kind, &data)?;
         }
@@ -1702,20 +1736,31 @@ fn recorded(c: &Connection, run_id: i64, node: &str) -> rusqlite::Result<bool> {
 }
 
 /// The deal a step acts on: the trigger's deal, else the contact's latest open deal.
-fn deal_of(c: &Connection, run: &Run) -> rusqlite::Result<Option<db::Deal>> {
-    match run.deal_id {
-        Some(id) => db::deal(c, id),
-        None => open_deal(c, run.contact_id),
+/// The run's own deal. A run with none takes the open deal in the pipeline of the stage asked
+/// about, and else the one that changed last anywhere.
+fn deal_of(c: &Connection, run: &Run, stage: i64) -> rusqlite::Result<Option<db::Deal>> {
+    if let Some(id) = run.deal_id {
+        return db::deal(c, id);
+    }
+    match open_deal(c, run.contact_id, Some(stage))? {
+        Some(deal) => Ok(Some(deal)),
+        None => open_deal(c, run.contact_id, None),
     }
 }
 
-/// The contact's open deal that changed last.
-fn open_deal(c: &Connection, contact: i64) -> rusqlite::Result<Option<db::Deal>> {
+/// The contact's open deal that changed last, in the pipeline of `stage` when one is given.
+fn open_deal(
+    c: &Connection,
+    contact: i64,
+    stage: Option<i64>,
+) -> rusqlite::Result<Option<db::Deal>> {
     let id: Option<i64> = c
         .query_row(
             "SELECT id FROM deals WHERE contact_id = ?1 AND closed_at IS NULL
+               AND (?2 IS NULL OR stage_id IN (SELECT id FROM stages WHERE pipeline_id =
+                 (SELECT pipeline_id FROM stages WHERE id = ?2)))
              ORDER BY updated_at DESC, id DESC LIMIT 1",
-            [contact],
+            params![contact, stage],
             |r| r.get(0),
         )
         .optional()?;
@@ -1789,7 +1834,8 @@ fn holds(
             owner.eq_ignore_ascii_case(cond["value"].as_str().unwrap_or(""))
         }
         "deal_stage" => match run {
-            Some(run) => deal_of(c, run)?.is_some_and(|d| cond["value"] == d.stage_id),
+            Some(run) => deal_of(c, run, cond["value"].as_i64().unwrap_or(0))?
+                .is_some_and(|d| cond["value"] == d.stage_id),
             None => false,
         },
         "text_consent" => (contact.text_consent == "yes") == (op == "yes"),
@@ -2005,6 +2051,76 @@ fn stop_others(
     })
 }
 
+/// Starts the contact in another workflow, or says why not. It is an event like any other, so the
+/// same limits hold: re-entry, the hourly cap, and `MAX_DEPTH`, which ends A starting B starting A.
+fn start_other(
+    c: &Connection,
+    run: &Run,
+    workflow: i64,
+    by: &Origin,
+    now: i64,
+) -> rusqlite::Result<String> {
+    if workflow == run.workflow_id {
+        return Ok("A workflow can't start itself".into());
+    }
+    let Some((state, paused, live)) = c
+        .query_row(
+            "SELECT w.state, w.paused_at IS NOT NULL, v.definition FROM workflows w
+             LEFT JOIN workflow_versions v ON v.id = w.live_version_id
+             WHERE w.id = ?1 AND w.deleted_at IS NULL",
+            [workflow],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok("That workflow is gone".into());
+    };
+    let Some(live) = live.filter(|_| state == "on") else {
+        return Ok("That workflow is off".into());
+    };
+    if paused {
+        return Ok("That workflow is paused".into());
+    }
+    let def: Value = serde_json::from_str(&live).unwrap_or(Value::Null);
+    if let Ok((nodes, start)) = steps_of(&def)
+        && unasked(&Value::Null, nodes, start)
+            .iter()
+            .any(|id| nodes[*id]["type"] == "ai_reply")
+    {
+        return Ok("It answers a reply, so a workflow can't start it".into());
+    }
+    let event = db::event(
+        c,
+        "workflow_started",
+        run.contact_id,
+        run.deal_id,
+        json!({ "workflowId": workflow }).to_string(),
+        by,
+        now,
+    )?;
+    let refused: Option<Option<String>> = c
+        .query_row(
+            "SELECT iif(state = 'refused', end_reason, '') FROM runs
+             WHERE workflow_id = ?1 AND event_id = ?2",
+            params![workflow, event],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match refused {
+        None => "They are already in it".into(),
+        Some(why) => match why.unwrap_or_default() {
+            why if why.is_empty() => why,
+            why => format!("Not started: {why}"),
+        },
+    })
+}
+
 fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<()> {
     let Some(contact) = db::contact(c, run.contact_id)? else {
         return end(c, run.id, "stopped", "contact deleted", now);
@@ -2107,7 +2223,7 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
         "add_note" if blank(&n["body"]) => outcome(c, run, n, "The note came out empty", now),
         "create_deal"
             if n["ifOpen"] == "move"
-                && let Some(deal) = open_deal(c, contact.id)? =>
+                && let Some(deal) = open_deal(c, contact.id, n["stageId"].as_i64())? =>
         {
             let stage = n["stageId"].as_i64().unwrap_or(0);
             if deal.stage_id == stage {
@@ -2148,7 +2264,7 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
             advance(c, run, &n["next"], now)
         }
         "move_deal" => {
-            let result = match deal_of(c, run)? {
+            let result = match deal_of(c, run, n["stageId"].as_i64().unwrap_or(0))? {
                 None => "No open deal",
                 Some(deal) => {
                     let stage = n["stageId"].as_i64().unwrap_or(0);
@@ -2253,6 +2369,11 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
             let other = n["workflowId"].as_i64().unwrap_or(0);
             let result = stop_others(c, contact.id, other, run.workflow_id, &actor, now)?;
             outcome(c, run, n, result, now)
+        }
+        "start_workflow" => {
+            let other = n["workflowId"].as_i64().unwrap_or(0);
+            let result = start_other(c, run, other, &by, now)?;
+            outcome(c, run, n, &result, now)
         }
         "alert_team" | "send_email" | "send_text" if past_its_moment(c, run.id, now)? => {
             outcome(c, run, n, PAUSED_PAST, now)

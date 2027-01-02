@@ -231,8 +231,19 @@ pub struct Data {
     pub do_not_contact: i64,
     pub texts: i64,
     pub emails: i64,
-    /// The pipeline the person chose.
+    /// The one pipeline a move begun before several could come was for.
     pub pipeline: Option<String>,
+    /// The pipelines the person ticked.
+    #[serde(default)]
+    pub chosen: Vec<String>,
+    /// The pipeline here that each of those became, by its old id.
+    #[serde(default)]
+    pub landed: BTreeMap<String, i64>,
+    /// Which of `chosen` has its deals read now, and the deals read before it.
+    #[serde(default)]
+    deals_of: usize,
+    #[serde(default)]
+    read_before: i64,
     /// None until the person says to start.
     pub at: Option<At>,
     pub began: i64,
@@ -249,6 +260,13 @@ pub struct Data {
 }
 
 impl Data {
+    fn chosen(&self) -> Vec<String> {
+        match &self.pipeline {
+            Some(only) if self.chosen.is_empty() => vec![only.clone()],
+            _ => self.chosen.clone(),
+        }
+    }
+
     fn add(&mut self, what: &str, n: i64) {
         *self.counts.entry(what.to_owned()).or_default() += n;
     }
@@ -427,12 +445,12 @@ fn forget_consents(c: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Starts writing what the preview showed. `Err` when a pipeline has to be picked first. Consent
+/// Starts writing what the preview showed. `Err` when a pipeline has to be ticked first. Consent
 /// to texts is recorded only when `vouched`: the field, if any, and the value or tag the person was
 /// shown and said is the business's record of it.
 pub fn start(
     c: &Connection,
-    pipeline: Option<&str>,
+    picked: &[String],
     vouched: Option<(Option<String>, String)>,
     by: &str,
     now: i64,
@@ -444,14 +462,15 @@ pub fn start(
         return Ok(Ok(()));
     }
     let all = &m.data.pipelines;
-    m.data.pipeline = match (pipeline, all.as_slice()) {
-        (_, []) => None,
-        (None, [only]) => Some(only.id.clone()),
-        (picked, _) => match all.iter().find(|p| Some(p.id.as_str()) == picked) {
-            Some(p) => Some(p.id.clone()),
-            None => return Ok(Err("Pick which pipeline to bring.")),
-        },
-    };
+    // The only one there is comes without being asked about.
+    m.data.chosen = all
+        .iter()
+        .filter(|p| all.len() == 1 || picked.contains(&p.id))
+        .map(|p| p.id.clone())
+        .collect();
+    if !all.is_empty() && m.data.chosen.is_empty() {
+        return Ok(Err("Tick at least one pipeline to bring."));
+    }
     match vouched {
         None => {
             m.data.consent = None;
@@ -878,7 +897,9 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
         At::Stages => {
             write(s, m, move |c, data| {
                 write_stages(c, data, &actor(&by), now)?;
-                data.at = Some(match data.pipeline {
+                data.deals_of = 0;
+                data.read_before = data.count("deals read");
+                data.at = Some(match data.chosen().first() {
                     Some(_) => At::Deals(Paging::default()),
                     None => messages(false),
                 });
@@ -887,8 +908,10 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
             .await?;
         }
         At::Deals(paging) => {
-            let pipeline = m.data.pipeline.clone().unwrap_or_default();
+            let chosen = m.data.chosen();
+            let pipeline = chosen.get(m.data.deals_of).cloned().unwrap_or_default();
             let after = paging.after.clone();
+            let from = pipeline.clone();
             let page = ask(&client, move |c| {
                 let mut body = deals_in(c, &pipeline, DEALS_PAGE);
                 if let Some(after) = after {
@@ -900,17 +923,23 @@ async fn work(s: &AppState, m: &Arc<Move>, client: Arc<Client>, now: i64) -> Res
             write(s, m, move |c, data| {
                 let page = list(&page, "opportunities");
                 for d in page {
-                    write_deal(c, data, d, &by, now)?;
+                    write_deal(c, data, &from, d, &by, now)?;
                 }
                 data.add("deals read", page.len() as i64);
-                let chosen = |p: &&Pipeline| Some(&p.id) == data.pipeline.as_ref();
-                let said = data.pipelines.iter().find(chosen).map_or(0, |p| p.deals);
+                let this = data.pipelines.iter().find(|p| p.id == from);
+                let said = this.map_or(0, |p| p.deals);
                 data.at = Some(match paging.next(page, "sort", said) {
                     Next::Page(next) => At::Deals(next),
                     end => {
-                        let read = data.count("deals read");
+                        let read = data.count("deals read") - data.read_before;
                         data.miss_rest("deals", said, read, matches!(end, Next::Cut));
-                        messages(false)
+                        data.deals_of += 1;
+                        data.read_before = data.count("deals read");
+                        if data.deals_of < data.chosen().len() {
+                            At::Deals(Paging::default())
+                        } else {
+                            messages(false)
+                        }
                     }
                 });
                 Ok(())
@@ -1935,9 +1964,12 @@ fn old_names(c: &Connection, data: &Data) -> rusqlite::Result<HashMap<String, St
             here.map_or(cal.name.clone(), |t| t.fields.name),
         );
     }
+    let pipelines = db::pipelines(c)?;
     for p in &data.pipelines {
-        out.insert(p.id.clone(), p.name.clone());
-        let chosen = Some(&p.id) == data.pipeline.as_ref();
+        let landed = data.landed.get(&p.id);
+        let now = landed.and_then(|id| pipelines.iter().find(|had| had.0 == *id));
+        out.insert(p.id.clone(), now.map_or(&p.name, |had| &had.1).clone());
+        let chosen = data.chosen().contains(&p.id);
         for (id, name) in &p.stages {
             let here = match new_id(c, "stage", id)?.flatten() {
                 Some(id) => db::stage(c, id)?,
@@ -1945,8 +1977,8 @@ fn old_names(c: &Connection, data: &Data) -> rusqlite::Result<HashMap<String, St
             };
             // Another pipeline's stage is never the one of the same name here.
             let name = match here {
-                Some(s) if chosen => s.name,
-                _ if chosen => name.clone(),
+                Some(s) => s.label,
+                None if chosen && pipelines.len() == 1 => name.clone(),
                 _ => format!("{}: {name}", p.name),
             };
             out.insert(id.clone(), name);
@@ -2274,43 +2306,101 @@ fn write_tasks(
     Ok(())
 }
 
-/// The chosen pipeline's stages, after the ones here, each once by its name.
+/// Where an old pipeline goes: where its stages went before, else the pipeline of its name, else
+/// a new one. Two old pipelines of one name don't share.
+fn pipeline_for(
+    c: &Connection,
+    data: &mut Data,
+    p: &Pipeline,
+    by: &str,
+    now: i64,
+) -> rusqlite::Result<Option<i64>> {
+    for (old, _) in &p.stages {
+        if let Some(Some(id)) = new_id(c, "stage", old)?
+            && let Some(stage) = db::stage(c, id)?
+        {
+            return Ok(Some(stage.pipeline_id));
+        }
+    }
+    // Room for a number after it.
+    let base: String = match p.name.trim() {
+        "" => "Pipeline".into(),
+        name => name.chars().take(56).collect::<String>().trim().to_owned(),
+    };
+    let here = db::pipelines(c)?;
+    let mut name = base.clone();
+    for n in 2.. {
+        match here
+            .iter()
+            .find(|had| had.1.to_lowercase() == name.to_lowercase())
+        {
+            None => break,
+            Some(had) if !data.landed.values().any(|id| *id == had.0) => return Ok(Some(had.0)),
+            Some(_) => name = format!("{base} {n}"),
+        }
+    }
+    Ok(match stages::add_pipeline(c, &name, by, now)? {
+        Ok(id) => {
+            data.add("pipelines", 1);
+            Some(id)
+        }
+        Err(why) => {
+            data.miss(&format!("Pipelines not added: {why}"), &name);
+            None
+        }
+    })
+}
+
+/// Each ticked pipeline's stages, after the ones its pipeline here has, each once by its name.
 fn write_stages(c: &Connection, data: &mut Data, by: &str, now: i64) -> rusqlite::Result<()> {
-    let chosen = data
-        .pipelines
-        .iter()
-        .find(|p| Some(&p.id) == data.pipeline.as_ref());
-    for (old, name) in chosen.map(|p| p.stages.clone()).unwrap_or_default() {
-        let here = |c: &Connection| -> rusqlite::Result<Option<i64>> {
-            let name = name.to_lowercase();
-            let all = db::stage_list(c)?;
-            Ok(all
-                .iter()
-                .find(|s| s.name.to_lowercase() == name)
-                .map(|s| s.id))
+    let chosen = data.chosen();
+    let mut all = data.pipelines.clone();
+    all.retain(|p| chosen.contains(&p.id));
+    data.landed.clear();
+    for p in all {
+        let Some(pipeline) = pipeline_for(c, data, &p, by, now)? else {
+            continue;
         };
-        if let Some(Some(id)) = new_id(c, "stage", &old)? {
-            if db::stage(c, id)?.is_some() {
-                continue;
+        data.landed.insert(p.id, pipeline);
+        for (old, name) in p.stages {
+            let here = |c: &Connection| -> rusqlite::Result<Option<i64>> {
+                let name = name.to_lowercase();
+                let all = db::stage_list(c)?;
+                Ok(all
+                    .iter()
+                    .find(|s| s.pipeline_id == pipeline && s.name.to_lowercase() == name)
+                    .map(|s| s.id))
+            };
+            if let Some(Some(id)) = new_id(c, "stage", &old)? {
+                if db::stage(c, id)?.is_some() {
+                    continue;
+                }
+                // Removed here since.
+                c.execute(
+                    "DELETE FROM moved WHERE kind = 'stage' AND old_id = ?1",
+                    [&old],
+                )?;
             }
-            // Removed here since.
-            c.execute(
-                "DELETE FROM moved WHERE kind = 'stage' AND old_id = ?1",
-                [&old],
-            )?;
-        }
-        let mut id = here(c)?;
-        let made = id.is_none();
-        if made {
-            if let Err(why) = stages::create(c, &name, by, now)? {
-                data.miss(&format!("Stages not added: {why}"), &name);
-                continue;
+            let mut id = here(c)?;
+            let made = id.is_none();
+            if made {
+                if let Err(why) = stages::create(c, pipeline, &name, by, now)? {
+                    data.miss(&format!("Stages not added: {why}"), &name);
+                    continue;
+                }
+                data.add("stages", 1);
+                id = here(c)?;
             }
-            data.add("stages", 1);
-            id = here(c)?;
+            if let Some(id) = id {
+                mark(c, "stage", &old, id, made)?;
+            }
         }
-        if let Some(id) = id {
-            mark(c, "stage", &old, id, made)?;
+        if !db::stage_list(c)?
+            .iter()
+            .any(|s| s.pipeline_id == pipeline && s.kind == "open")
+            && let Err(why) = stages::create(c, pipeline, "New", by, now)?
+        {
+            data.miss(&format!("Stages not added: {why}"), "New");
         }
     }
     Ok(())
@@ -2319,6 +2409,7 @@ fn write_stages(c: &Connection, data: &mut Data, by: &str, now: i64) -> rusqlite
 fn write_deal(
     c: &Connection,
     data: &mut Data,
+    from: &str,
     d: &Value,
     by: &str,
     now: i64,
@@ -2342,7 +2433,17 @@ fn write_deal(
         _ => None,
     };
     let stage = match kind {
-        Some(kind) => db::stage_list(c)?.into_iter().find(|s| s.kind == kind),
+        Some(kind) => {
+            // A move begun before several pipelines could come used the first one.
+            let pipeline = match data.landed.get(from) {
+                Some(id) => Some(*id),
+                None if data.chosen.is_empty() => db::pipelines(c)?.first().map(|p| p.0),
+                None => None,
+            };
+            db::stage_list(c)?
+                .into_iter()
+                .find(|s| Some(s.pipeline_id) == pipeline && s.kind == kind)
+        }
         None => match new_id(c, "stage", words(d, "pipelineStageId"))?.flatten() {
             Some(id) => db::stage(c, id)?,
             None => None,
