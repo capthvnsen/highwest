@@ -9815,6 +9815,8 @@ struct FakeState {
     send_status: u16,
     send_body: Value,
     setup_status: u16,
+    /// Mailgun's webhook addresses, by event.
+    hooks: std::collections::HashMap<String, Vec<String>>,
     /// Whether `find` sees accepted sends (events and search lag in real life).
     find_visible: bool,
     /// Event records the events API answers, for the start-up backstop and chosen `find` cases.
@@ -9868,6 +9870,7 @@ impl Fake {
                 send_status: 200,
                 send_body: Value::Null,
                 setup_status: 200,
+                hooks: Default::default(),
                 find_visible: true,
                 events: Vec::new(),
                 events_status: 200,
@@ -10002,7 +10005,7 @@ impl Fake {
         }
         let domain_path = format!("/v3/domains/{MG_DOMAIN}");
         let p = path.split('?').next().unwrap();
-        if method == "GET" && p.starts_with("/v3/domains/") {
+        if method == "GET" && p.starts_with("/v3/domains/") && !p.ends_with("/webhooks") {
             return if p == domain_path {
                 json(
                     200,
@@ -10074,7 +10077,31 @@ impl Fake {
             );
         }
         if p.starts_with(&format!("{domain_path}/webhooks")) {
-            return json(st.setup_status, json!({ "message": "ok" }));
+            if st.setup_status != 200 {
+                return json(st.setup_status, json!({ "message": "no" }));
+            }
+            if method == "GET" {
+                let hooks: serde_json::Map<String, Value> = (st.hooks.iter())
+                    .map(|(id, urls)| (id.clone(), json!({ "urls": urls })))
+                    .collect();
+                return json(200, json!({ "webhooks": hooks }));
+            }
+            let sent = |key: &str| -> Vec<String> {
+                form_urlencoded::parse(&body)
+                    .filter(|(k, _)| k == key)
+                    .map(|(_, v)| v.into_owned())
+                    .collect()
+            };
+            let id = if method == "POST" {
+                sent("id").remove(0)
+            } else {
+                p.rsplit('/').next().unwrap().to_owned()
+            };
+            if method == "POST" && st.hooks.contains_key(&id) {
+                return json(400, json!({ "message": "already there" }));
+            }
+            st.hooks.insert(id, sent("url"));
+            return json(200, json!({ "message": "ok" }));
         }
         if method == "POST" && p == format!("/v3/{MG_DOMAIN}/messages") {
             if st.send_status != 200 {
@@ -10222,6 +10249,32 @@ impl T {
 
 fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mailgun_keeps_the_webhooks_another_app_already_has() {
+    let (t, fake) = setup_email().await;
+    let other = "https://other.example/hooks/mailgun".to_owned();
+    let old = format!("{ISS}/h/an-earlier-key");
+    let full: Vec<String> = (1..=3).map(|n| format!("{other}/{n}")).collect();
+    fake.set(|s| {
+        s.hooks.insert("delivered".into(), vec![other.clone()]);
+        s.hooks
+            .insert("complained".into(), vec![other.clone(), old]);
+        s.hooks.insert("unsubscribed".into(), full.clone());
+    });
+    let (status, h, _) = t.email_post("/settings/email", "admin", MAILGUN_FORM).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{h:?}");
+    let (_, settings, key, _) = t.connection().await.unwrap();
+    let ours = format!("{ISS}/h/{key}");
+    let hooks = fake.state.lock().unwrap().hooks.clone();
+    assert_eq!(hooks["delivered"], [other.clone(), ours.clone()]);
+    assert_eq!(hooks["complained"], [other, ours.clone()]);
+    assert_eq!(hooks["permanent_fail"], [ours]);
+    // No room for one more: nothing is pushed out, and the admin is told to look.
+    assert_eq!(hooks["unsubscribed"], full);
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["hookManual"], true);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
