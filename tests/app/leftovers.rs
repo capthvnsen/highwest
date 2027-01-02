@@ -164,7 +164,7 @@ async fn an_open_task_form_the_signed_out_page_and_a_missing_connection_read_rig
     let (status, _, page) = t.get("/today", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(
-        page.contains("href=\"/today\">Sign in</a>") && !page.contains("Back to Today"),
+        page.contains("href=\"/today\">Sign in</a>") && !page.contains("Back to Dashboard"),
         "{page}"
     );
     let id = t
@@ -541,7 +541,7 @@ async fn todays_bookings_show_on_today_earliest_first() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_deals_are_in_dollars_and_a_stored_one_keeps_its_own_currency() {
-    const NO: &str = "Deals are in US dollars.";
+    const NO: &str = "Opportunities are in US dollars.";
     let t = setup().await;
     let ada = t.named("ada@example.com", "Ada", highwest::now_ms()).await;
     let stage = t.sql_i64("SELECT min(id) FROM stages").await;

@@ -377,7 +377,7 @@ pub fn unsent(c: &Connection, id: i64, told: bool, now: i64) -> rusqlite::Result
             "failed" => Some((false, send::reason("email", code))),
             "queued" if held => Some((
                 true,
-                "sending is paused until an admin presses Resume on Today",
+                "sending is paused until an admin presses Resume on the Dashboard",
             )),
             "queued" if connection.state != "connected" => {
                 Some((true, "email needs attention under Settings, Email"))
@@ -437,7 +437,7 @@ pub fn lines(c: &Connection, id: i64) -> rusqlite::Result<Vec<(String, String)>>
         let happened = match state.as_str() {
             "sent" | "delivered" => format!("Sent {}", calendar::moment(at, &tz)),
             "queued" | "sending" => "Waiting to send".to_owned(),
-            "waiting" => "Waiting for you on Today".to_owned(),
+            "waiting" => "Waiting for you on the Dashboard".to_owned(),
             "unconfirmed" => "May not have sent".to_owned(),
             _ => format!("Not sent: {}", send::reason("email", &code)),
         };

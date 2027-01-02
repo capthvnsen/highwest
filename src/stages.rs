@@ -5,7 +5,7 @@
 use crate::auth::{Person, Role};
 use crate::db::{self, Stage};
 use crate::email_ui::{Typed, admin_only, problem_notice};
-use crate::web::{bare, clean, oops, shell, theme_of};
+use crate::web::{bare, clean, oops, shell_tabbed, theme_of};
 use crate::{AppState, now_ms};
 use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -28,7 +28,7 @@ const NO_PIPELINE: Refused = "This pipeline doesn't exist.";
 const NAME_MAX: usize = 60;
 const GONE: Refused = "This stage doesn't exist.";
 const HOLDS_DEALS: Refused =
-    "This pipeline has deals. Move them to another pipeline before removing it.";
+    "This pipeline has opportunities. Move them to another pipeline before removing it.";
 const IN_USE: Refused = "A workflow uses this stage. Pick another stage there first.";
 
 // ---- What a change does ---------------------------------------------------------------------
@@ -234,7 +234,7 @@ fn remove(
     let deals = deal_count(c, id)?;
     if deals > 0 {
         let Some(to) = others.iter().find(|s| Some(s.id) == to) else {
-            return Ok(Err("Pick the stage its deals move to."));
+            return Ok(Err("Pick the stage its opportunities move to."));
         };
         // `updated_at` stays, so "their latest deal" is still the one somebody last worked on.
         c.execute(
@@ -243,7 +243,7 @@ fn remove(
              WHERE stage_id = ?2",
             params![to.id, id],
         )?;
-        detail = format!("{detail}, its deals ({deals}) moved to {}", to.name);
+        detail = format!("{detail}, its opportunities ({deals}) moved to {}", to.name);
     }
     c.execute("DELETE FROM stages WHERE id = ?1", [id])?;
     db::activity(c, actor, "removed a stage", "settings", &detail, now)?;
@@ -390,11 +390,15 @@ fn remove_pipeline(
 
 // ---- The pages ------------------------------------------------------------------------------
 
+/// The Pipelines tab of Opportunities.
 fn page(me: &Person, h: &HeaderMap, here: Option<(&str, &str)>, body: Markup) -> Response {
-    let mut crumbs = vec![("Settings", "/settings"), ("Pipeline stages", HOME)];
-    crumbs.extend(here);
     let (title, path) = here.unwrap_or(("Pipeline stages", HOME));
-    shell(me, theme_of(h), path, title, &crumbs, body).into_response()
+    let tabs = [
+        ("Opportunities", "/pipeline", false),
+        ("Pipelines", HOME, true),
+    ];
+    let section = crate::board_ui::TITLE;
+    shell_tabbed(me, theme_of(h), path, title, section, &tabs, body).into_response()
 }
 
 fn name_input(id: &str, name: &str) -> Markup {
@@ -408,9 +412,9 @@ fn name_input(id: &str, name: &str) -> Markup {
 
 fn deals_words(n: i64) -> String {
     match n {
-        0 => "No deals".into(),
-        1 => "1 deal".into(),
-        n => format!("{n} deals"),
+        0 => "No opportunities".into(),
+        1 => "1 opportunity".into(),
+        n => format!("{n} opportunities"),
     }
 }
 
@@ -480,7 +484,7 @@ async fn list(
     let path = format!("/settings/pipelines/{chosen}");
     let body = html! {
         main.page.page-form {
-            div.page-head { h1.t-page { "Pipeline stages" } a.btn href="/pipeline" { "Pipeline" } }
+            div.page-head { h2.t-page { "Pipeline stages" } }
             p.t-meta { "The columns of your pipeline, in order. Open one to rename or remove it." }
             (problem_notice(&typed))
             @if many {

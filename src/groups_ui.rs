@@ -821,7 +821,7 @@ fn went_markup(g: &Group, w: &Went, blocked: Option<&str>) -> Markup {
                 }
                 table.table { tbody {
                     @for (label, n) in rows { tr { th scope="row" { (label) } td.num { (count(n)) } } }
-                    @if r.unconfirmed > 0 { tr { th scope="row" { "Not confirmed: " a href="/today" { "decide on Today" } } td.num { (count(r.unconfirmed)) } } }
+                    @if r.unconfirmed > 0 { tr { th scope="row" { "Not confirmed: " a href="/today" { "decide on the Dashboard" } } td.num { (count(r.unconfirmed)) } } }
                 } }
                 @if left > 0 {
                     p { (count(left)) " left out since it started:" }

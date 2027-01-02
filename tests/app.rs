@@ -2670,11 +2670,10 @@ async fn pipeline_adds_shows_moves_and_tells_the_contact() {
 
     let (status, _, board) = t.get("/pipeline", Some(&tok)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(board.contains("Pipeline"));
-    assert!(board.contains("Add deal"));
-    for stage in ["New", "Talking", "Won", "Lost"] {
-        assert!(board.contains(stage), "missing {stage}");
-    }
+    assert!(board.contains(">Opportunities</h1>"));
+    assert!(board.contains("Add opportunity"));
+    assert!(board.contains("Opportunities are the jobs you hope to win"));
+    assert!(!board.contains("class=\"stage-col"), "no empty columns");
     assert!(
         board.contains("hw.js"),
         "the board loads its small enhancement script"
@@ -2688,7 +2687,10 @@ async fn pipeline_adds_shows_moves_and_tells_the_contact() {
     assert!(board.contains(">Move</a>"), "keyboard move control missing");
     assert!(board.contains("Website redesign"));
     assert!(board.contains("Ada Lovelace"));
-    assert!(board.contains("USD 1,200.50"));
+    assert!(board.contains("$1,200.50"));
+    for stage in ["New", "Talking", "Won", "Lost"] {
+        assert!(board.contains(stage), "missing {stage}");
+    }
 
     let (status, _, body) = t
         .post_form(
@@ -2730,13 +2732,19 @@ async fn pipeline_adds_shows_moves_and_tells_the_contact() {
     assert!(detail.contains("Talking"));
 
     let (_, _, page) = t.get(&format!("/contacts/{contact}"), Some(&tok)).await;
-    assert!(page.contains("Deals"), "contact page does not show deals");
+    assert!(
+        page.contains("Opportunities"),
+        "contact page does not show them"
+    );
     assert!(page.contains("Website redesign"));
-    assert!(page.contains("moved deal"), "move missing from timeline");
+    assert!(
+        page.contains("moved opportunity"),
+        "move missing from timeline"
+    );
 
     let (status, _, sheet) = t.get(&format!("/pipeline/deals/{deal}"), Some(&tok)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(sheet.contains("Deal"));
+    assert!(sheet.contains("aria-label=\"Opportunity\""));
     assert!(sheet.contains("Website redesign"));
     assert!(sheet.contains("Ada Lovelace"));
     assert!(sheet.contains("Talking"));
@@ -2746,7 +2754,7 @@ async fn pipeline_adds_shows_moves_and_tells_the_contact() {
     let (status, _, viewer_board) = t.get("/pipeline", Some(&viewer)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(viewer_board.contains("Website redesign"));
-    assert!(!viewer_board.contains("Add deal"));
+    assert!(!viewer_board.contains("Add opportunity"));
     assert!(!viewer_board.contains("draggable=\"true\""));
     assert!(!viewer_board.contains("deal-move"));
     let (status, _, viewer_sheet) = t
@@ -2761,7 +2769,7 @@ async fn pipeline_adds_shows_moves_and_tells_the_contact() {
         .get(&format!("/pipeline/deals/{deal}/move"), Some(&tok))
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(move_page.contains("Move deal"));
+    assert!(move_page.contains("Move opportunity"));
     assert!(move_page.contains("name=\"stage_id\""));
     let (status, _, _) = t
         .get(&format!("/pipeline/deals/{deal}/move"), Some(&viewer))
@@ -2916,11 +2924,11 @@ async fn a_busy_stage_pages_at_twenty_five_and_the_totals_count_everything() {
         "a stage draws at most 25 cards, not the whole stage"
     );
     assert!(
-        board.contains("USD 3,000.00"),
+        board.contains("$3,000"),
         "the stage total covers all 30 deals, not only the drawn page"
     );
     assert!(
-        board.contains("30 · USD 3,000.00"),
+        board.contains("<span>30 opportunities</span><strong>$3,000</strong>"),
         "the stage count and total cover all 30 deals"
     );
     let href = show_more_href(&board).expect("a full stage offers Show more");
@@ -2943,7 +2951,7 @@ async fn a_busy_stage_pages_at_twenty_five_and_the_totals_count_everything() {
         "the exhausted stage offers no further page"
     );
     assert!(
-        page2.contains("USD 3,000.00"),
+        page2.contains("$3,000"),
         "totals still cover every deal on later pages"
     );
 }
@@ -2983,8 +2991,8 @@ async fn the_delete_confirmation_names_the_deals_it_takes_with_it() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        page.contains("2 deals"),
-        "the confirmation never mentions the deals it removes"
+        page.contains("2 opportunities"),
+        "the confirmation never mentions the opportunities it removes"
     );
     assert!(
         page.contains("history"),
@@ -3367,7 +3375,7 @@ async fn today_is_the_first_screen_with_an_empty_state_and_no_empty_cards() {
     let tok = t.person("viewer");
     let (status, _, page) = t.get("/today", Some(&tok)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(page.contains("Today"));
+    assert!(page.contains("Dashboard"));
     assert!(page.contains("Nothing needs you"));
     assert!(!page.contains("Waiting for you"), "an empty card shows");
     assert!(
@@ -3855,7 +3863,7 @@ async fn deals_stored_in_other_currencies_show_in_their_own_minor_units_and_tota
     }
     let (_, _, board) = t.get("/pipeline", Some(&t.person("admin"))).await;
     for shown in [
-        "USD 200.00",
+        "$200",
         "JPY 1,200",
         "BHD 123.456",
         "ISK 1,200",
@@ -13450,6 +13458,8 @@ mod first_run;
 mod google;
 #[path = "app/once.rs"]
 mod once;
+#[path = "app/opportunities.rs"]
+mod opportunities;
 
 #[path = "app/reply.rs"]
 mod reply;

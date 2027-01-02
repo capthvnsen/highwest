@@ -202,7 +202,7 @@ async fn a_deal_changed_by_a_key_keeps_each_old_value_for_a_person() {
         .await;
     assert!(page.contains("value: USD 120.00 → USD 150.50"), "{page}");
     // Nothing is emptied through an agent.
-    const EMPTY: &str = "A key can't empty a field. A person can, on the deal's page.";
+    const EMPTY: &str = "A key can't empty a field. A person can, on the opportunity's page.";
     for patch in [json!({ "owner": "" }), json!({ "value": 0 })] {
         let input = json!({ "dealId": w.deal, "patch": patch });
         assert_eq!(t.refused(&key, "update_deal", input).await, EMPTY);
@@ -216,7 +216,7 @@ async fn a_deal_changed_by_a_key_keeps_each_old_value_for_a_person() {
         .await;
     assert_eq!(
         out["message"],
-        "An agent can't empty a field. A person can, on the deal's page."
+        "An agent can't empty a field. A person can, on the opportunity's page."
     );
     const CANT_CHANGE: &str = "That field can't change. These can: title, value, owner.";
     let before = t.records().await;
@@ -799,7 +799,7 @@ async fn a_relayed_agent_loses_nothing_a_key_could_not() {
     .await;
     assert_eq!(
         refused("move_deal", json!({ "dealId": w.deal, "stageId": 1 })).await,
-        "An agent can't reopen a won or lost deal. A person can, on the pipeline."
+        "An agent can't reopen a won or lost opportunity. A person can, on the pipeline."
     );
 }
 

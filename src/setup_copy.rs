@@ -1145,7 +1145,7 @@ fn report_markup(report: &Report, pending: Option<&str>) -> Markup {
                             button.btn type="submit" { "Cancel" }
                         }
                     } @else {
-                        a.btn.btn-primary href="/workflows" { "Workflows" }
+                        a.btn.btn-primary href="/workflows" { "Automation" }
                         a.btn href="/settings/import-export" { "Import" }
                     }
                 }

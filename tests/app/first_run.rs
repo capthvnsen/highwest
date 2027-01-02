@@ -167,7 +167,7 @@ async fn dead_ends_lead_back_to_today() {
     // Or back to the part of the app they are in.
     for (path, back) in [
         ("/contacts/999", "href=\"/contacts\">Back to Contacts</a>"),
-        ("/settings", "href=\"/today\">Back to Today</a>"),
+        ("/settings", "href=\"/today\">Back to Dashboard</a>"),
     ] {
         let seen = page(&t, "member", path).await;
         assert!(seen.contains(back), "{path}: {seen}");

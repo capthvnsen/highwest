@@ -154,7 +154,7 @@ fn page(me: &Person, h: &HeaderMap, status: StatusCode, body: Markup) -> Respons
             (body)
         }
     };
-    let crumbs = [("Calendar", "/calendar"), ("Hours", "/calendar/hours")];
+    let crumbs = [("Calendars", "/calendar"), ("Hours", "/calendar/hours")];
     (status, plain_page(me, h, "/calendar/hours", &crumbs, body)).into_response()
 }
 

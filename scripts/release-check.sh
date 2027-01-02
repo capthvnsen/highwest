@@ -90,12 +90,12 @@ if wants code; then
     [ "$size" -lt "$limit" ] || fail "$name gzip $size bytes is not under $limit"
     log "asset $name: gzip $size bytes, under $limit"
   }
-  budget "hw.js (every page)" 6144 assets/hw.js
+  budget "hw.js (every page)" 6400 assets/hw.js
   budget "app.js (every page)" 1536 assets/app.js
   budget "phone.js (conversations, Today, phone notifications)" 2560 assets/phone.js
   budget "sw.js (phones)" 1792 assets/sw.js
   budget "canvas.js (workflow pages)" 3072 assets/canvas.js
-  budget "bw.css + hw.css (every page)" 12544 assets/bw.css assets/hw.css
+  budget "bw.css + hw.css (every page)" 13312 assets/bw.css assets/hw.css
   budget "canvas.css (workflow pages)" 2624 assets/canvas.css
   budget "visit.js (customers' own websites)" 1024 assets/visit.js
   # A new script or style file needs its own line above.

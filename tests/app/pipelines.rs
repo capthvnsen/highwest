@@ -161,7 +161,7 @@ async fn each_pipeline_has_its_own_board_won_and_lost() {
     // Not while it holds a deal, or a workflow names it.
     t.sql("DELETE FROM workflows").await;
     let remove = format!("{PIPELINES}/{jobs}/remove");
-    refused(&t, &remove, "", "This pipeline has deals.").await;
+    refused(&t, &remove, "", "This pipeline has opportunities.").await;
     t.sql("DELETE FROM deals").await;
     let used = t
         .live_workflow(

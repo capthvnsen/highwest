@@ -1837,7 +1837,7 @@ fn move_deal(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     may_not(
         ctx,
         reopens,
-        "A key can't reopen a won or lost deal. A person can, on the pipeline.",
+        "A key can't reopen a won or lost opportunity. A person can, on the pipeline.",
         &format!("/pipeline/deals/{id}"),
     )?;
     let moved = answer(json!({
@@ -1850,7 +1850,7 @@ fn move_deal(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     }
     match db::move_deal(c, id, stage, None, None, &ctx.actor, ctx.now)? {
         MoveResult::Yes => Ok(moved),
-        MoveResult::Missing => Err(missing(ctx, "That deal doesn't exist.", home)),
+        MoveResult::Missing => Err(missing(ctx, "That opportunity doesn't exist.", home)),
         MoveResult::StageMissing | MoveResult::BeforeMissing => {
             Err(missing(ctx, "That stage doesn't exist.", home))
         }
@@ -2324,7 +2324,7 @@ fn update_deal(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         return Err(bad(ctx, "Send the changed fields in patch.", home));
     };
     let Some(current) = db::deal(c, id)? else {
-        return Err(missing(ctx, "That deal doesn't exist.", home));
+        return Err(missing(ctx, "That opportunity doesn't exist.", home));
     };
     let path = format!("/pipeline/deals/{id}");
     let mut f = web::deal_as_form(&current);
@@ -2343,7 +2343,7 @@ fn update_deal(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
         ctx,
         (current.owner_email.is_some() && n.owner_email.is_none())
             || (current.value_cents != 0 && n.value_cents == 0),
-        "A key can't empty a field. A person can, on the deal's page.",
+        "A key can't empty a field. A person can, on the opportunity's page.",
         &path,
     )?;
     let same = (&n.title, n.value_cents, &n.currency, &n.owner_email)
@@ -2371,7 +2371,7 @@ fn update_deal(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
             }
             Ok(answer(json!({ "url": ctx.url(&path), "deal": deal })))
         }
-        db::DealUpdate::Missing => Err(missing(ctx, "That deal doesn't exist.", home)),
+        db::DealUpdate::Missing => Err(missing(ctx, "That opportunity doesn't exist.", home)),
         db::DealUpdate::OwnerUnknown => Err(no_such_owner(ctx, &path)),
     }
 }

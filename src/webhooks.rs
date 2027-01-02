@@ -27,8 +27,8 @@ pub const EVENTS: [(&str, &str, &str); 19] = [
     ("contact.tagged", "Contact tagged", "Contacts"),
     ("contact.deleted", "Contact deleted", "Contacts"),
     ("contact.opted_out", "Contact opted out", "Contacts"),
-    ("deal.created", "New deal", "Pipeline"),
-    ("deal.moved", "Deal moved", "Pipeline"),
+    ("deal.created", "New opportunity", "Opportunities"),
+    ("deal.moved", "Opportunity moved", "Opportunities"),
     ("task.created", "New task", "Tasks and notes"),
     ("task.completed", "Task finished", "Tasks and notes"),
     ("note.added", "Note added", "Tasks and notes"),
@@ -41,10 +41,10 @@ pub const EVENTS: [(&str, &str, &str); 19] = [
     ),
     ("message.sent", "Message sent", "Forms and messages"),
     ("message.failed", "Message failed", "Forms and messages"),
-    ("booking.created", "New booking", "Calendar"),
-    ("booking.rescheduled", "Booking moved", "Calendar"),
-    ("booking.cancelled", "Booking cancelled", "Calendar"),
-    ("workflow.run_ended", "Workflow run ended", "Workflows"),
+    ("booking.created", "New booking", "Calendars"),
+    ("booking.rescheduled", "Booking moved", "Calendars"),
+    ("booking.cancelled", "Booking cancelled", "Calendars"),
+    ("workflow.run_ended", "Workflow run ended", "Automation"),
 ];
 pub const EVERYTHING: &str = "*";
 pub const TEST: &str = "test.ping";

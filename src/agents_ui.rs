@@ -5,7 +5,7 @@
 use crate::auth::{Person, Role};
 use crate::db::{self, DealEdit, DealUpdate, NewContact, UpdateResult};
 use crate::email_ui::admin_only;
-use crate::web::{actor_label, actor_of, bare, format_money, oops};
+use crate::web::{action_words, actor_label, actor_of, bare, money_record, oops};
 use crate::webhooks_ui::page as framed;
 use crate::{AppState, now_ms, time};
 use axum::extract::{Extension, Form, Query, State};
@@ -84,7 +84,7 @@ fn holds(c: &Connection, e: &Edit) -> rusqlite::Result<Option<String>> {
     Ok(if e.deal {
         db::deal(c, e.id)?.map(|d| match e.field.as_str() {
             "title" => d.title,
-            "value" => format_money(d.value_cents, &d.currency),
+            "value" => money_record(d.value_cents, &d.currency),
             _ => d.owner_email.unwrap_or_else(|| EMPTY.into()),
         })
     } else {
@@ -259,7 +259,7 @@ fn on(
         return Ok(db::deal(c, id)?.map(|d| {
             (
                 format!("/pipeline/deals/{id}"),
-                format!("Deal {}", said(d.title, "(no title)")),
+                format!("Opportunity {}", said(d.title, "(no title)")),
             )
         }));
     }
@@ -366,7 +366,7 @@ fn message_state(l: &Line, v: &View) -> Markup {
             Some((state, approved, sent, _)) => {
                 span.row-sub.row-to {
                     @match state.as_str() {
-                        "waiting" | "unconfirmed" => "Waiting for a person on Today",
+                        "waiting" | "unconfirmed" => "Waiting for a person on the Dashboard",
                         "discarded" => {
                             "Discarded"
                             @if let Some((by, at)) = &l.discarded { " by " (who(by)) " on " (when(*at)) }
@@ -423,7 +423,7 @@ async fn show(s: &AppState, me: &Person, h: &HeaderMap, q: &HashMap<String, Stri
     let body = html! {
         main.page.page-form {
             div.page-head { h1.t-page { "Agent activity" } }
-            p.t-meta { "What each key and agent did, newest first. A message an agent wrote still waits for a person on Today." }
+            p.t-meta { "What each key and agent did, newest first. A message an agent wrote still waits for a person on the Dashboard." }
             @if let Some(said) = said { p.notice role="status" { (said) } }
             @if v.agents.len() > 1 {
                 div.toolbar { (who_filter(&v.agents, &by)) }
@@ -435,7 +435,7 @@ async fn show(s: &AppState, me: &Person, h: &HeaderMap, q: &HashMap<String, Stri
                     @for l in &v.lines {
                         div.row.inbox-row {
                             div.row-main {
-                                span.row-title { span { (actor_label(&l.actor, &v.staff)) " " (l.action) } }
+                                span.row-title { span { (actor_label(&l.actor, &v.staff)) " " (action_words(&l.action)) } }
                                 @if !l.detail.is_empty() { span.row-sub.row-to { (l.detail) } }
                                 @if let Some((href, name)) = &l.on {
                                     span.row-sub.row-to { "On " a href=(href) { (name) } }

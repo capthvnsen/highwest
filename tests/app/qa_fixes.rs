@@ -82,7 +82,7 @@ async fn a_mistyped_address_or_a_refusal_is_a_page_in_the_app_with_the_way_back(
         ("/workflows/abc", "Back to Workflows"),
         ("/contacts/abc", "Back to Contacts"),
         ("/settings/forms/99999999999999999999", "Back to Settings"),
-        ("/nope", "Back to Today"),
+        ("/nope", "Back to Dashboard"),
     ] {
         let (status, page) = seen(&t, "admin", path).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {page}");
@@ -98,7 +98,7 @@ async fn a_mistyped_address_or_a_refusal_is_a_page_in_the_app_with_the_way_back(
     }
     let (status, page) = seen(&t, "member", "/settings").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    for words in ["No access · HighWest", "Ask an admin", "Back to Today"] {
+    for words in ["No access · HighWest", "Ask an admin", "Back to Dashboard"] {
         assert!(page.contains(words), "{words}: {page}");
     }
     let (status, page) = seen(&t, "viewer", "/pipeline/deals/new").await;

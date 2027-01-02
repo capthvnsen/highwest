@@ -114,9 +114,12 @@ if (who && hwStore.get("hw-who") !== who) {
     event.preventDefault();
     const column = cards.closest(".stage-col[data-stage]");
     if (!column) return;
+    // Sorted another way, the place dropped at says nothing about the board's order.
+    const sorted = board.dataset.sorted !== undefined;
+    if (sorted && column.contains(dragged)) return clean();
     const form = document.createElement("form");
     form.method = "post";
-    form.action = `/pipeline/deals/${dragged.dataset.dealId}/move`;
+    form.action = `/pipeline/deals/${dragged.dataset.dealId}/move${board.dataset.board ?? ""}`;
     const input = (name, value) => {
       const el = document.createElement("input");
       el.type = "hidden";
@@ -138,8 +141,8 @@ if (who && hwStore.get("hw-who") !== who) {
       ? visible[visible.length - 1].dataset.dealId
       : "";
     input("stage_id", column.dataset.stage);
-    input("before", before);
-    input("after", after);
+    input("before", sorted ? "" : before);
+    input("after", sorted ? "" : after);
     clean();
     document.body.append(form);
     form.submit();

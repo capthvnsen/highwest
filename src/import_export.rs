@@ -1468,7 +1468,7 @@ pub fn last_import(
             let slow = if webhooks::has_room(c, now, now)? {
                 ""
             } else if crate::engine::paused(c)? {
-                " It goes on when an admin presses Resume on Today: your webhooks have too much waiting."
+                " It goes on when an admin presses Resume on the Dashboard: your webhooks have too much waiting."
             } else {
                 " It's waiting for your webhooks to catch up, and goes on by itself."
             };

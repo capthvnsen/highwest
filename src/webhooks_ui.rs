@@ -19,7 +19,8 @@ type Posted = Form<HashMap<String, String>>;
 
 const PLUS: &str = "M12 5v14M5 12h14";
 const HELP: &str = "HighWest sends a signed message to this address when these happen. A message can arrive more than once or out of order.";
-const PAUSED: &str = "Webhooks are paused because this app was restored. Press Resume on Today.";
+const PAUSED: &str =
+    "Webhooks are paused because this app was restored. Press Resume on the Dashboard.";
 const NO_SECRET: &str = "Webhooks can't be added on this server yet.";
 const OFF: &str = "Turn the webhook on, then send it again.";
 

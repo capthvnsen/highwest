@@ -22,7 +22,7 @@ A key has the same role, limits and refusals here as in the API: messages wait f
 
 A key belongs to the workspace, not to the person who made it. It keeps working when that person's role changes or they leave, until an admin revokes it: revoke a person's keys when they go if they may have copied one. What a key does is recorded under the key's name (`agent:key-<id>:`, with no email after it), and all keys share one daily allowance for reading contacts and drafting messages, so one busy key can use it up for the others.
 
-Nothing is lost through a key. A change to a contact or a deal is written on the contact's timeline with the old and new value of each field. A key can't empty a field, remove a deal's owner or set its value to zero, reopen a won or lost deal, stop a workflow run, rename or change the settings of a published workflow, or write over unpublished changes to a workflow that are not its own: each is refused with `not_allowed`.
+Nothing is lost through a key. A change to a contact or an opportunity is written on the contact's timeline with the old and new value of each field. A key can't empty a field, remove an opportunity's owner or set its value to zero, reopen a won or lost opportunity, stop a workflow run, rename or change the settings of a published workflow, or write over unpublished changes to a workflow that are not its own: each is refused with `not_allowed`.
 
 A key can record that a contact asked not to be emailed or texted (`add_opt_out`), which stops messages still waiting for that address. No key can remove an opt-out. An admin can remove one an app added, on the contact's page, until the person unsubscribes or texts a stop word themselves.
 

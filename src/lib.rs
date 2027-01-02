@@ -3,6 +3,7 @@ mod alerts_ui;
 pub mod api;
 pub mod assets;
 pub mod auth;
+mod board_ui;
 pub mod booking_mail;
 mod booking_ui;
 pub mod calendar;
@@ -565,7 +566,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/groups/{id}/resume", post(groups_ui::resume))
         .route("/groups/{id}/delete", post(groups_ui::delete))
         .route("/contacts", get(web::contacts).post(web::add_contact))
-        .route("/pipeline", get(web::pipeline))
+        .route("/pipeline", get(board_ui::pipeline))
         .route("/pipeline/deals", post(web::add_deal))
         .route("/pipeline/deals/new", get(web::new_deal))
         .route(

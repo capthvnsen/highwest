@@ -155,7 +155,7 @@ async fn removing_a_stage_that_holds_deals_asks_where_they_go() {
     )
     .await;
     let page = t.page_of_admin(&format!("{STAGES}/{talking}")).await;
-    assert!(page.contains("Move its 2 deals to"), "{page}");
+    assert!(page.contains("Move its 2 opportunities to"), "{page}");
     let events = t.sql_i64("SELECT count(*) FROM events").await;
     let remove = format!("{STAGES}/{talking}/remove");
     // Not said, not there, itself, or a closed one: nothing changes.
@@ -164,7 +164,10 @@ async fn removing_a_stage_that_holds_deals_asks_where_they_go() {
             .page_post(&remove, "admin", &format!("deals_to={to}"))
             .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{to}");
-        assert!(page.contains("Pick the stage its deals move to."), "{page}");
+        assert!(
+            page.contains("Pick the stage its opportunities move to."),
+            "{page}"
+        );
     }
     assert_eq!(
         deals(&t).await,

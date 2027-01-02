@@ -18,7 +18,7 @@ use std::sync::Arc;
 type S = State<Arc<AppState>>;
 
 const PLUS: &str = "M12 5v14M5 12h14";
-const PAUSED: &str = "Keys can be made after you press Resume on Today.";
+const PAUSED: &str = "Keys can be made after you press Resume on the Dashboard.";
 const FULL: &str = "You can have 10 keys. Revoke one first.";
 
 pub(crate) struct Keys {
@@ -145,7 +145,7 @@ fn new_markup(me: &Person, h: &HeaderMap, typed: &Typed) -> Markup {
                     label.choice { input.radio type="radio" name="access" value="change" checked[change]; span { "Read and change" } }
                 }
                 label.choice { input.check type="checkbox" name="starts" checked[!typed.get("starts").is_empty()]; span { "Can start workflows" } }
-                p.t-meta { "Messages it causes still wait for a person on Today. It can't delete anything." }
+                p.t-meta { "Messages it causes still wait for a person on the Dashboard. It can't delete anything." }
                 div.form-actions {
                     button.btn.btn-primary type="submit" { "Create key" }
                     a.btn href="/settings/apps" { "Cancel" }

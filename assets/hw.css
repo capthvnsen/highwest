@@ -28,7 +28,6 @@
 }
 /* The theme's 10% edge all but vanishes round a dark button. */
 :root[data-theme="dark"] { --btn-edge: rgb(255 255 255 / 0.34); }
-:root[data-theme="dark"] .stage-col { border-color: var(--border); }
 .btn:where(:not(.btn-primary, .btn-ghost, .btn-danger-solid)) { border-color: var(--btn-edge, var(--border)); }
 .profile, .actions-menu { position: relative; }
 :is(.profile, .actions-menu, .phone-menu, .reveal, .note-box) > summary { list-style: none; }
@@ -82,25 +81,46 @@ button:not(.btn):is([aria-busy="true"], [aria-disabled="true"]) { opacity: 0.45;
   /* The "…" menu opens leftwards, so its button stays at the right edge. */
   .object-actions .actions-menu { margin-left: auto; }
 }
-.board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(240px, 1fr); gap: var(--s3); align-items: start; overflow-x: auto; padding-bottom: var(--s2); }
-.stage-col { min-width: 0; background: var(--frame); border: 1px solid transparent; border-radius: var(--r-lg); }
+.board { display: flex; gap: var(--s3); align-items: stretch; min-height: 60vh; overflow-x: auto; padding-bottom: var(--s2); }
+.stage-col { display: flex; flex-direction: column; flex: 1 0 240px; min-width: 0; background: var(--raised); border-top: 3px solid var(--field-edge); border-radius: var(--r-sm); }
+.stage-closed { flex: 0 0 132px; }
 .stage-head { padding: var(--s3) var(--s3) 0; }
-.stage-head .t-meta { margin-top: 2px; }
-.stage-cards { display: grid; gap: var(--s2); min-height: 72px; padding: var(--s2); }
-.board-empty { padding: var(--s3); text-align: center; }
-.deal-card { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s2); padding: var(--s3); background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm); }
+.stage-head h2 { font-size: var(--t-14); font-weight: 600; }
+.stage-head h2 a { text-decoration: none; }
+.stage-sum { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 var(--s2); color: var(--text-2); }
+.stage-sum strong { color: var(--text); font-weight: 600; }
+.stage-cards { display: grid; flex: 1; gap: var(--s2); align-content: start; min-height: 72px; padding: var(--s2); }
+.deal-card { display: grid; gap: var(--s2); padding: var(--s3); background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm); }
 .deal-card[draggable="true"] { cursor: grab; }
 .deal-card.dragging { opacity: 0.45; }
-.deal-card-main { display: grid; gap: 3px; min-width: 0; }
-.deal-title { color: var(--text); font-weight: 600; overflow-wrap: anywhere; text-decoration: none; }
-.deal-title:hover { text-decoration: underline; }
-.deal-contact { color: var(--text-2); font-size: var(--t-12); line-height: var(--lh-12); overflow-wrap: anywhere; text-decoration: none; }
-.deal-contact:hover { color: var(--text); }
-.deal-value { color: var(--text-2); font-size: var(--t-12); line-height: var(--lh-12); }
-.deal-move { align-self: start; }
+.card-head { display: flex; align-items: start; justify-content: space-between; gap: var(--s2); }
+.deal-title { color: var(--text); font-weight: 600; min-width: 0; overflow-wrap: anywhere; text-decoration: none; }
+.deal-title:hover, .deal-contact:hover { text-decoration: underline; }
+.owner { flex: none; width: 26px; height: 26px; border-radius: 50%; background: var(--accent-soft); color: var(--accent-text); font-size: 11px; font-weight: 600; line-height: 26px; text-align: center; }
+.card-facts { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 2px var(--s2); margin: 0; color: var(--text-2); }
+.card-facts dd { margin: 0; color: var(--text); font-weight: 500; overflow-wrap: anywhere; }
+.deal-contact { text-decoration: none; }
+.card-links { display: flex; align-items: center; gap: 2px; padding-top: var(--s2); border-top: 1px solid var(--border); }
+.card-links a:not(.btn) { position: relative; display: inline-grid; place-items: center; width: 30px; height: 28px; color: var(--text-3); border-radius: var(--r-sm); }
+.card-links a:not(.btn):hover { background: var(--hover); color: var(--text); }
+.card-links i { position: absolute; top: -2px; right: -2px; min-width: 14px; border-radius: 9px; background: var(--accent); color: var(--on-accent); font-size: 10px; font-style: normal; font-weight: 600; line-height: 14px; text-align: center; }
+.card-links .deal-move { margin-left: auto; }
 .stage-col.drop-target { outline: 2px solid var(--accent); outline-offset: -2px; }
 .stage-more { width: 100%; justify-content: center; margin-top: var(--s1); }
 .stage-switch { display: none; }
+.side .nav a { height: 34px; gap: 10px; }
+.page-bar { gap: var(--s6); height: 56px; }
+.page-bar .tabs { align-self: stretch; gap: var(--s5); margin: 0; border: 0; }
+.page-bar .tabs a { height: auto; padding: 0; }
+.page-full { max-width: none; padding: var(--s4) var(--s5) var(--s6); gap: var(--s3); }
+.bar-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.bar-space { flex: 1; }
+.bar-row .search { flex: 0 1 345px; }
+.bar-pipeline .btn { min-width: 230px; justify-content: space-between; border-color: var(--field-edge); font-weight: 600; }
+.filter-menu { display: grid; gap: var(--s2); width: 260px; padding: var(--s3); }
+.table-wrap { overflow-x: auto; }
+.table.grid-table th { padding: var(--s3); background: var(--raised); color: var(--text-2); }
+.table.grid-table td { padding: var(--s3); white-space: nowrap; }
 .deal-sheet { position: fixed; z-index: 30; top: 0; right: 0; bottom: 0; width: min(480px, 100vw); overflow-y: auto; display: grid; align-content: start; gap: var(--s3); padding: var(--s4); background: var(--surface); border-left: 1px solid var(--border); box-shadow: var(--shadow-float); }
 .sheet-head { display: flex; align-items: start; justify-content: space-between; gap: var(--s3); }
 .sheet-head .t-object { overflow-wrap: anywhere; }
@@ -125,9 +145,24 @@ button:not(.btn):is([aria-busy="true"], [aria-disabled="true"]) { opacity: 0.45;
 @media (max-width: 639px) {
   /* Touch targets are 44px, over bw.css's 40 and 32px buttons. */
   .btn { min-height: 44px; }
-  .board { display: block; overflow: visible; }
+  .board { display: flex; flex-wrap: wrap; align-content: start; overflow: visible; min-height: 0; }
   .stage-col { display: none; }
-  .stage-col[data-selected="true"] { display: block; }
+  .stage-col[data-selected="true"] { display: flex; flex-basis: 100%; }
+  .stage-closed { display: flex; flex: 1 0 132px; }
+  .stage-closed .stage-cards { display: none; }
+  .page-bar.top { display: flex; flex-wrap: wrap; height: auto; gap: 0 var(--s4); padding: var(--s2) var(--s4) 0; }
+  .page-bar .top-end { display: none; }
+  .page-bar .tabs { width: 100%; }
+  .page-bar .tabs a { min-height: 44px; }
+  .card-links a:not(.btn) { width: 40px; height: 44px; }
+  .bar-pipeline, .bar-pipeline .btn { width: 100%; }
+  .bar-row .search { flex-basis: 100%; }
+  .table.grid-table, .grid-table tbody { display: block; }
+  .grid-table thead, .table.grid-table .fold { display: none; }
+  .grid-table tr { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--s3); padding: var(--s3) 0; border-bottom: 1px solid var(--border); }
+  .table.grid-table td { padding: 0; border: 0; white-space: normal; overflow-wrap: anywhere; }
+  .table.grid-table .cell-name { flex-basis: 100%; }
+  .table.grid-table .cell-end { margin-left: auto; }
   .stage-switch { display: flex; gap: var(--s1); overflow-x: auto; margin-bottom: var(--s3); }
   .stage-switch a { display: inline-flex; gap: 6px; align-items: center; min-height: 44px; flex: none; padding: var(--s2) var(--s3); border: 1px solid var(--border); border-radius: var(--r-full); color: var(--text-2); text-decoration: none; }
   .stage-switch a[aria-current="page"] { color: var(--text); background: var(--raised); border-color: var(--field-edge); }
@@ -255,7 +290,7 @@ fieldset.field legend { padding: 0; }
   .phone-menu > .nav { position: fixed; inset: calc(52px + env(safe-area-inset-top)) 0 0; align-content: start; overflow-y: auto; padding: var(--s2) var(--s4) calc(var(--s2) + env(safe-area-inset-bottom)); background: var(--frame); }
   .phone-menu > .nav a { height: 44px; }
   /* The page under the sheet can't take focus or be read. */
-  .surface:has(.phone-menu[open]) > :not(header) { visibility: hidden; }
+  .surface:has(.phone-menu[open]) > :is(:not(header), .page-bar) { visibility: hidden; }
 }
 .conversations-page { max-width: none; }
 .conv-layout { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: var(--s5); align-items: start; }
@@ -356,10 +391,6 @@ form.stack { gap: var(--s4); }
   .object-sub { flex-direction: column; align-items: flex-start; gap: 2px; }
   .object-actions > a.btn { flex: 1; justify-content: center; }
   .answers a.link, .task-row .row-sub a.link-quiet { position: relative; margin-block: -12px; }
-  /* Both names keep a 44px target with no gap: one reaches up, one down. */
-  .deal-card-main { gap: 0; }
-  .deal-title { padding-top: 24px; margin-top: -14px; }
-  .deal-contact { position: relative; padding-bottom: 28px; margin-bottom: -22px; }
   .choice, .menu-item, .seg button, .seg a, .seg label span { min-height: 44px; }
   .note-box > summary, .step-problem a { line-height: 44px; }
   .step-problem a { display: inline-block; }
@@ -382,7 +413,7 @@ form:has(#kind option:checked:not([value="choice"])) .field:has(#options) { disp
 
 :root { --shadow-float: 0 1px 2px rgb(0 0 0 / 0.04), 0 8px 24px -8px rgb(0 0 0 / 0.12); --quick: 120ms; }
 .t-section, .step-kind, .diff-node, .name-form .workflow-name, .conv-unread-name { font-weight: 600; }
-.t-meta, .row-end, .row-sub, .task-due, .stage-head, .deal-value, .event, .conv-meta, .timeline-head, .timeline-quiet, .badge, .table, .hours-range .input, .input[type="number"], .input[type="time"], .input[type="date"] { font-variant-numeric: tabular-nums; }
+.t-meta, .row-end, .row-sub, .task-due, .stage-head, .event, .conv-meta, .timeline-head, .timeline-quiet, .badge, .table, .hours-range .input, .input[type="number"], .input[type="time"], .input[type="date"] { font-variant-numeric: tabular-nums; }
 :is(.object-sub, .row-sub, .t-meta, .inbox-row, .conv-reply, dd) .mono, :is(.row-sub, dd).mono { font-family: var(--font-ui); font-size: inherit; line-height: inherit; font-variant-numeric: tabular-nums; }
 .note-body, .msg-body, .conv-body { max-width: 68ch; text-wrap: pretty; }
 .t-page, .t-object { text-wrap: balance; }
