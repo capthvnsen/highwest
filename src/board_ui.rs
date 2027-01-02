@@ -471,7 +471,7 @@ fn toolbar(v: &View, me: &Person, add: &Markup) -> Markup {
                 a href=(q.url("/pipeline", &[("view", "")])) aria-label="Board" title="Board" aria-current=[(!list).then_some("page")] { (icon(GRID)) }
                 a href=(q.url("/pipeline", &[("view", "list")])) aria-label="List" title="List" aria-current=[list.then_some("page")] { (icon(LINES)) }
             }
-            @if me.role == Role::Admin { a.btn href="/settings/import-export" { (icon(IMPORT)) "Import" } }
+            @if me.role == Role::Admin { a.btn.bar-import href="/settings/import-export" { (icon(IMPORT)) "Import" } }
             (add)
         }
         @if v.board.any {

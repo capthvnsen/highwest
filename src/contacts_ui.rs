@@ -336,7 +336,7 @@ pub async fn contacts(
                     }
                 }
                 span.bar-space {}
-                @if admin && !empty { a.btn href="/settings/import-export" { (icon(IMPORT)) "Import" } }
+                @if admin && !empty { a.btn.bar-import href="/settings/import-export" { (icon(IMPORT)) "Import" } }
                 @if can_write && !empty { a.btn.btn-primary href="/contacts/new" { (icon(PLUS)) "Add contact" } }
             }
             // Nothing to search until there is someone, archived or not.

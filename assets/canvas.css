@@ -116,6 +116,7 @@
 .flow-switch.on::before{left:23px}
 .flow-switch::after{content:"";position:absolute;inset:-10px 0}
 .state-changed{color:var(--accent-text);background:var(--accent-soft)}
+.workflow-list{overflow-x:auto}
 .list-tools{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s3)}
 .list-search{display:flex;flex:1 200px;justify-content:flex-end}
 .flow-table tbody tr:hover{background:var(--hover)}
@@ -132,7 +133,7 @@
 .flow-table,.flow-table tbody{display:block}
 .flow-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .flow-table tr{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s1) var(--s3);padding:var(--s3) 0;border-bottom:1px solid var(--border)}
-.flow-table td{padding:0;border:0;color:var(--text-2);font-size:var(--t-12)}
+.flow-table td,.flow-table td+td{padding:0;border:0;color:var(--text-2);font-size:var(--t-12)}
 .flow-table td.flow-name{width:100%;color:var(--text);font-size:var(--t-14)}
 .flow-table td[data-label]::before{content:attr(data-label) " "}
 .flow-name a{padding-block:12px}
@@ -151,6 +152,7 @@
 }
 @media (min-width: 640px) {
 .workflow-actions{gap:var(--s1)}
+.publish{margin-left:var(--s3)}
 .workflow-actions .btn{padding-inline:var(--s2)}
 .view-auto .to-canvas{border-color:var(--accent);color:var(--accent-text)}
 }

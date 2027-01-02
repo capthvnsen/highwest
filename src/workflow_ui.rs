@@ -6,8 +6,8 @@ use crate::inbox::Class;
 use crate::trial::{self, End};
 use crate::web::{
     ALERT, SEARCH, actor_label, actor_of, actor_words, bare, clean, contact_choice_title,
-    contact_choices, due_label, format_money, icon, need_member, not_found, oops, shell, theme_of,
-    url_encode,
+    contact_choices, due_label, format_money, icon, need_member, not_found, oops, shell,
+    shell_tabbed, theme_of, url_encode,
 };
 use crate::workflow_edit::{self as edit, duration_parts};
 use crate::{
@@ -821,7 +821,7 @@ fn day_label(at: i64, zone: &str, now: i64) -> String {
         (Some(then), Some(now)) if then.date() == now.date() => {
             format!("Today, {}", then.strftime(time::CLOCK))
         }
-        (Some(then), _) => then.strftime("%-d %b %Y").to_string(),
+        (Some(then), _) => then.strftime("%b %-d, %Y").to_string(),
         _ => String::new(),
     }
 }
@@ -886,11 +886,8 @@ pub async fn workflows_page(
         }
     };
     let body = html! {
-        main.page.workflow-list {
+        main.page.page-full.workflow-list {
             link rel="stylesheet" href=(assets::url("canvas.css"));
-            div.page-head {
-                h1.t-page { "Automation" }
-            }
             @if rows.is_empty() {
                 div.state {
                     h2.t-section { "No workflows yet" }
@@ -912,7 +909,7 @@ pub async fn workflows_page(
                     }
                     @if can_write { (new_workflow()) }
                 }
-                table.table.flow-table {
+                table.table.grid-table.flow-table {
                     thead {
                         tr {
                             @for head in ["Name", "Status", "Total enrolled", "Active enrolled", "Last updated", "Created"] {
@@ -948,12 +945,13 @@ pub async fn workflows_page(
             }
         }
     };
-    shell(
+    shell_tabbed(
         &me,
         theme_of(&h),
         "/workflows",
         "Automation",
-        &[("Automation", "/workflows")],
+        "Automation",
+        &[("Workflows", "/workflows", true)],
         body,
     )
     .into_response()
