@@ -165,15 +165,17 @@ A request that needs a person and has no good statement gets a short HighWest pa
 
 ## The app on a phone
 
-A person can put HighWest on their phone's home screen and turn on notifications there. This adds no public path. Three signed-in addresses serve it, each with an ordinary person statement:
+A person can put HighWest on their phone's home screen and turn on notifications there. This adds no public path. These signed-in addresses serve it, each with an ordinary person statement:
 
 | Path | What asks for it | Cookies |
 |---|---|---|
 | `/app.webmanifest` | the browser, for the home screen; it holds the icons itself, since some phones fetch icons without cookies | sent: the page asks with `crossorigin="use-credentials"` |
-| `/sw.js` | the browser, for the script that shows notifications, and again now and then to update it | sent, as for any script of the page's own origin |
+| `/sw.js` | the browser, for the script that shows notifications and the offline page, and again now and then to update it | sent, as for any script of the page's own origin |
 | `/phone` | the person | sent |
+| `/phone/state` | the app when it opens, and that script after each notification | sent |
+| `/phone/renew` (`POST`) | the app or that script, when the phone's push address changed | sent |
 
-Signed out, all three answer like any other page. A platform must not answer `/sw.js` with a script of its own: a browser would run it in place of HighWest's until the person's next signed-in visit, and their phone would show nothing. With another sign-in in front, HighWest is not told when someone signs out or is removed there: their phone hears on until 14 days after their last visit.
+Signed out, all of them answer like any other page. A platform must not answer `/sw.js` with a script of its own: a browser would run it in place of HighWest's until the person's next signed-in visit, and their phone would show nothing. With another sign-in in front, HighWest is not told when someone signs out or is removed there: their phone hears on until 14 days after their last visit. `/phone/state` counts as one, and only a request with a good statement does.
 
 HighWest posts each notification to the address the person's browser gave, by the same rules as a webhook: https, a public address, checked again at every send.
 

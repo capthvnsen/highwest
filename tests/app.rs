@@ -13304,7 +13304,9 @@ async fn today_has_no_filled_button_on_its_rows() {
         2,
         "{page}"
     );
-    assert!(page.matches("btn-primary").count() <= 1, "{page}");
+    // Past the invitations a phone may show above them.
+    let (_, rows) = page.split_once("data-later=\"hw-invite\"").unwrap();
+    assert!(rows.matches("btn-primary").count() <= 1, "{page}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
