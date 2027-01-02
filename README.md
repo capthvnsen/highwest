@@ -133,7 +133,7 @@ An admin pastes in a read-only key, sees what will come, and presses go. HighWes
 
 - **Comes over:** contacts, notes, tasks, tags, custom fields, opt-outs, one pipeline's deals, recent texts and emails, and coming appointments.
 - **Comes over as drafts:** workflows, turned off, each with a list of what to check.
-- **Has its own guided steps:** your phone number and your sending email address.
+- **Has its own guided steps:** [your phone number](docs/move-number.md) and [your sending email address](docs/move-email.md).
 - **You set up again:** forms, email templates, opening hours and other connections. The page lists them.
 
 This is on `main` too, and comes with the next release. [What moves, in detail](docs/guide.md#moving-an-account-in)
@@ -154,6 +154,7 @@ It is young. Its tests use stand-ins for the email, text and phone providers, an
 ## Docs
 
 - [Running HighWest yourself](docs/self-hosting.md): settings, sign-in, HTTPS and proxies, backups, Google Calendar.
+- [Move your email address](docs/move-email.md) and [move your phone number](docs/move-number.md): step by step.
 - [Using HighWest](docs/guide.md): workflows, imports, moving in, custom fields, photos, notifications.
 - [Keys, the API and MCP](docs/api.md)
 - [Working on HighWest](CONTRIBUTING.md): building, checks and releases.

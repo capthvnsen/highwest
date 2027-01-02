@@ -39,7 +39,7 @@ An admin can bring a GoHighLevel account over in Settings, Import, "Move to High
 - What comes: contacts with their notes, open tasks, tags, custom fields and opt-outs, one pipeline's deals, the last 12 months of texts and emails (the newest 10,000 and 2,000), and appointments in the next 12 months.
 - Workflows come as drafts that are off, each with a list of what to check. A step with no match is marked and stops the draft from being published. The old account may not let its workflows be read; the page then has instructions for doing it with an AI agent instead.
 - Text consent comes only from a tag or custom field that an admin says is the business's record of it.
-- The phone number and the sending address have their own steps, in Settings, Texts and Settings, Email.
+- The phone number and the sending address have their own steps: [move your phone number](move-number.md) and [move your email address](move-email.md).
 - Forms, email templates, opening hours and connections to other apps are set up again by hand. The page lists them.
 
 Running it again adds only what is new. The key is kept sealed and deleted when the move is finished or cancelled.

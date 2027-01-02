@@ -1,6 +1,6 @@
 # Running HighWest yourself
 
-Everything about installing, protecting and backing up HighWest. For a first look, use the [quick start](../README.md#quick-start).
+Everything about installing, protecting and backing up HighWest. For a first look, use the [quick start](https://github.com/capthvnsen/highwest#quick-start).
 
 ## Run it on your own
 
@@ -22,13 +22,13 @@ docker run -d --name highwest --restart unless-stopped \
 3. Add people in Settings, People, each with an email and a role: viewer, member or admin. Change a role or remove someone there too; a change applies on their next click, and removing someone signs them out at once, stops new bookings with them and removes their Google Calendar access. There is always at least one admin.
 4. People sign in at `<HW_PUBLIC_URL>/sign-in`: they type their email and get a link that works once, for 15 minutes. The page says the same whatever address is typed, so it never tells a stranger who works with you. Links are limited to 5 an hour for one address and 30 an hour in all.
 
-A session lasts 30 days from its last use. Sign out is in the profile menu, and Settings, People shows each person's sessions with Sign out everywhere. Serve HighWest over HTTPS: the session cookie is then `__Host-hw_session` and is only ever sent over HTTPS. Keys, `/api/v1` and `/mcp` work as in [Keys and the API](api.md); nothing from the platform (`/_bw/`) is answered. [contract/statements.md](../contract/statements.md) has the details.
+A session lasts 30 days from its last use. Sign out is in the profile menu, and Settings, People shows each person's sessions with Sign out everywhere. Serve HighWest over HTTPS: the session cookie is then `__Host-hw_session` and is only ever sent over HTTPS. Keys, `/api/v1` and `/mcp` work as in [Keys and the API](api.md); nothing from the platform (`/_bw/`) is answered. [contract/statements.md](https://github.com/capthvnsen/highwest/blob/main/contract/statements.md) has the details.
 
 ## Behind your own sign-in service
 
 Each release publishes the image `ghcr.io/capthvnsen/highwest:<version>`, such as `:v0.2.3`, for amd64 and arm64.
 
-HighWest has no passwords. Either it signs people in itself with emailed links ([Run it on your own](#run-it-on-your-own)), or it trusts a separate service that sits in front of it, signs people in, and adds a freshly signed statement of who is asking (email, name, and role: viewer, member or admin) to each request it forwards. It also publishes the public keys that HighWest checks those statements with. [contract/statements.md](../contract/statements.md) says exactly what to sign. The public paths must get through without sign-in ([contract/platform-calls.md](../contract/platform-calls.md)), as must `/api/v1` and `/mcp` if you turn on [keys](api.md#keys-and-the-api). The command below is for a sign-in service.
+HighWest has no passwords. Either it signs people in itself with emailed links ([Run it on your own](#run-it-on-your-own)), or it trusts a separate service that sits in front of it, signs people in, and adds a freshly signed statement of who is asking (email, name, and role: viewer, member or admin) to each request it forwards. It also publishes the public keys that HighWest checks those statements with. [contract/statements.md](https://github.com/capthvnsen/highwest/blob/main/contract/statements.md) says exactly what to sign. The public paths must get through without sign-in ([contract/platform-calls.md](https://github.com/capthvnsen/highwest/blob/main/contract/platform-calls.md)), as must `/api/v1` and `/mcp` if you turn on [keys](api.md#keys-and-the-api). The command below is for a sign-in service.
 
 ```sh
 docker run -d --name highwest --restart unless-stopped \
@@ -121,7 +121,7 @@ You are done when Calendar, Hours shows "Connect Google Calendar", and after con
 
 ## What strangers can do
 
-The forms, booking pages, unsubscribe links and provider webhooks are open to anyone, within limits per address, in all, and on open connections (64 from one address, usually 768 in all). A provider's signed post is not held to its connection's limit, but when HighWest is overloaded or failing it can still be refused, and not every provider sends it again: Twilio by default does not, so a delivery report can be lost for good. [contract/platform-calls.md](../contract/platform-calls.md) lists every limit, and what each provider sends again.
+The forms, booking pages, unsubscribe links and provider webhooks are open to anyone, within limits per address, in all, and on open connections (64 from one address, usually 768 in all). A provider's signed post is not held to its connection's limit, but when HighWest is overloaded or failing it can still be refused, and not every provider sends it again: Twilio by default does not, so a delivery report can be lost for good. [contract/platform-calls.md](https://github.com/capthvnsen/highwest/blob/main/contract/platform-calls.md) lists every limit, and what each provider sends again.
 
 Each booking type has a public page at `/b/<key>`, shown on its page under Calendar, Booking types, and every booking made there gets a private link to move or cancel it. HighWest limits how many bookings strangers can make; staff are not limited. With email connected, the customer is emailed when a booking is made, moved or cancelled, and so is the person it is with; those emails hold nothing the visitor typed, and strangers' bookings can cause at most 30 an hour and 100 a day. A booking an agent makes emails nobody by itself: the customer's email waits on Today for a person. Without it, the page asks the visitor to save the link. A draft workflow, Booking reminder, sends a reminder a day before once someone publishes it. Once a booking has started, staff can mark it as a no-show: that can start a workflow, once, and an If step can ask about it. Undoing the mark stops what it started and starts nothing.
 
