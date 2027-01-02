@@ -54,11 +54,19 @@ fn stages_and_deals_already_here_go_into_the_first_pipeline() {
     let dir = tmpdir();
     let path = dir.join("highwest.db");
     let mut c = db::open(&path).unwrap();
-    db::migrate(&mut c, &path, &db::MIGRATIONS[..db::MIGRATIONS.len() - 1]).unwrap();
+    let adds = db::MIGRATIONS
+        .iter()
+        .position(|m| m.contains("CREATE TABLE pipelines"))
+        .unwrap();
+    db::migrate(&mut c, &path, &db::MIGRATIONS[..adds]).unwrap();
     c.execute_batch(
         "INSERT INTO contacts (first_name, source, created_at, updated_at) VALUES ('Ada', 'manual', 1, 1);
+         UPDATE stages SET name = 'Signed' WHERE kind = 'won';
+         UPDATE stages SET name = 'Gone' WHERE kind = 'lost';
          INSERT INTO deals (contact_id, title, stage_id, position, created_at, updated_at)
-         VALUES (1, 'Roof', 2, 1024, 1, 1);",
+         VALUES (1, 'Roof', 2, 1024, 1, 1),
+           (1, 'Porch', (SELECT id FROM stages WHERE kind = 'won'), 1024, 1, 1),
+           (1, 'Shed', (SELECT id FROM stages WHERE kind = 'lost'), 1024, 1, 1);",
     )
     .unwrap();
     let all = "SELECT group_concat(id || name || kind || position, ' ' ORDER BY id) FROM stages";
@@ -71,10 +79,10 @@ fn stages_and_deals_already_here_go_into_the_first_pipeline() {
     assert_eq!(
         text(
             &c,
-            "SELECT d.title || ' ' || s.name || ' ' || p.name FROM deals d
-             JOIN stages s ON s.id = d.stage_id JOIN pipelines p ON p.id = s.pipeline_id"
+            "SELECT group_concat(d.title || ' ' || s.name || ' ' || p.name, ', ' ORDER BY d.id)
+             FROM deals d JOIN stages s ON s.id = d.stage_id JOIN pipelines p ON p.id = s.pipeline_id"
         ),
-        "Roof Talking Sales"
+        "Roof Talking Sales, Porch Signed Sales, Shed Gone Sales"
     );
 }
 
@@ -107,7 +115,7 @@ async fn each_pipeline_has_its_own_board_won_and_lost() {
             "SELECT group_concat(name, ' ' ORDER BY position) FROM stages WHERE pipeline_id = {jobs}"
         ))
         .await,
-        "Won Lost New"
+        "New Won Lost"
     );
     // The same stage name is fine in another pipeline, and comes after that one's own.
     let (status, to) = t
@@ -162,8 +170,12 @@ async fn each_pipeline_has_its_own_board_won_and_lost() {
         )
         .await;
     refused(&t, &remove, "", "A workflow uses this pipeline.").await;
-    t.sql(&format!("DELETE FROM workflows WHERE id = {used}"))
-        .await;
+    t.db.call(move |c| {
+        engine::switch(c, used, false, ADMIN, T0)?;
+        engine::delete(c, used, ADMIN, T0).map(drop)
+    })
+    .await
+    .unwrap();
     assert_eq!(
         t.page_post(&remove, "admin", "").await.0,
         StatusCode::SEE_OTHER
@@ -281,6 +293,168 @@ async fn two_workflows_that_start_each_other_stop_and_say_so() {
     let runs = "SELECT group_concat(workflow_id || ' ' || state, ', ' ORDER BY id) FROM runs";
     assert_eq!(
         t.sql_text(runs).await,
-        format!("{a} done, {b} done, {a} done, {b} done, {a} refused")
+        format!("{a} done, {b} done, {a} refused")
     );
+}
+
+fn noting(next: Value) -> Value {
+    json!({ "v": 2, "triggers": [{ "type": "started_by_hand" }], "start": "a",
+        "nodes": { "a": { "type": "add_note", "body": "Started", "next": next } } })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starting_someone_already_in_it_follows_re_entry() {
+    let t = setup().await;
+    let other = t
+        .live_workflow(
+            json!({ "v": 2, "triggers": [{ "type": "tag_added", "tag": "in" }], "start": "a",
+            "nodes": { "a": { "type": "wait", "for": { "minutes": 60 }, "next": null } } }),
+        )
+        .await;
+    t.live_workflow(starts(other)).await;
+    let runs = format!("SELECT count(*) FROM runs WHERE workflow_id = {other}");
+    let ada = t.contact_at("ada@example.com", ADMIN, T0).await;
+    t.tag_at(ada, "in", ADMIN, T0).await;
+    t.drain(T0).await;
+    t.tag_at(ada, "go", ADMIN, T0).await;
+    t.drain(T0).await;
+    assert_eq!(t.sql_i64(&runs).await, 1);
+    assert_eq!(
+        t.sql_text("SELECT result FROM run_steps WHERE result LIKE 'They%'")
+            .await,
+        "They are already in it"
+    );
+    t.db.call(move |c| engine::set_switch(c, other, "reentry", true, ADMIN, T0).map(drop))
+        .await
+        .unwrap();
+    let bo = t.contact_at("bo@example.com", ADMIN, T0).await;
+    t.tag_at(bo, "in", ADMIN, T0).await;
+    t.drain(T0).await;
+    t.tag_at(bo, "go", ADMIN, T0).await;
+    t.drain(T0).await;
+    assert_eq!(t.sql_i64(&runs).await, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_deal_does_not_start_a_workflow_already_in_the_chain() {
+    let t = setup().await;
+    t.sql("DELETE FROM workflows").await;
+    let open = t
+        .sql_i64("SELECT id FROM stages WHERE name = 'Talking'")
+        .await;
+    let adds = |trigger: Value| {
+        json!({ "v": 2, "triggers": [trigger], "start": "a",
+        "nodes": { "a": { "type": "create_deal", "title": "Next", "stageId": open, "ifOpen": "another" } } })
+    };
+    let a = t
+        .live_workflow(adds(json!({ "type": "tag_added", "tag": "go" })))
+        .await;
+    let b = t
+        .live_workflow(adds(json!({ "type": "deal_created" })))
+        .await;
+    // A's deal starts B; B's deal may not start B again or A.
+    let mut both = adds(json!({ "type": "tag_added", "tag": "go" }));
+    both["triggers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "deal_created" }));
+    store_draft(&t, a, &both).await;
+    t.db.call(move |c| engine::publish(c, a, ADMIN, T0).map(drop))
+        .await
+        .unwrap();
+    let ada = t.contact_at("ada@example.com", ADMIN, T0).await;
+    t.tag_at(ada, "go", ADMIN, T0).await;
+    t.drain(T0).await;
+    assert_eq!(
+        t.sql_text("SELECT group_concat(workflow_id || ' ' || state, ', ' ORDER BY id) FROM runs")
+            .await,
+        format!("{a} done, {b} done, {a} refused")
+    );
+    assert_eq!(t.sql_i64("SELECT count(*) FROM deals").await, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_started_run_keeps_the_booking_and_a_booking_workflow_needs_one() {
+    let t = setup().await;
+    let reminder = t
+        .live_workflow(
+            json!({ "v": 2, "triggers": [{ "type": "booking_made" }], "start": "a",
+            "nodes": { "a": { "type": "wait", "for": { "minutes": 60 }, "next": null } } }),
+        )
+        .await;
+    t.live_workflow(starts(reminder)).await;
+    let ada = t.contact_at("ada@example.com", ADMIN, T0).await;
+    t.tag_at(ada, "go", ADMIN, T0).await;
+    t.drain(T0).await;
+    assert_eq!(
+        t.sql_text("SELECT result FROM run_steps WHERE result != '' LIMIT 1")
+            .await,
+        "It needs a booking"
+    );
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM runs WHERE workflow_id = {reminder}"
+        ))
+        .await,
+        0
+    );
+    // From a run that has a booking, the started one has it too.
+    let other = t.live_workflow(noting(Value::Null)).await;
+    let first = t
+        .live_workflow(
+            json!({ "v": 2, "triggers": [{ "type": "tag_added", "tag": "booked" }], "start": "w",
+            "nodes": { "w": { "type": "wait", "for": { "minutes": 1 }, "next": "a" },
+                "a": { "type": "start_workflow", "workflowId": other } } }),
+        )
+        .await;
+    t.tag_at(ada, "booked", ADMIN, T0).await;
+    t.drain(T0).await;
+    t.sql(&format!(
+        "INSERT INTO booking_types (id, key, name, minutes, created_at, updated_at)
+           VALUES (1, 'abcdefghijklmnopqrstuv', 'Visit', 30, 1, 1);
+         INSERT INTO bookings (kind, type_id, person_email, contact_id, start_at, end_at, source, created_at, updated_at)
+           VALUES ('booking', 1, 'sam@example.com', {ada}, {T0} + 86400000, {T0} + 90000000, 'staff', {T0}, {T0});
+         UPDATE runs SET booking_id = last_insert_rowid() WHERE workflow_id = {first}"
+    ))
+    .await;
+    t.drain(T0 + 120_000).await;
+    assert_eq!(
+        t.sql_i64(&format!(
+            "SELECT count(*) FROM runs r JOIN bookings b ON b.id = r.booking_id WHERE r.workflow_id = {other}"
+        ))
+        .await,
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_win_counts_once_and_stays_when_its_pipeline_goes() {
+    let t = setup().await;
+    t.sql("DELETE FROM workflows").await;
+    let sales = pipeline_id(&t, "Sales").await;
+    let jobs = add_pipeline(&t, "Jobs").await;
+    let ada = t.contact_at("ada@example.com", ADMIN, T0).await;
+    let id = deal(&t, ada, stage_in(&t, jobs, "New").await, T0).await;
+    let (won, there) = (
+        stage_in(&t, jobs, "Won").await,
+        stage_in(&t, sales, "Won").await,
+    );
+    for stage in [won, there] {
+        t.db.call(move |c| db::move_deal(c, id, stage, None, None, ADMIN, T0).map(drop))
+            .await
+            .unwrap();
+    }
+    let wins = async || {
+        t.db.call(|c| highwest::report::numbers(c, T0))
+            .await
+            .unwrap()
+            .this
+            .won
+    };
+    assert_eq!(wins().await, 1);
+    let (status, _) = t
+        .page_post(&format!("{PIPELINES}/{jobs}/remove"), "admin", "")
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(wins().await, 1);
 }

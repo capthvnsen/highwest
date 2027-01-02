@@ -22,6 +22,7 @@ fn here() -> Here {
         ("cal-survey", "Roof survey"),
         ("user-ana", "ana@example.com"),
         ("stage-talking", "Talking"),
+        ("pipe-1", "Sales"),
     ];
     Here {
         stages: vec![(1, "New".into()), (9, "Talking".into())],

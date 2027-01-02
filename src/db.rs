@@ -2511,8 +2511,8 @@ pub fn add_deal_in(
         n.contact_id,
         Some(id),
         format!(
-            "{{\"stage\":{},\"pipeline\":{}}}",
-            n.stage_id, stage.pipeline_id
+            "{{\"stage\":{},\"pipeline\":{},\"toKind\":\"{}\"}}",
+            n.stage_id, stage.pipeline_id, stage.kind
         ),
         by,
         now,
@@ -2709,14 +2709,16 @@ pub fn move_deal_in(
         "UPDATE contacts SET updated_at = ?1 WHERE id = ?2",
         params![now, moving.contact_id],
     )?;
+    // The kinds are kept so that reports still count it when the stages are gone.
+    let from_kind = stage(tx, moving.stage_id)?.map_or_else(String::new, |s| s.kind);
     event(
         tx,
         "deal_moved",
         moving.contact_id,
         Some(id),
         format!(
-            "{{\"fromStage\":{},\"toStage\":{},\"position\":{position}}}",
-            moving.stage_id, stage_id
+            "{{\"fromStage\":{},\"toStage\":{},\"position\":{position},\"fromKind\":\"{from_kind}\",\"toKind\":\"{}\"}}",
+            moving.stage_id, stage_id, target.kind
         ),
         by,
         now,

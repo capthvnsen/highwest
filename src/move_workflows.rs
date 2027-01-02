@@ -473,15 +473,19 @@ impl<'a> Mover<'a> {
     }
 
     /// The stage an old one is here: the only one of that name, in the old pipeline's when the
-    /// file names that.
+    /// file names that. A pipeline that is not here has no stage here either.
     fn find_stage(&self, raw: &str, pipeline: Option<&str>) -> Option<i64> {
-        self.find(&self.here.stages, raw).or_else(|| {
-            let pipeline = pipeline.and_then(|p| self.find(&self.here.pipelines, p));
+        let pipeline = match pipeline {
+            Some(named) => Some(self.find(&self.here.pipelines, named)?),
+            None => None,
+        };
+        let there = |stage: &(i64, i64, String)| pipeline.is_none_or(|p| stage.1 == p);
+        let labelled = self
+            .find(&self.here.stages, raw)
+            .filter(|id| self.here.stage_names.iter().any(|s| s.0 == *id && there(s)));
+        labelled.or_else(|| {
             let name = self.name_of(raw);
-            one(&self.here.stage_names, |s| {
-                same(&s.2, name) && pipeline.is_none_or(|p| s.1 == p)
-            })
-            .map(|s| s.0)
+            one(&self.here.stage_names, |s| same(&s.2, name) && there(s)).map(|s| s.0)
         })
     }
 

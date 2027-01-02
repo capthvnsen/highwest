@@ -1302,7 +1302,21 @@ pub fn start_runs(c: &Connection, event_id: i64, now: i64) -> rusqlite::Result<(
             .query_row(params![workflow_id, now - 60 * MINUTE], |r| r.get(0))?;
         let (running, here) = active_runs(c, workflow_id)?;
         // A refused start is kept as a run that never ran, so run history and Today can show it.
-        let refused = if depth > MAX_DEPTH {
+        // Workflows that start each other, by a step or a new deal, run once each in a chain.
+        let again = matches!(kind.as_str(), "workflow_started" | "deal_created")
+            && c.prepare_cached(
+                "WITH RECURSIVE chain(run) AS (
+                   SELECT cause_run_id FROM events WHERE id = ?1
+                   UNION
+                   SELECT e.cause_run_id FROM chain JOIN runs r ON r.id = chain.run
+                   JOIN events e ON e.id = r.event_id)
+                 SELECT EXISTS (SELECT 1 FROM chain JOIN runs r ON r.id = chain.run
+                   WHERE r.workflow_id = ?2)",
+            )?
+            .query_row(params![event_id, workflow_id], |r| r.get::<_, bool>(0))?;
+        let refused = if again {
+            Some("it already ran in this chain")
+        } else if depth > MAX_DEPTH {
             Some("too many workflows in a row")
         } else if last_hour >= most {
             Some(REFUSED_HOURLY)
@@ -1735,17 +1749,13 @@ fn recorded(c: &Connection, run_id: i64, node: &str) -> rusqlite::Result<bool> {
         .query_row(params![run_id, node], |r| r.get(0))
 }
 
-/// The deal a step acts on: the trigger's deal, else the contact's latest open deal.
-/// The run's own deal. A run with none takes the open deal in the pipeline of the stage asked
-/// about, and else the one that changed last anywhere.
+/// The run's own deal. A run with none takes the contact's latest open deal in the pipeline of
+/// the stage asked about, never another's.
 fn deal_of(c: &Connection, run: &Run, stage: i64) -> rusqlite::Result<Option<db::Deal>> {
     if let Some(id) = run.deal_id {
         return db::deal(c, id);
     }
-    match open_deal(c, run.contact_id, Some(stage))? {
-        Some(deal) => Ok(Some(deal)),
-        None => open_deal(c, run.contact_id, None),
-    }
+    open_deal(c, run.contact_id, Some(stage))
 }
 
 /// The contact's open deal that changed last, in the pipeline of `stage` when one is given.
@@ -2052,7 +2062,7 @@ fn stop_others(
 }
 
 /// Starts the contact in another workflow, or says why not. It is an event like any other, so the
-/// same limits hold: re-entry, the hourly cap, and `MAX_DEPTH`, which ends A starting B starting A.
+/// same limits hold: re-entry, the hourly cap, and no workflow twice in one chain.
 fn start_other(
     c: &Connection,
     run: &Run,
@@ -2095,12 +2105,20 @@ fn start_other(
     {
         return Ok("It answers a reply, so a workflow can't start it".into());
     }
+    let booking: Option<i64> =
+        c.query_row("SELECT booking_id FROM runs WHERE id = ?1", [run.id], |r| {
+            r.get(0)
+        })?;
+    if booking.is_none() && crate::alerts::booked(&def) {
+        return Ok("It needs a booking".into());
+    }
     let event = db::event(
         c,
         "workflow_started",
         run.contact_id,
         run.deal_id,
-        json!({ "workflowId": workflow }).to_string(),
+        // The booking goes along, so cancelling it stops this run too.
+        json!({ "workflowId": workflow, "bookingId": booking }).to_string(),
         by,
         now,
     )?;
@@ -2264,7 +2282,9 @@ fn execute(c: &Connection, run: &Run, n: &Value, now: i64) -> rusqlite::Result<(
             advance(c, run, &n["next"], now)
         }
         "move_deal" => {
-            let result = match deal_of(c, run, n["stageId"].as_i64().unwrap_or(0))? {
+            let to = n["stageId"].as_i64().unwrap_or(0);
+            let result = match deal_of(c, run, to)? {
+                None if db::stage(c, to)?.is_none() => "The stage is gone",
                 None => "No open deal",
                 Some(deal) => {
                     let stage = n["stageId"].as_i64().unwrap_or(0);

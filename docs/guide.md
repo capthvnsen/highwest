@@ -20,7 +20,7 @@ Importing contacts starts no workflows and sends nothing.
 
 An admin adds, renames, reorders and removes pipelines in Settings, Pipeline stages. Each has its own stages and its own Won and Lost, and the board switches between them. A deal moves to another pipeline when you pick one of that pipeline's stages. A pipeline can't be removed while it holds deals or a workflow uses it, and the last one stays.
 
-A workflow can start when a deal is added, in any pipeline, one pipeline or one stage. It can also start another workflow for the same contact, if that one is on and not paused. A chain of workflows starting each other stops after four.
+A workflow can start when a deal is added, in any pipeline, one pipeline or one stage. It can also start another workflow for the same contact, if that one is on and not paused. In a chain of workflows starting each other, by this step or by new deals, each one runs once, and the chain stops after four.
 
 ## Moving an account in
 

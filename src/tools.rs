@@ -1955,9 +1955,14 @@ fn touched_by_another(c: &Connection, id: i64, actor: &str) -> rusqlite::Result<
 fn list_stages(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/pipeline";
     let (from, limit) = page_of(ctx, i, home)?;
+    let pipelines = db::pipelines(c)?;
     let items = db::stage_list(c)?
         .into_iter()
-        .map(|s| json!({ "id": s.id, "kind": s.kind, "untrusted": { "name": s.label } }))
+        .map(|s| {
+            let pipeline = pipelines.iter().find(|p| p.0 == s.pipeline_id);
+            json!({ "id": s.id, "kind": s.kind, "pipelineId": s.pipeline_id,
+                "untrusted": { "name": s.label, "pipeline": pipeline.map(|p| p.1.as_str()) } })
+        })
         .collect();
     let (stages, next) = paged(items, from, limit);
     Ok(answer(

@@ -48,6 +48,8 @@ if (who && hwStore.get("hw-who") !== who) {
   if (location.search.includes("saved=")) history.replaceState(null, "", place(location.href) + location.hash);
   // A refused save: straight to the box to fix.
   document.querySelector("[aria-invalid=true]")?.focus();
+  // A narrow screen scrolls the pipelines: show the one that is open.
+  document.querySelector('nav.tabs[aria-label="Pipeline"] [aria-current]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
   if (sheet && !sheet.querySelector(":focus")) (sheet.querySelector(".condition-row.scroll-here select") ?? sheet).focus();
   // After styles; moving in a panel renames its link.
   if (!sheet && from) addEventListener("load", () => {

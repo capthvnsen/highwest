@@ -2907,7 +2907,7 @@ async fn a_key_reads_stages_staff_tags_and_what_is_connected() {
     let (_, out) = t.v1(&key, "list_stages", json!({})).await;
     assert_eq!(
         out["stages"][2],
-        json!({ "id": 3, "kind": "won", "untrusted": { "name": "Won" } }),
+        json!({ "id": 3, "kind": "won", "pipelineId": 1, "untrusted": { "name": "Won", "pipeline": "Sales" } }),
         "{out}"
     );
     assert_eq!(out["stages"].as_array().unwrap().len(), 4);

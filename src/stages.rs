@@ -101,7 +101,7 @@ pub(crate) fn create(
     Ok(Ok(()))
 }
 
-fn rename(
+pub(crate) fn rename(
     c: &Connection,
     id: i64,
     name: &str,

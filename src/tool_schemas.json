@@ -520,7 +520,7 @@
     }
   },
   "list_stages": {
-    "description": "Lists the stages in order, with their ids and whether each is open, won or lost. With more than one pipeline, each name starts with its pipeline's name.",
+    "description": "Lists the stages in order, with their ids and whether each is open, won or lost. Each stage says which pipeline it is in, by pipelineId and name. With more than one pipeline, each stage's name starts with its pipeline's name.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,

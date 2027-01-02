@@ -47,6 +47,7 @@ const NOT_A_SETUP: &str =
     "This isn't a setup file. Download one from Copy a setup in the other HighWest.";
 const NEWER: &str = "This file is from a newer HighWest. Update this one first.";
 const TOO_MUCH: &str = "This file holds more than 200 of one kind. It can't be brought in.";
+const TOO_MANY_STAGES: &str = "This file holds more than 1,100 stages. It can't be brought in.";
 
 // ---- The file -------------------------------------------------------------------------------
 
@@ -144,17 +145,17 @@ pub fn read(bytes: &[u8]) -> Result<Setup, &'static str> {
         _ => return Err(NOT_A_SETUP),
     }
     let file: Setup = serde_json::from_slice(bytes).map_err(|_| NOT_A_SETUP)?;
-    if file.crowded() {
-        Err(TOO_MUCH)
-    } else {
-        Ok(file)
+    match file.crowded() {
+        Some(why) => Err(why),
+        None => Ok(file),
     }
 }
 
 impl Setup {
-    fn crowded(&self) -> bool {
+    /// Why the file holds too much to bring in.
+    fn crowded(&self) -> Option<&'static str> {
         if self.stages.len() > MOST_STAGES {
-            return true;
+            return Some(TOO_MANY_STAGES);
         }
         [
             self.fields.len(),
@@ -165,6 +166,7 @@ impl Setup {
         ]
         .iter()
         .any(|n| *n > MOST)
+        .then_some(TOO_MUCH)
     }
 }
 
@@ -717,30 +719,40 @@ fn by_name<T>(all: impl IntoIterator<Item = (T, String)>, name: &str) -> Option<
         .map(|(id, _)| id)
 }
 
-/// The pipeline of that name here, added when it isn't there. No name is the first pipeline.
+/// The pipeline of that name here, added when it isn't there, and whether it was. No name is the
+/// first pipeline. Names taken out of the file can leave two alike: the second gets a number.
 fn pipeline_here(
     c: &Connection,
     name: &str,
+    taken: &[i64],
     actor: &str,
     now: i64,
     report: &mut Report,
-) -> rusqlite::Result<Option<i64>> {
+) -> rusqlite::Result<Option<(i64, bool)>> {
     const WHAT: &str = "Pipeline";
     let all = db::pipelines(c)?;
     if name.is_empty() {
-        return Ok(all.first().map(|p| p.0));
+        return Ok(all.first().map(|p| (p.0, false)));
     }
-    if let Some(id) = by_name(all, name) {
-        report.line(WHAT, name, Did::Here);
-        return Ok(Some(id));
+    let base: String = name.chars().take(56).collect();
+    let mut named = name.to_owned();
+    for n in 2.. {
+        match by_name(all.clone(), &named) {
+            None => break,
+            Some(id) if taken.contains(&id) => named = format!("{} {n}", base.trim()),
+            Some(id) => {
+                report.line(WHAT, &named, Did::Here);
+                return Ok(Some((id, false)));
+            }
+        }
     }
-    Ok(match stages::add_pipeline(c, name, actor, now)? {
+    Ok(match stages::add_pipeline(c, &named, actor, now)? {
         Ok(id) => {
-            report.line(WHAT, name, Did::Added(""));
-            Some(id)
+            report.line(WHAT, &named, Did::Added(""));
+            Some((id, true))
         }
         Err(why) => {
-            report.line(WHAT, name, Did::No(why.into()));
+            report.line(WHAT, &named, Did::No(why.into()));
             None
         }
     })
@@ -751,15 +763,36 @@ fn bring(c: &Connection, file: Setup, me: &str, now: i64) -> rusqlite::Result<Re
     let actor = format!("person:{me}");
     let (mut report, mut here) = (Report::default(), Here::default());
 
-    // By the name in the file, so that each pipeline is looked up, and reported, once.
-    let mut landed: HashMap<&str, Option<i64>> = HashMap::new();
+    // By the file's own pipeline, so that each is looked up, and reported, once.
+    let mut landed: HashMap<(Option<i64>, &str), Option<i64>> = HashMap::new();
     for s in &file.stages {
         const WHAT: &str = "Pipeline stage";
-        let pipeline = match landed.get(s.pipeline.as_str()) {
+        let theirs = (s.pipeline_id, s.pipeline.as_str());
+        let pipeline = match landed.get(&theirs) {
             Some(had) => *had,
             None => {
-                let had = pipeline_here(c, &s.pipeline, &actor, now, &mut report)?;
-                landed.insert(&s.pipeline, had);
+                let taken: Vec<i64> = landed.values().filter_map(|had| *had).collect();
+                let had = pipeline_here(c, &s.pipeline, &taken, &actor, now, &mut report)?;
+                // A pipeline just added takes the file's names for its Won and Lost, before any
+                // open stage can want one of the words they start with.
+                if let Some((id, true)) = had {
+                    let ends = file.stages.iter().filter(|e| {
+                        (e.pipeline_id, e.pipeline.as_str()) == theirs
+                            && matches!(e.kind.as_str(), "won" | "lost")
+                    });
+                    for end in ends {
+                        let all = db::stage_list(c)?;
+                        if let Some(own) = all
+                            .iter()
+                            .find(|had| had.pipeline_id == id && had.kind == end.kind)
+                            && let Err(why) = stages::rename(c, own.id, &end.name, &actor, now)?
+                        {
+                            report.line(WHAT, &end.name, Did::No(why.into()));
+                        }
+                    }
+                }
+                let had = had.map(|had| had.0);
+                landed.insert(theirs, had);
                 had
             }
         };
@@ -1142,7 +1175,7 @@ pub async fn download(State(s): S, Extension(me): Extension<Person>, h: HeaderMa
         let tx = c.transaction()?;
         let setup = collect(&tx, &origin)?;
         let bytes = serde_json::to_vec(&setup).unwrap_or_default();
-        if setup.crowded() || bytes.is_empty() || bytes.len() > MAX_FILE {
+        if setup.crowded().is_some() || bytes.is_empty() || bytes.len() > MAX_FILE {
             return Ok(None);
         }
         db::activity(&tx, &actor, "downloaded setup", "settings", "", now_ms())?;
