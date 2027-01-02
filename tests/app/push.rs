@@ -738,6 +738,10 @@ async fn a_task_rings_for_its_owner_on_the_morning_it_is_due() {
     assert_eq!(read[0]["body"], "Task due today");
     assert!(bo.read().is_empty());
     assert_eq!(t.tell(eight - now + 20_000).await, 0, "once is enough");
+    // The server was down at eight.
+    task("Late", owner, own, 1).await;
+    assert_eq!(t.tell(eight - now + 3 * 3_600_000).await, 1);
+    assert_eq!(max.read().len(), 1);
 
     // Later that day: one somebody gave them rings, one they wrote down themselves doesn't.
     let noon = eight + 4 * 3_600_000;

@@ -581,7 +581,7 @@ test("the worker tells HighWest when the phone's address changes", async () => {
 });
 
 // app.js opened from the Home Screen. `here` is the address its browser has now, `on` what HighWest knows.
-const opened = async ({ here, on, kept = {}, permission = "granted" }) => {
+const opened = async ({ here, on, kept = {}, permission = "granted", home = true }) => {
   const store = new Map(Object.entries(kept));
   const invite = { hidden: true };
   const posts = [];
@@ -599,10 +599,10 @@ const opened = async ({ here, on, kept = {}, permission = "granted" }) => {
     URLSearchParams,
     Notification: { permission },
     localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) },
-    matchMedia: () => ({ matches: true }),
+    matchMedia: () => ({ matches: home }),
     document: { hidden: false, querySelector: () => invite, addEventListener() {} },
     navigator: {
-      standalone: true,
+      standalone: home,
       setAppBadge: async (n) => { badge.push(n); },
       serviceWorker: { register: async () => {}, getRegistration: async () => ({ pushManager }), ready: Promise.resolve({ pushManager }) },
     },
@@ -634,4 +634,9 @@ test("opening the app shows its number and puts a lost address right, but never 
   // Signed out since: asked once more, not turned on by itself.
   const back = await opened({ here: "a", on: {}, kept: { "hw-phone": "a", "hw-invite": "no" } });
   assert.deepEqual([back.posts, back.invite.hidden], [[], false]);
+  // In an ordinary tab only one that was on is put right, and nothing is asked.
+  const tab = await opened({ here: null, on: { a: true }, kept: { "hw-phone": "a" }, home: false });
+  assert.deepEqual([tab.posts.length, tab.invite.hidden], [1, true]);
+  const visitor = await opened({ here: null, on: {}, home: false });
+  assert.deepEqual([visitor.badge, visitor.invite.hidden], [[], true]);
 });

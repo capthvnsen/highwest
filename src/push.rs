@@ -24,6 +24,7 @@ use p256::{PublicKey, SecretKey};
 use rusqlite::{Connection, OptionalExtension, ToSql, params};
 use serde_json::{Value, json};
 use sha2::Sha256;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -57,6 +58,8 @@ const PER_HOUR: i64 = 60;
 const GATHER: i64 = 15 * MINUTE;
 /// When a task that is due today rings, on the business clock.
 const TASKS_AT: i8 = 8;
+/// A server that was down in the morning still says it until noon.
+const TASKS_LATE: i64 = 4 * HOUR;
 /// Minutes until each next try.
 const RETRIES: [i64; 3] = [1, 5, 15];
 const AT_ONCE: usize = 8;
@@ -221,16 +224,16 @@ fn listening(
     .collect()
 }
 
-/// Whose phones ring for this contact: the owner's; without one who listens, the people live
-/// workflows alert; without any of those, everyone who turned notifications on.
+/// Whose phones ring for a contact of this owner: the owner's; without one who listens, the people
+/// live workflows alert; without any of those, everyone who turned notifications on.
 fn who(
     c: &Connection,
-    contact: Option<i64>,
+    owner: &Option<String>,
     kinds: &[&str],
     now: i64,
 ) -> rusqlite::Result<Vec<i64>> {
     let picks = [
-        "AND p.email = (SELECT owner_email FROM contacts WHERE id = ?2)",
+        "AND p.email = ?2",
         "AND ?2 IS ?2 AND s.id IN (
            SELECT who.value FROM workflows w JOIN workflow_versions v ON v.id = w.live_version_id,
              json_each(v.definition, '$.nodes') n, json_each(n.value, '$.people') who
@@ -239,7 +242,7 @@ fn who(
         "AND ?2 IS ?2",
     ];
     for pick in picks {
-        let phones = listening(c, pick, &contact, kinds, now)?;
+        let phones = listening(c, pick, owner, kinds, now)?;
         if !phones.is_empty() {
             return Ok(phones);
         }
@@ -318,16 +321,16 @@ fn sort(c: &Connection, now: i64) -> rusqlite::Result<()> {
         "DELETE FROM phone_notices WHERE created_at < ?1",
         [now - DAY],
     )?;
-    let mut news: Vec<(About, String, Option<i64>)> = c
+    let mut news: Vec<(About, String, Option<i64>, Option<String>)> = c
         .prepare_cached(
             "SELECT m.id, NULL, CASE WHEN m.direction = 'in' THEN 'messages' WHEN m.state = 'failed' THEN 'failures' ELSE 'approvals' END,
-               m.contact_id
+               m.contact_id, (SELECT owner_email FROM contacts WHERE id = m.contact_id)
              FROM phone_news n JOIN messages m ON m.id = n.message_id
              WHERE n.at > ?1 AND (m.created_at > ?1 OR m.state = 'failed') AND coalesce(m.flag, '') != 'stop' AND m.auto_reply IS NULL
                AND (m.contact_id IS NOT NULL OR m.channel = 'text')
              UNION ALL
              SELECT NULL, e.id, CASE e.type WHEN 'contact_added' THEN 'leads' WHEN 'call_missed' THEN 'calls' ELSE 'bookings' END,
-               e.contact_id
+               e.contact_id, (SELECT owner_email FROM contacts WHERE id = e.contact_id)
              FROM phone_news n JOIN events e ON e.id = n.event_id WHERE n.at > ?1
              ORDER BY 1, 2",
         )?
@@ -336,13 +339,15 @@ fn sort(c: &Connection, now: i64) -> rusqlite::Result<()> {
                 Some(id) => About::Message(id),
                 None => About::Event(r.get(1)?),
             };
-            Ok((about, r.get(2)?, r.get(3)?))
+            Ok((about, r.get(2)?, r.get(3)?, r.get(4)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     // A new customer who calls or books rings once, for the call or the booking.
-    news.sort_by_key(|(_, kind, _)| kind == "leads");
+    news.sort_by_key(|(_, kind, ..)| kind == "leads");
     let mut told = HashSet::new();
-    for (about, kind, contact) in news {
+    // A whole queue can fail at once: whose phones ring is looked up once for each owner and kind.
+    let mut rings = HashMap::new();
+    for (about, kind, contact, owner) in news {
         let kind = kind.as_str();
         // Somebody new who texts is in Contacts only once a person adds them: a lead already.
         let kinds: &[&str] = if contact.is_none() {
@@ -350,7 +355,14 @@ fn sort(c: &Connection, now: i64) -> rusqlite::Result<()> {
         } else {
             &[kind]
         };
-        for phone in who(c, contact, kinds, now)? {
+        let phones = match rings.entry((owner, kinds.join(" "))) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                let phones = who(c, &new.key().0, kinds, now)?;
+                new.insert(phones)
+            }
+        };
+        for &mut phone in phones {
             if kind == "leads" && told.contains(&(phone, contact)) {
                 continue;
             }
@@ -374,7 +386,7 @@ fn sort(c: &Connection, now: i64) -> rusqlite::Result<()> {
                AND (t.created_at < ?2 OR t.created_by != 'person:' || t.owner_email) AND {LIVE_TASK} ORDER BY t.id"
         ))?
         .query_map(
-            params![time::date_string(date), morning, now - FRESH],
+            params![time::date_string(date), morning, now - TASKS_LATE],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?
         .collect::<rusqlite::Result<_>>()?;
@@ -393,17 +405,24 @@ pub fn next_due(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
         [],
         |r| r.get(0),
     )?;
+    let anyone: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM phones WHERE NOT gone)",
+        [],
+        |r| r.get(0),
+    )?;
     let (zone, date) = today(c, now)?;
-    if zone == time::UNCHOSEN_ZONE {
+    if !anyone || zone == time::UNCHOSEN_ZONE {
         return Ok(queued);
     }
     let rung = time::time_on_ms(date, &zone, TASKS_AT, 0).is_some_and(|at| at <= now);
+    // Written out, so that the index on the date serves it.
+    let after = if rung { ">" } else { ">=" };
     let task: Option<String> = c
         .prepare_cached(&format!(
-            "SELECT min(t.due_date) FROM tasks t WHERE iif(?2, t.due_date > ?1, t.due_date >= ?1)
+            "SELECT min(t.due_date) FROM tasks t WHERE t.due_date {after} ?1
                AND EXISTS (SELECT 1 FROM phones p WHERE p.email = t.owner_email AND NOT p.gone) AND {LIVE_TASK}"
         ))?
-        .query_row(params![time::date_string(date), rung], |r| r.get(0))?;
+        .query_row([time::date_string(date)], |r| r.get(0))?;
     let task = task
         .and_then(|date| time::date_from_input(&date).ok())
         .and_then(|date| time::time_on_ms(date, &zone, TASKS_AT, 0));
@@ -603,7 +622,11 @@ fn sent(c: &Connection, due: &Due, outcome: Outcome) -> rusqlite::Result<()> {
         // The browser dropped it, or it was turned on under another HW_SECRET: this address never
         // comes back. What it didn't show goes to whoever is next.
         Outcome::Answered(403 | 404 | 410, _) => {
-            c.execute("UPDATE phones SET gone = 1 WHERE id = ?1", [due.phone_id])?;
+            // Unless it came back under a new address while this was on its way.
+            c.execute(
+                "UPDATE phones SET gone = 1 WHERE id = ?1 AND endpoint = ?2",
+                params![due.phone_id, due.phone.endpoint],
+            )?;
             c.execute(
                 "INSERT OR IGNORE INTO phone_news (message_id, event_id, at) SELECT message_id, event_id, ?1
                  FROM phone_notices WHERE task_id IS NULL AND id IN (SELECT value FROM json_each(?2))",
@@ -1243,11 +1266,6 @@ pub async fn manifest() -> Response {
         "id": "/", "name": "HighWest", "short_name": "HighWest", "start_url": "/today",
         "scope": "/", "display": "standalone", "background_color": "#ffffff", "theme_color": "#ffffff",
         "icons": icons,
-        "shortcuts": [
-            { "name": "Conversations", "url": "/conversations" },
-            { "name": "Calendar", "url": "/calendar" },
-            { "name": "Add contact", "url": "/contacts/new" },
-        ],
     });
     (
         [
