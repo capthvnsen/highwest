@@ -191,11 +191,11 @@ fn added_words(at: i64, now: i64, tz: &jiff::tz::TimeZone) -> String {
     } else if then.year() == today.year() {
         format!(
             "{}, {}",
-            then.strftime("%b %-d"),
+            then.strftime("%-d %b"),
             then.strftime(time::CLOCK)
         )
     } else {
-        then.strftime("%b %-d, %Y").to_string()
+        then.strftime("%-d %b %Y").to_string()
     }
 }
 

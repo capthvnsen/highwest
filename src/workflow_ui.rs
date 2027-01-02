@@ -821,7 +821,7 @@ fn day_label(at: i64, zone: &str, now: i64) -> String {
         (Some(then), Some(now)) if then.date() == now.date() => {
             format!("Today, {}", then.strftime(time::CLOCK))
         }
-        (Some(then), _) => then.strftime("%b %-d, %Y").to_string(),
+        (Some(then), _) => then.strftime("%-d %b %Y").to_string(),
         _ => String::new(),
     }
 }
