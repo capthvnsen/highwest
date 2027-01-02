@@ -1,11 +1,14 @@
 //! Phone notifications. The phones and their push services are inside this process, and read
 //! what they are sent with their own keys, as a browser does.
 
+use super::calendar::{SAM, team_with};
+use super::import_export::import_csv;
 use super::texts::{ADA_PHONE, text_parts};
 use super::*;
 use aes_gcm::Aes128Gcm;
 use aes_gcm::aead::{Aead, KeyInit};
-use highwest::push;
+use highwest::calendar::{self, Booked, Customer};
+use highwest::{push, time};
 use hkdf::Hkdf;
 use p256::elliptic_curve::point::AffineCoordinates;
 use p256::{PublicKey, SecretKey};
@@ -188,7 +191,7 @@ async fn a_text_rings_with_the_name_and_with_the_words_only_when_chosen() {
     let url = format!("/conversations/{ada}#latest");
     assert_eq!(
         max.read(),
-        [json!({ "title": "Ada", "body": "New text", "tag": url, "url": url })]
+        [json!({ "title": "Ada", "body": "New text", "tag": url, "url": url, "waiting": 1 })]
     );
     assert_eq!(t.tell(0).await, 0, "once is enough");
 
@@ -318,7 +321,7 @@ async fn nothing_rings_for_what_is_seen_old_or_asks_to_stop() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dead_phone_is_removed_and_a_silent_service_is_tried_again() {
+async fn a_dead_phone_is_left_alone_and_a_silent_service_is_tried_again() {
     let (t, ada) = setup_phones().await;
     let max = Phone::start("push-f.example", "93.184.216.66").await;
     t.has_on("max@example.com", &max, false).await;
@@ -331,10 +334,22 @@ async fn a_dead_phone_is_removed_and_a_silent_service_is_tried_again() {
     assert_eq!((tries, t.phones().await), (4, 1));
     max.answers(410);
     t.message(Some(ada), "received", "hello again").await;
-    assert_eq!(t.tell(0).await, 1);
-    assert_eq!(t.phones().await, 0);
+    let bo = Phone::start("push-k.example", "93.184.216.71").await;
+    t.has_on("bo@example.com", &bo, false).await;
+    t.sql("UPDATE contacts SET owner_email = 'max@example.com'")
+        .await;
+    bo.read();
+    // What the dead one never showed goes to whoever is next.
+    assert_eq!(t.tell(0).await, 2);
+    assert_eq!(bo.titles(), ["Ada"]);
+    assert_eq!(t.sql_i64("SELECT sum(gone) FROM phones").await, 1);
+    let own = t.named_person("max@example.com");
+    let (_, _, page) = t.get("/phone", Some(&own)).await;
+    assert!(page.contains("Stopped working.") && page.contains("data-on=\"{}\""));
+    max.read();
     t.message(Some(ada), "received", "and again").await;
-    assert_eq!(t.tell(0).await, 0);
+    assert_eq!(t.tell(0).await, 1);
+    assert!(max.read().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -443,6 +458,7 @@ async fn the_home_screen_files_need_a_sign_in_and_hold_nothing_private() {
     assert_eq!(h[header::CONTENT_TYPE], "application/manifest+json");
     let said: Value = serde_json::from_str(&said).unwrap();
     assert_eq!(said["display"], "standalone");
+    assert_eq!(said["start_url"], "/today");
     for icon in said["icons"].as_array().unwrap() {
         let src = icon["src"].as_str().unwrap();
         let png = src.strip_prefix("data:image/png;base64,").unwrap();
@@ -454,10 +470,497 @@ async fn the_home_screen_files_need_a_sign_in_and_hold_nothing_private() {
     let (_, h, js) = t.get("/sw.js", Some(&tok)).await;
     assert_eq!(h[header::CACHE_CONTROL], "no-cache");
     assert!(
-        !js.contains("\"fetch\"") && !js.contains("caches"),
+        !js.contains("caches") && !js.contains("indexedDB"),
         "it keeps no page"
     );
     let (_, _, page) = t.get("/today", Some(&tok)).await;
     assert!(page.contains("rel=\"manifest\"") && page.contains("crossorigin=\"use-credentials\""));
     assert!(page.contains("href=\"/phone\""));
+}
+
+// ---- What else rings ----------------------------------------------------------------------------
+
+impl T {
+    /// A contact added by `actor`, with a missed call in the same save when `missed`.
+    async fn lead(
+        &self,
+        first: &'static str,
+        source: &'static str,
+        actor: &'static str,
+        missed: bool,
+    ) -> i64 {
+        self.db
+            .call(move |c| {
+                let tx = c.unchecked_transaction()?;
+                let (by, now) = (db::Origin::of(actor), highwest::now_ms());
+                let new = db::NewContact {
+                    first_name: first.into(),
+                    last_name: String::new(),
+                    email: None,
+                    phone: None,
+                    company: String::new(),
+                };
+                let db::Added::Yes(id) = db::insert_contact(&tx, &new, None, source, &by, now)?
+                else {
+                    panic!("not added");
+                };
+                if missed {
+                    db::event(&tx, "call_missed", id, None, "{}".into(), &by, now)?;
+                }
+                tx.commit()?;
+                Ok(id)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn quiet(&self, kinds: &str) {
+        self.sql(&format!("UPDATE phones SET quiet = '{kinds}'"))
+            .await;
+    }
+}
+
+/// The title and the words of each.
+fn said(phone: &Phone) -> Vec<(String, String)> {
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    phone
+        .read()
+        .iter()
+        .map(|n| (text(&n["title"]), text(&n["body"])))
+        .collect()
+}
+
+fn one(title: &str, body: &str) -> Vec<(String, String)> {
+    vec![(title.into(), body.into())]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_lead_rings_and_one_a_person_an_agent_or_a_file_adds_never_does() {
+    let (t, _) = setup_phones().await;
+    let max = Phone::start("push-l.example", "93.184.216.72").await;
+    t.has_on("max@example.com", &max, true).await;
+    for actor in ["form:1", "hook:1"] {
+        let id = t.lead("Lea", "form", actor, false).await;
+        assert_eq!(t.tell(0).await, 1, "{actor}");
+        let read = max.read();
+        assert_eq!(read[0]["title"], "Lea");
+        assert_eq!(read[0]["body"], "New lead");
+        assert_eq!(read[0]["url"], format!("/contacts/{id}"));
+    }
+    t.lead("Cal", "call", "voice", false).await;
+    t.tell(0).await;
+    assert_eq!(said(&max), one("Cal", "New lead"));
+
+    t.lead("Ann", "agent", "agent:a1", false).await;
+    t.lead("Ida", "inbound", "person:max@example.com", false)
+        .await;
+    let (status, _, page) = t.add("admin", "first_name=Hand&last_name=Made").await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    let before = t.sql_i64("SELECT count(*) FROM contacts").await;
+    import_csv(&t, "First name,Email\nZed,zed@example.com\n").await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM contacts").await, before + 1);
+    assert_eq!(t.tell(0).await, 0);
+
+    t.quiet(r#"["leads"]"#).await;
+    t.lead("Off", "form", "form:1", false).await;
+    assert_eq!(t.tell(0).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missed_call_rings_and_a_new_lead_behind_it_does_not_ring_again() {
+    let (t, _) = setup_phones().await;
+    let max = Phone::start("push-m.example", "93.184.216.73").await;
+    t.has_on("max@example.com", &max, false).await;
+    t.lead("Cal", "call", "provider", true).await;
+    assert_eq!(t.tell(0).await, 1);
+    assert_eq!(said(&max), one("Cal", "Missed call"));
+    // With calls off on this phone the same caller is still a new lead.
+    t.quiet(r#"["calls"]"#).await;
+    t.lead("Cam", "call", "provider", true).await;
+    assert_eq!(t.tell(0).await, 1);
+    assert_eq!(said(&max), one("Cam", "New lead"));
+    t.quiet(r#"["calls", "leads"]"#).await;
+    t.lead("Cas", "call", "provider", true).await;
+    assert_eq!(t.tell(0).await, 0);
+    // A text from a number nobody knows is a message and a lead: one ring while either is on.
+    for (quiet, rings) in [
+        ("[]", 1),
+        (r#"["messages"]"#, 1),
+        (r#"["messages", "leads"]"#, 0),
+    ] {
+        t.quiet(quiet).await;
+        t.message(None, "received", "hello").await;
+        assert_eq!(t.tell(0).await, rings, "{quiet}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_booking_rings_when_a_customer_makes_moves_or_cancels_it() {
+    let (t, _) = setup_phones().await;
+    let max = Phone::start("push-n.example", "93.184.216.74").await;
+    t.has_on("max@example.com", &max, false).await;
+    let kind = team_with(&t, SAM).await;
+    let visitor = calendar::visitor_actor(kind);
+    let now = highwest::now_ms();
+    let start = (now / 86_400_000 + 3) * 86_400_000 + 10 * 3_600_000;
+    let book = async |actor: String, start: i64, n: i64| {
+        t.run(move |c| {
+            let ask = calendar::Request {
+                type_id: kind,
+                person: None,
+                start,
+                customer: Customer::Visitor {
+                    notes: String::new(),
+                    name: "Bea Lane".into(),
+                    email: format!("bea{n}@example.com"),
+                    phone: format!("+4420700000{n:02}"),
+                    consent: false,
+                    zone: "UTC".into(),
+                },
+                key: format!("visitor-request-{n:08}"),
+                email_customer: false,
+            };
+            let made = calendar::book(c, &ask, &actor, now, &Default::default()).unwrap();
+            let Ok(Booked::New(id)) = made else {
+                panic!("not booked");
+            };
+            id
+        })
+        .await
+    };
+    let id = book(visitor.clone(), start, 1).await;
+    assert_eq!(t.tell(0).await, 1, "a new customer who books rings once");
+    let read = max.read();
+    assert_eq!(read[0]["title"], "Bea Lane");
+    assert_eq!(read[0]["body"], "New booking");
+    assert_eq!(read[0]["url"], format!("/calendar/bookings/{id}"));
+
+    t.sql("UPDATE phones SET words = 1").await;
+    let who = visitor.clone();
+    t.run(move |c| {
+        let later = start + 3_600_000;
+        calendar::reschedule(c, id, 1, None, later, &who, now, &Default::default())
+            .unwrap()
+            .unwrap()
+    })
+    .await;
+    t.tell(0).await;
+    let (_, body) = said(&max).remove(0);
+    assert!(
+        body.starts_with("Moved their booking: Intro, ") && body.contains("11:00 AM"),
+        "{body}"
+    );
+    let who = visitor.clone();
+    t.run(move |c| calendar::cancel(c, id, 2, &who, now).unwrap().unwrap())
+        .await;
+    t.tell(0).await;
+    assert!(said(&max)[0].1.starts_with("Cancelled their booking"));
+
+    // What the team does to a booking is no news to it, nor is one gone before it rang.
+    let id = book(visitor, start, 2).await;
+    t.run(move |c| calendar::cancel(c, id, 1, ADMIN, now).unwrap().unwrap())
+        .await;
+    assert_eq!(t.tell(0).await, 0);
+    t.quiet(r#"["bookings", "leads"]"#).await;
+    book(calendar::visitor_actor(kind), start, 3).await;
+    assert_eq!(t.tell(0).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_that_fails_rings_once_and_the_next_ones_together() {
+    let (t, ada) = setup_phones().await;
+    let max = Phone::start("push-o.example", "93.184.216.75").await;
+    t.has_on("max@example.com", &max, false).await;
+    let fail = async |more: &str| {
+        t.sql(&format!(
+            "INSERT INTO messages (contact_id, channel, direction, to_addr, body, state, author, created_at)
+               VALUES ({ada}, 'text', 'out', '{ADA_PHONE}', 'See you', 'queued', 'person:max@example.com', 1);
+             UPDATE messages SET state = 'failed', error_code = 'bad_address', status_at = {} WHERE id = last_insert_rowid(); {more}",
+            highwest::now_ms()
+        ))
+        .await;
+    };
+    fail("").await;
+    assert_eq!(t.tell(0).await, 1);
+    let id = t.sql_i64("SELECT max(id) FROM messages").await;
+    let read = max.read();
+    assert_eq!(read[0]["body"], "Message not sent");
+    assert_eq!(read[0]["url"], format!("/messages/{id}"));
+    assert_eq!(read[0]["waiting"], 1);
+    fail("").await;
+    fail("").await;
+    assert_eq!(t.tell(0).await, 0);
+    assert_eq!(t.tell(16 * 60_000).await, 1);
+    assert_eq!(max.titles(), ["2 messages weren't sent"]);
+    // Looked at, or one after it got through.
+    fail("UPDATE messages SET handled_at = 1").await;
+    assert_eq!(t.tell(40 * 60_000).await, 0);
+    t.quiet(r#"["failures"]"#).await;
+    fail("").await;
+    assert_eq!(t.tell(40 * 60_000).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_rings_for_its_owner_on_the_morning_it_is_due() {
+    let (t, ada) = setup_phones().await;
+    let (max, bo) = (
+        Phone::start("push-p.example", "93.184.216.76").await,
+        Phone::start("push-q.example", "93.184.216.77").await,
+    );
+    t.has_on("max@example.com", &max, false).await;
+    t.has_on("bo@example.com", &bo, false).await;
+    const ZONE: &str = "America/New_York";
+    t.sql(&format!(
+        "UPDATE settings SET value = '{ZONE}' WHERE key = 'time_zone'"
+    ))
+    .await;
+    let now = highwest::now_ms();
+    let date = time::date_at_ms(now + 86_400_000, ZONE).unwrap();
+    let eight = time::time_on_ms(date, ZONE, 8, 0).unwrap();
+    let task = async |title: &str, owner: &str, by: &str, at: i64| {
+        t.sql(&format!(
+            "INSERT INTO tasks (contact_id, title, due_date, owner_email, created_by, created_at)
+             VALUES ({ada}, '{title}', '{}', {owner}, '{by}', {at})",
+            time::date_string(date)
+        ))
+        .await;
+    };
+    let (owner, own) = ("'max@example.com'", "person:max@example.com");
+    task("Call back", owner, own, 1).await;
+    task("Nobody", "NULL", own, 1).await;
+    let wake = t.db.call(move |c| push::next_due(c, now)).await.unwrap();
+    assert_eq!(wake, Some(eight));
+    // `tell` reads the clock again, so these stay well clear of the hour.
+    assert_eq!(t.tell(eight - now - 60_000).await, 0);
+    assert_eq!(t.tell(eight - now + 1_000).await, 1);
+    let read = max.read();
+    assert_eq!(read[0]["title"], "Ada");
+    assert_eq!(read[0]["body"], "Task due today");
+    assert!(bo.read().is_empty());
+    assert_eq!(t.tell(eight - now + 20_000).await, 0, "once is enough");
+
+    // Later that day: one somebody gave them rings, one they wrote down themselves doesn't.
+    let noon = eight + 4 * 3_600_000;
+    task("Mine", owner, own, noon).await;
+    assert_eq!(t.tell(noon - now + 1_000).await, 0);
+    task("Send offer", owner, "person:bo@example.com", noon).await;
+    task("Send bill", owner, "workflow:1", noon).await;
+    assert_eq!(t.tell(noon - now + 1_000).await, 1);
+    assert_eq!(max.titles(), ["2 tasks are due today"]);
+    task("Done", owner, "workflow:1", noon).await;
+    t.sql("UPDATE tasks SET done_at = 1").await;
+    assert_eq!(t.tell(noon - now + 20 * 60_000).await, 0);
+}
+
+// ---- The phone itself ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_test_rings_the_phone_it_is_pressed_on_and_says_whether_it_was_taken() {
+    let (t, _) = setup_phones().await;
+    let max = Phone::start("push-t.example", "93.184.216.78").await;
+    t.has_on("max@example.com", &max, false).await;
+    let press = async |email: &str| {
+        let form = form_body(&[("endpoint", "https://push-t.example/send/1")]);
+        let tok = t.named_person(email);
+        let (status, h, _) = t
+            .post_form("/phone/test", &tok, Some(ISS), None, &form)
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let to = h[header::LOCATION].to_str().unwrap().to_owned();
+        t.get(&to, Some(&tok)).await.2
+    };
+    let page = press("max@example.com").await;
+    assert!(page.contains("notification service took it") && page.contains("Last reached "));
+    assert_eq!(max.titles(), ["This is a test"]);
+    let page = press("bo@example.com").await;
+    assert!(page.contains("take it. Try again"), "{page}");
+    assert!(max.read().is_empty(), "somebody else's phone");
+    max.answers(503);
+    let page = press("max@example.com").await;
+    assert!(page.contains("take it. Try again") && page.contains("The last one didn"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_ring_for_a_person_goes_now_and_is_kept_only_as_long_as_asked() {
+    let (t, _) = setup_phones().await;
+    let (max, bo) = (
+        Phone::start("push-u.example", "93.184.216.79").await,
+        Phone::start("push-v.example", "93.184.216.80").await,
+    );
+    t.has_on("max@example.com", &max, false).await;
+    t.has_on("bo@example.com", &bo, false).await;
+    let ring = push::ring(
+        &t.state,
+        "max@example.com",
+        "Ada",
+        "Calling",
+        "/today",
+        "call",
+        Duration::from_secs(30),
+    );
+    assert_eq!(ring.await.unwrap(), 1);
+    assert_eq!(max.got.lock().unwrap()[0].0["ttl"], "30");
+    assert_eq!(said(&max), one("Ada", "Calling"));
+    assert!(bo.read().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_kind_has_its_own_switch_on_each_phone() {
+    let (t, ada) = setup_phones().await;
+    let max = Phone::start("push-w.example", "93.184.216.81").await;
+    t.has_on("max@example.com", &max, false).await;
+    assert_eq!(t.string("SELECT quiet FROM phones").await, "[]");
+    let tok = t.named_person("max@example.com");
+    let form = format!("{}&kinds=yes&messages=yes&calls=yes", max.form(false));
+    let (status, _, page) = t.post_form("/phone", &tok, Some(ISS), None, &form).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    assert_eq!(
+        t.string("SELECT quiet FROM phones").await,
+        r#"["leads","bookings","approvals","failures","tasks"]"#
+    );
+    t.message(Some(ada), "waiting", "one").await;
+    assert_eq!(t.tell(0).await, 0);
+    t.message(Some(ada), "received", "two").await;
+    assert_eq!(t.tell(0).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_address_keeps_its_place_and_a_phone_turned_off_stays_off() {
+    let (t, ada) = setup_phones().await;
+    let (max, new) = (
+        Phone::start("push-x.example", "93.184.216.82").await,
+        Phone::start("push-y.example", "93.184.216.83").await,
+    );
+    t.has_on("max@example.com", &max, true).await;
+    t.quiet(r#"["tasks"]"#).await;
+    max.answers(410);
+    t.message(Some(ada), "received", "hello").await;
+    t.tell(0).await;
+    let form = format!(
+        "{}&old=https%3A%2F%2Fpush-x.example%2Fsend%2F1",
+        new.form(false)
+    );
+    let renew = async |email: &str| {
+        let tok = t.named_person(email);
+        t.post_form("/phone/renew", &tok, Some(ISS), None, &form)
+            .await
+            .0
+    };
+    assert_eq!(renew("bo@example.com").await, StatusCode::NOT_FOUND);
+    DNS.name("push-y.example", &[&["10.0.0.5"]]);
+    assert_eq!(renew("max@example.com").await, StatusCode::BAD_REQUEST);
+    DNS.name("push-y.example", &[&["93.184.216.83"]]);
+    assert_eq!(renew("max@example.com").await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        t.string("SELECT endpoint || words || quiet || gone FROM phones")
+            .await,
+        r#"https://push-y.example/send/11["tasks"]0"#
+    );
+    t.message(Some(ada), "received", "again").await;
+    assert_eq!(t.tell(0).await, 1);
+    assert_eq!(said(&new), one("Ada", "again"));
+    t.sql("DELETE FROM phones").await;
+    assert_eq!(renew("max@example.com").await, StatusCode::NOT_FOUND);
+    assert_eq!(t.phones().await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_number_is_what_waits_for_this_person_and_asking_for_it_counts_as_a_visit() {
+    let (t, ada) = setup_phones().await;
+    let (max, bo) = (
+        Phone::start("push-z.example", "93.184.216.84").await,
+        Phone::start("push-0.example", "93.184.216.85").await,
+    );
+    t.has_on("max@example.com", &max, false).await;
+    t.has_on("bo@example.com", &bo, false).await;
+    let number = async |email: &str| {
+        let (status, h, said) = t.get("/phone/state", Some(&t.named_person(email))).await;
+        assert_eq!(
+            (status, &h[header::CACHE_CONTROL]),
+            (StatusCode::OK, &"no-store".parse().unwrap())
+        );
+        let said: Value = serde_json::from_str(&said).unwrap();
+        said["waiting"].as_i64().unwrap()
+    };
+    assert_eq!(number("max@example.com").await, 0);
+    t.sql("UPDATE contacts SET owner_email = 'max@example.com'")
+        .await;
+    t.message(Some(ada), "received", "one").await;
+    t.message(Some(ada), "received", "two").await;
+    t.message(Some(ada), "waiting", "three").await;
+    t.sql(&format!(
+        "INSERT INTO tasks (contact_id, title, due_date, owner_email, created_by, created_at) VALUES
+           ({ada}, 'Late', '2020-01-01', 'max@example.com', 'x', 1), ({ada}, 'Far', '2999-01-01', 'max@example.com', 'x', 1)"
+    ))
+    .await;
+    assert_eq!(number("max@example.com").await, 3);
+    assert_eq!(number("bo@example.com").await, 0);
+    t.sql("UPDATE messages SET handled_at = 1, state = iif(state = 'waiting', 'discarded', state); UPDATE tasks SET done_at = 1")
+        .await;
+    assert_eq!(number("max@example.com").await, 0);
+    let viewer = t.person("viewer");
+    let (status, _, _) = t.get("/phone/state", Some(&viewer)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Somebody who only reads notifications: the worker asks after each, so they keep them.
+    t.tell(0).await;
+    max.read();
+    t.sql("UPDATE staff SET last_seen_at = 1").await;
+    t.message(Some(ada), "received", "four").await;
+    assert_eq!(t.tell(0).await, 0);
+    number("max@example.com").await;
+    t.message(Some(ada), "received", "five").await;
+    assert_eq!(t.tell(0).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn today_carries_the_invitations_hidden_and_a_viewer_gets_no_bell() {
+    let (t, _) = setup_phones().await;
+    let (_, _, page) = t.get("/today", Some(&t.person("member"))).await;
+    for part in [
+        "data-install hidden",
+        "data-invite hidden",
+        "rel=\"apple-touch-icon\" href=\"data:image/png",
+        "viewport-fit=cover",
+        "name=\"theme-color\" content=\"#0a0a0a\" media=\"(prefers-color-scheme: dark)\"",
+        "name=\"apple-mobile-web-app-title\" content=\"HighWest\"",
+    ] {
+        assert!(page.contains(part), "{part}: {page}");
+    }
+    let (_, _, page) = t.get("/today", Some(&t.person("viewer"))).await;
+    assert!(page.contains("data-install hidden") && !page.contains("data-invite"));
+}
+
+#[test]
+fn an_upgrade_keeps_every_phone_its_choice_and_what_it_was_about_to_hear() {
+    let path = tmpdir().join("highwest.db");
+    let mut c = db::open(&path).unwrap();
+    let before = db::MIGRATIONS
+        .iter()
+        .position(|sql| sql.contains("ADD COLUMN quiet"))
+        .unwrap();
+    db::migrate(&mut c, &path, &db::MIGRATIONS[..before]).unwrap();
+    c.execute_batch(
+        "INSERT INTO contacts (id, first_name, source, created_at, updated_at) VALUES (1, 'Ada', 'manual', 1, 1);
+         INSERT INTO phones (id, email, name, endpoint, p256dh, auth, words, created_at)
+           VALUES (3, 'max@example.com', 'iPhone', 'https://push.example/1', x'01', x'02', 1, 9);
+         INSERT INTO messages (id, contact_id, channel, direction, from_addr, body, state, created_at) VALUES
+           (1, 1, 'text', 'in', '+1', 'a', 'received', 1), (2, 1, 'text', 'out', NULL, 'b', 'waiting', 1);
+         DELETE FROM phone_news WHERE message_id = 2;
+         INSERT INTO phone_notices (phone_id, message_id, approval, due_at, created_at) VALUES (3, 1, 0, 5, 1), (3, 2, 1, 6, 1);",
+    )
+    .unwrap();
+    db::migrate(&mut c, &path, db::MIGRATIONS).unwrap();
+    let text = |sql: &str| -> String { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(
+        text("SELECT id || email || words || quiet || gone || created_at FROM phones"),
+        "3max@example.com1[]09"
+    );
+    assert_eq!(
+        text(
+            "SELECT group_concat(kind || message_id || ':' || due_at, ' ' ORDER BY id) FROM phone_notices"
+        ),
+        "messages1:5 approvals2:6"
+    );
+    assert_eq!(text("SELECT group_concat(message_id) FROM phone_news"), "1");
 }

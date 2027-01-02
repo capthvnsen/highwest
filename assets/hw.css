@@ -252,7 +252,7 @@ fieldset.field legend { padding: 0; }
   .mobile-top .phone-menu[open] > summary { background: var(--hover) padding-box; }
   /* The profile and menu buttons: a 32px circle in a 44px target. */
   .profile > summary, .mobile-top .phone-menu > summary { width: 44px; height: 44px; border: 6px solid transparent; border-radius: 50%; background: var(--raised) padding-box; box-shadow: inset 0 0 0 1px var(--border); font-size: var(--t-14); }
-  .phone-menu > .nav { position: fixed; inset: 52px 0 0; align-content: start; overflow-y: auto; padding: var(--s2) var(--s4); background: var(--frame); }
+  .phone-menu > .nav { position: fixed; inset: calc(52px + env(safe-area-inset-top)) 0 0; align-content: start; overflow-y: auto; padding: var(--s2) var(--s4) calc(var(--s2) + env(safe-area-inset-bottom)); background: var(--frame); }
   .phone-menu > .nav a { height: 44px; }
   /* The page under the sheet can't take focus or be read. */
   .surface:has(.phone-menu[open]) > :not(header) { visibility: hidden; }
@@ -415,3 +415,9 @@ a.row:active, .menu-item:active { background: var(--hover); }
 .rows :is(a.row, .row > a):focus-visible { outline-offset: -2px; }
 .today-empty, .board-empty, .conv-empty { color: var(--text-2); }
 .numbered { list-style: decimal; padding-left: var(--s5); }
+.numbered .i { display: inline-block; vertical-align: -3px; }
+/* On the Home Screen pages reach the edges: clear of the camera and the bar under them. */
+body { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+.deal-sheet { padding-bottom: calc(var(--s4) + env(safe-area-inset-bottom)); }
+/* An iPhone zooms into a box with smaller words and stays there. */
+@media (pointer: coarse) { .input, .select, .textarea { font-size: 16px; } }

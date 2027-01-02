@@ -6,7 +6,7 @@ use jiff::civil::{Date, date};
 use jiff::tz::TimeZone;
 use rusqlite::Connection;
 
-const SAM: &str = "sam@example.com";
+pub(super) const SAM: &str = "sam@example.com";
 const KIM: &str = "kim@example.com";
 const LEE: &str = "lee@example.com";
 const STAFF: &str = "person:admin@example.com";

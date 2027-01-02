@@ -149,11 +149,17 @@ pub async fn ring(State(s): S, Extension(me): Extension<Person>) -> Response {
 pub async fn push(State(s): S, Extension(me): Extension<Person>) -> Response {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(12)).await;
-        let said = json!({
-            "title": "Incoming call", "body": "Test caller. Tap to answer.",
-            "tag": "call", "url": "/settings/cx/phone?ring",
-        });
-        let told = push::now(&s, me.email, said).await;
+        let told = push::ring(
+            &s,
+            &me.email,
+            "Incoming call",
+            "Test caller. Tap to answer.",
+            "/settings/cx/phone?ring",
+            "call",
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(|_| "could not look up the phones");
         eprintln!("phone test: push {told:?}");
     });
     "Soon.".into_response()
