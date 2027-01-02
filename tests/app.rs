@@ -764,7 +764,7 @@ async fn the_list_pages_at_fifty() {
     .unwrap();
     let tok = t.person("admin");
     let (_, _, page1) = t.get("/contacts", Some(&tok)).await;
-    assert_eq!(page1.matches("class=\"row\"").count(), 50);
+    assert_eq!(page1.matches("class=\"who\"").count(), 50);
     assert!(page1.contains("P119") && page1.contains("P070") && !page1.contains("P069"));
     let next = page1
         .split("href=\"/contacts?from=")
@@ -783,7 +783,7 @@ async fn the_list_pages_at_fifty() {
         .next()
         .unwrap();
     let (_, _, page3) = t.get(&format!("/contacts?from={next}"), Some(&tok)).await;
-    assert_eq!(page3.matches("class=\"row\"").count(), 20);
+    assert_eq!(page3.matches("class=\"who\"").count(), 20);
     assert!(!page3.contains("Next page"));
 }
 
@@ -13452,6 +13452,8 @@ mod past_run;
 #[path = "app/trial.rs"]
 mod trial;
 
+#[path = "app/contacts.rs"]
+mod contacts;
 #[path = "app/first_run.rs"]
 mod first_run;
 #[path = "app/google.rs"]

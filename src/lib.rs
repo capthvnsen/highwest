@@ -10,6 +10,7 @@ pub mod calendar;
 mod calendar_ui;
 mod canvas;
 mod clients;
+mod contacts_ui;
 mod conversations;
 pub mod cx;
 mod cx_ui;
@@ -565,7 +566,16 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/groups/{id}/stop", post(groups_ui::stop))
         .route("/groups/{id}/resume", post(groups_ui::resume))
         .route("/groups/{id}/delete", post(groups_ui::delete))
-        .route("/contacts", get(web::contacts).post(web::add_contact))
+        .route(
+            "/contacts",
+            get(contacts_ui::contacts).post(web::add_contact),
+        )
+        .route("/contacts/lists", post(contacts_ui::add_list))
+        .route(
+            "/contacts/lists/{id}/delete",
+            post(contacts_ui::delete_list),
+        )
+        .route("/contacts/bulk", post(contacts_ui::bulk))
         .route("/pipeline", get(board_ui::pipeline))
         .route("/pipeline/deals", post(web::add_deal))
         .route("/pipeline/deals/new", get(web::new_deal))

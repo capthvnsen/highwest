@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 /// Every page POST that creates something. A new creating form belongs here.
 const CREATES: &[&str] = &[
     "/contacts",
+    "/contacts/lists",
     "/contacts/{id}/notes",
     "/contacts/{id}/tasks",
     "/contacts/{id}/tags",

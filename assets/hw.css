@@ -121,6 +121,16 @@ button:not(.btn):is([aria-busy="true"], [aria-disabled="true"]) { opacity: 0.45;
 .table-wrap { overflow-x: auto; }
 .table.grid-table th { padding: var(--s3); background: var(--raised); color: var(--text-2); }
 .table.grid-table td { padding: var(--s3); white-space: nowrap; }
+.lists { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.lists a { display: inline-flex; align-items: center; min-height: var(--h-md); padding: 0 var(--s4); border: 1px solid transparent; border-radius: var(--r-sm); color: var(--text-2); font-weight: 500; text-decoration: none; }
+.lists a[aria-current] { border-color: var(--border); color: var(--text); }
+.tick { width: 1%; }
+.who { display: flex; align-items: center; gap: var(--s3); color: inherit; text-decoration: none; }
+.who-name { display: block; font-weight: 600; }
+.narrow { display: none; }
+.bulk { display: grid; gap: var(--s2); }
+.bulk:not(:has(input[name="id"]:checked)) .bulk-bar { display: none; }
+.bulk-bar .input, .bulk-bar .select { width: auto; }
 .deal-sheet { position: fixed; z-index: 30; top: 0; right: 0; bottom: 0; width: min(480px, 100vw); overflow-y: auto; display: grid; align-content: start; gap: var(--s3); padding: var(--s4); background: var(--surface); border-left: 1px solid var(--border); box-shadow: var(--shadow-float); }
 .sheet-head { display: flex; align-items: start; justify-content: space-between; gap: var(--s3); }
 .sheet-head .t-object { overflow-wrap: anywhere; }
@@ -163,6 +173,9 @@ button:not(.btn):is([aria-busy="true"], [aria-disabled="true"]) { opacity: 0.45;
   .table.grid-table td { padding: 0; border: 0; white-space: normal; overflow-wrap: anywhere; }
   .table.grid-table .cell-name { flex-basis: 100%; }
   .table.grid-table .cell-end { margin-left: auto; }
+  .table.people .cell-name { flex: 1; min-width: 0; }
+  .narrow { display: block; }
+  .lists a { min-height: 44px; }
   .stage-switch { display: flex; gap: var(--s1); overflow-x: auto; margin-bottom: var(--s3); }
   .stage-switch a { display: inline-flex; gap: 6px; align-items: center; min-height: 44px; flex: none; padding: var(--s2) var(--s3); border: 1px solid var(--border); border-radius: var(--r-full); color: var(--text-2); text-decoration: none; }
   .stage-switch a[aria-current="page"] { color: var(--text); background: var(--raised); border-color: var(--field-edge); }

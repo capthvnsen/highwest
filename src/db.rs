@@ -77,6 +77,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0076_workflow_moves.sql"),
     include_str!("../migrations/0077_more_notifications.sql"),
     include_str!("../migrations/0079_pipelines.sql"),
+    include_str!("../migrations/0080_contact_lists.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;
@@ -612,7 +613,21 @@ pub struct ContactFilter {
     pub since: Option<i64>,
     /// The rows just before `from` instead, nearest first: the page before it.
     pub before: bool,
+    pub sort: ContactSort,
 }
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum ContactSort {
+    /// Most recently changed first.
+    #[default]
+    Activity,
+    Newest,
+    Name,
+}
+
+/// The words a contact is known by, as `ContactSort::Name` orders them.
+const CONTACT_NAME: &str =
+    "lower(coalesce(nullif(trim(c.first_name || ' ' || c.last_name), ''), c.email, c.phone, ''))";
 
 fn fts_query(q: &str) -> String {
     q.split_whitespace()
@@ -643,28 +658,72 @@ fn like_query(q: &str) -> String {
     format!("%{escaped}%")
 }
 
-/// One page of contacts, most recent activity first; `from` is the last row of the previous page.
+/// One page of contacts in the filter's order; `from` is the sorted-by moment and id of the
+/// previous page's last row. A name is not carried: that page starts after the contact itself.
 pub fn contacts_page(c: &Connection, f: &ContactFilter) -> rusqlite::Result<Vec<ContactRow>> {
     let (at, id) = f.from.unwrap_or((i64::MAX, i64::MAX));
-    let (after, order) = if f.before {
+    let (key, largest_first) = match f.sort {
+        ContactSort::Activity => ("c.updated_at", true),
+        ContactSort::Newest => ("c.created_at", true),
+        ContactSort::Name => (CONTACT_NAME, false),
+    };
+    let (after, order) = if largest_first == f.before {
         (">", "ASC")
     } else {
         ("<", "DESC")
     };
-    let mut sql = format!(
+    let mut sql = String::from(
         "SELECT c.id, c.first_name, c.last_name, c.email, c.phone, c.company, c.updated_at
          FROM contacts c
-         WHERE (c.updated_at, c.id) {after} (?1, ?2)"
+         WHERE ",
     );
-    let mut args = vec![Value::Integer(at), Value::Integer(id)];
+    let mut args = Vec::new();
+    if f.sort != ContactSort::Name {
+        sql.push_str(&format!("({key}, c.id) {after} (?1, ?2)"));
+        args.extend([Value::Integer(at), Value::Integer(id)]);
+    } else if f.from.is_some() {
+        sql.push_str(&format!(
+            "(NOT EXISTS (SELECT 1 FROM contacts WHERE id = ?1)
+              OR ({key}, c.id) {after} (SELECT {key}, c.id FROM contacts c WHERE c.id = ?1))"
+        ));
+        args.push(Value::Integer(id));
+    } else {
+        sql.push('1');
+    }
     contact_where(f, &mut sql, &mut args);
-    sql.push_str(&format!(
-        " ORDER BY c.updated_at {order}, c.id {order} LIMIT ?"
-    ));
+    sql.push_str(&format!(" ORDER BY {key} {order}, c.id {order} LIMIT ?"));
     let limit = if f.limit == 0 { PAGE } else { f.limit };
     args.push(Value::Integer(limit as i64 + 1));
     let mut st = c.prepare(&sql)?;
     st.query_map(params_from_iter(args), contact_row)?.collect()
+}
+
+/// Every contact the search and filters match.
+pub fn count_contacts(c: &Connection, f: &ContactFilter) -> rusqlite::Result<i64> {
+    let mut sql = String::from("SELECT count(*) FROM contacts c WHERE 1");
+    let mut args = Vec::new();
+    contact_where(f, &mut sql, &mut args);
+    c.query_row(&sql, params_from_iter(args), |r| r.get(0))
+}
+
+/// When each of these contacts was added, and its tags: one query for a page of rows.
+pub fn contact_extras(
+    c: &Connection,
+    ids: &[i64],
+) -> rusqlite::Result<HashMap<i64, (i64, Vec<String>)>> {
+    let mut st = c.prepare(
+        "SELECT c.id, c.created_at, t.tag FROM contacts c
+         LEFT JOIN contact_tags t ON t.contact_id = c.id
+         WHERE c.id IN (SELECT value FROM json_each(?1))
+         ORDER BY t.tag",
+    )?;
+    let mut rows = st.query([serde_json::json!(ids).to_string()])?;
+    let mut out = HashMap::<i64, (i64, Vec<String>)>::new();
+    while let Some(r) = rows.next()? {
+        let entry = out.entry(r.get(0)?).or_insert((r.get(1)?, Vec::new()));
+        entry.1.extend(r.get::<_, Option<String>>(2)?);
+    }
+    Ok(out)
 }
 
 /// Adds the list's search and filters to a query over `contacts c` that has a WHERE already.
@@ -1806,6 +1865,37 @@ pub fn update_contact(
         Err(e) if duplicate(&e, "email") => Ok(UpdateResult::EmailTaken),
         Err(e) if duplicate(&e, "phone") => Ok(UpdateResult::PhoneTaken),
         Err(e) => Err(e),
+    }
+}
+
+/// Gives a contact to someone, or to nobody, saying so as an edit of the contact does. Unlike
+/// an edit it touches nothing else: nobody has looked at their email.
+pub fn set_owner(
+    c: &Connection,
+    id: i64,
+    owner: Option<&str>,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let Some(old) = contact(c, id)? else {
+        return Ok(());
+    };
+    if old.owner_email.as_deref() == owner {
+        return Ok(());
+    }
+    c.execute(
+        "UPDATE contacts SET owner_email = ?1, updated_at = ?2 WHERE id = ?3",
+        params![owner, now, id],
+    )?;
+    let to = owner.unwrap_or("");
+    let object = format!("contact:{id}");
+    if cause_of(actor) == "agent" {
+        let from = old.owner_email.as_deref().unwrap_or("(empty)");
+        let to = if to.is_empty() { "(empty)" } else { to };
+        let detail = format!("owner: {from} → {to}");
+        activity(c, actor, "edited contact", &object, &detail, now)
+    } else {
+        activity(c, actor, "changed owner", &object, to, now)
     }
 }
 

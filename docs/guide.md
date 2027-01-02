@@ -32,6 +32,12 @@ Calls are live: the caller can interrupt, and the voice is natural. That needs H
 
 Turning Calls off connects the number to whatever answered it before. With Telnyx, HighWest adds a TeXML application named HighWest to your account; putting callers through to a person needs an outbound voice profile there.
 
+## Contacts
+
+Contacts is a table you can search, filter and sort. "Add list" saves the search, filters and sort you are looking at under a name, for the whole team; there can be 20. Saving or deleting a list needs the right to change contacts.
+
+Tick contacts on a page to add or remove a tag, set their owner or archive them together. Adding a tag and archiving ask first: a tag can start workflows that text or email people, and the question names them.
+
 ## Pipelines
 
 An admin adds, renames, reorders and removes pipelines in Settings, Pipeline stages. Each has its own stages and its own Won and Lost, and the Opportunities board switches between them. An opportunity moves to another pipeline when you pick one of that pipeline's stages. A pipeline can't be removed while it holds opportunities or a workflow uses it, and the last one stays.

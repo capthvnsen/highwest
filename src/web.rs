@@ -670,21 +670,6 @@ pub(crate) fn url_encode(s: &str) -> String {
         .collect()
 }
 
-#[derive(Deserialize, Default)]
-pub struct ListQuery {
-    from: Option<String>,
-    before: Option<String>,
-    #[serde(default)]
-    q: String,
-    #[serde(default)]
-    tag: String,
-    #[serde(default)]
-    owner: String,
-    #[serde(default)]
-    state: String,
-    saved: Option<String>,
-}
-
 pub(crate) fn initials(first: &str, last: &str, fallback: &str) -> String {
     let pick: String = match (first.chars().next(), last.chars().next()) {
         (Some(a), Some(b)) => [a, b].into_iter().collect(),
@@ -738,32 +723,8 @@ pub(crate) fn title_of(
     shown_phone(found).into_owned()
 }
 
-fn list_path(q: &str, tag: &str, owner: &str, state: &str, from: Option<&str>) -> String {
-    let mut parts = Vec::new();
-    if !q.is_empty() {
-        parts.push(format!("q={}", url_encode(q)));
-    }
-    if !tag.is_empty() {
-        parts.push(format!("tag={}", url_encode(tag)));
-    }
-    if !owner.is_empty() {
-        parts.push(format!("owner={}", url_encode(owner)));
-    }
-    if !state.is_empty() {
-        parts.push(format!("state={}", url_encode(state)));
-    }
-    if let Some(from) = from {
-        parts.push(format!("from={from}"));
-    }
-    if parts.is_empty() {
-        "/contacts".into()
-    } else {
-        format!("/contacts?{}", parts.join("&"))
-    }
-}
-
 /// The way in while there is nobody yet: Contacts and an empty Today both lead with it.
-fn first_contact_actions(me: &Person) -> Markup {
+pub(crate) fn first_contact_actions(me: &Person) -> Markup {
     html! {
         @if me.role.can_write() {
             div.state-actions {
@@ -772,186 +733,6 @@ fn first_contact_actions(me: &Person) -> Markup {
             }
         }
     }
-}
-
-pub async fn contacts(
-    State(s): S,
-    Extension(me): Extension<Person>,
-    h: HeaderMap,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    if q.q.contains('\0') {
-        return bare(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Search text is not valid.",
-        );
-    }
-    let cursor = |f: &str| {
-        let (at, id) = f.split_once('.')?;
-        Some((at.parse().ok()?, id.parse().ok()?))
-    };
-    let before = q.before.as_deref().and_then(cursor);
-    let from = before.or_else(|| q.from.as_deref().and_then(cursor));
-    let filter = ContactFilter {
-        from,
-        before: before.is_some(),
-        q: q.q.trim().to_owned(),
-        tag: tag_name(&q.tag),
-        owner: match q.owner.as_str() {
-            "mine" => me.email.clone(),
-            other => other.to_owned(),
-        },
-        state: match q.state.as_str() {
-            "archived" | "all" => q.state.clone(),
-            _ => String::new(),
-        },
-        ..Default::default()
-    };
-    let result =
-        s.db.call(move |c| {
-            let rows = db::contacts_page(c, &filter)?;
-            let tags = db::tags_in_use(c)?;
-            let staff = db::staff_list(c)?;
-            Ok((
-                rows,
-                tags,
-                staff,
-                db::any_contact(c)?,
-                db::contact_spread(c)?,
-            ))
-        })
-        .await;
-    let Ok((mut rows, tags, staff, any, (owners_differ, archived))) = result else {
-        return oops();
-    };
-    if before.is_some() {
-        // Nothing before these: they are the first page.
-        if rows.len() <= db::PAGE {
-            return Redirect::to(&list_path(&q.q, &q.tag, &q.owner, &q.state, None))
-                .into_response();
-        }
-        rows.truncate(db::PAGE);
-        rows.reverse();
-    }
-    let more = before.is_some() || rows.len() > db::PAGE;
-    rows.truncate(db::PAGE);
-    let next = rows.last().filter(|_| more).map(|last| {
-        let f = format!("{}.{}", last.updated_at, last.id);
-        list_path(&q.q, &q.tag, &q.owner, &q.state, Some(&f))
-    });
-    let previous = from.map(|_| {
-        let first = list_path(&q.q, &q.tag, &q.owner, &q.state, None);
-        match rows.first() {
-            Some(r) => {
-                let and = if first.contains('?') { '&' } else { '?' };
-                format!("{first}{and}before={}.{}", r.updated_at, r.id)
-            }
-            None => first,
-        }
-    });
-    let now = now_ms();
-    let can_write = me.role.can_write();
-    let filtering =
-        !q.q.trim().is_empty() || !q.tag.is_empty() || !q.owner.is_empty() || !q.state.is_empty();
-    let empty = rows.is_empty() && from.is_none() && !filtering;
-    let no_match = rows.is_empty() && filtering;
-    let back = list_path(&q.q, &q.tag, &q.owner, &q.state, q.from.as_deref());
-    let body = html! {
-        main.page {
-            div.page-head {
-                h1.t-page { "Contacts" }
-                @if can_write && !empty { a.btn.btn-primary href="/contacts/new" { (icon(PLUS)) "Add contact" } }
-            }
-            @if q.saved.as_deref() == Some("deleted") { p.notice role="status" { "Contact deleted." } }
-            // Nothing to search until there is someone, archived or not.
-            @if any || filtering { form.toolbar method="get" action="/contacts" {
-                div.search {
-                    (icon(SEARCH))
-                    input.input type="search" name="q" value=(q.q) autocomplete="off" aria-label="Search" placeholder="Search contacts";
-                }
-                // A filter shows once it can narrow the list, and stays while it is narrowing it.
-                @if !tags.is_empty() || !q.tag.is_empty() {
-                    select.select.toolbar-select name="tag" aria-label="Tag" {
-                        option value="" selected[q.tag.is_empty()] { "All tags" }
-                        @for tag in &tags {
-                            option value=(tag) selected[*tag == q.tag] { (tag) }
-                        }
-                    }
-                }
-                @if owners_differ || !q.owner.is_empty() {
-                    select.select.toolbar-select name="owner" aria-label="Owner" {
-                        option value="" selected[q.owner.is_empty()] { "Everyone" }
-                        option value="mine" selected[q.owner == "mine"] { "Mine" }
-                        option value="__none" selected[q.owner == "__none"] { "Unassigned" }
-                        @for person in &staff {
-                            @if person.email != me.email {
-                                option value=(person.email) selected[person.email == q.owner] { (person.name) }
-                            }
-                        }
-                    }
-                }
-                @if archived || !q.state.is_empty() {
-                    select.select.toolbar-select name="state" aria-label="State" {
-                        option value="" selected[q.state.is_empty()] { "Active" }
-                        option value="archived" selected[q.state == "archived"] { "Archived" }
-                        option value="all" selected[q.state == "all"] { "All" }
-                    }
-                }
-                button.btn type="submit" { "Search" }
-            } }
-            @if !empty && !no_match && q.state != "archived" && me.role == crate::auth::Role::Admin && me.agent.is_none() {
-                p.t-meta {
-                    @if filtering {
-                        a.link-quiet href=(crate::groups_ui::new_path("", &q.q, &q.tag, &q.owner)) { "Message this group" }
-                    } @else { a.link-quiet href="/groups" { "Group messages" } }
-                }
-            }
-            @if empty {
-                div.state {
-                    h2.t-section { "No contacts yet" }
-                    p.t-meta { "People you add or import, and form answers, show here." }
-                    (first_contact_actions(&me))
-                }
-            } @else if no_match {
-                div.state {
-                    h2.t-section { "No contacts match" }
-                    div.state-actions { a.btn href="/contacts" { "Clear search" } }
-                }
-            } @else {
-                div.rows {
-                    @for r in &rows {
-                        @let name = format!("{} {}", r.first_name, r.last_name).trim().to_owned();
-                        @let title = [Some(name.as_str()), r.email.as_deref(), r.phone.as_deref()].into_iter().flatten().find(|t| !t.is_empty()).unwrap_or("");
-                        @let sub = [Some(r.company.as_str()), r.email.as_deref(), r.phone.as_deref()].into_iter().flatten().find(|t| !t.is_empty() && *t != title);
-                        @let (title, sub) = (shown_phone(title), sub.map(shown_phone));
-                        a.row href=(format!("/contacts/{}", r.id)) {
-                            span.tile { (initials(&r.first_name, &r.last_name, &title)) }
-                            div.row-main {
-                                span.row-title { span { (title) } }
-                                @if let Some(sub) = sub { span.row-sub { (sub) } }
-                            }
-                            span.row-end.t-meta { (ago(now, r.updated_at)) }
-                        }
-                    }
-                }
-                @if previous.is_some() || next.is_some() {
-                    div.pager {
-                        @if let Some(previous) = previous { a.btn href=(previous) { "Previous page" } }
-                        @if let Some(next) = next { a.btn href=(next) { "Next page" } }
-                    }
-                }
-            }
-        }
-    };
-    shell(
-        &me,
-        theme_of(&h),
-        &back,
-        "Contacts",
-        &[("Contacts", "/contacts")],
-        body,
-    )
-    .into_response()
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -1233,7 +1014,7 @@ pub(crate) fn contact_as_form(c: &Contact) -> ContactForm {
     }
 }
 
-fn viewer_refused() -> Response {
+pub(crate) fn viewer_refused() -> Response {
     bare(
         StatusCode::FORBIDDEN,
         "You can see contacts but not change them.",

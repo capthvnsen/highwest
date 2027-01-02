@@ -54,10 +54,10 @@ const ICONS: [(&str, &str); 6] = [
     ("task", "M5 12l5 5L20 7"),
     ("book", "M4 6h16v14H4zM4 10h16M8 3v4M16 3v4"),
 ];
-const FILTER: &str = "M4 5h16l-6 8v6l-4-2v-4z";
+pub(crate) const FILTER: &str = "M4 5h16l-6 8v6l-4-2v-4z";
 const GRID: &str = "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z";
 const LINES: &str = "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01";
-const IMPORT: &str = "M12 4v11M7 11l5 5 5-5M5 20h14";
+pub(crate) const IMPORT: &str = "M12 4v11M7 11l5 5 5-5M5 20h14";
 
 #[derive(Deserialize, Default, Clone)]
 #[serde(default)]

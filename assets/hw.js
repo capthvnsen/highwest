@@ -359,6 +359,11 @@ document.addEventListener("change", (event) => {
   if (waitingUntil) waitingUntil.hidden = event.target.value !== "until";
 });
 
+document.querySelectorAll("[data-tick-all]").forEach((all) => {
+  all.hidden = false;
+  all.addEventListener("change", () => all.closest("table").querySelectorAll('input[name="id"]').forEach((box) => (box.checked = all.checked)));
+});
+
 document.querySelectorAll("[data-copy]").forEach((button) => {
   const target = document.getElementById(button.dataset.copy);
   if (!target || !navigator.clipboard) return;
