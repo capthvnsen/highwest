@@ -81,15 +81,15 @@ button:not(.btn):is([aria-busy="true"], [aria-disabled="true"]) { opacity: 0.45;
   /* The "…" menu opens leftwards, so its button stays at the right edge. */
   .object-actions .actions-menu { margin-left: auto; }
 }
-.board { display: flex; gap: var(--s3); align-items: stretch; min-height: 60vh; overflow-x: auto; padding-bottom: var(--s2); }
-.stage-col { display: flex; flex-direction: column; flex: 1 0 240px; min-width: 0; background: var(--raised); border-top: 3px solid var(--field-edge); border-radius: var(--r-sm); }
+.board { display: flex; gap: var(--s3); align-items: stretch; min-height: calc(100vh - 200px); overflow-x: auto; padding-bottom: var(--s2); }
+.stage-col { display: flex; flex-direction: column; flex: 1 0 256px; min-width: 0; background: var(--raised); border-top: 3px solid var(--field-edge); border-radius: var(--r-sm); }
 .stage-closed { flex: 0 0 132px; }
 .stage-head { padding: var(--s3) var(--s3) 0; }
 .stage-head h2 { font-size: var(--t-14); font-weight: 600; }
 .stage-head h2 a { text-decoration: none; }
 .stage-sum { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 var(--s2); color: var(--text-2); }
 .stage-sum strong { color: var(--text); font-weight: 600; }
-.stage-cards { display: grid; flex: 1; gap: var(--s2); align-content: start; min-height: 72px; padding: var(--s2); }
+.stage-cards { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; gap: var(--s2); align-content: start; min-height: 72px; padding: var(--s2); }
 .deal-card { display: grid; gap: var(--s2); padding: var(--s3); background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm); }
 .deal-card[draggable="true"] { cursor: grab; }
 .deal-card.dragging { opacity: 0.45; }
@@ -100,8 +100,8 @@ button:not(.btn):is([aria-busy="true"], [aria-disabled="true"]) { opacity: 0.45;
 .card-facts { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 2px var(--s2); margin: 0; color: var(--text-2); }
 .card-facts dd { margin: 0; color: var(--text); font-weight: 500; overflow-wrap: anywhere; }
 .deal-contact { text-decoration: none; }
-.card-links { display: flex; align-items: center; gap: 2px; padding-top: var(--s2); border-top: 1px solid var(--border); }
-.card-links a:not(.btn) { position: relative; display: inline-grid; place-items: center; width: 30px; height: 28px; color: var(--text-3); border-radius: var(--r-sm); }
+.card-links { display: flex; flex-wrap: wrap; align-items: center; gap: 0; padding-top: var(--s2); border-top: 1px solid var(--border); }
+.card-links a:not(.btn) { position: relative; display: inline-grid; place-items: center; width: 27px; height: 28px; color: var(--text-3); border-radius: var(--r-sm); }
 .card-links a:not(.btn):hover { background: var(--hover); color: var(--text); }
 .card-links i { position: absolute; top: -2px; right: -2px; min-width: 14px; border-radius: 9px; background: var(--accent); color: var(--on-accent); font-size: 10px; font-style: normal; font-weight: 600; line-height: 14px; text-align: center; }
 .card-links .deal-move { margin-left: auto; }
@@ -166,6 +166,9 @@ button:not(.btn):is([aria-busy="true"], [aria-disabled="true"]) { opacity: 0.45;
   .page-bar .tabs a { min-height: 44px; }
   .card-links a:not(.btn) { width: 40px; height: 44px; }
   .bar-pipeline, .bar-pipeline .btn { width: 100%; }
+  .bar-import { display: none; }
+  .card-facts { align-items: center; }
+  .tick { width: auto; }
   .bar-row .search { flex-basis: 100%; }
   .table.grid-table, .grid-table tbody { display: block; }
   .grid-table thead, .table.grid-table .fold { display: none; }
