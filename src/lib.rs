@@ -405,6 +405,13 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/settings/stages/{id}/move", post(stages::shift_page))
         .route("/settings/stages/{id}/remove", post(stages::remove_page))
+        .route("/settings/pipelines", post(stages::new_pipeline))
+        .route("/settings/pipelines/{id}", post(stages::save_pipeline))
+        .route("/settings/pipelines/{id}/move", post(stages::move_pipeline))
+        .route(
+            "/settings/pipelines/{id}/remove",
+            post(stages::drop_pipeline),
+        )
         .route(
             "/settings/move/workflows",
             get(move_workflows_ui::list_page)

@@ -13529,6 +13529,9 @@ mod rebuild;
 #[path = "app/stages.rs"]
 mod stages;
 
+#[path = "app/pipelines.rs"]
+mod pipelines;
+
 #[path = "app/runs.rs"]
 mod runs;
 

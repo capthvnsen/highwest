@@ -1343,7 +1343,7 @@ fn view_contact(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
                 "value": d.value_cents,
                 "currency": d.currency,
                 "owner": d.owner_email,
-                "untrusted": { "title": d.title, "stage": d.stage_name },
+                "untrusted": { "title": d.title, "stage": d.stage_label },
             })
         })
         .collect();
@@ -1776,7 +1776,7 @@ fn list_deals(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
                 "updatedAt": when(d.updated_at),
                 "untrusted": {
                     "title": d.title,
-                    "stage": d.stage_name,
+                    "stage": d.stage_label,
                     "contactName": format!("{} {}", d.contact_first_name, d.contact_last_name).trim(),
                 },
             })
@@ -1955,9 +1955,14 @@ fn touched_by_another(c: &Connection, id: i64, actor: &str) -> rusqlite::Result<
 fn list_stages(c: &Connection, ctx: &Ctx, i: &Input) -> Out {
     let home = "/pipeline";
     let (from, limit) = page_of(ctx, i, home)?;
+    let pipelines = db::pipelines(c)?;
     let items = db::stage_list(c)?
         .into_iter()
-        .map(|s| json!({ "id": s.id, "kind": s.kind, "untrusted": { "name": s.name } }))
+        .map(|s| {
+            let pipeline = pipelines.iter().find(|p| p.0 == s.pipeline_id);
+            json!({ "id": s.id, "kind": s.kind, "pipelineId": s.pipeline_id,
+                "untrusted": { "name": s.label, "pipeline": pipeline.map(|p| p.1.as_str()) } })
+        })
         .collect();
     let (stages, next) = paged(items, from, limit);
     Ok(answer(
@@ -3307,7 +3312,9 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "CREATE TABLE connections (channel TEXT, state TEXT);
-             CREATE TABLE stages (id INTEGER, name TEXT, kind TEXT, position INTEGER);
+             CREATE TABLE pipelines (id INTEGER, name TEXT, position INTEGER);
+             CREATE TABLE stages (id INTEGER, name TEXT, kind TEXT, position INTEGER,
+               pipeline_id INTEGER);
              CREATE TABLE staff (email TEXT);
              CREATE TABLE custom_fields (id INTEGER, key TEXT, name TEXT, kind TEXT, options TEXT,
                archived_at INTEGER);",

@@ -195,6 +195,7 @@ pub fn take(real: &ReadOnly, ask: &Ask, start: i64) -> rusqlite::Result<Taken> {
         "settings",
         "staff",
         "people",
+        "pipelines",
         "stages",
         "connections",
         "inbox_state",

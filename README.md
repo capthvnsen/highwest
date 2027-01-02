@@ -131,7 +131,7 @@ Compared in December 2026. HighWest is not connected with GoHighLevel. If we got
 
 An admin pastes in a read-only key, sees what will come, and presses go. HighWest only reads the old account, and the move itself sends nothing to your customers.
 
-- **Comes over:** contacts, notes, tasks, tags, custom fields, opt-outs, one pipeline's deals, recent texts and emails, and coming appointments.
+- **Comes over:** contacts, notes, tasks, tags, custom fields, opt-outs, every pipeline you tick, recent texts and emails, and coming appointments.
 - **Comes over as drafts:** workflows, turned off, each with a list of what to check.
 - **Has its own guided steps:** [your phone number](docs/move-number.md) and [your sending email address](docs/move-email.md).
 - **You set up again:** forms, email templates, opening hours and other connections. The page lists them.
@@ -143,7 +143,7 @@ This is on `main` too, and comes with the next release. [What moves, in detail](
 HighWest is for a small business that captures leads and follows them up. It leaves these out:
 
 - Website and funnel builders, courses, communities, payments, invoices and social media messages.
-- More than one pipeline, or money in anything but US dollars.
+- Money in anything but US dollars.
 - Texting from numbers outside the US and Canada, or from toll-free ones.
 - Writing bookings into Google Calendar. It only reads when people are busy.
 

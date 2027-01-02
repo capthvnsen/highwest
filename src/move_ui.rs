@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Markup, html};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 type S = State<Arc<AppState>>;
@@ -157,7 +157,7 @@ fn stays_behind() -> Markup {
                 li { "Finished tasks." }
                 li { "Who agreed to texts, unless you pick the tag or custom field that says so, before you move in." }
                 li { "A country with no other part of an address." }
-                li { "All pipelines but the one you pick." }
+                li { "Pipelines you leave unticked." }
             }
             div.section-head { h2.t-section { "What to set up again by hand" } }
             ul.stack-sm {
@@ -273,15 +273,15 @@ fn preview(m: &Move, team: &HashSet<String>, dailies: &[String], problem: Option
                 p { "Each calendar becomes a booking type that is off until you turn it on. The old account may still send its own reminders." }
             }
             @if d.pipelines.iter().any(|p| p.deals > 0) {
-                p { "The pipeline's stages are added after yours. Won deals go to Won, lost and abandoned ones to Lost. Amounts are taken as US dollars, because the old account doesn't give the currency." }
+                p { "Each pipeline comes with its stages and deals. One named like a pipeline here joins it. Won deals go to their pipeline's Won, lost and abandoned ones to its Lost. Amounts are taken as US dollars, because the old account doesn't give the currency." }
             }
             form.stack #move-start method="post" action="/settings/move/start" data-native {
                 @if d.pipelines.len() > 1 {
                     fieldset.field {
-                        legend { "HighWest has one pipeline. Which one comes?" }
+                        legend { "Which pipelines come?" }
                         @for p in &d.pipelines {
                             label.choice {
-                                input type="radio" name="pipeline" value=(p.id) required;
+                                input.check type="checkbox" name=(format!("pipeline_{}", p.id)) value="yes" checked;
                                 span { (p.name) ", " (count(p.deals, "deal", "deals")) }
                             }
                         }
@@ -388,6 +388,7 @@ fn came(d: &Data) -> Markup {
         ("fields", "custom field added", "custom fields added"),
         ("notes", "note", "notes"),
         ("tasks", "open task", "open tasks"),
+        ("pipelines", "pipeline added", "pipelines added"),
         ("stages", "stage added", "stages added"),
         ("deals", "deal", "deals"),
         ("texts", "text", "texts"),
@@ -726,7 +727,9 @@ fn gone(s: &AppState, fine: bool) -> Response {
 
 #[derive(Deserialize)]
 pub struct StartForm {
-    pipeline: Option<String>,
+    /// A `pipeline_<old id>` for each one ticked.
+    #[serde(flatten)]
+    ticked: HashMap<String, String>,
     consent: Option<String>,
     /// The field, if any, and the tag or value the page asked about.
     #[serde(default)]
@@ -749,8 +752,11 @@ pub async fn start(
         let field = Some(f.consent_field).filter(|id| !id.is_empty());
         (field, f.consent_yes)
     });
+    let picked: Vec<String> = (f.ticked.keys())
+        .filter_map(|k| k.strip_prefix("pipeline_").map(str::to_owned))
+        .collect();
     let started =
-        s.db.call(move |c| mv::start(c, f.pipeline.as_deref(), vouched, &by, now_ms()))
+        s.db.call(move |c| mv::start(c, &picked, vouched, &by, now_ms()))
             .await;
     match started {
         Ok(Err(why)) => show(&s, &me, &h, Some(why), "").await,

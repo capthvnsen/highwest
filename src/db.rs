@@ -76,6 +76,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0075_move_in.sql"),
     include_str!("../migrations/0076_workflow_moves.sql"),
     include_str!("../migrations/0077_more_notifications.sql"),
+    include_str!("../migrations/0079_pipelines.sql"),
 ];
 
 type MigrationHook = fn(&Connection) -> rusqlite::Result<()>;
@@ -2099,6 +2100,9 @@ pub struct Stage {
     pub name: String,
     pub position: f64,
     pub kind: String,
+    pub pipeline_id: i64,
+    /// The name, after the pipeline's when there is more than one: what a person picks by.
+    pub label: String,
 }
 
 fn stage_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Stage> {
@@ -2107,22 +2111,32 @@ fn stage_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Stage> {
         name: r.get(1)?,
         position: r.get(2)?,
         kind: r.get(3)?,
+        pipeline_id: r.get(4)?,
+        label: r.get(5)?,
     })
 }
 
+const STAGE_SELECT: &str = "SELECT s.id, s.name, s.position, s.kind, s.pipeline_id,
+       iif((SELECT count(*) FROM pipelines) > 1, p.name || ': ' || s.name, s.name)
+       FROM stages s JOIN pipelines p ON p.id = s.pipeline_id";
+
+/// Every pipeline's id and name, in order.
+pub fn pipelines(c: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
+    let mut st = c.prepare_cached("SELECT id, name FROM pipelines ORDER BY position, id")?;
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+}
+
+/// Every stage, pipeline by pipeline.
 pub fn stage_list(c: &Connection) -> rusqlite::Result<Vec<Stage>> {
-    let mut st =
-        c.prepare_cached("SELECT id, name, position, kind FROM stages ORDER BY position, id")?;
+    let mut st = c.prepare_cached(&format!(
+        "{STAGE_SELECT} ORDER BY p.position, p.id, s.position, s.id"
+    ))?;
     st.query_map([], stage_row)?.collect()
 }
 
 pub fn stage(c: &Connection, id: i64) -> rusqlite::Result<Option<Stage>> {
-    c.query_row(
-        "SELECT id, name, position, kind FROM stages WHERE id = ?1",
-        [id],
-        stage_row,
-    )
-    .optional()
+    c.query_row(&format!("{STAGE_SELECT} WHERE s.id = ?1"), [id], stage_row)
+        .optional()
 }
 
 pub struct Deal {
@@ -2143,6 +2157,9 @@ pub struct Deal {
     pub contact_phone: Option<String>,
     pub stage_name: String,
     pub stage_kind: String,
+    /// `Stage::label` of its stage.
+    pub stage_label: String,
+    pub pipeline_id: i64,
 }
 
 fn deal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Deal> {
@@ -2164,16 +2181,20 @@ fn deal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Deal> {
         contact_phone: r.get(14)?,
         stage_name: r.get(15)?,
         stage_kind: r.get(16)?,
+        stage_label: r.get(17)?,
+        pipeline_id: r.get(18)?,
     })
 }
 
 const DEAL_SELECT: &str =
     "SELECT d.id, d.contact_id, d.title, d.value_cents, d.currency, d.stage_id,
        d.owner_email, d.position, d.created_at, d.updated_at, d.closed_at,
-       c.first_name, c.last_name, c.email, c.phone, s.name, s.kind
+       c.first_name, c.last_name, c.email, c.phone, s.name, s.kind,
+       iif((SELECT count(*) FROM pipelines) > 1, p.name || ': ' || s.name, s.name), s.pipeline_id
        FROM deals d
        JOIN contacts c ON c.id = d.contact_id
-       JOIN stages s ON s.id = d.stage_id";
+       JOIN stages s ON s.id = d.stage_id
+       JOIN pipelines p ON p.id = s.pipeline_id";
 
 pub fn deal(c: &Connection, id: i64) -> rusqlite::Result<Option<Deal>> {
     c.query_row(&format!("{DEAL_SELECT} WHERE d.id = ?1"), [id], deal_row)
@@ -2228,14 +2249,29 @@ pub struct BoardColumn {
     pub next: Option<(f64, i64)>,
 }
 
-/// One page of cards per stage, ordered for rendering. `cursors` holds (stage, position, id)
+/// One pipeline's columns, with every pipeline's id and name for the switcher.
+pub struct Board {
+    pub pipelines: Vec<(i64, String)>,
+    pub pipeline: i64,
+    pub columns: Vec<BoardColumn>,
+}
+
+/// One page of cards per stage of a pipeline, ordered for rendering. A pipeline that isn't there
+/// shows the first. `cursors` holds (stage, position, id)
 /// triples for stages being paged beyond their first page. Counts and totals are SQL
 /// aggregates over every deal, so they stay honest no matter which page is drawn.
 pub fn pipeline_board(
     c: &Connection,
+    pipeline: Option<i64>,
     cursors: &[(i64, f64, i64)],
-) -> rusqlite::Result<Vec<BoardColumn>> {
-    let stages = stage_list(c)?;
+) -> rusqlite::Result<Board> {
+    let pipelines = pipelines(c)?;
+    let pipeline = pipeline
+        .filter(|id| pipelines.iter().any(|p| p.0 == *id))
+        .or_else(|| pipelines.first().map(|p| p.0))
+        .unwrap_or(0);
+    let mut stages = stage_list(c)?;
+    stages.retain(|s| s.pipeline_id == pipeline);
     let mut aggregates =
         std::collections::BTreeMap::<i64, std::collections::BTreeMap<String, (i64, i64)>>::new();
     {
@@ -2300,7 +2336,11 @@ pub fn pipeline_board(
             next,
         });
     }
-    Ok(out)
+    Ok(Board {
+        pipelines,
+        pipeline,
+        columns: out,
+    })
 }
 
 #[derive(Clone)]
@@ -2471,7 +2511,10 @@ pub fn add_deal_in(
         "deal_created",
         n.contact_id,
         Some(id),
-        format!("{{\"stage\":{}}}", n.stage_id),
+        format!(
+            "{{\"stage\":{},\"pipeline\":{},\"toKind\":\"{}\"}}",
+            n.stage_id, stage.pipeline_id, stage.kind
+        ),
         by,
         now,
     )?;
@@ -2667,14 +2710,16 @@ pub fn move_deal_in(
         "UPDATE contacts SET updated_at = ?1 WHERE id = ?2",
         params![now, moving.contact_id],
     )?;
+    // The kinds are kept so that reports still count it when the stages are gone.
+    let from_kind = stage(tx, moving.stage_id)?.map_or_else(String::new, |s| s.kind);
     event(
         tx,
         "deal_moved",
         moving.contact_id,
         Some(id),
         format!(
-            "{{\"fromStage\":{},\"toStage\":{},\"position\":{position}}}",
-            moving.stage_id, stage_id
+            "{{\"fromStage\":{},\"toStage\":{},\"position\":{position},\"fromKind\":\"{from_kind}\",\"toKind\":\"{}\"}}",
+            moving.stage_id, stage_id, target.kind
         ),
         by,
         now,
@@ -2686,7 +2731,7 @@ pub fn move_deal_in(
         &format!("deal:{id}"),
         &format!(
             "{} from {} to {}",
-            moving.title, moving.stage_name, target.name
+            moving.title, moving.stage_label, target.label
         ),
         now,
     )?;

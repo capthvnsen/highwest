@@ -407,7 +407,7 @@ async fn connect(t: &T) {
 
 async fn go(t: &T) {
     let (status, to) = t
-        .sends("/settings/move/start", "admin", &[("pipeline", "p1")])
+        .sends("/settings/move/start", "admin", &[("pipeline_p1", "yes")])
         .await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
 }
@@ -453,6 +453,65 @@ async fn everything(t: &T) -> String {
         all.push_str(&format!("{table}: {rows}\n"));
     }
     all
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_ticked_pipeline_comes_and_twice_adds_nothing() {
+    let mut old = an_account();
+    let mut won = old.deals[1].clone();
+    won["id"] = "d9".into();
+    won["name"] = "Repair won".into();
+    won["pipelineId"] = "p2".into();
+    won["pipelineStageId"] = "p2-a".into();
+    let mut open = won.clone();
+    open["id"] = "d10".into();
+    open["name"] = "Repair open".into();
+    open["pipelineStageId"] = "p2-b".into();
+    open["status"] = "open".into();
+    old.deals.extend([won, open]);
+    let (t, _fake) = setup_move(old).await;
+    let on_new = t
+        .live_workflow(
+            json!({ "v": 2, "triggers": [{ "type": "deal_created" }], "start": "a",
+            "nodes": { "a": { "type": "add_tag", "tag": "ran", "next": null } } }),
+        )
+        .await;
+    t.sql(&format!(
+        "UPDATE workflows SET settings = '{{\"reentry\":true}}' WHERE id = {on_new}"
+    ))
+    .await;
+    connect(&t).await;
+    let both = [("pipeline_p1", "yes"), ("pipeline_p2", "yes")];
+    let go = async || {
+        let (status, to) = t.sends("/settings/move/start", "admin", &both).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
+        run(&t, 1000).await;
+        assert_eq!(state(&t).await, "done");
+    };
+    go().await;
+    let placed =
+        "SELECT group_concat(d.title || ' in ' || p.name || ' ' || s.name, ', ' ORDER BY d.title)
+        FROM deals d JOIN stages s ON s.id = d.stage_id JOIN pipelines p ON p.id = s.pipeline_id
+        WHERE d.title LIKE 'Repair%'";
+    assert_eq!(
+        t.sql_text(placed).await,
+        "Repair open in Repairs Quoted, Repair won in Repairs Won"
+    );
+    let stages =
+        "SELECT group_concat(p.name || ' ' || s.name, ', ' ORDER BY p.position, s.position)
+        FROM stages s JOIN pipelines p ON p.id = s.pipeline_id WHERE p.name = 'Repairs'";
+    let (placed_then, stages_then) = (t.sql_text(placed).await, t.sql_text(stages).await);
+    t.drain(highwest::now_ms() + 60_000).await;
+    assert_eq!(t.sql_i64("SELECT count(*) FROM runs").await, 0);
+    let after = everything(&t).await;
+    t.sends("/settings/move/again", "admin", &[]).await;
+    run(&t, 1000).await;
+    go().await;
+    assert_eq!(everything(&t).await, after);
+    assert_eq!(t.sql_text(placed).await, placed_then);
+    assert_eq!(t.sql_text(stages).await, stages_then);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM runs").await, 0);
+    assert_eq!(t.sql_i64("SELECT count(*) FROM pipelines").await, 2);
 }
 
 const HERE_ALREADY: &str = "INSERT INTO contacts (first_name, email, phone, source, created_at, updated_at) VALUES
@@ -1275,7 +1334,14 @@ async fn workflows_come_last_as_drafts_that_name_what_came_before_them() {
         let v = super::move_workflows::fixture(file)["definition"].clone();
         json!({ "id": id, "name": v["name"], "definition": v })
     };
-    old.workflows = vec![from("w1", "new_lead"), from("w2", "cold_email")];
+    // The file's own pipeline, as the account lists it.
+    let mut first = from("w2", "cold_email");
+    for a in first["definition"]["actions"].as_array_mut().unwrap() {
+        if a["type"] == "update_opportunity" {
+            a["attributes"]["pipelineId"] = "p1".into();
+        }
+    }
+    old.workflows = vec![from("w1", "new_lead"), first];
     old.forms = vec![json!({ "id": "form-quote", "name": "Quote form" })];
     old.fields = vec![
         json!({ "id": "f8", "name": "Where from", "fieldKey": "contact.campaign", "dataType": "TEXT" }),
@@ -1294,6 +1360,7 @@ async fn workflows_come_last_as_drafts_that_name_what_came_before_them() {
     other["definition"]["name"] = "Other pipeline".into();
     for a in other["definition"]["actions"].as_array_mut().unwrap() {
         if a["type"] == "update_opportunity" {
+            a["attributes"]["pipelineId"] = "p2".into();
             a["attributes"]["pipelineStageId"] = "stage-other".into();
         }
     }

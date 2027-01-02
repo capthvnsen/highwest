@@ -20,7 +20,11 @@ const MOST_CHARS: usize = 60_000;
 /// What this HighWest has for a definition to point at.
 #[derive(Default)]
 pub struct Here {
+    /// Each stage's id, and its name after its pipeline's when there are several.
     pub stages: Vec<(i64, String)>,
+    /// Each stage's id, its pipeline's and its own name.
+    pub stage_names: Vec<(i64, i64, String)>,
+    pub pipelines: Vec<(i64, String)>,
     pub forms: Vec<(i64, String)>,
     pub bookings: Vec<(i64, String)>,
     pub workflows: Vec<(i64, String)>,
@@ -74,6 +78,7 @@ enum Do {
     MoveDeal,
     Alert,
     Leave,
+    Join,
     OptOut,
     Owner,
     /// Looks up, or makes, the contact a webhook is about: `true` only looks up.
@@ -81,7 +86,7 @@ enum Do {
 }
 
 /// The old system's step types. `true` where its guide shows the step and its settings.
-const STEPS: [(&str, Do, bool); 28] = [
+const STEPS: [(&str, Do, bool); 29] = [
     ("sms", Do::Text, true),
     ("add_contact_tag", Do::AddTag, true),
     ("if_else", Do::If, true),
@@ -101,6 +106,7 @@ const STEPS: [(&str, Do, bool); 28] = [
     ("update_opportunity", Do::MoveDeal, false),
     ("internal_notification", Do::Alert, false),
     ("remove_from_workflow", Do::Leave, false),
+    ("add_to_workflow", Do::Join, false),
     ("dnd", Do::OptOut, false),
     ("dnd_contact", Do::OptOut, false),
     ("assign_user", Do::Owner, false),
@@ -466,6 +472,23 @@ impl<'a> Mover<'a> {
         one(rows, |r| same(&r.1, name)).map(|r| r.0)
     }
 
+    /// The stage an old one is here: the only one of that name, in the old pipeline's when the
+    /// file names that. A pipeline that is not here has no stage here either.
+    fn find_stage(&self, raw: &str, pipeline: Option<&str>) -> Option<i64> {
+        let pipeline = match pipeline {
+            Some(named) => Some(self.find(&self.here.pipelines, named)?),
+            None => None,
+        };
+        let there = |stage: &(i64, i64, String)| pipeline.is_none_or(|p| stage.1 == p);
+        let labelled = self
+            .find(&self.here.stages, raw)
+            .filter(|id| self.here.stage_names.iter().any(|s| s.0 == *id && there(s)));
+        labelled.or_else(|| {
+            let name = self.name_of(raw);
+            one(&self.here.stage_names, |s| same(&s.2, name) && there(s)).map(|s| s.0)
+        })
+    }
+
     fn person(&self, raw: &str) -> Option<(i64, String)> {
         let name = self.name_of(raw);
         one(&self.here.staff, |p| same(&p.1, name) || same(&p.2, name)).map(|p| (p.0, p.1.clone()))
@@ -581,11 +604,10 @@ impl<'a> Mover<'a> {
     fn step(&mut self, a: &'a Value, about: &str) -> Vec<Value> {
         let kind = a["type"].as_str().unwrap_or("");
         let Some((what, documented)) = kind_of(a) else {
-            let why = match kind {
-                "add_to_workflow" => "a workflow here can't start another one directly. Add a tag in this place, and start the other workflow with Tag added".into(),
-                _ => format!("HighWest doesn't know the step type \u{201c}{}\u{201d}", clip(kind, 60)),
-            };
-            let mut why = why;
+            let mut why = format!(
+                "HighWest doesn't know the step type \u{201c}{}\u{201d}",
+                clip(kind, 60)
+            );
             if let Some(names) = Bag::new(&a["attributes"]).left() {
                 why.push_str(&format!(" (its settings were {names})"));
             }
@@ -640,6 +662,7 @@ impl<'a> Mover<'a> {
             Do::NewDeal | Do::MoveDeal => vec![self.deal(&mut bag, about, what == Do::NewDeal)],
             Do::Alert => vec![self.alert(&mut bag, about)],
             Do::Leave => self.leave(&mut bag, about),
+            Do::Join => self.join(&mut bag, about),
             Do::OptOut => vec![self.opt_out(&mut bag, about)],
             Do::Owner => {
                 let people = bag.list(&["user", "userid", "users", "userids", "assignedto"]);
@@ -870,15 +893,10 @@ impl<'a> Mover<'a> {
 
     fn deal(&mut self, bag: &mut Bag, about: &str, new: bool) -> Value {
         let stage = bag.text(&["pipelinestageid", "stageid", "pipelinestage", "stage"]);
-        if bag.any(&["pipelineid", "pipeline"]).is_some() {
-            self.note(
-                about,
-                "HighWest has one pipeline. Check that the stage is the right one.",
-            );
-        }
+        let pipeline = bag.text(&["pipelineid", "pipeline"]);
         let found = stage
             .as_deref()
-            .and_then(|s| self.find(&self.here.stages, s));
+            .and_then(|s| self.find_stage(s, pipeline.as_deref()));
         if let (Some(stage), None) = (&stage, found) {
             self.note(
                 about,
@@ -1005,6 +1023,37 @@ impl<'a> Mover<'a> {
         }
         if !own.is_empty() {
             out.push(json!({ "type": "stop" }));
+        }
+        out
+    }
+
+    fn join(&mut self, bag: &mut Bag, about: &str) -> Vec<Value> {
+        let named = bag.list(&["workflowid", "workflowids", "workflow", "workflows"]);
+        if named.is_empty() {
+            self.note(
+                about,
+                "The file doesn't say which workflow this starts. Pick it.",
+            );
+            return vec![json!({ "type": "start_workflow" })];
+        }
+        let mut out = Vec::new();
+        for raw in &named {
+            if self.own_id.as_deref() == Some(raw.as_str()) {
+                out.push(self.unmoved(
+                    about,
+                    "it starts this same workflow again, which a workflow here can't do",
+                ));
+                continue;
+            }
+            let mut n = json!({ "type": "start_workflow" });
+            match self.find(&self.here.workflows, raw) {
+                Some(id) => n["workflowId"] = id.into(),
+                None => self.note(
+                    about,
+                    format!("It starts \u{201c}{}\u{201d}, which isn't here yet. Move that workflow, then pick it in this step.", clip(self.name_of(raw), 80)),
+                ),
+            }
+            out.push(n);
         }
         out
     }
@@ -1455,12 +1504,13 @@ impl<'a> Mover<'a> {
                 }
             },
             Starts::Stage => {
-                filter(&["pipeline", "pipelineid"]);
+                let pipeline = filter(&["pipeline", "pipelineid"]);
+                let pipeline = pipeline.as_ref().and_then(|p| p.first());
                 let stages = filter(&["stage", "stageid", "pipelinestage", "pipelinestageid"])
                     .ok_or("it doesn't name a stage")?;
                 let mut out = Vec::new();
                 for raw in stages {
-                    let id = self.find(&self.here.stages, &raw);
+                    let id = self.find_stage(&raw, pipeline.map(String::as_str));
                     if id.is_none() {
                         self.note(about, format!("There is no stage \u{201c}{}\u{201d} here. Pick one in the trigger.", clip(self.name_of(&raw), 80)));
                     }

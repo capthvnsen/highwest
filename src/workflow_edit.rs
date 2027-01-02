@@ -34,11 +34,12 @@ const LINES: [&str; 7] = [
     "next", "yes", "no", "replied", "happened", "failed", "handoff",
 ];
 
-pub const TRIGGERS: [(&str, &str); 16] = [
+pub const TRIGGERS: [(&str, &str); 17] = [
     ("contact_added", "Contact added"),
     ("started_by_hand", "Started by hand"),
     ("tag_added", "Tag added"),
     ("deal_moved", "Deal moved"),
+    ("deal_created", "Deal created"),
     ("form_submitted", "Form submitted"),
     ("contact_replied", "Contact replied"),
     ("call_missed", "Missed call"),
@@ -935,7 +936,7 @@ pub fn apply_step(
             edit_optional(&mut n, "fallback", form, 254)?;
         }
         "opt_out" => edit_line(&mut n, "channel", form, 5)?,
-        "stop_workflow" => {
+        "stop_workflow" | "start_workflow" => {
             edit_id(&mut n, "workflowId", form, |id| {
                 picks.workflows.contains(&id)
             })?;
@@ -1027,6 +1028,14 @@ pub fn apply_trigger(was: &Value, form: &Fields, picks: &Picks) -> Result<Value,
         "deal_moved" => edit_id(&mut t, "stageId", form, |id| {
             picks.stages.iter().any(|s| s.id == id)
         })?,
+        "deal_created" => {
+            edit_id(&mut t, "pipelineId", form, |id| {
+                picks.stages.iter().any(|s| s.pipeline_id == id)
+            })?;
+            edit_id(&mut t, "stageId", form, |id| {
+                picks.stages.iter().any(|s| s.id == id)
+            })?;
+        }
         "form_submitted" => edit_id(&mut t, "formId", form, |id| picks.forms.contains(&id))?,
         "booking_made" | "booking_moved" | "booking_cancelled" | "booking_ended"
         | "booking_no_show" => edit_id(&mut t, "typeId", form, |id| picks.bookings.contains(&id))?,
