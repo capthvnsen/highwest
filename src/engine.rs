@@ -876,13 +876,13 @@ pub fn validate_for(
                 {
                     Some("Type a smaller value, or leave it empty.")
                 } else if !currency.is_null() && currency != "USD" {
-                    Some("Deals are in US dollars. Save this step.")
+                    Some("Opportunities are in US dollars. Save this step.")
                 } else if !stage_exists(c, &n["stageId"])? {
                     Some("Pick a stage.")
                 } else if !matches!(n["ifOpen"].as_str(), None | Some("another" | "move"))
                     || !n["ifOpen"].is_null() && !n["ifOpen"].is_string()
                 {
-                    Some("Pick what to do if they already have an open deal.")
+                    Some("Pick what to do if they already have an open opportunity.")
                 } else {
                     assignee_problem(c, n)?
                 }

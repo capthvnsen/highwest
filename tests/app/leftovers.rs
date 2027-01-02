@@ -625,7 +625,7 @@ async fn a_deal_step_from_another_currency_is_never_read_as_dollars_unseen() {
             .await
             .unwrap();
     assert!(
-        format!("{problems:?}").contains("Deals are in US dollars. Save this step."),
+        format!("{problems:?}").contains("Opportunities are in US dollars. Save this step."),
         "{problems:?}"
     );
     let admin = t.person("admin");

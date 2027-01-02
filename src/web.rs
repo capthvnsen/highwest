@@ -452,11 +452,6 @@ const AUTOMATION: &str = "M4 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 9a2 2 0 1 0 0 4 2 
 
 /// Every destination, once: the desktop sidebar and the phone sheet both draw this.
 fn menu(me: &Person, active: &str) -> Markup {
-    // The workflow pages name themselves.
-    let active = match active {
-        "Workflows" => "Automation",
-        other => other,
-    };
     let admin = me.role == crate::auth::Role::Admin;
     let items = [
         ("Dashboard", "/today", DASHBOARD),

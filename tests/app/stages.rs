@@ -358,10 +358,10 @@ async fn a_deal_step_moves_the_open_deal_instead_of_making_another() {
     assert_eq!(t.sql_i64(moves).await, before);
     // The run's page says which happened.
     for (run, want) in [
-        ("done", "Moved their open deal to Talking."),
+        ("done", "Moved their open opportunity to Talking."),
         (
             "skipped",
-            "Skipped: Their open deal is already in this stage.",
+            "Skipped: Their open opportunity is already in this stage.",
         ),
     ] {
         let id = t
@@ -792,8 +792,8 @@ async fn deal_steps_name_their_stage_wherever_they_are_listed() {
     let then = &page[page.find("name=\"yes\"").unwrap()..];
     let then = &then[..then.find("</select>").unwrap()];
     assert!(
-        then.contains("Create deal: New, ")
-            && then.contains("Create deal: Talking (or move theirs), "),
+        then.contains("Create opportunity: New, ")
+            && then.contains("Create opportunity: Talking (or move theirs), "),
         "{then}"
     );
     // The choice, by clicking: put back to the default it leaves no trace.

@@ -213,11 +213,11 @@ async fn a_member_is_told_who_publishes() {
     );
     let admin = page(&t, "admin", &live).await;
     assert!(
-        admin.contains("<span class=\"state-chip state-running\">On</span>"),
+        admin.contains("<span class=\"state-chip state-running\">Published</span>"),
         "{admin}"
     );
     assert!(
-        admin.contains("<button class=\"btn\" type=\"submit\">Turn off</button>"),
+        admin.contains("<button class=\"flow-switch on\" type=\"submit\">Turn off</button>"),
         "{admin}"
     );
 
@@ -470,8 +470,10 @@ async fn dates_read_one_way() {
         "nodes": { "a": { "type": "wait", "for": { "days": 1 }, "next": null } } });
     let id = t.live_workflow(def).await;
     let list = page(&t, "admin", "/workflows").await;
-    assert!(list.contains("Never run"), "{list}");
-    assert!(!list.contains("Last run"));
+    assert!(
+        list.contains("data-label=\"Total enrolled\">0</td>"),
+        "{list}"
+    );
     let contact = t.contact_at("ada@example.com", ADMIN, T0).await;
     let (status, started) = t
         .api_post(
@@ -482,9 +484,15 @@ async fn dates_read_one_way() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{started}");
     t.sql("UPDATE runs SET started_at = 1900000000000").await;
+    t.sql("UPDATE workflows SET created_at = 1900000000000")
+        .await;
     let list = page(&t, "admin", "/workflows").await;
     assert!(
-        list.contains("Last run Sun 17 Mar 2030 at 5:46 PM"),
+        list.contains("data-label=\"Total enrolled\">1</td>"),
+        "{list}"
+    );
+    assert!(
+        list.contains("data-label=\"Created\">17 Mar 2030</td>"),
         "{list}"
     );
     let runs = page(&t, "admin", &format!("/workflows/{id}/runs")).await;

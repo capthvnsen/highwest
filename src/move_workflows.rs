@@ -943,7 +943,7 @@ impl<'a> Mover<'a> {
         match self.many_deals {
             Some(false) => n["ifOpen"] = "move".into(),
             Some(true) => {}
-            None => self.note(about, "This makes a new deal every time. If someone with an open deal should keep it, choose that in this step."),
+            None => self.note(about, "This makes a new opportunity every time. If someone with an open one should keep it, choose that in this step."),
         }
         n
     }

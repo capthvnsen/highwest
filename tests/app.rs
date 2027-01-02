@@ -6083,7 +6083,7 @@ async fn starting_by_hand_refuses_clearly_and_writes_nothing_on_a_refusal() {
 // ---- H6: workflow screens. ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_workflows_list_shows_state_waiting_runs_and_the_last_run() {
+async fn the_workflows_list_shows_status_and_who_is_enrolled() {
     let t = setup().await;
     let wf = t
         .live_workflow(
@@ -6121,9 +6121,15 @@ async fn the_workflows_list_shows_state_waiting_runs_and_the_last_run() {
         page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
         "{page}"
     );
-    assert!(page.contains("Off"));
-    assert!(page.contains("Waiting"));
-    assert!(page.contains("Last run"));
+    assert!(page.contains(">Published</span>"), "{page}");
+    assert!(
+        page.contains("data-label=\"Total enrolled\">1</td>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("data-label=\"Active enrolled\">1</td>"),
+        "{page}"
+    );
     assert!(!page.contains("Just now"));
 }
 
@@ -6179,7 +6185,7 @@ async fn the_builder_saves_an_invalid_draft_and_marks_the_bad_step() {
     assert!(page.contains("data-autosave"), "{page}");
     assert!(page.contains("step-problem"), "{page}");
     assert!(
-        page.contains("Step 1, Add a tag, then the run ends, 1 problem"),
+        page.contains("Step 1, Add a tag, then the enrollment ends, 1 problem"),
         "{page}"
     );
 
@@ -6348,7 +6354,7 @@ async fn the_builder_numbers_steps_maps_positions_and_shows_branch_problems() {
     .unwrap();
     let (_, _, page) = t.get(&format!("/workflows/{id}"), Some(&admin)).await;
     assert!(page.contains(">Publish</a>"), "{page}");
-    assert_eq!(page.matches("btn-primary").count(), 1, "{page}");
+    assert_eq!(page.matches("btn-primary").count(), 0, "{page}");
     assert_eq!(
         t.api_post(&format!("/api/workflows/{id}/publish"), &admin, json!({}))
             .await
@@ -6358,7 +6364,7 @@ async fn the_builder_numbers_steps_maps_positions_and_shows_branch_problems() {
     let (_, _, page) = t.get(&format!("/workflows/{id}"), Some(&admin)).await;
     assert!(page.contains(">Turn on</button>"), "{page}");
     assert!(!page.contains("Publish changes"), "{page}");
-    assert_eq!(page.matches("btn-primary").count(), 1, "{page}");
+    assert_eq!(page.matches("btn-primary").count(), 0, "{page}");
 
     let changed = json!({ "v": 1, "triggers": [{ "type": "started_by_hand" }], "start": "a", "nodes": {
         "a": { "type": "add_tag", "tag": "warmest", "next": null } } });
@@ -6541,12 +6547,12 @@ async fn run_history_shows_steps_waits_refusals_and_stopping_a_run() {
     let (status, _, page) = t.get(&format!("/workflows/{wf}/runs"), Some(&member)).await;
     assert_eq!(status, StatusCode::OK);
     for needle in [
-        "Runs",
+        "Enrollment history",
         "Ada",
         "Waiting",
         "Paused: too many runs this hour",
         "Started by hand",
-        "Started when Ada Lane moved a deal",
+        "Started when Ada Lane moved an opportunity",
         "Wed 31 Dec 1969 at 7:00 PM",
         &format!("href=\"/runs/{run}\""),
         &format!("href=\"/runs/{refused}\""),
@@ -6573,7 +6579,13 @@ async fn run_history_shows_steps_waits_refusals_and_stopping_a_run() {
 
     let (status, _, page) = t.get(&format!("/runs/{run}"), Some(&member)).await;
     assert_eq!(status, StatusCode::OK);
-    for needle in ["Add a tag", "Finished", "Wait", "Waiting", "Stop run"] {
+    for needle in [
+        "Add a tag",
+        "Finished",
+        "Wait",
+        "Waiting",
+        "Stop enrollment",
+    ] {
         assert!(page.contains(needle), "missing {needle}: {page}");
     }
     let (status, _, refused_page) = t.get(&format!("/runs/{refused}"), Some(&member)).await;
@@ -6585,7 +6597,7 @@ async fn run_history_shows_steps_waits_refusals_and_stopping_a_run() {
         !t.get(&format!("/runs/{run}"), Some(&viewer))
             .await
             .2
-            .contains("Stop run")
+            .contains("Stop enrollment")
     );
     assert_eq!(
         t.post_form(

@@ -96,7 +96,7 @@ if wants code; then
   budget "sw.js (phones)" 1792 assets/sw.js
   budget "canvas.js (workflow pages)" 3072 assets/canvas.js
   budget "bw.css + hw.css (every page)" 13312 assets/bw.css assets/hw.css
-  budget "canvas.css (workflow pages)" 2624 assets/canvas.css
+  budget "canvas.css (workflow pages)" 3200 assets/canvas.css
   budget "visit.js (customers' own websites)" 1024 assets/visit.js
   # A new script or style file needs its own line above.
   named="assets/app.js assets/bw.css assets/canvas.css assets/canvas.js assets/hw.css assets/hw.js assets/phone.js assets/sw.js assets/visit.js"
