@@ -497,6 +497,17 @@ fn shell_parts(
         Theme::Dark => Some("dark"),
         Theme::Device => None,
     };
+    // --surface in bw.css.
+    const LIGHT: &str = "#ffffff";
+    const DARK: &str = "#0a0a0a";
+    let bars: &[(&str, Option<&str>)] = match theme {
+        Theme::Light => &[(LIGHT, None)],
+        Theme::Dark => &[(DARK, None)],
+        Theme::Device => &[
+            (LIGHT, Some("(prefers-color-scheme: light)")),
+            (DARK, Some("(prefers-color-scheme: dark)")),
+        ],
+    };
     let active = crumbs.first().map(|(label, _)| *label).unwrap_or("");
     html! {
         (DOCTYPE)
@@ -504,14 +515,22 @@ fn shell_parts(
         html lang="en" data-theme=[data_theme] data-who=(me.email) {
             head {
                 meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover";
+                // The phone's status bar takes the top bar's colour.
+                @for (colour, media) in bars {
+                    meta name="theme-color" content=(colour) media=[*media];
+                }
+                meta name="apple-mobile-web-app-title" content="HighWest";
                 title { (title) " · HighWest" }
                 // Asked for with the sign-in, which browsers leave out unless told.
                 link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials";
                 link rel="icon" href=(assets::url("logo-tile.svg"));
                 link rel="stylesheet" href=(assets::url("bw.css"));
                 link rel="stylesheet" href=(assets::url("hw.css"));
-                @if script { script src=(assets::url("hw.js")) defer {} }
+                @if script {
+                    script src=(assets::url("hw.js")) defer {}
+                    script src=(assets::url("app.js")) defer {}
+                }
             }
             body {
                 a.btn.skip href="#content" { "Skip to content" }
@@ -3555,6 +3574,7 @@ fn today_markup(
     any_contact: bool,
     unnamed: bool,
     setup_open: bool,
+    invitations: Markup,
 ) -> Markup {
     let now = now_ms();
     let can_write = me.role.can_write();
@@ -3572,6 +3592,7 @@ fn today_markup(
                 h1.t-page { "Today" }
                 a.btn href="/report" { "Weekly numbers" }
             }
+            (invitations)
             (first_zone(me, zone))
             // The time zone comes from the browser; the name only a person knows.
             @if unnamed {
@@ -3734,8 +3755,23 @@ pub async fn today(
             unnamed,
             setup_open,
         )) => today_markup(
-            &me, &h, &view, &zone, &staff, paused, &inbox, &mail, &calendar, &hooks, &formless,
-            keys_off, lost, any, unnamed, setup_open,
+            &me,
+            &h,
+            &view,
+            &zone,
+            &staff,
+            paused,
+            &inbox,
+            &mail,
+            &calendar,
+            &hooks,
+            &formless,
+            keys_off,
+            lost,
+            any,
+            unnamed,
+            setup_open,
+            crate::push::invitations(&s, &me),
         )
         .into_response(),
         Err(_) => oops(),

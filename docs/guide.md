@@ -66,8 +66,24 @@ Files that come with an email are not kept. The conversation says how many there
 
 ## Phone notifications
 
-HighWest can tell a person's phone when a customer writes, or when a message waits for their approval. Each person turns it on for their own phone, under their letter at the top, then Phone notifications: that page has the steps. An iPhone needs HighWest on its Home Screen first (iOS 16.4 or later); Android and computers do not. The contact's owner hears; when a contact has no owner, or the owner has it off, the people your live workflows alert hear, and if none of them has it on, everyone who has.
+HighWest can tell a person's phone when something needs them. Each person turns it on for their own phone, under their letter at the top, then Phone notifications: that page has the steps, and a switch for each of these:
 
-The phone shows the contact's name, and the message only for a person who chose that. It needs `HW_SECRET` and an https `HW_PUBLIC_URL`; with a new `HW_SECRET` each person turns it on again. Notifications travel through the phone maker's own push service (Apple, Google, Mozilla or Microsoft), encrypted so only that phone can read them, and HighWest must be able to reach it.
+- a customer writes;
+- a new lead comes in, from a form, a booking, a call, a text, an email or a webhook. Contacts you add by hand, import or move in never ring, nor do those an agent or an API key adds;
+- you miss a call;
+- a customer books, moves or cancels;
+- a message waits for your approval;
+- a message couldn't be sent;
+- your own tasks for the day, at 8 in the morning on the business's clock, once a time zone is chosen.
+
+A new lead who calls or books rings once. Messages to approve, messages that failed and tasks ring once, then together every 15 minutes at most. The contact's owner hears; when a contact has no owner, or the owner has that switch off, the people your live workflows alert hear, and if none of them has it on, everyone who has. A task rings only for its owner.
+
+An iPhone needs HighWest on its Home Screen first (iOS 16.4 or later); Android and computers do not. Today offers to put it there once, and to turn notifications on once it is there. The number on its icon counts customers to answer, messages to approve, messages that failed and your tasks that are due.
+
+**Send me a test** on that page rings the phone you hold and says whether its push service took it. The page also shows when each phone was last reached and whether the last one failed. When a phone drops its address, as iPhones sometimes do, opening HighWest from the Home Screen puts it right. With HighWest's own sign-in a phone stays on until you sign out, or 30 days after you last opened HighWest or had a notification; with another sign-in in front it is 14 days.
+
+Without a connection, the app says so and offers to try again. It keeps no customer data on the phone.
+
+The phone shows the contact's name, and the words only for a person who chose that. It needs `HW_SECRET` and an https `HW_PUBLIC_URL`; with a new `HW_SECRET` each person turns it on again. Notifications travel through the phone maker's own push service (Apple, Google, Mozilla or Microsoft), encrypted so only that phone can read them, and HighWest must be able to reach it.
 
 A phone stops hearing when its person turns it off or signs out, when they are removed under built-in sign-in, and when they have not opened HighWest for 14 days.

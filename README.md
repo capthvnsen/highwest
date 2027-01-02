@@ -107,7 +107,7 @@ Today lists what needs a person: replies, messages waiting for approval, booking
 | **Forms** | For your own website, with custom fields. |
 | **Group messages** \* | One email or text to everyone in a group you choose. Email needs Mailgun. |
 | **AI replies** | Drafts written from what you told it, through your own OpenRouter key. |
-| **Phone notifications** \* | When a customer writes, or a message waits for you. |
+| **Phone notifications** \* | A customer writes, calls or books, a new lead comes in, or something waits for you. The app goes on the home screen, with a number on its icon. |
 | **API, webhooks and MCP** | For your own AI and your other apps. [How to connect them](docs/api.md) |
 | **Several businesses** \* | One HighWest each, and one page that shows which needs you. |
 

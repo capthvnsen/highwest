@@ -113,11 +113,11 @@ impl TodayMail {
 }
 
 /// A message of theirs nobody has marked done. One asking to stop has its own line.
-const UNANSWERED: &str = "direction = 'in' AND state = 'received' AND handled_at IS NULL
+pub(crate) const UNANSWERED: &str = "direction = 'in' AND state = 'received' AND handled_at IS NULL
     AND NOT (coalesce(flag, '') = 'asked_stop' AND flag_done_at IS NULL)";
 
 /// A message somebody is to look at: it failed since `?1`, and nothing after it got through.
-const UNSENT: &str = "m.state = 'failed' AND m.handled_at IS NULL
+pub(crate) const UNSENT: &str = "m.state = 'failed' AND m.handled_at IS NULL
            -- A group message's own page says who it didn't reach.
            AND (m.group_id IS NULL OR m.approved_by IS NOT NULL)
            AND max(m.created_at, coalesce(m.status_at, 0)) > ?1
