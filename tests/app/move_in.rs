@@ -1046,7 +1046,7 @@ async fn a_list_that_never_comes_to_an_end_is_left_and_said() {
         run(&t, 1000).await;
         assert_eq!(state(&t).await, "done", "{round} {new_marks}");
         let report = page(&t).await;
-        for what in ["contacts", "deals"] {
+        for what in ["contacts", "opportunities"] {
             let said = format!("list of {what} didn't come to an end");
             assert!(report.contains(&said), "{round} {new_marks}: {report}");
         }

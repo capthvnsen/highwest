@@ -78,8 +78,8 @@ async fn today_names_each_owner_dates_old_tasks_with_their_year_and_drops_archiv
 async fn a_mistyped_address_or_a_refusal_is_a_page_in_the_app_with_the_way_back() {
     let t = setup().await;
     for (path, back) in [
-        ("/workflows/new", "Back to Workflows"),
-        ("/workflows/abc", "Back to Workflows"),
+        ("/workflows/new", "Back to Automation"),
+        ("/workflows/abc", "Back to Automation"),
         ("/contacts/abc", "Back to Contacts"),
         ("/settings/forms/99999999999999999999", "Back to Settings"),
         ("/nope", "Back to Dashboard"),
@@ -105,7 +105,7 @@ async fn a_mistyped_address_or_a_refusal_is_a_page_in_the_app_with_the_way_back(
     assert_eq!(status, StatusCode::FORBIDDEN);
     for words in [
         "You can see the pipeline but not change it.",
-        "Back to Pipeline",
+        "Back to Opportunities",
     ] {
         assert!(page.contains(words), "{words}: {page}");
     }

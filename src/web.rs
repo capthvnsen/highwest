@@ -371,7 +371,6 @@ pub(crate) const SEARCH: &str = "m21 21-4.3-4.3M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6
 pub(crate) const DOTS: &str = "M12 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2ZM19 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2ZM5 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z";
 const BOARD: &str = "M4 5h5v14H4zM10 5h5v9h-5zM16 5h4v12h-4z";
 const MENU: &str = "M4 7h16M4 12h16M4 17h16";
-const CHECK: &str = "m5 12 4 4L19 6";
 const CALENDAR: &str = "M5 6h14v14H5zM5 10h14M9 4v4M15 4v4";
 const GEAR: &str = "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm8-3a8 8 0 0 1-.1 1.2l2 1.5-2 3.4-2.3-.9a8 8 0 0 1-2 1.2L15 21h-4l-.6-2.6a8 8 0 0 1-2-1.2l-2.3.9-2-3.4 2-1.5A8 8 0 0 1 6 12a8 8 0 0 1 .1-1.2l-2-1.5 2-3.4 2.3.9a8 8 0 0 1 2-1.2L11 3h4l.6 2.6a8 8 0 0 1 2 1.2l2.3-.9 2 3.4-2 1.5A8 8 0 0 1 20 12Z";
 

@@ -180,7 +180,7 @@ async fn a_card_shows_what_waits_and_a_viewer_gets_no_way_to_change_it() {
         "deal-move",
         "draggable",
         "Add opportunity",
-        ">Import<",
+        "href=\"/settings/import-export\"",
         ">Pipelines<",
     ] {
         assert!(!viewer.contains(gone), "{gone}: {viewer}");

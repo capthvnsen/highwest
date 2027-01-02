@@ -857,7 +857,7 @@ async fn the_new_steps_and_a_join_are_built_and_read_with_links_and_forms_alone(
     );
     let changes = page(&t, "admin", &format!("/workflows/{id}/publish")).await;
     for says in [
-        "Value changed from USD 1,250.50 to USD 10.00",
+        "Value changed from $1,250.50 to $10",
         "Waits for changed from tag paid, now or later to any booking",
     ] {
         assert!(changes.contains(says), "{says}: {changes}");

@@ -90,7 +90,15 @@ async fn an_admin_adds_renames_and_reorders_stages() {
             .await;
         assert_eq!(now, 1, "{name} keeps its id");
     }
+    // An empty pipeline draws no columns, so give the board something to stand them around.
+    let ada = t.contact_at("ada@example.com", ADMIN, T0).await;
+    t.sql(&format!(
+        "INSERT INTO deals (contact_id, title, value_cents, currency, stage_id, position, created_at, updated_at)
+         SELECT {ada}, 'Site', 0, 'USD', min(id), 1, 1, 1 FROM stages"
+    ))
+    .await;
     let page = t.page_of_admin("/pipeline").await;
+    t.sql("DELETE FROM deals").await;
     assert!(
         page.contains("Meeting booked") && page.contains("Signed") && page.contains(STAGES),
         "{page}"

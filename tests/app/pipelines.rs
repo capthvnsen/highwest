@@ -155,7 +155,9 @@ async fn each_pipeline_has_its_own_board_won_and_lost() {
             .await,
         won
     );
-    let board = t.page_of_admin(&format!("/pipeline?stage={won}")).await;
+    let board = t
+        .page_of_admin(&format!("/pipeline?stage={won}&status=won"))
+        .await;
     assert!(board.contains(&format!("data-deal-id=\"{id}\"")), "{board}");
 
     // Not while it holds a deal, or a workflow names it.
