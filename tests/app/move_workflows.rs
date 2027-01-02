@@ -125,10 +125,7 @@ async fn every_fixture_becomes_a_draft_that_passes_the_publish_check() {
         ("no_show", &["Compare"]),
         ("missed_call", &["Compare"]),
         ("team_alert", &["Compare"]),
-        (
-            "cold_email",
-            &["Find the contact", "Move the deal", "Webhook", "Compare"],
-        ),
+        ("cold_email", &["Find the contact", "Webhook", "Compare"]),
         (
             "nested_if",
             &[
@@ -632,7 +629,7 @@ async fn an_agent_can_build_every_trigger_and_step_and_mark_what_it_cant() {
         { "type": "contact_replied", "channel": "text" }, { "type": "call_missed" }, { "type": "call_ended" },
         { "type": "website_visited" }, { "type": "booking_made", "typeId": 3 }, { "type": "booking_moved" },
         { "type": "booking_cancelled" }, { "type": "booking_ended" }, { "type": "booking_no_show" },
-        { "type": "webhook", "email": "/email" },
+        { "type": "webhook", "email": "/email" }, { "type": "deal_created", "stageId": 9 },
         { "type": "daily", "at": "09:00", "when": { "all": [{ "field": "tag", "op": "has", "value": "x" }] } }
     ]);
     let steps = json!([
@@ -644,7 +641,8 @@ async fn an_agent_can_build_every_trigger_and_step_and_mark_what_it_cant() {
         { "type": "wait", "until": "09:00", "windowEnd": "17:00", "days": ["mon"] },
         { "type": "if", "when": { "any": [{ "field": "custom", "name": "campaign", "op": "is", "value": "x" }] } },
         { "type": "stop" }, { "type": "web_request", "method": "POST", "url": "https://example.com/x" },
-        { "type": "alert_team", "channel": "text", "people": [1], "body": "x" }, { "type": "opt_out", "channel": "text" }
+        { "type": "alert_team", "channel": "text", "people": [1], "body": "x" }, { "type": "opt_out", "channel": "text" },
+        { "type": "start_workflow", "workflowId": 1 }
     ]);
     let schema: Value = serde_json::from_str(include_str!("../../src/tool_schemas.json")).unwrap();
     let def =

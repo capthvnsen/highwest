@@ -248,7 +248,7 @@ async fn a_step_starts_another_workflow_only_when_it_is_on_and_not_paused() {
         .await;
     t.live_workflow(starts(other)).await;
     let runs = format!("SELECT count(*) FROM runs WHERE workflow_id = {other}");
-    let said = "SELECT result FROM run_steps WHERE node_id = 'a' AND result != '' ORDER BY rowid DESC LIMIT 1";
+    let said = "SELECT result FROM run_steps WHERE node_id = 'a' AND result != '' ORDER BY run_id DESC LIMIT 1";
     let go = async |email: &str| {
         let id = t.contact_at(email, ADMIN, T0).await;
         t.tag_at(id, "go", ADMIN, T0).await;
@@ -452,6 +452,8 @@ async fn a_win_counts_once_and_stays_when_its_pipeline_goes() {
             .won
     };
     assert_eq!(wins().await, 1);
+    t.sql("UPDATE events SET data = json_remove(data, '$.fromKind', '$.toKind') WHERE type LIKE 'deal%'")
+        .await;
     let (status, _) = t
         .page_post(&format!("{PIPELINES}/{jobs}/remove"), "admin", "")
         .await;

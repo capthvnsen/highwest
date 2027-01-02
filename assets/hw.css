@@ -146,7 +146,7 @@ button:not(.btn):is([aria-busy="true"], [aria-disabled="true"]) { opacity: 0.45;
 .tabs a { color: var(--text-2); text-decoration: none; padding: var(--s2) var(--s3); border-bottom: 2px solid transparent; margin-bottom: -1px; }
 .tabs a[aria-current="page"] { color: var(--text); border-color: var(--accent); }
 /* On a phone the tabs wrap, so the open one is never off screen. */
-.tabs.settings-tabs { flex-wrap: wrap; mask-image: none; }
+.tabs.settings-tabs, .tabs[aria-label="Pipeline"] { flex-wrap: wrap; mask-image: none; }
 .settings-tabs a { white-space: nowrap; }
 .builder-section { margin-top: var(--s5); }
 .builder-section .t-section { margin: 0 0 var(--s3); }

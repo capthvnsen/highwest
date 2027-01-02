@@ -372,6 +372,15 @@ fn remove_pipeline(
     if !users(c, &stages, Some(id))?.is_empty() {
         return Ok(Err("A workflow uses this pipeline. Change it there first."));
     }
+    // Deals from before events kept the kind: give it to them while the stages can still say.
+    c.execute(
+        "UPDATE events SET data = json_set(data,
+           '$.fromKind', (SELECT kind FROM stages WHERE id = json_extract(events.data, '$.fromStage')),
+           '$.toKind', (SELECT kind FROM stages WHERE id = coalesce(
+             json_extract(events.data, '$.toStage'), json_extract(events.data, '$.stage'))))
+         WHERE type IN ('deal_moved', 'deal_created') AND json_extract(data, '$.toKind') IS NULL",
+        [],
+    )?;
     c.execute("DELETE FROM stages WHERE pipeline_id = ?1", [id])?;
     c.execute("DELETE FROM pipelines WHERE id = ?1", [id])?;
     db::activity(c, actor, "removed a pipeline", "settings", name, now)?;
