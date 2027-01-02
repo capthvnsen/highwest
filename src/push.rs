@@ -318,7 +318,7 @@ fn sort(c: &Connection, now: i64) -> rusqlite::Result<()> {
         "DELETE FROM phone_notices WHERE created_at < ?1",
         [now - DAY],
     )?;
-    let mut news: Vec<(Option<i64>, Option<i64>, String, Option<i64>)> = c
+    let mut news: Vec<(About, String, Option<i64>)> = c
         .prepare_cached(
             "SELECT m.id, NULL, CASE WHEN m.direction = 'in' THEN 'messages' WHEN m.state = 'failed' THEN 'failures' ELSE 'approvals' END,
                m.contact_id
@@ -332,19 +332,18 @@ fn sort(c: &Connection, now: i64) -> rusqlite::Result<()> {
              ORDER BY 1, 2",
         )?
         .query_map([now - FRESH], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            let about = match r.get(0)? {
+                Some(id) => About::Message(id),
+                None => About::Event(r.get(1)?),
+            };
+            Ok((about, r.get(2)?, r.get(3)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     // A new customer who calls or books rings once, for the call or the booking.
-    news.sort_by_key(|(_, _, kind, _)| kind == "leads");
+    news.sort_by_key(|(_, kind, _)| kind == "leads");
     let mut told = HashSet::new();
-    for (message, event, kind, contact) in news {
+    for (about, kind, contact) in news {
         let kind = kind.as_str();
-        let about = match (message, event) {
-            (Some(id), _) => About::Message(id),
-            (_, Some(id)) => About::Event(id),
-            _ => continue,
-        };
         // Somebody new who texts is in Contacts only once a person adds them: a lead already.
         let kinds: &[&str] = if contact.is_none() {
             &["messages", "leads"]
