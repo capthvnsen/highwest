@@ -722,6 +722,12 @@ pub async fn robot(State(s): S, Extension(me): Extension<Person>, Form(f): F) ->
                 .await;
         return format!("{:?}", saved.is_ok()).into_response();
     }
+    if let Some(phone) = f.get("phone").cloned() {
+        let saved =
+            s.db.call(move |c| crate::db::set_setting(c, "test_phone", &phone))
+                .await;
+        return format!("{:?}", saved.is_ok()).into_response();
+    }
     let allowed = [
         "/v2/whoami",
         "/v2/texml/Accounts/",
@@ -730,6 +736,8 @@ pub async fn robot(State(s): S, Extension(me): Extension<Person>, Form(f): F) ->
         "/v2/recordings",
         "/v2/call_events",
         "/v2/balance",
+        "/v2/credential_connections",
+        "/v2/telephony_credentials",
     ];
     if !allowed.iter().any(|a| path.starts_with(a)) || path.contains("..") {
         return bare(StatusCode::FORBIDDEN, "Not one of those.");

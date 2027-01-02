@@ -427,6 +427,43 @@ pub async fn pass(s: &Arc<AppState>, now: i64) -> Result<usize, db::DbError> {
     }
 }
 
+/// Test copy only: tells one person's phones something now.
+pub async fn now(s: &Arc<AppState>, email: String, said: Value) -> Vec<String> {
+    let Some(key) = s.seal.as_ref().map(signer) else {
+        return Vec::new();
+    };
+    let phones =
+        s.db.call(move |c| {
+            c.prepare("SELECT endpoint, p256dh, auth FROM phones WHERE email = ?1")?
+                .query_map([email], |r| {
+                    Ok(Phone {
+                        endpoint: r.get(0)?,
+                        p256dh: r.get(1)?,
+                        auth: r.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await
+        .unwrap_or_default();
+    let (net, own, origin) = (
+        s.hooks.net.clone(),
+        webhooks::own_hosts(s),
+        s.origin.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        phones
+            .iter()
+            .map(|p| match post(&net, &own, &key, &origin, p, &said) {
+                Outcome::Answered(status, _) => format!("answered {status}"),
+                _ => "not reached".to_owned(),
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 pub fn spawn(s: Arc<AppState>) {
     tokio::spawn(async move {
         loop {

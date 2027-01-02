@@ -47,6 +47,7 @@ pub mod public;
 pub mod push;
 pub mod receptionist;
 pub mod report;
+pub mod ringtest;
 pub mod send;
 pub mod setup;
 mod setup_copy;
@@ -339,6 +340,11 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/settings/cx/try", post(cx_ui::try_it))
         .route("/settings/cx/bench", get(cx_ui::bench))
         .route("/settings/cx/robot", post(cx_ui::robot))
+        .route("/settings/cx/phone", get(ringtest::page))
+        .route("/settings/cx/phone/token", post(ringtest::token))
+        .route("/settings/cx/phone/ring", post(ringtest::ring))
+        .route("/settings/cx/phone/push", post(ringtest::push))
+        .route("/settings/cx/phone/log", post(ringtest::log))
         .route(
             "/settings/cx/key/remove",
             get(cx_ui::remove_key_page).post(cx_ui::remove_key),

@@ -28,6 +28,16 @@ const FILES: &[(&str, &str, &[u8])] = &[
         include_bytes!("../assets/phone.js"),
     ),
     (
+        "telnyx.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../assets/telnyx.js"),
+    ),
+    (
+        "ringtest.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../assets/ringtest.js"),
+    ),
+    (
         "canvas.css",
         "text/css; charset=utf-8",
         include_bytes!("../assets/canvas.css"),
